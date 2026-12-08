@@ -1,3 +1,4 @@
+import { openingReceipt } from '../chess/openingReceipts.js';
 // Opening tree — a trie built from every analyzed game in the user's history,
 // keyed by (ply, san-sequence). Each node tells the user "this is how often
 // you reach this position, and how you score from it". Used by the frontend
@@ -123,6 +124,8 @@ function* treeGames(userId: number): Generator<{ row: UserAnalysisRow; analysis:
 
 router.get('/tree', (c) => {
   const me = c.get('user');
+  const expectedOwner = c.req.query('owner_id');
+  if (expectedOwner !== undefined && expectedOwner !== String(me.id)) return c.json({error:'account_changed'},409);
 
   const root = makeNode('', 0, standardFen);
 
@@ -196,6 +199,8 @@ const FLAWS = new Set(['mistake', 'blunder', 'miss']);
 
 router.get('/trainer', (c) => {
   const me = c.get('user');
+  const expectedOwner = c.req.query('owner_id');
+  if (expectedOwner !== undefined && expectedOwner !== String(me.id)) return c.json({error:'account_changed'},409);
   return c.json({ lines: TRAINER_LINES, learned_after: LEARNED_AFTER, ...queueSummary(me.id, todayOf(c.req.query('today'))) });
 });
 
@@ -204,6 +209,8 @@ router.get('/trainer', (c) => {
 // preselect the side you actually reach this position with.
 router.get('/trainer/repertoire', (c) => {
   const me = c.get('user');
+  const expectedOwner = c.req.query('owner_id');
+  if (expectedOwner !== undefined && expectedOwner !== String(me.id)) return c.json({error:'account_changed'},409);
   const raw = (c.req.query('moves') ?? '').trim();
   const prefix = raw ? raw.split(/\s+/) : [];
   if (prefix.length > MAX_REPERTOIRE_PLIES) return c.json({ error: 'invalid_line' }, 400);
@@ -235,7 +242,12 @@ router.get('/trainer/repertoire', (c) => {
   return c.json({ white: result('white'), black: result('black') });
 });
 
+const operation = {
+  operation_id: z.string().uuid().optional(),
+  owner_id: z.number().int().positive().optional(),
+};
 const missSchema = z.object({
+  ...operation,
   moves: z.array(z.string().min(1).max(12)).min(1).max(MAX_LINE_PLIES),
   color: z.enum(['white', 'black']),
   line_name: z.string().max(200).nullish(),
@@ -247,14 +259,22 @@ router.post('/trainer/miss', async (c) => {
   const me = c.get('user');
   const parsed = missSchema.safeParse(await c.req.json().catch(() => ({})));
   if (!parsed.success) return c.json({ error: 'invalid_input' }, 400);
-  const res = recordMiss(me.id, { moves: parsed.data.moves, color: parsed.data.color, lineName: parsed.data.line_name }, todayOf(parsed.data.today));
-  if (res === 'invalid') return c.json({ error: 'invalid_line' }, 400);
-  if (res === 'full') return c.json({ error: 'queue_full' }, 409);
-  return c.json({ ok: true });
+  const d = parsed.data;
+  if (d.operation_id && d.owner_id === undefined) return c.json({error:'invalid_input'},400);
+  if (d.owner_id !== undefined && d.owner_id !== me.id) return c.json({error:'account_changed'},409);
+  const result = openingReceipt(me.id,d.operation_id,['miss',d],() => {
+    const res = recordMiss(me.id, { moves:d.moves, color:d.color, lineName:d.line_name }, todayOf(d.today));
+    if (res === 'invalid') return {status:400,body:{error:'invalid_line'}};
+    if (res === 'full') return {status:409,body:{error:'queue_full'}};
+    return {status:200,body:{ok:true}};
+  });
+  return c.json(result.body,result.status);
 });
 
 router.get('/trainer/review', (c) => {
   const me = c.get('user');
+  const expectedOwner = c.req.query('owner_id');
+  if (expectedOwner !== undefined && expectedOwner !== String(me.id)) return c.json({error:'account_changed'},409);
   return c.json({ items: dueReviews(me.id, todayOf(c.req.query('today'))) });
 });
 
@@ -263,15 +283,27 @@ router.delete('/trainer/review/:id', (c) => {
   const me = c.get('user');
   const id = Number(c.req.param('id'));
   if (!Number.isInteger(id) || id <= 0) return c.json({ error: 'invalid_input' }, 400);
-  if (!removeMiss(me.id, id)) return c.json({ error: 'not_found' }, 404);
-  return c.json({ ok: true });
+  const expectedOwner = c.req.query('owner_id');
+  if (expectedOwner !== undefined && expectedOwner !== String(me.id)) return c.json({error:'account_changed'},409);
+  const revision = c.req.query('revision');
+  if (revision !== undefined) {
+    if (!/^\d+$/.test(revision) || !Number.isSafeInteger(Number(revision))) return c.json({error:'invalid_input'},400);
+    const deleted = db.prepare('DELETE FROM opening_misses WHERE id=? AND user_id=? AND revision=?')
+      .run(id,me.id,Number(revision));
+    if (!deleted.changes) return c.json({error:'stale_review'},409);
+  } else if (!removeMiss(me.id,id)) return c.json({error:'not_found'},404);
+  return c.json({ok:true});
 });
 
 // Either the move played, or { reveal: true } for "show me the move". With
 // `first`, a wrong move only says so ({ retry: true }) and one more try follows.
+const answerFields = {
+  ...operation,
+  revision: z.number().int().nonnegative().optional(),
+};
 const answerSchema = z.union([
-  z.object({ uci: z.string().regex(/^[a-h][1-8][a-h][1-8][nbrq]?$/i), first: z.boolean().optional(), today: z.string().max(10).optional() }),
-  z.object({ reveal: z.literal(true), today: z.string().max(10).optional() }),
+  z.object({ ...answerFields, uci: z.string().regex(/^[a-h][1-8][a-h][1-8][nbrq]?$/i), first: z.boolean().optional(), today: z.string().max(10).optional() }),
+  z.object({ ...answerFields, reveal: z.literal(true), today: z.string().max(10).optional() }),
 ]);
 
 router.post('/trainer/review/:id', async (c) => {
@@ -280,14 +312,30 @@ router.post('/trainer/review/:id', async (c) => {
   if (!Number.isInteger(id) || id <= 0) return c.json({ error: 'invalid_input' }, 400);
   const parsed = answerSchema.safeParse(await c.req.json().catch(() => ({})));
   if (!parsed.success) return c.json({ error: 'invalid_input' }, 400);
-  if ('uci' in parsed.data && parsed.data.first) {
-    const right = checkReview(me.id, id, parsed.data.uci.toLowerCase());
-    if (right === null) return c.json({ error: 'not_found' }, 404);
-    if (!right) return c.json({ correct: false, retry: true });
+  const d = parsed.data;
+  if (d.operation_id && (d.owner_id === undefined || d.revision === undefined)) {
+    return c.json({error:'invalid_input'},400);
   }
-  const answer = answerReview(me.id, id, 'uci' in parsed.data ? parsed.data.uci.toLowerCase() : null, todayOf(parsed.data.today));
-  if (!answer) return c.json({ error: 'not_found' }, 404);
-  return c.json(answer);
+  if (d.owner_id !== undefined && d.owner_id !== me.id) return c.json({error:'account_changed'},409);
+  const result = openingReceipt(me.id,d.operation_id,['review',id,d],() => {
+    const today = todayOf(d.today);
+    if (d.revision !== undefined) {
+      const row = db.prepare('SELECT revision,due_on FROM opening_misses WHERE id=? AND user_id=?')
+        .get(id,me.id) as {revision:number;due_on:string|null}|undefined;
+      if (!row) return {status:404,body:{error:'not_found'}};
+      if (row.revision !== d.revision || !row.due_on || row.due_on > today) {
+        return {status:409,body:{error:'stale_review'}};
+      }
+    }
+    if ('uci' in d && d.first) {
+      const right = checkReview(me.id,id,d.uci.toLowerCase());
+      if (right === null) return {status:404,body:{error:'not_found'}};
+      if (!right) return {status:200,body:{correct:false,retry:true}};
+    }
+    const answer = answerReview(me.id,id,'uci' in d ? d.uci.toLowerCase() : null,today);
+    return answer ? {status:200,body:answer} : {status:404,body:{error:'not_found'}};
+  });
+  return c.json(result.body,result.status);
 });
 
 export default router;

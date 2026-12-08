@@ -13,7 +13,7 @@ import { useQuery } from '@tanstack/react-query';
 import { BookMarked, ChevronRight, ChevronDown, Compass, GraduationCap, Target } from 'lucide-react';
 import ChessBoard from '../components/ChessBoard';
 import BetaBadge from '../components/BetaBadge';
-import OpeningTrainer, { TRAINER_QUERY_KEY, fetchTrainer } from '../components/OpeningTrainer';
+import OpeningTrainer, { trainerQueryKey, fetchTrainer } from '../components/OpeningTrainer';
 import { api } from '../api';
 import { useAuth } from '../state/auth';
 
@@ -36,16 +36,21 @@ interface TreeResponse { total_games: number; root: TreeNode }
 const STARTING_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
 
 export default function Openings() {
+  const {user}=useAuth();
+  return <OpeningsSession key={user?.id ?? 'guest'} />;
+}
+function OpeningsSession() {
+  const {user}=useAuth();
   const { t } = useTranslation();
   const [searchParams, setSearchParams] = useSearchParams();
   const tab = searchParams.get('tab') === 'trainer' ? 'trainer' : 'tree';
   // ?line=<id> — straight into one of the built-in lines (the Learn section links here).
   const startLine = searchParams.get('line');
   const { data, isLoading } = useQuery({
-    queryKey: ['openings-tree'],
-    queryFn: () => api.get<TreeResponse>('/api/openings/tree'),
+    queryKey: ['openings-tree',user?.id],
+    queryFn: () => api.get<TreeResponse>(`/api/openings/tree?owner_id=${user?.id ?? ''}`),
   });
-  const { data: trainer } = useQuery({ queryKey: TRAINER_QUERY_KEY, queryFn: fetchTrainer });
+  const { data: trainer } = useQuery({ queryKey: trainerQueryKey(user?.id), queryFn: () => fetchTrainer(user?.id) });
   // Moves up to the tree node picked with "Practice this line".
   const [practice, setPractice] = useState<string[] | null>(null);
 

@@ -3,7 +3,8 @@
 // Patzer plays the other side and you find your moves. Every move you miss is
 // stored on the server, per profile, and comes back in a daily review queue.
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { useBlocker } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { ArrowRight, Check, Eye, GitBranch, GraduationCap, Lightbulb, Repeat, RotateCcw, Target, Trash2, Trophy, X, Zap } from 'lucide-react';
@@ -25,13 +26,62 @@ export interface TrainerInfo {
 }
 
 interface RepertoireSide { games: number; moves: string[]; name: string | null; stoppedBefore?: string; branches: Branch[] }
-interface ReviewItem { id: number; line_name: string; line_id: string | null; color: Side; moves: string[]; fen: string; misses: number; streak: number }
+interface ReviewItem { id: number; revision: number; line_name: string; line_id: string | null; color: Side; moves: string[]; fen: string; misses: number; streak: number }
 interface ReviewAnswer { correct: boolean; expected_san: string; expected_uci: string; streak: number; learned: boolean }
 /** A first wrong try in the review: nothing given away, one more go. */
 interface ReviewRetry { correct: false; retry: true }
 
 export const TRAINER_QUERY_KEY = ['opening-trainer'];
-export const fetchTrainer = () => api.get<TrainerInfo>(`/api/openings/trainer?today=${localDay()}`);
+export const trainerQueryKey = (owner: number | undefined, today = localDay()) => [...TRAINER_QUERY_KEY, owner, today];
+export const fetchTrainer = (owner?: number, today = localDay()) => api.get<TrainerInfo>(
+  `/api/openings/trainer?today=${today}${owner === undefined ? '' : '&owner_id=' + owner}`);
+
+function operationId(): string {
+  // getRandomValues also works on self-hosted HTTP LAN installations.
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6]! & 15) | 64;
+  bytes[8] = (bytes[8]! & 63) | 128;
+  const h = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+  return [h.slice(0,8),h.slice(8,12),h.slice(12,16),h.slice(16,20),h.slice(20)].join('-');
+}
+function useSaveGuard(unsaved: boolean, owner: number | undefined) {
+  const { t } = useTranslation();
+  const blocker = useBlocker(({currentLocation,nextLocation}) =>
+    unsaved && owner !== undefined &&
+    !['/login','/setup','/signup','/forgot-password','/reset-password','/verify-email'].includes(nextLocation.pathname) &&
+    (currentLocation.pathname !== nextLocation.pathname || currentLocation.search !== nextLocation.search));
+  useEffect(() => {
+    if (!unsaved && blocker.state === 'blocked') blocker.proceed();
+  }, [unsaved,blocker]);
+  useEffect(() => {
+    if (!unsaved) return;
+    const warn = (e: BeforeUnloadEvent) => { e.preventDefault(); e.returnValue = ''; };
+    window.addEventListener('beforeunload',warn);
+    return () => window.removeEventListener('beforeunload',warn);
+  }, [unsaved]);
+  const leave = (fn: () => void) => {
+    if (!unsaved || window.confirm(t('openings.trainer.leaveUnconfirmed', {
+      defaultValue: 'Leave without confirmation? Unconfirmed moves may not have been saved.',
+    }))) fn();
+  };
+  const notice = blocker.state === 'blocked' ? (
+    <div className="card space-y-2 p-3 text-sm" role="alert">
+      <p>{t('openings.trainer.unsavedNavigation', {defaultValue:'There are unconfirmed opening saves. Stay to retry, or leave without confirmation.'})}</p>
+      <button type="button" onClick={() => blocker.reset()} className="btn-primary text-sm">{t('openings.trainer.stayToSave',{defaultValue:'Stay and save'})}</button>
+      <button type="button" onClick={() => blocker.proceed()} className="btn-secondary text-sm">{t('openings.trainer.leaveWithoutConfirmation',{defaultValue:'Leave without confirmation'})}</button>
+    </div>
+  ) : null;
+  return {leave,notice};
+}
+function useMounted() {
+  const mounted = useRef(false);
+  useEffect(() => { mounted.current=true; return () => { mounted.current=false; }; },[]);
+  return mounted;
+}
+function sameOwner(owner: number | undefined) {
+  return owner !== undefined && useAuth.getState().user?.id === owner;
+}
+
 
 /** A built-in line's name in the user's language (repertoire lines keep the
  *  ECO name, like the tree does). */
@@ -51,17 +101,25 @@ type Mode =
   | { kind: 'drill'; line: DrillLine; run: number; phase: Phase; queue?: DrillLine[]; total?: number }
   | { kind: 'review'; run: number };
 
-export default function OpeningTrainer({ repertoirePrefix, onClearRepertoire, startLine, onStartLineUsed }: {
+export default function OpeningTrainer(props: OpeningTrainerProps) {
+  const { user } = useAuth();
+  return <OpeningTrainerSession key={user?.id ?? 'guest'} {...props} />;
+}
+
+interface OpeningTrainerProps {
   /** Moves up to the tree node the user chose to practice, or null. */
   repertoirePrefix: string[] | null;
   onClearRepertoire: () => void;
   /** A built-in line to open right away (a link from the Learn section). */
   startLine?: string | null;
   onStartLineUsed?: () => void;
-}) {
+}
+
+function OpeningTrainerSession({ repertoirePrefix, onClearRepertoire, startLine, onStartLineUsed }: OpeningTrainerProps) {
+  const { user } = useAuth();
   const { t } = useTranslation();
   const [mode, setMode] = useState<Mode>({ kind: 'pick' });
-  const { data: info, isLoading, isError } = useQuery({ queryKey: TRAINER_QUERY_KEY, queryFn: fetchTrainer });
+  const { data: info, isLoading, isError } = useQuery({ queryKey: trainerQueryKey(user?.id), queryFn: () => fetchTrainer(user?.id) });
 
   useEffect(() => {
     if (!startLine || !info) return;
@@ -184,10 +242,11 @@ function RepertoireCard({ prefix, onClose, onStart }: {
   onStart: (line: DrillLine) => void;
 }) {
   const { t } = useTranslation();
+  const { user } = useAuth();
   const key = prefix.join(' ');
   const { data, isLoading, isError } = useQuery({
-    queryKey: ['opening-trainer-repertoire', key],
-    queryFn: () => api.get<Record<Side, RepertoireSide>>(`/api/openings/trainer/repertoire?moves=${encodeURIComponent(key)}`),
+    queryKey: ['opening-trainer-repertoire', user?.id, key],
+    queryFn: () => api.get<Record<Side, RepertoireSide>>(`/api/openings/trainer/repertoire?moves=${encodeURIComponent(key)}&owner_id=${user?.id ?? ''}`),
   });
   const [chosen, setChosen] = useState<Side | null>(null);
   useEffect(() => setChosen(null), [key]);
@@ -325,8 +384,17 @@ function Drill({ line, phase: startPhase, due, onRestart, onExit, onReview, onBr
   // A branch starts just before the opponent's other move.
   const start = line.branch?.at ?? 0;
   const [ply, setPly] = useState(start);
-  // Moves that went into the review queue, and moves not found at the first try.
-  const [missed, setMissed] = useState<Set<number>>(() => new Set());
+  // Keep each logical miss's original payload until acknowledged.
+  type MissSave = { body: { moves:string[]; color:Side; line_name:string; today:string; operation_id:string; owner_id:number }; status:'pending'|'error'|'saved' };
+  const savesRef = useRef(new Map<number,MissSave>());
+  const [saves, setSaves] = useState<MissSave[]>([]);
+  const mounted = useMounted();
+  const owner = user?.id;
+  const missedCount = saves.filter(s => s.status === 'saved').length;
+  const pendingCount = saves.filter(s => s.status === 'pending').length;
+  const failedCount = saves.filter(s => s.status === 'error').length;
+  const guard = useSaveGuard(pendingCount + failedCount > 0,owner);
+
   const [slipped, setSlipped] = useState<Set<number>>(() => new Set());
   const [wrongAt, setWrongAt] = useState<number | null>(null);
   const [hint, setHint] = useState(false);
@@ -356,13 +424,33 @@ function Drill({ line, phase: startPhase, due, onRestart, onExit, onReview, onBr
     return sq ? [{ orig: sq[0], dest: sq[1], brush: watching ? 'green' : 'paleBlue' }] : [];
   }, [hint, watching, userTurn, fen, line.moves, ply]);
 
+  function publishSaves() {
+    if (mounted.current && sameOwner(owner)) setSaves(Array.from(savesRef.current.values()));
+  }
+
+  async function persistMiss(at: number, save: MissSave) {
+    if (!mounted.current || !sameOwner(owner)) return;
+    savesRef.current.set(at,{...save,status:'pending'});
+    publishSaves();
+    try {
+      const result = await api.post<{ok:boolean}>('/api/openings/trainer/miss',save.body);
+      if (result?.ok !== true) throw new Error('missing_acknowledgement');
+      savesRef.current.set(at,{...save,status:'saved'});
+      if (mounted.current && sameOwner(owner)) void qc.invalidateQueries({queryKey:[...TRAINER_QUERY_KEY,owner]});
+    } catch {
+      savesRef.current.set(at,{...save,status:'error'});
+    }
+    publishSaves();
+  }
+
   function miss(at: number) {
-    if (missed.has(at)) return;
-    setMissed(new Set(missed).add(at));
-    // Into the review queue. The drill carries on even if this fails.
-    api.post('/api/openings/trainer/miss', { moves: line.moves.slice(0, at + 1), color: line.color, line_name: line.name, today: localDay() })
-      .then(() => qc.invalidateQueries({ queryKey: TRAINER_QUERY_KEY }))
-      .catch(() => { /* not worth interrupting the drill for */ });
+    if (savesRef.current.has(at) || owner === undefined || !sameOwner(owner)) return;
+    void persistMiss(at,{body:{moves:line.moves.slice(0,at+1),color:line.color,line_name:line.name,
+      today:localDay(),operation_id:operationId(),owner_id:owner},status:'pending'});
+  }
+
+  function retryMisses() {
+    for (const [at,save] of savesRef.current) if (save.status === 'error') void persistMiss(at,save);
   }
 
   function onMove(uci: string) {
@@ -408,7 +496,7 @@ function Drill({ line, phase: startPhase, due, onRestart, onExit, onReview, onBr
           <span><span className="font-semibold">{t('openings.trainer.practiseNow')}</span><br /><span className="text-xs font-normal text-chesscom-500">{t('openings.trainer.practiseNowDesc')}</span></span>
         </button>
         {onBranches && (
-          <button onClick={onBranches} className="btn-secondary w-full justify-start text-left text-sm">
+          <button onClick={() => guard.leave(onBranches)} className="btn-secondary w-full justify-start text-left text-sm">
             <GitBranch className="h-4 w-4 shrink-0" />
             <span><span className="font-semibold">{t('openings.trainer.practiseBranches', { count: line.branches!.length })}</span><br /><span className="text-xs font-normal text-chesscom-500">{t('openings.trainer.practiseBranchesDesc')}</span></span>
           </button>
@@ -441,24 +529,24 @@ function Drill({ line, phase: startPhase, due, onRestart, onExit, onReview, onBr
         <div className="mt-1 text-sm text-chesscom-700 dark:text-chesscom-200">
           {t('openings.trainer.doneScore', { first: firstTry, total: ownTotal })}
         </div>
-        {missed.size > 0 && <div className="mt-1 text-xs text-chesscom-500">{t('openings.trainer.doneMissed')}</div>}
+        {missedCount > 0 && <div className="mt-1 text-xs text-chesscom-500">{t('openings.trainer.doneMissed')}</div>}
         {line.branch && !onNextBranch && <div className="mt-1 text-xs text-chesscom-500">{t('openings.trainer.branchesAllDone')}</div>}
         {onNextBranch && (
-          <button onClick={onNextBranch} className="btn-primary mt-3 w-full text-sm">
+          <button onClick={() => guard.leave(onNextBranch)} className="btn-primary mt-3 w-full text-sm">
             <GitBranch className="h-4 w-4" /> {t('openings.trainer.nextBranch')} <ArrowRight className="h-4 w-4" />
           </button>
         )}
         {onBranches && (
-          <button onClick={onBranches} className="btn-primary mt-3 w-full text-sm">
+          <button onClick={() => guard.leave(onBranches)} className="btn-primary mt-3 w-full text-sm">
             <GitBranch className="h-4 w-4" /> {t('openings.trainer.practiseBranches', { count: line.branches!.length })}
           </button>
         )}
         <div className="mt-3 flex flex-wrap gap-2">
-          <button onClick={() => onRestart()} className="btn-secondary flex-1 text-sm">
+          <button onClick={() => guard.leave(() => onRestart())} className="btn-secondary flex-1 text-sm">
             <RotateCcw className="h-4 w-4" /> {t('openings.trainer.again')}
           </button>
           {due > 0 && (
-            <button onClick={onReview} className="btn-primary flex-1 whitespace-nowrap text-sm">
+            <button onClick={() => guard.leave(onReview)} className="btn-primary flex-1 whitespace-nowrap text-sm">
               <Repeat className="h-4 w-4" /> {t('openings.trainer.reviewStartN', { n: due })}
             </button>
           )}
@@ -517,7 +605,7 @@ function Drill({ line, phase: startPhase, due, onRestart, onExit, onReview, onBr
             <>
               <div className="mt-3 flex items-center justify-between text-xs text-chesscom-500">
                 <span>{watching ? t('openings.trainer.watching') : t('openings.trainer.progress', { done: ownDone, total: ownTotal })}</span>
-                {missed.size > 0 && <span className="text-move-mistake">{t('openings.trainer.missedCount', { count: missed.size })}</span>}
+                {missedCount > 0 && <span className="text-move-mistake">{t('openings.trainer.missedCount', { count: missedCount })}</span>}
               </div>
               <div className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-chesscom-100 dark:bg-chesscom-700">
                 <div className="h-full rounded-full bg-board-dark transition-all" style={{ width: `${ownTotal ? (ownDone / ownTotal) * 100 : 0}%` }} />
@@ -529,16 +617,24 @@ function Drill({ line, phase: startPhase, due, onRestart, onExit, onReview, onBr
         {line.branch && ply > line.branch.at && <BranchNote line={line} />}
 
         {status}
+        {pendingCount > 0 && <div role="status" className="card p-3 text-sm">{t('openings.trainer.savingMisses',{defaultValue:'Saving missed moves…'})}</div>}
+        {failedCount > 0 && (
+          <div role="alert" className="card space-y-2 border-move-mistake p-3 text-sm">
+            <p>{t('openings.trainer.missSaveFailed',{defaultValue:'Some missed moves were not confirmed. Retry to add them to your review queue.'})}</p>
+            <button type="button" onClick={retryMisses} className="btn-secondary text-sm">{t('openings.trainer.retrySave',{defaultValue:'Retry saving'})}</button>
+          </div>
+        )}
+        {guard.notice}
 
         {phase !== 'ask' && <MovesSoFar moves={line.moves.slice(0, ply)} />}
 
         <div className="flex gap-2">
           {phase !== 'ask' && !done && (
-            <button onClick={() => onRestart()} className="btn-ghost flex-1 text-sm">
+            <button onClick={() => guard.leave(() => onRestart())} className="btn-ghost flex-1 text-sm">
               <RotateCcw className="h-4 w-4" /> {t('openings.trainer.restart')}
             </button>
           )}
-          <button onClick={onExit} className="btn-ghost flex-1 text-sm">{t('openings.trainer.otherLine')}</button>
+          <button onClick={() => guard.leave(onExit)} className="btn-ghost flex-1 text-sm">{t('openings.trainer.otherLine')}</button>
         </div>
       </aside>
     </div>
@@ -580,11 +676,14 @@ function Review({ learnedAfter, onExit }: { learnedAfter: number; onExit: () => 
   const { user } = useAuth();
   const qc = useQueryClient();
   const lineName = useLineName();
+  const owner = user?.id;
+  const [today] = useState(localDay);
+  const mounted = useMounted();
   // One snapshot of today's queue per session — answering reschedules items,
   // and a refetch mid-way would reshuffle the list under your feet.
   const { data, isLoading, isError } = useQuery({
-    queryKey: ['opening-trainer-review'],
-    queryFn: () => api.get<{ items: ReviewItem[] }>(`/api/openings/trainer/review?today=${localDay()}`),
+    queryKey: ['opening-trainer-review', owner, today],
+    queryFn: () => api.get<{ items: ReviewItem[] }>(`/api/openings/trainer/review?today=${today}&owner_id=${owner ?? ''}`),
     staleTime: Infinity,
     gcTime: 0,
     refetchOnWindowFocus: false,
@@ -600,6 +699,12 @@ function Review({ learnedAfter, onExit }: { learnedAfter: number; onExit: () => 
   // the move is given away.
   const [tried, setTried] = useState(false);
   const [busy, setBusy] = useState(false);
+  type ReviewCommand = { id:number; body: ({uci:string;first?:boolean}|{reveal:true}) & {today:string;operation_id:string;owner_id:number;revision:number} };
+  const command = useRef<ReviewCommand|null>(null);
+  const inFlight = useRef(false);
+  const [saveError, setSaveError] = useState<string|null>(null);
+  const guard = useSaveGuard(busy || saveError !== null,owner);
+  const [counted, setCounted] = useState(0);
   const [right, setRight] = useState(0);
   const [boardKey, setBoardKey] = useState(0);
 
@@ -620,34 +725,49 @@ function Review({ learnedAfter, onExit }: { learnedAfter: number; onExit: () => 
     return [{ orig: uci.slice(0, 2), dest: uci.slice(2, 4), brush: 'green' }];
   }, [missed, replayed, answer]);
 
-  async function submit(body: { uci: string; first?: boolean } | { reveal: true }) {
-    if (!item) return;
-    setBusy(true);
+  async function persistReview(cmd: ReviewCommand) {
+    if (inFlight.current || !mounted.current || !sameOwner(owner)) return;
+    inFlight.current=true;
+    setBusy(true); setSaveError(null);
     try {
-      const r = await api.post<ReviewAnswer | ReviewRetry>(`/api/openings/trainer/review/${item.id}`, { ...body, today: localDay() });
-      if ('retry' in r) {
+      const r=await api.post<ReviewAnswer | ReviewRetry>(`/api/openings/trainer/review/${cmd.id}`,cmd.body);
+      if (!mounted.current || !sameOwner(owner)) return;
+      if (r && 'retry' in r && r.retry === true && r.correct === false) {
+        command.current=null;
         setTried(true);
-        setBoardKey((k) => k + 1);
+        setBoardKey(k=>k+1);
         return;
       }
+      if (!r || 'retry' in r || typeof r.correct !== 'boolean' || typeof r.expected_san !== 'string'
+        || !/^[a-h][1-8][a-h][1-8][nbrq]?$/.test(r.expected_uci) || !Number.isInteger(r.streak)
+        || typeof r.learned !== 'boolean') throw new Error('missing_acknowledgement');
+      command.current=null;
       setAnswer(r);
-      setRevealed('reveal' in body);
+      setCounted(n=>n+1);
+      setRevealed('reveal' in cmd.body);
       if (r.correct) {
-        setRight((n) => n + 1);
+        setRight(n=>n+1);
         soundForMove(inferMoveFlagsFromSan(r.expected_san));
-      } else {
-        setBoardKey((k) => k + 1);
+      } else setBoardKey(k=>k+1);
+      void qc.invalidateQueries({queryKey:[...TRAINER_QUERY_KEY,owner]});
+    } catch (err) {
+      if (mounted.current && sameOwner(owner)) {
+        setSaveError(err instanceof Error ? err.message : 'save_failed');
+        setBoardKey(k=>k+1);
       }
-      void qc.invalidateQueries({ queryKey: TRAINER_QUERY_KEY });
-    } catch {
-      setBoardKey((k) => k + 1);
     } finally {
-      setBusy(false);
+      inFlight.current=false;
+      if (mounted.current && sameOwner(owner)) setBusy(false);
     }
+  }
+  function submit(body: {uci:string;first?:boolean}|{reveal:true}) {
+    if (!item || command.current || owner === undefined || !sameOwner(owner)) return;
+    command.current={id:item.id,body:{...body,today,operation_id:operationId(),owner_id:owner,revision:item.revision}};
+    void persistReview(command.current);
   }
 
   function onMove(uci: string) {
-    if (!item || busy) { setBoardKey((k) => k + 1); return; }
+    if (!item || busy || saveError || command.current) { setBoardKey((k) => k + 1); return; }
     if (!answer) { void submit({ uci, first: !tried }); return; }
     if (missed && !replayed && isExpectedMove(item.fen, uci, answer.expected_san)) {
       setReplayed(true);
@@ -659,6 +779,8 @@ function Review({ learnedAfter, onExit }: { learnedAfter: number; onExit: () => 
   }
 
   function next() {
+    command.current=null;
+    setSaveError(null);
     setAnswer(null);
     setRevealed(false);
     setReplayed(false);
@@ -678,14 +800,18 @@ function Review({ learnedAfter, onExit }: { learnedAfter: number; onExit: () => 
   // "I don't play this any more": out of the queue for good. Not offered once
   // the answer is settled — the auto-advance would move on a second time.
   async function remove() {
-    if (!item) return;
+    if (!item || inFlight.current || command.current || !sameOwner(owner)) return;
+    inFlight.current=true;
     setBusy(true);
     try {
-      await api.del(`/api/openings/trainer/review/${item.id}`);
-      void qc.invalidateQueries({ queryKey: TRAINER_QUERY_KEY });
-      next();
-    } catch { /* stays in the queue; nothing else to do */ } finally {
-      setBusy(false);
+      await api.del(`/api/openings/trainer/review/${item.id}?owner_id=${owner}&revision=${item.revision}`);
+      if (mounted.current && sameOwner(owner)) {
+        void qc.invalidateQueries({queryKey:[...TRAINER_QUERY_KEY,owner]});
+        next();
+      }
+    } catch { if (mounted.current && sameOwner(owner)) setSaveError('remove_failed'); } finally {
+      inFlight.current=false;
+      if (mounted.current && sameOwner(owner)) setBusy(false);
     }
   }
 
@@ -698,9 +824,9 @@ function Review({ learnedAfter, onExit }: { learnedAfter: number; onExit: () => 
         <Trophy className="h-8 w-8 text-gold-500" />
         <div className="text-base font-semibold">{t('openings.trainer.reviewDone')}</div>
         {items.length > 0 && (
-          <div className="text-sm text-chesscom-500">{t('openings.trainer.reviewScore', { right, total: items.length })}</div>
+          <div className="text-sm text-chesscom-500">{t('openings.trainer.reviewScore', { right, total: counted })}</div>
         )}
-        <button onClick={onExit} className="btn-primary mt-2 text-sm">{t('openings.trainer.back')}</button>
+        <button onClick={() => guard.leave(onExit)} className="btn-primary mt-2 text-sm">{t('openings.trainer.back')}</button>
       </div>
     );
   }
@@ -712,7 +838,7 @@ function Review({ learnedAfter, onExit }: { learnedAfter: number; onExit: () => 
           fen={shown.fen}
           orientation={item.color}
           turnColor={item.color}
-          movable={!busy && (!answer || (missed && !replayed))}
+          movable={!busy && !saveError && (!answer || (missed && !replayed))}
           onMove={onMove}
           lastMove={shown.lastMove as never}
           arrows={arrows as never}
@@ -739,7 +865,7 @@ function Review({ learnedAfter, onExit }: { learnedAfter: number; onExit: () => 
                 <div className="mt-1 text-xs text-chesscom-500">{t('openings.trainer.reviewTaskHint')}</div>
               </>
             )}
-            <button onClick={() => void submit({ reveal: true })} disabled={busy} className="btn-secondary mt-3 w-full text-sm">
+            <button onClick={() => void submit({ reveal: true })} disabled={busy || !!saveError} className="btn-secondary mt-3 w-full text-sm">
               <Lightbulb className="h-4 w-4" /> {t('openings.trainer.showMove')}
             </button>
           </div>
@@ -781,11 +907,24 @@ function Review({ learnedAfter, onExit }: { learnedAfter: number; onExit: () => 
           </div>
         )}
 
+        {busy && <div role="status" className="card p-3 text-sm">{t('openings.trainer.savingAnswer',{defaultValue:'Saving review answer…'})}</div>}
+        {saveError && (
+          <div role="alert" className="card space-y-2 border-move-mistake p-3 text-sm">
+            <p>{saveError === 'stale_review'
+              ? t('openings.trainer.staleReview',{defaultValue:'This review item changed. Reload the queue before answering it again.'})
+              : t('openings.trainer.reviewSaveFailed',{defaultValue:'This change was not confirmed. Your review progress has not been counted here.'})}</p>
+            {command.current && saveError !== 'stale_review' && saveError !== 'account_changed' && saveError !== 'not_found' && (
+              <button onClick={() => command.current && void persistReview(command.current)} className="btn-secondary text-sm">{t('openings.trainer.retrySave',{defaultValue:'Retry saving'})}</button>
+            )}
+            <button onClick={() => guard.leave(onExit)} className="btn-secondary text-sm">{t('openings.trainer.reloadQueue',{defaultValue:'Return to review queue'})}</button>
+          </div>
+        )}
+        {guard.notice}
         <MovesSoFar moves={item.moves} />
 
         <div className="flex gap-2">
-          <button onClick={onExit} className="btn-ghost flex-1 text-sm">{t('openings.trainer.back')}</button>
-          <button onClick={() => void remove()} disabled={busy || settled} className="btn-ghost flex-1 text-sm" title={t('openings.trainer.removeHint')}>
+          <button onClick={() => guard.leave(onExit)} className="btn-ghost flex-1 text-sm">{t('openings.trainer.back')}</button>
+          <button onClick={() => void remove()} disabled={busy || settled || !!saveError || !!answer} className="btn-ghost flex-1 text-sm" title={t('openings.trainer.removeHint')}>
             <Trash2 className="h-4 w-4" /> {t('openings.trainer.remove')}
           </button>
         </div>

@@ -282,6 +282,17 @@ db.exec(`CREATE TABLE IF NOT EXISTS opening_misses (
   UNIQUE(user_id, position, expected_uci)
 )`);
 db.exec(`CREATE INDEX IF NOT EXISTS idx_opening_misses_due ON opening_misses(user_id, due_on)`);
+ensureColumn('opening_misses', 'revision', 'INTEGER NOT NULL DEFAULT 0');
+// Receipts outlive queue entries so a lost acknowledgement cannot recreate
+// a removed miss. User deletion cascades both progress and receipts.
+db.exec(`CREATE TABLE IF NOT EXISTS opening_save_receipts (
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  operation_id TEXT NOT NULL,
+  request_hash TEXT NOT NULL,
+  response_json TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY(user_id, operation_id)
+)`);
 
 // Learn section — one row per profile and lesson. The lessons themselves are
 // content files in the web app (web/src/learn), so the server only knows

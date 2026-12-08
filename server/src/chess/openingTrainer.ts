@@ -321,6 +321,7 @@ export function repertoireBranches(
 
 interface MissRow {
   id: number;
+  revision: number;
   line_name: string;
   user_color: Color;
   moves: string;
@@ -333,6 +334,7 @@ interface MissRow {
 
 export interface ReviewItem {
   id: number;
+  revision: number;
   line_name: string;
   /** The built-in line this move belongs to, so the page can show its name
    *  in the user's language; null for repertoire lines. */
@@ -385,6 +387,7 @@ export function recordMiss(
     INSERT INTO opening_misses (user_id, line_name, user_color, moves, position, expected_san, expected_uci, due_on)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(user_id, position, expected_uci) DO UPDATE SET
+      revision = opening_misses.revision + 1,
       misses = opening_misses.misses + 1,
       streak = 0,
       due_on = excluded.due_on,
@@ -419,6 +422,7 @@ function toItem(r: MissRow): ReviewItem | null {
   for (const m of replayed) chess.move(m.san);
   return {
     id: r.id,
+    revision: r.revision,
     line_name: r.line_name,
     line_id: TRAINER_LINES.find((l) => l.name === r.line_name)?.id ?? null,
     color: r.user_color,
@@ -432,7 +436,7 @@ function toItem(r: MissRow): ReviewItem | null {
 /** Today's queue, oldest first. */
 export function dueReviews(userId: number, today = dayOf(), limit = 50): ReviewItem[] {
   const rows = db.prepare(`
-    SELECT id, line_name, user_color, moves, expected_san, expected_uci, misses, streak, due_on
+    SELECT id, revision, line_name, user_color, moves, expected_san, expected_uci, misses, streak, due_on
     FROM opening_misses
     WHERE user_id = ? AND due_on IS NOT NULL AND due_on <= ?
     ORDER BY due_on, id
@@ -451,7 +455,7 @@ export interface ReviewAnswer {
 
 function reviewRow(userId: number, id: number, today: string): (MissRow & { is_due: number; fen: string }) | null {
   const row = db.prepare(`
-    SELECT id, line_name, user_color, moves, expected_san, expected_uci, misses, streak, due_on,
+    SELECT id, revision, line_name, user_color, moves, expected_san, expected_uci, misses, streak, due_on,
            (due_on IS NOT NULL AND due_on <= ?) AS is_due
     FROM opening_misses WHERE id = ? AND user_id = ?
   `).get(today, id, userId) as (MissRow & { is_due: number }) | undefined;
@@ -493,11 +497,12 @@ export function answerReview(userId: number, id: number, uci: string | null, tod
   const learned = correct && streak >= LEARNED_AFTER;
   db.prepare(`
     UPDATE opening_misses SET
+      revision = revision + 1,
       streak = ?,
       misses = misses + ?,
       due_on = CASE WHEN ? THEN NULL ELSE date(?, '+1 day') END,
       last_reviewed_at = datetime('now')
-    WHERE id = ?
-  `).run(streak, correct ? 0 : 1, learned ? 1 : 0, today, row.id);
+    WHERE id = ? AND user_id = ?
+  `).run(streak, correct ? 0 : 1, learned ? 1 : 0, today, row.id, userId);
   return { correct, expected_san: row.expected_san, expected_uci: row.expected_uci, streak, learned };
 }
