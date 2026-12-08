@@ -1,6 +1,8 @@
 import Database from 'better-sqlite3';
 import { config } from './config.js';
 import { widenGamesSourceCheck } from './dbMigrations.js';
+import { installAnalysisEpochTriggers } from './chess/analysisEpoch.js';
+import { registerPersonalSummaryDatabase } from './chess/personalAnalysisSummary.js';
 import { reconcileGoals } from './chess/goals.js';
 
 export const db = new Database(config.dbPath);
@@ -196,6 +198,7 @@ ensureColumn('analyses', 'prose_audience', `TEXT`);
 // Production application of this additive schema requires the owner's separate
 // migration approval; only disposable DBs are used on the agent branch.
 ensureColumn('games', 'source_revision', `INTEGER NOT NULL DEFAULT 0`);
+ensureColumn('games', 'analysis_epoch', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('analyses', 'source_hash', `TEXT`);
 ensureColumn('analyses', 'source_revision', `INTEGER`);
 // Every successful analysis write advances its own generation, even when a
@@ -238,6 +241,15 @@ db.exec(`
     UPDATE games SET source_revision = source_revision + 1 WHERE id = NEW.id;
   END;
 `);
+
+installAnalysisEpochTriggers(db);
+db.exec(`CREATE TABLE IF NOT EXISTS analysis_personal_summaries (
+  game_id INTEGER PRIMARY KEY REFERENCES analyses(game_id) ON DELETE CASCADE,
+  evidence_digest TEXT NOT NULL,
+  summary_json TEXT NOT NULL,
+  signature TEXT NOT NULL
+)`);
+registerPersonalSummaryDatabase(db,config.sessionSecret);
 
 // Ownership is an authority boundary even when chess/scoring inputs remain
 // unchanged. An ownership transfer (including A -> B -> A) must fence an

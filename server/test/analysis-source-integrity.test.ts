@@ -1,3 +1,4 @@
+import { installAnalysisEpochTriggers } from '../src/chess/analysisEpoch.js';
 import { describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { Chess } from 'chess.js';
@@ -52,7 +53,7 @@ function fixture(pgn: string, db = new Database(':memory:')) {
   db.exec(`
     CREATE TABLE games (id INTEGER PRIMARY KEY, user_id INTEGER DEFAULT 1, pgn TEXT NOT NULL,
       start_fen TEXT, user_color TEXT, result TEXT, opponent_rating_before REAL,
-      user_rd_before REAL, source_revision INTEGER NOT NULL DEFAULT 0,
+      user_rd_before REAL, source_revision INTEGER NOT NULL DEFAULT 0, analysis_epoch INTEGER NOT NULL DEFAULT 0,
       eco TEXT, opening_name TEXT, bookmarked INTEGER, notes TEXT);
     CREATE TABLE analyses (game_id INTEGER PRIMARY KEY, depth INTEGER,
       accuracy_white REAL, accuracy_black REAL, estimated_elo_white REAL,
@@ -71,6 +72,7 @@ function fixture(pgn: string, db = new Database(':memory:')) {
       OR OLD.user_rd_before IS NOT NEW.user_rd_before
     BEGIN UPDATE games SET source_revision = source_revision + 1 WHERE id = NEW.id; END;
   `);
+  installAnalysisEpochTriggers(db);
   db.prepare('INSERT INTO games (id, pgn, user_color, result) VALUES (1, ?, ?, ?)')
     .run(pgn, 'white', null);
   const source = () => loadAnalysisGameSource(db, 1)!;
@@ -102,6 +104,17 @@ describe('Analysis source provenance and atomic persistence', () => {
     const next = f.db.prepare('SELECT analysis_generation, prose_json FROM analyses WHERE game_id = 1')
       .get() as { analysis_generation: number; prose_json: string | null };
     expect(next).toEqual({ analysis_generation: 2, prose_json: null });
+    f.db.close();
+  });
+
+  it('rolls back a write if an AFTER trigger changes the returned evidence', () => {
+    const f = fixture(fools);
+    expect(f.save(fools)).toBe(true);
+    const original = f.get();
+    f.db.exec(`CREATE TRIGGER corrupt_after_write AFTER UPDATE OF moves_json ON analyses
+      BEGIN UPDATE analyses SET accuracy_white=1 WHERE game_id=NEW.game_id; END;`);
+    expect(f.save(fools)).toBe(false);
+    expect(f.get()).toEqual(original);
     f.db.close();
   });
 

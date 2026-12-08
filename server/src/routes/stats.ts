@@ -29,7 +29,7 @@ router.get('/me', (c) => {
   `).iterate(me.id) as IterableIterator<UserAnalysisRow>;
   let accSum = 0; let accN = 0;
   for (const r of accs) {
-    const v=personalAnalysisSummary(r)?.accuracy ?? null;
+    const v=personalAnalysisSummary(r,db)?.accuracy ?? null;
     if (v !== null) { accSum += v; accN++; }
   }
   const avg_accuracy = accN > 0 ? Math.round((accSum / accN) * 10) / 10 : null;

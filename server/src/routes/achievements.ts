@@ -73,7 +73,7 @@ function computeStats(userId: number): Stats {
     WHERE g.user_id=? AND (${CURRENT_USER_EVIDENCE_SQL})
   `).iterate(userId) as IterableIterator<UserAnalysisRow>;
   for (const row of candidates) {
-    const evidence=personalAnalysisSummary(row);
+    const evidence=personalAnalysisSummary(row,db);
     if (!evidence || !evidence.nonempty || !evidence.completeScores) continue;
     analyses++;
     const accuracy=evidence.accuracy;

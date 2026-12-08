@@ -1,12 +1,13 @@
 // Compact, process-local materialization. Only exact joined evidence that has
 // passed admission may contribute. Never store a trusted bit in the DB or
 // use a matching revision as a substitute for validating the actual bytes.
-import { createHash } from 'node:crypto';
-import { admitUserAnalysis, hasMeasuredAccuracy, measuredUserAccuracy, type UserAnalysisRow } from './currentUserAnalysis.js';
+import type Database from 'better-sqlite3';
+import { createHash,createHmac,timingSafeEqual } from 'node:crypto';
+import { admitUserAnalysis, hasMeasuredAccuracy, measuredUserAccuracy, USER_ANALYSIS_COLUMNS,CURRENT_USER_EVIDENCE_SQL,type UserAnalysisRow } from './currentUserAnalysis.js';
 import { phaseFor, hasBackRankSignature } from './phases.js';
 import { isPuzzleMove, puzzleLine } from './gamePuzzles.js';
-import { CLASSIFICATION_ORDER } from './classifier.js';
-import type { Classification, GamePhase } from '../types.js';
+import { CLASSIFICATION_ORDER,SCORING_VERSION } from './classifier.js';
+import type { Classification, GamePhase, AnalysisResult } from '../types.js';
 
 export const PHASES = ['opening', 'middlegame', 'endgame'] as const;
 export const emptyQuality = () => Object.fromEntries(CLASSIFICATION_ORDER.map(k=>[k,0])) as Record<Classification,number>;
@@ -40,7 +41,8 @@ const fields = [
   'moves_json','key_moments_json','phase_split_json','engine_provenance_json',
 ] as const satisfies readonly (keyof UserAnalysisRow)[];
 
-export function evidenceDigest(row: UserAnalysisRow): string | null {
+export type PersonalEvidenceInput=UserAnalysisRow;
+export function evidenceDigest(row: PersonalEvidenceInput): string | null {
   const values: (string|number|null|{number:string})[] = [];
   let chars=0;
   for (const field of fields) {
@@ -61,8 +63,11 @@ export function evidenceDigest(row: UserAnalysisRow): string | null {
 function derive(row: UserAnalysisRow): PersonalSummary | null {
   const admitted=admitUserAnalysis(row);
   if(admitted.status!=='valid') return null;
-  const {moves,phase_split:split}=admitted.analysis;
-  const accuracy=measuredUserAccuracy(row,admitted.analysis);
+  return deriveValidated(row,admitted.analysis);
+}
+function deriveValidated(row:PersonalEvidenceInput,analysis:AnalysisResult):PersonalSummary {
+  const {moves,phase_split:split}=analysis;
+  const accuracy=measuredUserAccuracy(row,analysis);
   const phaseAccuracy: Partial<Record<GamePhase,number>>={};
   const phaseQuality={opening:emptyQuality(),middlegame:emptyQuality(),endgame:emptyQuality()};
   const quality=emptyQuality(),taxonomy=emptyTaxonomy();
@@ -107,6 +112,60 @@ function derive(row: UserAnalysisRow): PersonalSummary | null {
   });
 }
 
+// Version this domain whenever admission or derived semantics change. A
+// database-only edit cannot bless arbitrary evidence or a forged summary:
+// the signature uses the installation's separately stored session secret,
+// domain-separated from session/grant signatures. Rotation causes cold misses.
+const SUMMARY_DOMAIN='patzer-personal-evidence-v1';
+const registered=new WeakMap<Database.Database,string>();
+export function registerPersonalSummaryDatabase(db:Database.Database,secret:string) {
+  if(typeof secret==='string'&&secret.length>=16) registered.set(db,secret);
+}
+const signature=(secret:string,digest:string,json:string)=>createHmac('sha256',secret)
+  .update(JSON.stringify([SUMMARY_DOMAIN,SCORING_VERSION,digest,json])).digest('hex');
+function freezeSummary(value:PersonalSummary):PersonalSummary {
+  for(const entry of value.brilliant) Object.freeze(entry);
+  for(const phase of PHASES) Object.freeze(value.phaseQuality[phase]);
+  Object.freeze(value.brilliant);Object.freeze(value.phaseQuality);Object.freeze(value.phaseAccuracy);
+  Object.freeze(value.quality);Object.freeze(value.taxonomy);
+  return Object.freeze(value);
+}
+function signedSummary(db:Database.Database,row:PersonalEvidenceInput,digest:string):PersonalSummary|null {
+  const key=registered.get(db);
+  if(!key) return null;
+  try {
+    const cached=db.prepare(`SELECT summary_json,signature FROM analysis_personal_summaries
+      WHERE game_id=? AND evidence_digest=? AND length(CAST(summary_json AS BLOB))<=8192
+      AND length(signature)=64`).get(row.game_id,digest) as {summary_json:string;signature:string}|undefined;
+    if(!cached||typeof cached.summary_json!=='string'||!/^([0-9a-f]{64})$/.test(cached.signature)) return null;
+    if(!timingSafeEqual(Buffer.from(cached.signature,'hex'),Buffer.from(signature(key,digest,cached.summary_json),'hex'))) return null;
+    return freezeSummary(JSON.parse(cached.summary_json) as PersonalSummary);
+  } catch {return null;}
+}
+function writeSigned(db:Database.Database,row:PersonalEvidenceInput,digest:string,value:PersonalSummary):boolean {
+  const key=registered.get(db);
+  if(!key) return false;
+  const json=JSON.stringify(value);
+  if(Buffer.byteLength(json)>8192) return false;
+  db.prepare(`INSERT INTO analysis_personal_summaries(game_id,evidence_digest,summary_json,signature)
+    VALUES(?,?,?,?) ON CONFLICT(game_id) DO UPDATE SET
+    evidence_digest=excluded.evidence_digest,summary_json=excluded.summary_json,signature=excluded.signature`)
+    .run(row.game_id,digest,json,signature(key,digest,json));
+  return true;
+}
+/** Only call with an already validated canonical result and the exact
+ * expected persisted bytes, within the same authoritative write transaction. */
+export function persistPersonalSummary(db:Database.Database,row:PersonalEvidenceInput,analysis:AnalysisResult) {
+  if(!registered.has(db)||row.scoring_version!==SCORING_VERSION) return;
+  const digest=evidenceDigest(row);
+  if(!digest) return;
+  try {writeSigned(db,row,digest,deriveValidated(row,analysis));}
+  catch(error) {
+    // A derived optimization may not invalidate a correct analysis write.
+    // RAISE(ROLLBACK), however, must not be swallowed as a successful commit.
+    if(!db.inTransaction) throw error;
+  }
+}
 // Count-bounded because each entry has a fixed number of scalars and at most
 // ten SAN strings (validated max 32 chars). No retained PGN, FEN, PV, user
 // names or full analysis. Cross-account scope is part of the digest/key.
@@ -116,7 +175,7 @@ export class PersonalSummaryCache {
   constructor(private readonly limit=12_000) {
     if(!Number.isSafeInteger(limit)||limit<1) throw new RangeError('invalid evidence cache limit');
   }
-  get(row:UserAnalysisRow):PersonalSummary|null {
+  get(row:UserAnalysisRow,db?:Database.Database):PersonalSummary|null {
     const digest=evidenceDigest(row);
     if(!digest) return derive(row);
     const key=JSON.stringify([row.evidence_owner_id,row.game_id]);
@@ -125,7 +184,7 @@ export class PersonalSummaryCache {
       this.entries.delete(key);this.entries.set(key,existing);
       return existing.value;
     }
-    const value=derive(row);
+    const value=(db?signedSummary(db,row,digest):null)??derive(row);
     this.entries.delete(key);this.entries.set(key,{digest,value});
     if(this.entries.size>this.limit) this.entries.delete(this.entries.keys().next().value!);
     return value;
@@ -133,4 +192,30 @@ export class PersonalSummaryCache {
   get size(){return this.entries.size;}
 }
 const cache=new PersonalSummaryCache();
-export const personalAnalysisSummary=(row:UserAnalysisRow)=>cache.get(row);
+export const personalAnalysisSummary=(row:UserAnalysisRow,db?:Database.Database)=>cache.get(row,db);
+
+// Operator/maintenance callable, not automatic startup or a public endpoint.
+// Bound each batch and avoid keeping the writer lock while replaying PGNs.
+export function materializePersonalSummaryBatch(db:Database.Database,afterId=0,limit=50) {
+  if(!registered.has(db)||!Number.isSafeInteger(afterId)||afterId<0||!Number.isSafeInteger(limit)||limit<1||limit>100)
+    throw Error('invalid_materialization_batch');
+  const ids=db.prepare(`SELECT g.id FROM analyses a JOIN games g ON g.id=a.game_id
+    WHERE g.id>? AND (${CURRENT_USER_EVIDENCE_SQL}) ORDER BY g.id LIMIT ?`).all(afterId,limit) as {id:number}[];
+  const load=db.prepare(`SELECT ${USER_ANALYSIS_COLUMNS} FROM analyses a JOIN games g ON g.id=a.game_id
+    WHERE g.id=? AND (${CURRENT_USER_EVIDENCE_SQL})`);
+  let written=0,already=0,skipped=0;
+  for(const {id} of ids) {
+    const row=load.get(id) as UserAnalysisRow|undefined;
+    const digest=row&&evidenceDigest(row);
+    if(!row||!digest){skipped++;continue;}
+    if(signedSummary(db,row,digest)){already++;continue;}
+    const value=derive(row);
+    if(!value){skipped++;continue;}
+    const saved=db.transaction(()=>{
+      const latest=load.get(id) as UserAnalysisRow|undefined;
+      return !!latest&&evidenceDigest(latest)===digest&&writeSigned(db,row,digest,value);
+    }).immediate();
+    if(saved)written++;else skipped++;
+  }
+  return {checked:ids.length,written,already,skipped,last_id:ids.at(-1)?.id??afterId,has_more:ids.length===limit};
+}

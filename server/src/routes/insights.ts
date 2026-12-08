@@ -36,7 +36,7 @@ router.get('/', (c) => {
 
   let analyzedCount = 0;
   for (const r of rows) {
-    const summary=personalAnalysisSummary(r);
+    const summary=personalAnalysisSummary(r,db);
     if(!summary) continue;
     analyzedCount++;
     for(const phase of PHASES) {

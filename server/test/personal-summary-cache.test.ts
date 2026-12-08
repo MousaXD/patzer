@@ -1,9 +1,9 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { PersonalSummaryCache, evidenceDigest } from '../src/chess/personalAnalysisSummary.js';
+import { PersonalSummaryCache, evidenceDigest, materializePersonalSummaryBatch, registerPersonalSummaryDatabase } from '../src/chess/personalAnalysisSummary.js';
 import { USER_ANALYSIS_COLUMNS, type UserAnalysisRow } from '../src/chess/currentUserAnalysis.js';
 import { loadAnalysisGameSource, persistAnalysisSnapshotIfFresh } from '../src/chess/analysisSource.js';
 import { SCORING_VERSION } from '../src/chess/classifier.js';
@@ -75,6 +75,57 @@ describe('exact compact personal evidence cache',()=>{
     expect(new PersonalSummaryCache(1).get(read())).toBeNull();
     saveFixtureAnalysis(db,1);
     expect(new PersonalSummaryCache(1).get(read())?.accuracy).toBe(100);
+  });
+  it('fences concurrent newer generation, same-stamp mutation ABA and delete/reinsert',()=>{
+    const original=loadAnalysisGameSource(db,1)!;
+    const result=fixtureAnalysis(original.pgn);
+    const same=loadAnalysisGameSource(writer,1)!;
+    const first=persistAnalysisSnapshotIfFresh(writer,1,result,same,SCORING_VERSION);
+    expect(first.status).toBe('saved');
+    expect(persistAnalysisSnapshotIfFresh(db,1,result,original,SCORING_VERSION).status).toBe('stale');
+    const fresh=loadAnalysisGameSource(db,1)!;
+    const moves=read().moves_json;
+    writer.prepare("UPDATE analyses SET moves_json='[]' WHERE game_id=1").run();
+    writer.prepare('UPDATE analyses SET moves_json=? WHERE game_id=1').run(moves);
+    expect(persistAnalysisSnapshotIfFresh(db,1,result,fresh,SCORING_VERSION).status).toBe('stale');
+    const previous=read().analysis_generation!;
+    const preDelete=loadAnalysisGameSource(db,1)!;
+    writer.prepare('DELETE FROM analyses WHERE game_id=1').run();
+    saveFixtureAnalysis(db,1);
+    expect(read().analysis_generation!).toBeGreaterThan(previous);
+    expect(persistAnalysisSnapshotIfFresh(db,1,result,preDelete,SCORING_VERSION).status).toBe('stale');
+  });
+  it('reuses authenticated materialization on a cold cache, rejects forged payload/signature and safely backfills',async()=>{
+    saveFixtureAnalysis(db,1);
+    const row=read(),digest=evidenceDigest(row)!;
+    const persisted=db.prepare('SELECT * FROM analysis_personal_summaries WHERE game_id=1').get() as {evidence_digest:string;summary_json:string;signature:string};
+    expect(persisted.evidence_digest).toBe(digest);
+    const admission=await import('../src/chess/currentUserAnalysis.js');
+    const spy=vi.spyOn(admission,'admitUserAnalysis');
+    try {
+      expect(new PersonalSummaryCache(1).get(row,db)?.accuracy).toBe(100);
+      expect(spy).not.toHaveBeenCalled();
+      writer.prepare('UPDATE analysis_personal_summaries SET summary_json=? WHERE game_id=1').run(JSON.stringify({...JSON.parse(persisted.summary_json),accuracy:17}));
+      expect(new PersonalSummaryCache(1).get(row,db)?.accuracy).toBe(100);
+      expect(spy).toHaveBeenCalledTimes(1);
+      spy.mockClear();
+      writer.prepare('UPDATE analysis_personal_summaries SET summary_json=?,signature=? WHERE game_id=1').run(persisted.summary_json,persisted.signature);
+      writer.prepare("UPDATE analyses SET moves_json='[]' WHERE game_id=1").run();
+      expect(new PersonalSummaryCache(1).get(read(),db)).toBeNull();
+      expect(spy).toHaveBeenCalledTimes(1);
+      writer.prepare('UPDATE analyses SET moves_json=? WHERE game_id=1').run(row.moves_json);
+      writer.prepare('DELETE FROM analysis_personal_summaries WHERE game_id=1').run();
+      expect(materializePersonalSummaryBatch(db,0,1)).toMatchObject({written:1,last_id:1});
+      spy.mockClear();
+      expect(new PersonalSummaryCache(1).get(read(),db)?.accuracy).toBe(100);
+      expect(spy).not.toHaveBeenCalled();
+      registerPersonalSummaryDatabase(db,'different-installation-key-test');
+      expect(new PersonalSummaryCache(1).get(read(),db)?.accuracy).toBe(100);
+      expect(spy).toHaveBeenCalledTimes(1);
+    } finally {
+      spy.mockRestore();
+      registerPersonalSummaryDatabase(db,(await import('../src/config.js')).config.sessionSecret);
+    }
   });
   it('revalidates cross-connection payload changes and refreshes non-evidence metadata',async()=>{
     expect(await insights()).toMatchObject({games_analyzed:1,time_class_stats:{rapid:{accuracy_games:1,avg_accuracy:100}}});

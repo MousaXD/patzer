@@ -3,6 +3,8 @@ import Database from 'better-sqlite3';
 import { Chess } from 'chess.js';
 import { startFenOf } from './startFen.js';
 import type { AnalysisResult, AnalyzedMove } from '../types.js';
+import { evidenceDigest, persistPersonalSummary, type PersonalEvidenceInput } from './personalAnalysisSummary.js';
+import { USER_ANALYSIS_COLUMNS } from './currentUserAnalysis.js';
 import { SCORING_VERSION } from './classifier.js';
 import {
   parseAnalysisPayload, validateAnalysisPayload, type AnalysisPayloadRow,
@@ -24,6 +26,7 @@ export interface AnalysisGameSource {
 
 export interface OwnedAnalysisGameSource extends AnalysisGameSource {
   user_id: number;
+  analysis_epoch: number;
 }
 
 export interface AnalysisProvenance {
@@ -185,7 +188,7 @@ export function admitStoredAnalysis(
 export function loadAnalysisSnapshot(database: Database.Database, gameId: number, userId: number) {
   return database.transaction(() => {
     const game = database.prepare('SELECT * FROM games WHERE id = ? AND user_id = ?')
-      .get(gameId, userId) as (AnalysisGameSource & { id: number; user_id: number }) | undefined;
+      .get(gameId, userId) as (OwnedAnalysisGameSource & { id: number }) | undefined;
     if (!game) return undefined;
     const analysis = database.prepare('SELECT * FROM analyses WHERE game_id = ?')
       .get(gameId) as StoredAnalysisRow | undefined;
@@ -195,7 +198,7 @@ export function loadAnalysisSnapshot(database: Database.Database, gameId: number
 
 export function loadAnalysisGameSource(database: Database.Database, gameId: number): OwnedAnalysisGameSource | undefined {
   return database.prepare(`SELECT user_id, pgn, start_fen, user_color, result,
-    opponent_rating_before, user_rd_before, source_revision FROM games WHERE id = ?`)
+    opponent_rating_before, user_rd_before, source_revision, analysis_epoch FROM games WHERE id = ?`)
     .get(gameId) as OwnedAnalysisGameSource | undefined;
 }
 
@@ -230,19 +233,25 @@ export function persistAnalysisSnapshotIfFresh(
   } catch { return { status: 'invalid' }; }
   const validated = validateAnalysisPayload(result, scoringVersion);
   if (!Number.isSafeInteger(source.user_id) || source.user_id < 1
+    || !Number.isSafeInteger(source.analysis_epoch) || source.analysis_epoch<0 || source.analysis_epoch>=Number.MAX_SAFE_INTEGER
     || !Number.isSafeInteger(scoringVersion) || scoringVersion < 1
     || !trajectory || !hash || !validated || !matchesTrajectory(trajectory, validated.moves)
     || !provenanceMatchesSource(source.pgn, validated)) return { status: 'invalid' };
-  return database.transaction(() => {
+  const moves_json=JSON.stringify(validated.moves);
+  const key_moments_json=JSON.stringify(validated.key_moments);
+  const phase_split_json=validated.phase_split?JSON.stringify(validated.phase_split):null;
+  const engine_provenance_json=validated.engine_provenance?JSON.stringify(validated.engine_provenance):null;
+  const mismatch = new Error('analysis_write_mismatch');
+  try { return database.transaction(() => {
     const updated = database.prepare(`
       INSERT INTO analyses (game_id, depth, accuracy_white, accuracy_black,
         estimated_elo_white, estimated_elo_black,
         performance_white, performance_black, opening_eco, opening_name,
         key_moments_json, phase_split_json, moves_json, scoring_version,
         source_hash, source_revision, engine_provenance_json, analysis_generation)
-      SELECT g.id, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1
+      SELECT g.id, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, MAX(1,g.analysis_epoch+1)
         FROM games g
-       WHERE g.id = ? AND g.user_id = ? AND g.source_revision = ?
+       WHERE g.id = ? AND g.user_id = ? AND g.source_revision = ? AND g.analysis_epoch = ?
          AND g.pgn IS ? AND g.start_fen IS ? AND g.user_color IS ?
          AND g.result IS ? AND g.opponent_rating_before IS ? AND g.user_rd_before IS ?
       ON CONFLICT(game_id) DO UPDATE SET
@@ -255,7 +264,7 @@ export function persistAnalysisSnapshotIfFresh(
         moves_json = excluded.moves_json, scoring_version = excluded.scoring_version,
         source_hash = excluded.source_hash, source_revision = excluded.source_revision,
         engine_provenance_json = excluded.engine_provenance_json,
-        analysis_generation = analyses.analysis_generation + 1,
+        analysis_generation = MAX(analyses.analysis_generation + 1,excluded.analysis_generation),
         prose_json = NULL, prose_version = 0, prose_lang = NULL, prose_audience = NULL,
         created_at = datetime('now')
       RETURNING source_hash, source_revision, analysis_generation, scoring_version
@@ -264,11 +273,8 @@ export function persistAnalysisSnapshotIfFresh(
       validated.estimated_elo_white, validated.estimated_elo_black,
       validated.performance_white, validated.performance_black,
       validated.opening_eco, validated.opening_name,
-      JSON.stringify(validated.key_moments),
-      validated.phase_split ? JSON.stringify(validated.phase_split) : null,
-      JSON.stringify(validated.moves), scoringVersion, hash, source.source_revision,
-      validated.engine_provenance ? JSON.stringify(validated.engine_provenance) : null,
-      gameId, source.user_id, source.source_revision, source.pgn, source.start_fen,
+      key_moments_json,phase_split_json,moves_json,scoringVersion,hash,source.source_revision,engine_provenance_json,
+      gameId, source.user_id, source.source_revision, source.analysis_epoch, source.pgn, source.start_fen,
       source.user_color, source.result, source.opponent_rating_before, source.user_rd_before,
     ) as AnalysisStamp | undefined;
     if (!updated) return { status: 'stale' } as const;
@@ -277,6 +283,25 @@ export function persistAnalysisSnapshotIfFresh(
       database.prepare('UPDATE games SET eco = ?, opening_name = ? WHERE id = ?')
         .run(validated.opening_eco, validated.opening_name, gameId);
     }
+    const expected:PersonalEvidenceInput={
+      game_id:gameId,evidence_owner_id:source.user_id,pgn:source.pgn,start_fen:source.start_fen,
+      user_color:source.user_color,result:source.result,opponent_rating_before:source.opponent_rating_before,
+      user_rd_before:source.user_rd_before,current_source_revision:source.source_revision,...updated,
+      depth:validated.depth,accuracy_white:validated.accuracy_white,accuracy_black:validated.accuracy_black,
+      estimated_elo_white:validated.estimated_elo_white,estimated_elo_black:validated.estimated_elo_black,
+      performance_white:validated.performance_white,performance_black:validated.performance_black,
+      opening_eco:validated.opening_eco,opening_name:validated.opening_name,
+      key_moments_json,phase_split_json,moves_json,engine_provenance_json,
+    };
+    persistPersonalSummary(database,expected,validated);
+    // RETURNING can precede AFTER triggers. Verify the exact committed evidence
+    // before returning it to callers or trusting the derived summary.
+    const actual = database.prepare(`SELECT ${USER_ANALYSIS_COLUMNS} FROM games g JOIN analyses a ON a.game_id=g.id WHERE g.id=?`).get(gameId) as PersonalEvidenceInput|undefined;
+    const digest = evidenceDigest(expected);
+    if (!actual || !digest || evidenceDigest(actual)!==digest) throw mismatch;
     return { status: 'saved', stamp: updated, analysis: validated } as const;
-  }).immediate();
+  }).immediate(); } catch (error) {
+    if (error === mismatch) return { status: 'invalid' };
+    throw error;
+  }
 }

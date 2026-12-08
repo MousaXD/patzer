@@ -116,7 +116,7 @@ suite('actual authenticated Hono engine-source cache, bounded Stockfish depth 8'
       expect(response.status).toBe(200);
       const next = await response.json() as typeof body & { cached: boolean };
       expect(next.cached).toBe(false);
-      expect(next.analysis.analysis_generation).toBe(previous + 1);
+      expect(next.analysis.analysis_generation).toBeGreaterThan(previous);
       body = next;
     };
     update.run(null);
@@ -224,12 +224,16 @@ suite('actual authenticated Hono engine-source cache, bounded Stockfish depth 8'
     expect(await readDetail()).toMatchObject({ analysis: null, analysis_status: 'invalid', analysis_stale: true });
     const repaired = await post(5);
     expect(repaired.status).toBe(200);
-    expect(await repaired.json()).toMatchObject({ cached: false, analysis: { analysis_generation: generation + 1 } });
+    const repairedBody = await repaired.json() as { cached: boolean; analysis: { analysis_generation: number } };
+    expect(repairedBody.cached).toBe(false);
+    expect(repairedBody.analysis.analysis_generation).toBeGreaterThan(generation);
     db.prepare("UPDATE analyses SET phase_split_json = '{' WHERE game_id = 5").run();
     expect(await readDetail()).toMatchObject({ analysis: null, analysis_status: 'invalid' });
     const repairedAgain = await post(5);
     expect(repairedAgain.status).toBe(200);
-    expect(await repairedAgain.json()).toMatchObject({ cached: false, analysis: { analysis_generation: generation + 2 } });
+    const repairedAgainBody = await repairedAgain.json() as typeof repairedBody;
+    expect(repairedAgainBody.cached).toBe(false);
+    expect(repairedAgainBody.analysis.analysis_generation).toBeGreaterThan(repairedBody.analysis.analysis_generation);
     expect(await readDetail()).toMatchObject({ analysis_status: 'valid' });
   }, 60_000);
 

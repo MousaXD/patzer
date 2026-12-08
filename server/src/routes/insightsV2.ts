@@ -159,7 +159,7 @@ router.get('/', (c) => {
     const accTrend: { t: string; acc: number; result: string | null }[] = [];
 
     for (const r of rows) {
-      const summary=personalAnalysisSummary(r);
+      const summary=personalAnalysisSummary(r,db);
       if (!summary) continue;
       analyzedCount++;
       const {accuracy}=summary;

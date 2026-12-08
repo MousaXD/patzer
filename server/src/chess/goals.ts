@@ -31,7 +31,7 @@ function analyzedProgress(db: Database.Database, userId: number, row: GoalRow, m
   `).iterate(userId, row.created_at, row.completes_at) as IterableIterator<UserAnalysisRow>;
   let count = 0;
   for (const candidate of candidates) {
-    const evidence = personalAnalysisSummary(candidate);
+    const evidence = personalAnalysisSummary(candidate,db);
     if (!evidence || !evidence.nonempty || !evidence.completeScores) continue;
     if (minimum !== null) {
       const accuracy = evidence.accuracy;
@@ -51,7 +51,7 @@ export function measuredAnalysisCount(db: Database.Database, userId: number, lim
   `).iterate(userId) as IterableIterator<UserAnalysisRow>;
   let count=0;
   for (const row of rows) {
-    const evidence=personalAnalysisSummary(row);
+    const evidence=personalAnalysisSummary(row,db);
     if (evidence && evidence.accuracy!==null && ++count>=limit) break;
   }
   return count;
