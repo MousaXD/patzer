@@ -11,7 +11,7 @@ export function validRawScore(e: RawScore, allowMateZero = false): boolean {
 
 /** Terminal facts come from the position, not from the engine's assertion.
  * Repetition/50-move claims are separately established by the PGN caller. */
-export function validBoardScore(e: RawScore, board: Chess, claimedDraw = false): boolean {
+export function validBoardScore(e: RawScore, board: Pick<Chess,'isCheckmate'|'isStalemate'|'isInsufficientMaterial'>, claimedDraw = false): boolean {
   if (board.isCheckmate()) return e.cp === null && e.mate === 0;
   if (claimedDraw || board.isStalemate() || board.isInsufficientMaterial())
     return e.cp === 0 && e.mate === null;

@@ -1,4 +1,4 @@
-import { searchHistoryDigest } from './searchHistory.js';
+import { searchHistoryPrefixDigests } from './searchHistory.js';
 import { Chess } from 'chess.js';
 import {
   BOOK_PLIES, CLASSIFICATION_ORDER, SCORING_VERSION, classifyByWpDrop,
@@ -77,9 +77,31 @@ export function parseAnalysisPayload(row: AnalysisPayloadRow): unknown {
   };
 }
 
+// Bounded by the admitted move array and retained only for this validation.
+// Cache immutable facts, never a board mutated by PV replay. Preserve the
+// same chess.js legal move and terminal semantics, including legacy rules.
+function positionFacts(includeLegal:boolean){
+  const seen=new Map<string,PositionFacts>();
+  return (fen:string):PositionFacts=>{
+    const existing=seen.get(fen);if(existing)return existing;
+    const board=new Chess(fen);
+    const legal=includeLegal?new Set(board.moves({verbose:true}).map(m=>m.lan)):undefined;
+    const legalCount=legal?.size??board.moves().length;
+    const checkmate=legalCount===0&&board.isCheck();
+    const stalemate=legalCount===0&&!checkmate;
+    const insufficient=board.isInsufficientMaterial();
+    const facts={legal,legalCount,turn:board.turn(),isCheckmate:()=>checkmate,isStalemate:()=>stalemate,isInsufficientMaterial:()=>insufficient};
+    seen.set(fen,facts);return facts;
+  };
+}
+type PositionFacts=Pick<Chess,'isCheckmate'|'isStalemate'|'isInsufficientMaterial'>&{
+  legal?:Set<string>;legalCount:number;turn:'w'|'b';
+};
+type FactsFor=(fen:string)=>PositionFacts;
+
 /** A nullable legacy descriptor is not a claim about a historical engine.
  * New descriptors are bounded and consistent with the recorded timeline. */
-export function validEngineProvenance(value: unknown, result: AnalysisResult): value is EngineProvenance | null | undefined {
+export function validEngineProvenance(value: unknown, result: AnalysisResult, facts:FactsFor=positionFacts(true)): value is EngineProvenance | null | undefined {
   if (value == null) return true;
   const exactKeys = (o: Record<string, unknown>, keys: string[]) =>
     Object.keys(o).length === keys.length && keys.every(k => Object.hasOwn(o, k));
@@ -125,6 +147,7 @@ export function validEngineProvenance(value: unknown, result: AnalysisResult): v
       }
     }
   } else if (value.local !== null) return false;
+  const prefixDigests=(value.version===3||value.version===4)?searchHistoryPrefixDigests(result.moves[0]!.fen_before,result.moves.map(m=>m.uci)):null;
   const depths: number[] = [];
   for (let i = 0; i < value.positions.length; i++) {
     const p: unknown = value.positions[i];
@@ -132,9 +155,9 @@ export function validEngineProvenance(value: unknown, result: AnalysisResult): v
       || !Number.isInteger(p.depth) || !range(p.depth, 0, 255)
       || !Number.isInteger(p.candidate_count) || !range(p.candidate_count, 0, 3)) return false;
     if((value.version===3||value.version===4) && p.history_sha256!==(p.kind==='search'
-      ?searchHistoryDigest(result.moves[0]!.fen_before,result.moves.slice(0,i).map(m=>m.uci)):null)) return false;
+      ?prefixDigests![i]:null)) return false;
     if(value.version===4&&(p.kind==='search'?!Number.isSafeInteger(p.rank_one_nodes)||(p.rank_one_nodes as number)<=0:p.rank_one_nodes!==null))return false;
-    if (value.version !== 1 && !validArchivedSearch(p, result.moves, i, (value.version===3||value.version===4),value.version===4)) return false;
+    if (value.version !== 1 && !validArchivedSearch(p, result.moves, i, (value.version===3||value.version===4),value.version===4,facts)) return false;
     if (p.depth > 0) depths.push(p.depth);
     if (p.kind === 'search') continue;
     if (p.depth !== 0 || p.candidate_count !== 0) return false;
@@ -144,7 +167,7 @@ export function validEngineProvenance(value: unknown, result: AnalysisResult): v
     } else if (p.kind === 'terminal') {
       const fen = i === 0 ? result.moves[0]?.fen_before : result.moves[i - 1]?.fen_after;
       if (fen) {
-        const board = new Chess(fen);
+        const board = facts(fen);
         if (!board.isCheckmate() && !board.isStalemate() && !board.isInsufficientMaterial()) return false;
       }
     } else return false;
@@ -166,7 +189,7 @@ export function validEngineProvenance(value: unknown, result: AnalysisResult): v
         base: classifyByWpDrop(drop, loss, isBest), isBest, cpLoss: loss,
         fenBefore: m.fen_before, fenAfter: m.fen_after, sideToMove: sideOf(m.fen_before),
         playerEvalBeforeCp: playerBefore, playerEvalAfterCp: playerAfter,
-        ply: m.ply, legalMoveCount: new Chess(m.fen_before).moves().length,
+        ply: m.ply, legalMoveCount: facts(m.fen_before).legalCount,
         candidatePlayerCps: before.candidates.map(([, cp, mate]) => normalizeEval(cp, mate, 'w')),
         pvAfterPlayed: after.pv, inBook: before.book_eligible!,
       });
@@ -179,12 +202,12 @@ export function validEngineProvenance(value: unknown, result: AnalysisResult): v
 
 /** v2 ties raw root scores and actual legal alternatives to the exact
  * timeline. This proves internal consistency, not engine authenticity. */
-function validArchivedSearch(position: Record<string, unknown>, moves: AnalyzedMove[], index: number, strictRanks:boolean, strictScore:boolean): boolean {
+function validArchivedSearch(position: Record<string, unknown>, moves: AnalyzedMove[], index: number, strictRanks:boolean, strictScore:boolean,facts:FactsFor): boolean {
   const e = position.evidence;
   const final = index === moves.length;
   const move = final ? moves[index-1]! : moves[index]!;
   const fen = final ? move.fen_after : move.fen_before;
-  const board = new Chess(fen);
+  const board = facts(fen);
   if (!record(e) || Object.keys(e).length !== 6
     || !['cp','mate','best','pv','candidates','book_eligible'].every(k => Object.hasOwn(e,k))
     || !score(e.cp) || !(e.mate === null || Number.isSafeInteger(e.mate))
@@ -198,12 +221,12 @@ function validArchivedSearch(position: Record<string, unknown>, moves: AnalyzedM
   if (!(strictScore||terminal||!searched?validBoardScore(raw, board, position.kind === 'claimed_draw'||position.kind==='automatic_draw'):historicalRaw(raw))
     || (searched && terminal) || (position.kind === 'terminal' && !terminal)
     || (!searched && (e.best !== null || e.pv.length || e.candidates.length))) return false;
-  const white = normalizeEval(raw.cp, raw.mate, board.turn());
-  const whiteMate = raw.mate === null ? null : board.turn() === 'w' ? raw.mate : -raw.mate;
+  const white = normalizeEval(raw.cp, raw.mate, board.turn);
+  const whiteMate = raw.mate === null ? null : board.turn === 'w' ? raw.mate : -raw.mate;
   if ((final ? move.eval_after_cp : move.eval_before_cp) !== white
     || (final ? move.mate_after : move.mate_before) !== whiteMate) return false;
   if (index > 0 && (moves[index-1]!.eval_after_cp !== white || moves[index-1]!.mate_after !== whiteMate)) return false;
-  const legal = new Set(board.moves({verbose:true}).map(m=>m.lan));
+  const legal = board.legal!;
   if (!(e.best === null || (typeof e.best === 'string' && legal.has(e.best)))) return false;
   // Newly written history-aware archives cannot assert a root score
   // without its actual scored legal rank one. Legacy descriptors remain
@@ -224,9 +247,10 @@ function validArchivedSearch(position: Record<string, unknown>, moves: AnalyzedM
   }
   if (e.pv.length && e.pv[0] !== e.best) return false;
   const san: string[] = [];
+  const replay=e.pv.length?new Chess(fen):null;
   for (const uci of e.pv) {
     if (typeof uci !== 'string' || !uciPattern.test(uci)) return false;
-    const applied = board.move(uci);
+    const applied = replay!.move(uci);
     if (applied.lan !== uci) return false;
     san.push(applied.san);
   }
@@ -264,35 +288,40 @@ function validMove(value: unknown, i: number): value is AnalyzedMove {
   return true;
 }
 
-function legalLine(move: AnalyzedMove, board: Chess): boolean {
+function legalLine(move: AnalyzedMove): boolean {
   if ((move.best_move_uci === null) !== (move.best_move_san === null)) return false;
+  if(move.best_move_uci===null&&!move.best_pv.length)return true;
+  const board=new Chess(move.fen_before);
   if (move.best_move_uci !== null) {
     const uci = move.best_move_uci;
     if (!uciPattern.test(uci)) return false;
-    const probe = new Chess(move.fen_before);
-    const applied = probe.move({ from: uci.slice(0, 2), to: uci.slice(2, 4), promotion: uci[4] });
-    if (applied.san !== move.best_move_san || applied.from + applied.to + (applied.promotion ?? '') !== uci) return false;
-    if (move.best_pv.length && move.best_pv[0] !== applied.san) return false;
+    // Strict canonical SAN replay already proves the exact first root.
+    // With no PV, the UCI move still needs an independent legality check.
+    const applied = move.best_pv.length ? board.move(move.best_pv[0]!,{strict:true})
+      : board.move({from:uci.slice(0,2),to:uci.slice(2,4),promotion:uci[4]});
+    if(applied.san!==move.best_move_san||applied.lan!==uci
+      || (move.best_pv.length&&move.best_pv[0]!==applied.san))return false;
   }
-  for (const san of move.best_pv) {
+  for (let i=move.best_move_uci===null?0:1;i<move.best_pv.length;i++) {
+    const san=move.best_pv[i]!;
     if (board.move(san, { strict: true }).san !== san) return false;
   }
   return true;
 }
 
-function validMate(cp: number | null, count: number | null | undefined, fen: string, currentModel: boolean): boolean {
+function validMate(cp: number | null, count: number | null | undefined, fen: string, currentModel: boolean,facts:FactsFor): boolean {
   if (cp === null) return true;
   if (count == null && !currentModel) return true;
-  const board = new Chess(fen);
+  const board = facts(fen);
   if (currentModel && board.isCheckmate()) {
-    return count === 0 && cp === normalizeEval(null, 0, board.turn());
+    return count === 0 && cp === normalizeEval(null, 0, board.turn);
   }
   if (currentModel && (board.isStalemate() || board.isInsufficientMaterial())) {
     return count == null && cp === 0;
   }
   if (count == null) return true;
   if (count === 0 && !board.isCheckmate()) return false;
-  const turn = board.turn();
+  const turn = board.turn;
   return approximately(cp, normalizeEval(null, turn === 'w' ? count : -count, turn));
 }
 
@@ -387,12 +416,13 @@ export function validateAnalysisPayload(value: unknown, scoringVersion: number):
       || !validPhases(value.phase_split, value.moves.length)) return null;
     const moves = value.moves as AnalyzedMove[];
     const currentModel = scoringVersion === SCORING_VERSION;
+    const archived=record(value.engine_provenance)&&[2,3,4].includes(value.engine_provenance.version as number);
+    const facts=positionFacts(archived);
     for (let i = 0; i < moves.length; i++) {
       const m = moves[i]!;
-      const board = new Chess(m.fen_before);
-      const legalCount = board.moves().length;
-      if (!legalLine(m, board) || !validMate(m.eval_before_cp, m.mate_before, m.fen_before, currentModel)
-        || !validMate(m.eval_after_cp, m.mate_after, m.fen_after, currentModel)) return null;
+      const legalCount = facts(m.fen_before).legalCount;
+      if (!legalLine(m) || !validMate(m.eval_before_cp, m.mate_before, m.fen_before, currentModel,facts)
+        || !validMate(m.eval_after_cp, m.mate_after, m.fen_after, currentModel,facts)) return null;
       const previous = moves[i - 1];
       if (previous && previous.eval_after_cp !== null && m.eval_before_cp !== null
         && !approximately(previous.eval_after_cp, m.eval_before_cp)) return null;
@@ -401,7 +431,7 @@ export function validateAnalysisPayload(value: unknown, scoringVersion: number):
     const seen = new Set<number>();
     if (!value.key_moments.every((moment) => validMoment(moment, moves, seen, !(record(value.engine_provenance)&&(value.engine_provenance.version===3||value.engine_provenance.version===4))))) return null;
     const analysis = value as unknown as AnalysisResult;
-    if (!validEngineProvenance(analysis.engine_provenance, analysis)) return null;
+    if (!validEngineProvenance(analysis.engine_provenance, analysis,facts)) return null;
     if (currentModel && moves.every((m) => m.eval_before_cp !== null && m.eval_after_cp !== null)) {
       // Performance uses the same own-strength estimate when opponent RD is
       // unknown, as it is for every persisted analysis in the current model.

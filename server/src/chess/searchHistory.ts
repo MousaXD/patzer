@@ -12,6 +12,19 @@ export function searchHistoryDigest(startFen: string, moves: readonly string[]):
   return createHash('sha256').update(JSON.stringify(['patzer-uci-history-v1',startFen,moves])).digest('hex');
 }
 
+// Snapshot the streaming SHA-256 state at each prefix. The framing is
+// exactly JSON.stringify(['patzer-uci-history-v1', startFen, prefix]).
+export function searchHistoryPrefixDigests(startFen:string,moves:readonly string[]):string[] {
+  const hash=createHash('sha256').update('["patzer-uci-history-v1",'+JSON.stringify(startFen)+',[');
+  const digests=[hash.copy().update(']]').digest('hex')];
+  for(let i=0;i<moves.length;i++){
+    if(i)hash.update(',');
+    hash.update(JSON.stringify(moves[i]));
+    digests.push(hash.copy().update(']]').digest('hex'));
+  }
+  return digests;
+}
+
 /** No externally supplied string reaches a UCI command unchecked. A complete
  * replay is bounded, canonical and must end at the requested exact FEN. */
 export function checkedSearchHistory(fen: string, history: SearchHistory) {
