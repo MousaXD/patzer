@@ -90,9 +90,9 @@ export function toImportRow(g: LichessGame, username: string): ImportRow | null 
   const lc = username.toLowerCase();
   const whiteId = g.players.white.user?.id;
   const blackId = g.players.black.user?.id;
-  const userColor: 'white' | 'black' | null =
-    typeof whiteId === 'string' && whiteId.toLowerCase() === lc ? 'white' :
-    typeof blackId === 'string' && blackId.toLowerCase() === lc ? 'black' : null;
+  const isWhite=typeof whiteId==='string'&&whiteId.toLowerCase()===lc;
+  const isBlack=typeof blackId==='string'&&blackId.toLowerCase()===lc;
+  const userColor: 'white' | 'black' | null=isWhite===isBlack?null:isWhite?'white':'black';
   // The export endpoint is normally account-scoped. If it ever returns a
   // foreign game, don't invent an owner or score it for White by default.
   if (!userColor) return null;
@@ -152,8 +152,10 @@ export function parseNdjson(body: string): LichessGame[] {
 
 // One request at a time from this server, as Lichess asks.
 let queue: Promise<unknown> = Promise.resolve();
+let queued=0;
 function serialized<T>(fn: () => Promise<T>): Promise<T> {
-  const run = queue.then(fn, fn);
+  queued++;
+  const run = queue.then(fn, fn).finally(()=>{queued--;});
   queue = run.catch(() => undefined);
   return run;
 }
@@ -178,6 +180,8 @@ export function fetchRecentGames(
   if (opts.since) params.set('since', String(opts.since));
   const url = `${BASE}/api/games/user/${encodeURIComponent(username)}?${params.toString()}`;
 
+  // Scoped imports never wait behind a potentially hour-long history export.
+  if(permit&&queued>0) return Promise.reject(new Error('mcp_import_busy'));
   return serialized(async () => {
     // The export streams; 30s is plenty for the ≤200 games a request asks for.
     permit?.assert();
@@ -193,6 +197,7 @@ export function fetchRecentGames(
     if(permit&&games.length>opts.max) throw new Error('mcp_import_response_too_large');
     return games;
   });
+
 }
 
 /** Download a user's *entire* public history without buffering an unbounded
@@ -208,6 +213,7 @@ export async function* streamAllGames(
   if (!isValidLichessUsername(username)) throw new Error('invalid_username');
   let release!: () => void;
   const released = new Promise<void>((resolve) => { release = resolve; });
+  queued++;
   const predecessor = queue;
   queue = predecessor.catch(() => undefined).then(() => released);
   await predecessor.catch(() => undefined);
@@ -274,6 +280,7 @@ export async function* streamAllGames(
   } finally {
     if (timeout) clearTimeout(timeout);
     controller.abort();
+    queued--;
     release();
   }
 }

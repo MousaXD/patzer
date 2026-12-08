@@ -21,6 +21,8 @@ export function completedReplay(game: SavedGame) {
     board.loadPgn(game.pgn);
     const result = board.getHeaders().Result;
     if (!result || !['1-0', '0-1', '1/2-1/2'].includes(result)) return null;
+    if (board.isCheckmate() && result!==(board.turn()==='w'?'0-1':'1-0')) return null;
+    if ((board.isStalemate()||board.isInsufficientMaterial()) && result!=='1/2-1/2') return null;
     if ((result === '1/2-1/2') !== (game.result === 'draw')) return null;
     const color = game.user_color === 'white' || game.user_color === 'black' ? game.user_color : null;
     if (color && game.result !== 'draw' && ((result === '1-0') === (color === 'white')) !== (game.result === 'win')) return null;

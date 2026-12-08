@@ -382,13 +382,19 @@ router.post('/import/chesscom', async (c) => {
     return c.json({ error: 'import_in_progress' }, 429);
   }
   chesscomImportsRunning.add(user.id);
+  let permit: ReturnType<typeof mcpImportPermit>;
   try {
-    const permit=mcpImportPermit(c,user.id,'chesscom',username);
+    permit=mcpImportPermit(c,user.id,'chesscom',username);
     const player = await getPlayer(username,permit);
+    permit?.assert();
     if (!player) return c.json({ error: 'player_not_found' }, 404);
-    return c.json(await importChessComGames(user.id, username, parsed.data.limit,permit));
+    const counts=await importChessComGames(user.id, username, parsed.data.limit,permit);
+    permit?.assert();
+    return c.json(counts);
   } catch (error) {
+    try {permit?.assert();} catch(issue) {error=issue;}
     const message = error instanceof Error ? error.message : String(error);
+    if(message==='mcp_import_busy') return c.json({error:message},429);
     if(message==='mcp_import_revoked') return c.json({error:message},403);
     if(message==='mcp_import_timeout') return c.json({error:message},504);
     if(message.startsWith('mcp_import_')) return c.json({error:'mcp_import_unavailable'},502);
@@ -402,6 +408,7 @@ router.post('/import/chesscom', async (c) => {
     }
     throw error;
   } finally {
+    permit?.close();
     chesscomImportsRunning.delete(user.id);
   }
 });
@@ -433,11 +440,16 @@ router.post('/import/lichess', async (c) => {
   }
 
   lichessImportsRunning.add(user.id);
+  let permit: ReturnType<typeof mcpImportPermit>;
   try {
-    const permit=mcpImportPermit(c,user.id,'lichess',username);
-    return c.json(await importRecentLichessGames(user.id, username, parsed.data.limit, parsed.data.since,permit));
+    permit=mcpImportPermit(c,user.id,'lichess',username);
+    const counts=await importRecentLichessGames(user.id, username, parsed.data.limit, parsed.data.since,permit);
+    permit?.assert();
+    return c.json(counts);
   } catch (e) {
+    try {permit?.assert();} catch(issue) {e=issue;}
     const code = (e as Error).message;
+    if(code==='mcp_import_busy') return c.json({error:code},429);
     if(code==='mcp_import_revoked') return c.json({error:code},403);
     if(code==='mcp_import_timeout') return c.json({error:code},504);
     if(code.startsWith('mcp_import_')) return c.json({error:'mcp_import_unavailable'},502);
@@ -454,6 +466,7 @@ router.post('/import/lichess', async (c) => {
     }
     throw e;
   } finally {
+    permit?.close();
     lichessImportsRunning.delete(user.id);
   }
 });

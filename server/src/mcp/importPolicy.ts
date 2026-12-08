@@ -3,6 +3,7 @@ import { getCookie } from 'hono/cookie';
 import { z } from 'zod';
 import { sessionBelongsTo, SESSION_COOKIE_NAME } from '../auth/sessions.js';
 import { localImportEnabled, directLocalMcpRequest, readGrantUser, linkedImportAccount, importProviderFor, type ImportProvider } from './grants.js';
+import { AnalysisAdmission } from '../chess/analysisAgentWork.js';
 import type { ImportPermit } from '../chess/importPermit.js';
 
 export function parseMcpImport(provider:ImportProvider,body:unknown) {
@@ -25,18 +26,28 @@ export async function admitMcpImport(c:Context,owner:number):Promise<Response|nu
   return null;
 }
 
+// Two bounded scoped imports per server process, at most one per owner
+// across providers. Browser imports retain their existing admission policy.
+const slots = new AnalysisAdmission(2);
+const owners = new Set<number>();
+
 // Only instantiated for marked legacy or scoped import requests. Guard the
 // linked-account epoch, not just its current spelling; check inside the
 // importer write transaction and before EVERY provider HTTP request.
-export function mcpImportPermit(c:Context,owner:number,provider:ImportProvider,username:string):ImportPermit|undefined {
+export function mcpImportPermit(c:Context,owner:number,provider:ImportProvider,username:string):(ImportPermit & {close():void})|undefined {
   const scoped=c.get('grantScope')==='local_public_imports';
   const legacy=c.req.header('X-Patzer-MCP')==='legacy-v1';
   if(!scoped&&!legacy) return undefined;
   const linked=linkedImportAccount(owner,provider);
   const expires=performance.now()+60_000;
   const deadline=AbortSignal.timeout(60_000);
-  const signal=AbortSignal.any([deadline,c.req.raw.signal]);
+  const controller=new AbortController();
+  const signal=AbortSignal.any([deadline,c.req.raw.signal,controller.signal]);
+  let denial:Error|undefined;
+  let closed=false;
   function assert() {
+    if(denial) throw denial;
+    if(closed) throw new Error('mcp_import_revoked');
     if(signal.aborted || performance.now()>=expires) throw new Error('mcp_import_timeout');
     const current=linkedImportAccount(owner,provider);
     if(!localImportEnabled() || !directLocalMcpRequest(c) || !linked || !current ||
@@ -53,5 +64,22 @@ export function mcpImportPermit(c:Context,owner:number,provider:ImportProvider,u
     }
   }
   assert();
-  return {signal,assert};
+  if(owners.has(owner)) throw new Error('mcp_import_busy');
+  const release=slots.tryAcquire();
+  if(!release) throw new Error('mcp_import_busy');
+  owners.add(owner);
+  // Abort stalled network work on observed revocation, rather than waiting
+  // for the next response chunk. The final transaction checks remain decisive.
+  const watch=setInterval(()=>{
+    try {assert();} catch(error) {
+      denial=error instanceof Error?error:new Error('mcp_import_revoked');
+      controller.abort(denial);
+      clearInterval(watch);
+    }
+  },200);
+  watch.unref();
+  return {signal,assert,close(){
+    if(closed)return;
+    closed=true;clearInterval(watch);owners.delete(owner);release();
+  }};
 }

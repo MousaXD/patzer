@@ -84,8 +84,9 @@ function validImportRow(game: ChessComGame, username: string): ImportRow | null 
   const endDate = new Date(game.end_time * 1000);
   if (!Number.isFinite(endDate.getTime())) return null;
   const lc = username.toLowerCase();
-  const userColor = game.white.username.toLowerCase() === lc ? 'white'
-    : game.black.username.toLowerCase() === lc ? 'black' : null;
+  const isWhite=game.white.username.toLowerCase()===lc;
+  const isBlack=game.black.username.toLowerCase()===lc;
+  const userColor=isWhite===isBlack?null:isWhite?'white':'black';
   if (!userColor) return null;
 
   const outcome = userColor === 'white' ? game.white.result : game.black.result;

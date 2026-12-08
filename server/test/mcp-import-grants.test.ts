@@ -125,6 +125,40 @@ describe('provider-bound public import grant',()=>{
      expect((await req('/api/mcp-grants/identity','GET',auth(g))).status).toBe(200); // injected deletion also rolled back
    } finally {db.exec('DROP TRIGGER revoke_during_import');}
  });
+ it('cancels a stalled provider body on revocation and releases cross-provider owner admission',async()=>{
+   const g=await grant(), l=await grant('lichess');
+   let entered!:()=>void, cancelled=false;
+   const ready=new Promise<void>(resolve=>{entered=resolve;});
+   fetchMock.mockImplementation(async input=>{
+     if(String(input).endsWith('/public_a')) return new Response(new ReadableStream({
+       start(){entered();},cancel(){cancelled=true;},
+     }));
+     return provider(String(input));
+   });
+   const pending=req('/api/games/import/chesscom','POST',auth(g),importBody);
+   await ready;
+   expect((await req('/api/games/import/lichess','POST',auth(l),{...importBody,username:'lich_a'})).status).toBe(429);
+   expect(fetchMock).toHaveBeenCalledTimes(1);
+   writer.prepare('DELETE FROM mcp_import_grants WHERE id=?').run(g.id);
+   expect((await pending).status).toBe(403);
+   expect(cancelled).toBe(true);expect(count()).toBe(0);
+   expect((await req('/api/games/import/lichess','POST',auth(l),{...importBody,username:'lich_a'})).status).toBe(200);
+ });
+ it('rejects ambiguous identity and contradictory terminal results before importing',async()=>{
+   const g=await grant();
+   const fool='[Result "1-0"]\n\n1. f3 e5 2. g4 Qh4# 1-0';
+   fetchMock.mockImplementation(async input=>String(input)===archive?json({games:[
+     chessGame,
+     {...chessGame,url:'https://www.chess.com/game/live/126',pgn:fool},
+     {...chessGame,url:'https://www.chess.com/game/live/127',black:{...chessGame.black,username:'PUBLIC_A'}},
+   ]}):provider(String(input)));
+   expect(await (await req('/api/games/import/chesscom','POST',auth(g),importBody)).json()).toMatchObject({imported:1,skipped:2});
+   expect(count()).toBe(1);
+   const l=await grant('lichess');
+   fetchMock.mockResolvedValue(new Response(JSON.stringify({...lichessGame,pgn:fool})+'\n'+JSON.stringify({...lichessGame,id:'ambiguous',players:{...lichessGame.players,black:{user:{id:'LICH_A',name:'Lich_A'}}}})+'\n'));
+   expect(await (await req('/api/games/import/lichess','POST',auth(l),{...importBody,username:'lich_a'})).json()).toMatchObject({imported:0,skipped:2});
+   expect(count()).toBe(1);
+ });
  it('imports a finished Lichess game and revokes on originating-session deletion',async()=>{
    const g=await grant('lichess');
    const result=await req('/api/games/import/lichess','POST',auth(g),{...importBody,username:'lich_a'});
