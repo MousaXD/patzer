@@ -369,7 +369,7 @@ const chesscomImportsRunning = new Set<number>();
 
 router.post('/import/chesscom', async (c) => {
   const user = c.get('user');
-  const body = await c.req.json().catch(() => ({}));
+  const body = c.get('validatedMcpImport') ?? await c.req.json().catch(() => ({}));
   const parsed = importSchema.safeParse(body);
   if (!parsed.success) return c.json({ error: 'invalid_input' }, 400);
   const linkedUsername = user.profile.chesscom_username?.trim();
@@ -427,7 +427,7 @@ const lichessImportsRunning = new Set<number>();
 
 router.post('/import/lichess', async (c) => {
   const user = c.get('user');
-  const body = await c.req.json().catch(() => ({}));
+  const body = c.get('validatedMcpImport') ?? await c.req.json().catch(() => ({}));
   const parsed = lichessImportSchema.safeParse(body);
   if (!parsed.success) return c.json({ error: 'invalid_input' }, 400);
   const linkedUsername = user.profile.lichess_username?.trim();

@@ -13,16 +13,46 @@ export function parseMcpImport(provider:ImportProvider,body:unknown) {
     confirm_import:z.literal(true),
   }).strict().safeParse(body);
 }
+type ValidatedImportBody={username:string;limit:number;confirm_import:true};
+declare module 'hono' {
+  interface ContextVariableMap { validatedMcpImport:ValidatedImportBody|undefined }
+}
+// The declared HTTP framing is not sufficient for synthetic/internal Request
+// adapters. Consume once, with actual byte and time bounds, then pass the
+// validated object through context (never reparse an unbounded stream).
+async function readImportBody(c:Context,length:number):Promise<unknown> {
+  const body=c.req.raw.body;
+  if(!body||length<1)return null;
+  const reader=body.getReader();
+  const deadline=AbortSignal.any([c.req.raw.signal,AbortSignal.timeout(5000)]);
+  const abort=()=>{void reader.cancel().catch(()=>undefined);};
+  deadline.addEventListener('abort',abort,{once:true});
+  const bytes=new Uint8Array(length);
+  let at=0;
+  try {
+    if(deadline.aborted)return null;
+    for(;;){
+      const {done,value}=await reader.read();
+      if(done)break;
+      if(at+value.byteLength>length)return null;
+      bytes.set(value,at);at+=value.byteLength;
+    }
+    if(deadline.aborted||at!==length)return null;
+    return JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes));
+  }catch{return null;}
+  finally{deadline.removeEventListener('abort',abort);void reader.cancel().catch(()=>undefined);reader.releaseLock();}
+}
 export async function admitMcpImport(c:Context,owner:number):Promise<Response|null> {
   const provider=importProviderFor(c.req.path);
   const length=c.req.header('Content-Length');
   if(!provider || !localImportEnabled() || !directLocalMcpRequest(c) || c.req.header('Origin')!==undefined
     || c.req.header('X-Requested-With')!=='patzer' || !length || !/^\d+$/.test(length) || Number(length)>4096)
     return c.json({error:'mcp_import_unavailable'},403);
-  const parsed=parseMcpImport(provider,await c.req.json().catch(()=>null));
+  const parsed=parseMcpImport(provider,c.get('validatedMcpImport')??await readImportBody(c,Number(length)));
   if(!parsed.success) return c.json({error:'invalid_import_consent'},400);
   if(linkedImportAccount(owner,provider)?.username!==parsed.data.username.toLowerCase())
     return c.json({error:'linked_account_mismatch'},403);
+  c.set('validatedMcpImport',parsed.data);
   return null;
 }
 
@@ -38,6 +68,8 @@ export function mcpImportPermit(c:Context,owner:number,provider:ImportProvider,u
   const scoped=c.get('grantScope')==='local_public_imports';
   const legacy=c.req.header('X-Patzer-MCP')==='legacy-v1';
   if(!scoped&&!legacy) return undefined;
+  const confirmed=c.get('validatedMcpImport');
+  if(!confirmed||confirmed.confirm_import!==true||confirmed.username.toLowerCase()!==username.toLowerCase())throw Error('mcp_import_revoked');
   const linked=linkedImportAccount(owner,provider);
   const expires=performance.now()+60_000;
   const deadline=AbortSignal.timeout(60_000);

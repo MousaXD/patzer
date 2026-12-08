@@ -93,6 +93,25 @@ describe('provider-bound public import grant',()=>{
    expect((await req('/api/games/import/chesscom','POST',{...auth(g),Cookie:owner},importBody)).status).toBe(403);
    expect(fetchMock).toHaveBeenCalledTimes(calls);
  });
+ it('bounds actual body bytes and denies false Content-Length before any fetch',async()=>{
+   const g=await grant(), body=JSON.stringify(importBody);
+   const request=(value:string,length:number)=>app.request(base+'/api/games/import/chesscom',{method:'POST',headers:{Host:'127.0.0.1:8800','X-Requested-With':'patzer',...auth(g),'Content-Type':'application/json','Content-Length':String(length)},body:value},env);
+   expect((await request(body+' '.repeat(5000),body.length)).status).toBe(400);
+   expect((await request(body,body.length+1)).status).toBe(400);
+   expect(fetchMock).not.toHaveBeenCalled();
+   expect((await request(body,body.length)).status).toBe(200);
+ });
+ it('rejects a reported win after an automatic draw and illegal continuation beyond fivefold',async()=>{
+   const g=await grant();
+   const shuffle='1. Nf3 Nf6 2. Ng1 Ng8 3. Nf3 Nf6 4. Ng1 Ng8 5. Nf3 Nf6 6. Ng1 Ng8 7. Nf3 Nf6 8. Ng1 Ng8';
+   fetchMock.mockImplementation(async input=>String(input)===archive?json({games:[
+     {...chessGame,pgn:'[Result "1-0"]\n\n'+shuffle+' 1-0'},
+     {...chessGame,url:'https://www.chess.com/game/live/126',pgn:'[Result "1-0"]\n\n'+shuffle+' 9. e4 1-0'},
+     {...chessGame,url:'https://www.chess.com/game/live/127',pgn:'[SetUp "1"]\n[FEN "4k2r/8/8/8/8/8/8/R3K3 w - - 149 80"]\n[Result "1-0"]\n\n80. Ra2 1-0'},
+   ]}):provider(String(input)));
+   expect(await (await req('/api/games/import/chesscom','POST',auth(g),importBody)).json()).toMatchObject({imported:0,skipped:3});
+   expect(count()).toBe(0);
+ });
  it('blocks revocation after provider fetch and before the next outbound call or persistence',async()=>{
    const g=await grant();
    fetchMock.mockImplementation(async(input)=>{

@@ -133,7 +133,7 @@ export function readGrantUser(c: Context): { user: AuthedUser; scope: GrantScope
   if (!localGrantRequest(c) || (!read && !compute && !importing)) return null;
   const authorization = c.req.header('Authorization');
   const raw = authorization?.match(/^Bearer (\S+)$/i)?.[1];
-  if(raw && importTokenPattern.test(raw)) {
+  if(raw && importTokenPattern.test(raw)) return db.transaction(()=>{
     if(!localImportEnabled() || !(importing || c.req.path==='/api/mcp-grants/identity' && c.req.method==='GET')) return null;
     const row=db.prepare(`SELECT u.id,u.username,u.role,u.created_at,g.provider,g.linked_username,g.link_revision
       FROM mcp_import_grants g JOIN sessions s ON s.token=g.session_token AND s.user_id=g.owner_id
@@ -146,8 +146,8 @@ export function readGrantUser(c: Context): { user: AuthedUser; scope: GrantScope
     if(!linked || linked.username!==row.linked_username || linked.revision!==row.link_revision) return null;
     const {provider,linked_username,link_revision,...account}=row;
     const profile=db.prepare('SELECT * FROM profiles WHERE user_id=?').get(row.id) as Profile|undefined;
-    return profile?{user:{...account,role:'user',profile},scope:'local_public_imports',provider}:null;
-  }
+    return profile?{user:{...account,role:'user' as const,profile},scope:'local_public_imports' as const,provider}:null;
+  })();
   if (!raw || !tokenPattern.test(raw)) return null;
   const user = db.prepare(`SELECT u.id, u.username, u.role, u.created_at, g.scope
     FROM mcp_read_grants g

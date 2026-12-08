@@ -1,3 +1,4 @@
+import { recordedTermination } from './recordedTermination.js';
 import { Chess } from 'chess.js';
 export interface ImportPermit {signal:AbortSignal;assert():void}
 
@@ -38,8 +39,6 @@ export function completedPublicPgn(pgn:string,color:'white'|'black'|null,result:
     if(marker!==expected || board.history().length>2048) return false;
     // Resignation/time forfeiture can finish a nonterminal board. But
     // an already terminal board cannot establish a contradictory result.
-    if(board.isCheckmate()) return expected===(board.turn()==='w'?'0-1':'1-0');
-    if(board.isStalemate()||board.isInsufficientMaterial()) return expected==='1/2-1/2';
-    return true;
+    return recordedTermination(board).valid;
   } catch {return false;}
 }
