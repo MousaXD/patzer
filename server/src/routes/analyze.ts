@@ -1,3 +1,5 @@
+import { acquireSharedHttpAnalysis } from '../chess/engineProcessBudget.js';
+import { withEngineOwner } from '../chess/sharedEngineBudget.js';
 import { recordedTermination } from '../chess/recordedTermination.js';
 import { searchHistoryDigest } from '../chess/searchHistory.js';
 import { Hono } from 'hono';
@@ -42,8 +44,33 @@ const schema = z.object({
 // One active compute job per owner across full game, position and
 // variation, independent of browser/MCP credential. Two shared HTTP slots;
 // no queue of stale navigation requests. Native child budget remains separate.
-const inflight = new Map<number, Promise<unknown>>();
+const inflight = new Set<number>();
 const engineSlots = new AnalysisAdmission(2);
+// Reserve synchronously before any awaited admission. The optional shared
+// ticket spans the whole request, while the native child row independently
+// stays charged until observed exit even if teardown times out.
+async function acquireHttpWork(owner:number,guard:ReturnType<typeof mcpComputeGuard>){
+  if(inflight.has(owner))return null;
+  const local=engineSlots.tryAcquire();
+  if(!local)return null;
+  inflight.add(owner);
+  let shared:Awaited<ReturnType<typeof acquireSharedHttpAnalysis>>;
+  let success=false;
+  try{
+    guard.start();
+    shared=await acquireSharedHttpAnalysis(db.name,owner,guard.signal);
+    if(shared===null||guard.signal.aborted)return null;
+    guard.assert();
+    success=true;
+    return {
+      async run<T>(work:()=>T):Promise<Awaited<T>>{return await withEngineOwner(db.name,owner,work,shared?.token);},
+      release(){try{shared?.release();}finally{inflight.delete(owner);local();}}
+    };
+  }finally{
+    if(!success){shared?.release();guard.close();inflight.delete(owner);local();}
+  }
+}
+
 interface PositionResult {
   fen: string;
   depth: number;
@@ -143,10 +170,14 @@ router.post('/', async (c) => {
     }
   }
 
-  const release = engineSlots.tryAcquire();
-  if (!release) return c.json({ error: 'engine_busy' }, 429);
+  let admission:Awaited<ReturnType<typeof acquireHttpWork>>;
+  try{admission=await acquireHttpWork(user.id,guard);}
+  catch{const issue=guard.check();return issue?c.json({error:issue},mcpComputeStatus(issue)):c.json({error:'engine_error'},503);}
+  if(!admission){
+    const issue=guard.check();
+    return issue?c.json({error:issue},mcpComputeStatus(issue)):guard.signal.aborted?c.json({error:'analysis_cancelled'},503):c.json({error:'engine_busy'},429);
+  }
 
-  guard.start();
   const sourceController=new AbortController();
   let obsolete=false;
   const checkSource=()=>{
@@ -155,7 +186,7 @@ router.post('/', async (c) => {
   };
   const watch=setInterval(checkSource,200);watch.unref();
   const signal=AbortSignal.any([guard.signal,sourceController.signal]);
-  const work = (async () => {
+  const work = admission.run(async () => {
     guard.assert();
     if(!checkSource())throw Error('analysis_source_changed');
     const result = await analyzePgnFull(game.pgn, depth, {
@@ -181,9 +212,7 @@ router.post('/', async (c) => {
       ? 'analysis_source_changed' : 'analysis_invalid_evidence');
     return { ...saved.analysis, ...saved.stamp, analysis_epoch:Math.max(game.analysis_epoch+1,saved.stamp.analysis_generation), score_perspective: 'white', engine_provenance: saved.analysis.engine_provenance ?? null,
       legacy_key_moment_actor_corrected: false };
-  })();
-
-  inflight.set(user.id, work);
+  });
   try {
     const result = await work;
     const issue = guard.check();
@@ -203,8 +232,7 @@ router.post('/', async (c) => {
   } finally {
     clearInterval(watch);
     guard.close();
-    inflight.delete(user.id);
-    release();
+    admission.release();
   }
 });
 
@@ -242,11 +270,15 @@ router.post('/position', async (c) => {
     return issue ? c.json({ error: issue }, mcpComputeStatus(issue)) : c.json(cached);
   }
   if (inflight.has(user.id)) return c.json({ error: guard.protectedRequest?'mcp_compute_busy':'already_analyzing' }, 429);
-  const release = engineSlots.tryAcquire();
-  if (!release) return c.json({ error: 'engine_busy' }, 429);
+  let admission:Awaited<ReturnType<typeof acquireHttpWork>>;
+  try{admission=await acquireHttpWork(user.id,guard);}
+  catch{const issue=guard.check();return issue?c.json({error:issue},mcpComputeStatus(issue)):c.json({error:'engine_error'},503);}
+  if(!admission){
+    const issue=guard.check();
+    return issue?c.json({error:issue},mcpComputeStatus(issue)):guard.signal.aborted?c.json({error:'analysis_cancelled'},503):c.json({error:'engine_busy'},429);
+  }
 
-  guard.start();
-  const work = (async () => {
+  const work = admission.run(async () => {
     guard.assert();
     const engine = createAnalysisEngine(backend);
     const signal = guard.signal;
@@ -303,9 +335,7 @@ router.post('/position', async (c) => {
       signal.removeEventListener('abort', onAbort);
       await engine.quit();
     }
-  })();
-
-  inflight.set(user.id, work);
+  });
   try {
     const result = await work;
     const issue = guard.check();
@@ -314,15 +344,15 @@ router.post('/position', async (c) => {
     if (cacheKey && reusableAdHoc(result.engine_provenance, digest))
       positionCache.set(cacheKey, result);
     return c.json(result);
-  } catch {
+  } catch (error) {
     const issue = guard.check();
     if (issue) return c.json({ error: issue }, mcpComputeStatus(issue));
+    if(error instanceof Error&&error.message==='engine_busy')return c.json({error:'engine_busy'},429);
     // Never send local binary paths or process diagnostics to the browser.
     return c.json({ error: 'engine_error' }, 503);
   } finally {
     guard.close();
-    inflight.delete(user.id);
-    release();
+    admission.release();
   }
 });
 
@@ -341,22 +371,36 @@ router.post('/variation-move', async (c) => {
   const digest = backend === 'local' ? configuredLocalFingerprint() : null;
   const cacheKey = digest ? JSON.stringify([digest, AD_HOC_OPTIONS, SCORING_VERSION, user.id, r.fen_before, r.move_uci, r.depth, r.ply ?? null, 'matched-multipv-v2', 3, 3]) : null;
   const cached = cacheKey ? variationCache.get(cacheKey) : undefined;
-  if (cached) return c.json({ quality: { ...cached, score_perspective: 'white' } });
+  if(cached){
+    const issue=guard.check();
+    if(issue)return c.json({error:issue},mcpComputeStatus(issue));
+    if(guard.signal.aborted)return c.json({error:'analysis_cancelled'},503);
+    return c.json({quality:{...cached,score_perspective:'white'}});
+  }
   if (inflight.has(user.id)) return c.json({ error: guard.protectedRequest?'mcp_compute_busy':'already_analyzing' }, 429);
   const signal = guard.signal;
   if (signal.aborted) return c.json({ error: 'analysis_cancelled' }, 503);
-  const release = engineSlots.tryAcquire();
-  if (!release) return c.json({ error: 'engine_busy' }, 429);
-  guard.start();
+  let admission:Awaited<ReturnType<typeof acquireHttpWork>>;
+  try{admission=await acquireHttpWork(user.id,guard);}
+  catch{const issue=guard.check();return issue?c.json({error:issue},mcpComputeStatus(issue)):c.json({error:'engine_error'},503);}
+  if(!admission){
+    const issue=guard.check();
+    return issue?c.json({error:issue},mcpComputeStatus(issue)):guard.signal.aborted?c.json({error:'analysis_cancelled'},503):c.json({error:'engine_busy'},429);
+  }
   let removeAbort: () => void = () => {};
-  const work = scoreVariationMove(parsed.data, () => {
+  const work = admission.run(()=>{
+    guard.assert();
+    signal.throwIfAborted();
+    return scoreVariationMove(parsed.data, () => {
+    guard.assert();
+    signal.throwIfAborted();
     const engine = createAnalysisEngine(backend);
     // The scorer still owns the final quit and the 30-second timeout. This
     // listener releases local Stockfish promptly after abandoned navigation.
     removeAbort = stopEngineOnAbort(signal, engine);
     return engine;
+    });
   });
-  inflight.set(user.id, work);
   try {
     const quality = await work;
     const issue=guard.check();
@@ -367,6 +411,7 @@ router.post('/variation-move', async (c) => {
     return c.json({ quality: { ...quality, score_perspective: 'white' } });
   } catch (error) {
     const issue=guard.check();if(issue)return c.json({error:issue},mcpComputeStatus(issue));
+    if(error instanceof Error&&error.message==='engine_busy')return c.json({error:'engine_busy'},429);
     if (error instanceof VariationScoringError) {
       const status = error.code === 'engine_timeout' ? 504
         : error.code === 'engine_error' ? 503 : 400;
@@ -377,8 +422,7 @@ router.post('/variation-move', async (c) => {
   } finally {
     guard.close();
     removeAbort();
-    inflight.delete(user.id);
-    release();
+    admission.release();
   }
 });
 

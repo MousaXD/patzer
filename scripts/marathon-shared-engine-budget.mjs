@@ -12,7 +12,8 @@ const self=fileURLToPath(import.meta.url);
 if(process.argv[2]==='--worker'){
   const {StockfishEngine}=await import('../server/src/chess/stockfish.ts');
   const {db}=await import('../server/src/db.ts');
-  let engine;
+  const {acquireEngineProcess,engineProcessBudgetSnapshot}=await import('../server/src/chess/engineProcessBudget.ts');
+  let engine,lease,holder,holderExit;
   const rl=createInterface({input:process.stdin});
   const reply=value=>console.log('RESULT '+JSON.stringify(value));
   for await(const line of rl){
@@ -22,10 +23,25 @@ if(process.argv[2]==='--worker'){
       else if(command==='hash')await engine.setOption('Hash',Number(arg));
       else if(command==='threads')await engine.setOption('Threads',Number(arg));
       else if(command==='quit'){await engine.quit();engine=null;}
-      else if(command==='end'){await engine?.quit();reply({ok:true});break;}
+      else if(command==='holder'){
+        lease=acquireEngineProcess('analysis');assert(lease);
+        holder=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore'});
+        holderExit=new Promise(resolve=>holder.once('close',resolve));
+        lease.attach(holder.pid);assert.throws(()=>lease.attach(holder.pid),/attachment/);
+        assert(lease.reserve({threads:2,hashMb:64}));
+        lease.release();assert.deepEqual(engineProcessBudgetSnapshot().active,{processes:1,threads:2,hashMb:64});
+        reply({ok:true,pid:holder.pid});continue;
+      }
+      else if(command==='holder-exit'){
+        holder.kill('SIGTERM');await holderExit;
+        assert.throws(()=>process.kill(holder.pid,0),{code:'ESRCH'});
+        lease.release();assert.equal(engineProcessBudgetSnapshot().active.processes,0);holder=null;
+      }
+      else if(command==='end'){await engine?.quit();if(holder){holder.kill('SIGTERM');await holderExit;lease.release();}reply({ok:true});break;}
       reply({ok:true});
     }catch(e){reply({error:e.message});}
   }
+  if(holder){holder.kill('SIGTERM');await holderExit;lease.release();}
   db.close();process.exit(0);
 }
 assert(process.platform==='linux');
@@ -67,26 +83,31 @@ try{
   assert.equal((await wrong.cmd('start analysis')).error,'engine_shared_budget_mismatch');
   await ok(b,'quit');await ok(c,'start analysis');await ok(c,'quit');await ok(a,'quit');
   assert.equal(totals().n,0);
-  // A real child attached to a reservation and a killed parent: absence of
-  // an exit acknowledgement does not permit immediate age-based reuse.
-  // Test orphan identity fencing separately with an independently reaped
-  // child, to avoid creating an un-reapable zombie under a container PID 1.
+  // Real direct child: premature release and reattachment must not free it.
+  const held=await a.cmd('holder');assert.equal(held.ok,true);assert.equal(totals().n,1);
+  await denied(b,'start analysis');
+  await ok(a,'holder-exit');assert.throws(()=>process.kill(held.pid,0),{code:'ESRCH'});
+  await ok(b,'start analysis');await ok(b,'quit');assert.equal(totals().n,0);
+  // Controlled stale-parent fixture, not an observed orphan crash. The
+  // harness owns/reaps the holder so it never leaves an orphan zombie.
   const holder=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore'});
   const holderExit=new Promise(resolve=>holder.once('close',resolve));
+  const start=pid=>readFileSync('/proc/'+pid+'/stat','utf8').split(') ').at(-1).split(/\s+/)[19];
+  const edit=new Database(ledger);
   try{
-    const proc=spawn(process.execPath,['--import','tsx','--input-type=module','-e',
-      "import {acquireEngineProcess} from './server/src/chess/engineProcessBudget.ts'; const l=acquireEngineProcess('analysis'); l.attach(Number(process.argv[1])); l.reserve({threads:2,hashMb:64}); console.log('READY'); setInterval(()=>{},1000);",String(holder.pid)],
-      {env:{PATH:process.env.PATH,HOME:process.env.HOME,STOCKFISH_SHARED_BUDGET_DB:ledger,STOCKFISH_MAX_PROCESSES:'3',STOCKFISH_MAX_THREADS:'3',STOCKFISH_MAX_HASH_MB:'96'},stdio:['ignore','pipe','pipe']});
-    proc.stderr.resume();const exited=new Promise(resolve=>proc.once('close',resolve));const rl=createInterface({input:proc.stdout});
-    const timer=setTimeout(()=>proc.kill('SIGKILL'),10000);
-    try{for await(const line of rl){if(line==='READY')break;}assert.equal(totals().n,1);}
-    finally{clearTimeout(timer);proc.kill('SIGKILL');await exited;rl.close();}
-    await denied(b,'start analysis'); // parent gone, attached child still alive
+    const insert=edit.prepare('INSERT INTO engine_leases(id,parent_pid,parent_start,child_pid,child_start,threads,hashMb) VALUES(?,?,?,?,?,?,?)');
+    insert.run('fixture-orphan',process.pid,'0',holder.pid,start(holder.pid),2,64);
+    await denied(b,'start analysis');
     holder.kill('SIGTERM');await holderExit;
     await ok(b,'start analysis');await ok(b,'quit');assert.equal(totals().n,0);
-  }finally{if(holder.exitCode===null)holder.kill('SIGKILL');await holderExit;}
+    insert.run('fixture-pid-reuse',process.pid,'0',process.pid,'0',2,64);
+    await ok(b,'start analysis');await ok(b,'quit');assert.equal(totals().n,0);
+    insert.run('fixture-unknown',process.pid,'0',null,null,2,64);
+    await denied(b,'start analysis');assert.equal(totals().n,1);
+    edit.prepare('DELETE FROM engine_leases WHERE id=?').run('fixture-unknown');
+  }finally{edit.close();if(holder.exitCode===null&&holder.signalCode===null)holder.kill('SIGKILL');await holderExit;}
   for(const w of workers)await ok(w,'end');
-  console.log(JSON.stringify({status:'PASS',real_processes:true,weighted_cap:true,play_reserve:true,config_mismatch:true,orphan_retained_until_identity_absent:true}));
+  console.log(JSON.stringify({status:'PASS',real_processes:true,weighted_cap:true,play_reserve:true,config_mismatch:true,live_release_refused:true,immutable_attachment:true,actual_pid_disappearance:true,synthetic_orphan_retained:true,synthetic_pid_reuse:true,synthetic_unknown_retained:true}));
 }finally{
   view?.close();
   for(const w of workers){w.lines.close();if(w.child.exitCode===null)w.child.kill('SIGKILL');await w.exited;}

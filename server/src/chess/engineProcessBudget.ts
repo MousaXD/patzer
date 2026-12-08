@@ -1,4 +1,4 @@
-import { acquireSharedEngineBudget } from './sharedEngineBudget.js';
+import { acquireSharedEngineBudget,acquireSharedHttpJob } from './sharedEngineBudget.js';
 // Process-local reservations for every native Stockfish child, including
 // hosted fallback, background analysis, coaching, practice and live play.
 // These account for configured UCI search Threads and transposition Hash,
@@ -109,11 +109,21 @@ export function acquireEngineProcess(priority: EnginePriority): EngineProcessLea
     attach(pid){shared?.attach(pid);},
     release() {
       if (released) return;
+      if(shared&&!shared.release())return;
       released = true;
-      shared?.release();
       active.processes--;
       active.threads -= allocation.threads;
       active.hashMb -= allocation.hashMb;
     },
   };
+}
+
+/** Uses the same cap/configuration identity as native reservations. */
+export async function acquireSharedHttpAnalysis(database:string,owner:number,signal:AbortSignal){
+  const path=process.env.STOCKFISH_SHARED_BUDGET_DB;
+  if(path===undefined)return undefined;
+  if(sharedPath!==undefined&&path!==sharedPath)throw Error('engine_shared_budget_mismatch');
+  if(sharedPath===undefined&&active.processes>0)throw Error('engine_shared_budget_mismatch');
+  sharedPath=path;
+  return acquireSharedHttpJob(path,limits(),database,owner,signal);
 }
