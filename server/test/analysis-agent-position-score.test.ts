@@ -4,8 +4,10 @@ import type { EngineMultiEval } from '../src/chess/stockfish.js';
 import { Chess } from 'chess.js';
 
 // No live authentication, settings, disk, game database, or network access.
-const mocks = vi.hoisted(() => ({ createAnalysisEngine: vi.fn(), digest: 'a'.repeat(64), backend: 'local' as 'local' | 'chessapi' }));
-vi.mock('../src/chess/stockfish.js', () => ({ configuredLocalBinaryDigest: () => mocks.digest }));
+const mocks = vi.hoisted(() => ({ createAnalysisEngine: vi.fn(), digest: 'a'.repeat(64), net: 'c'.repeat(64), backend: 'local' as 'local' | 'chessapi' }));
+vi.mock('../src/chess/stockfish.js', () => ({ configuredLocalFingerprint: () => ({
+  binary_sha256: mocks.digest, eval_file_sha256: mocks.net, eval_file_small_sha256: 'd'.repeat(64),
+}) }));
 vi.mock('../src/db.js', () => ({
   db: { prepare: vi.fn(() => { throw new Error('unexpected database access'); }) },
   getSetting: () => null,
@@ -75,8 +77,10 @@ describe('isolated ad-hoc position engine score contract', () => {
   it.each(['/position', '/variation-move'])('binds %s to observed local binary and options; unknown or hosted results cannot poison the cache', async path => {
     mocks.createAnalysisEngine.mockReset();
     mocks.digest = 'a'.repeat(64);
+    mocks.net = 'c'.repeat(64);
     mocks.backend = 'local';
     let actualDigest = mocks.digest;
+    let actualNet = mocks.net;
     let threads = 2;
     let known = true;
     let shallow = false;
@@ -90,7 +94,16 @@ describe('isolated ad-hoc position engine score contract', () => {
         return { cp: 20, mate: null, bestMoveUci: uci, pv: [uci], depth: shallow ? 7 : 8,
           candidates: [{ cp: 20, mate: null, pv: [uci], multipv: 1 }],
           ...(known ? { local_identity: { uci_name: 'Fake Stockfish', binary_sha256: actualDigest,
-            options_sent: { threads, hash_mb: 64, skill_level: null } } } : {}) };
+            options_sent: { threads, hash_mb: 64, skill_level: null },
+            uci_observations: {
+              spin_options: {
+                threads: { default: 1, min: 1, max: 8 }, hash_mb: { default: 16, min: 1, max: 128 },
+                skill_level: { default: 20, min: 0, max: 20 }, multipv: { default: 1, min: 1, max: 8 },
+              },
+              threads_reported: threads, limit_strength_default: false, other_options_sent: false,
+              eval_file: { advertised_name: 'default.nnue', reported_name: 'big.nnue', explicit_file_sha256: actualNet },
+              eval_file_small: { advertised_name: 'small.nnue', reported_name: 'small.nnue', explicit_file_sha256: 'd'.repeat(64) },
+            } } } : {}) };
       },
     }));
     const fen = new Chess().fen();
@@ -134,5 +147,12 @@ describe('isolated ad-hoc position engine score contract', () => {
     await request();
     expect(searches).toBe(14 * count);
     mocks.backend = 'local';
+    known = true;
+    mocks.net = 'e'.repeat(64);
+    await request(); await request();
+    expect(searches).toBe(16 * count);
+    actualNet = mocks.net;
+    await request(); await request();
+    expect(searches).toBe(17 * count);
   });
 });

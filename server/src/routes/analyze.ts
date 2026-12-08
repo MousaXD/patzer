@@ -4,7 +4,8 @@ import { Chess } from 'chess.js';
 import { db } from '../db.js';
 import { requireAuth } from '../auth/middleware.js';
 import { createAnalysisEngine, engineBackend } from '../chess/engine.js';
-import { configuredLocalBinaryDigest, type EngineMultiEval } from '../chess/stockfish.js';
+import { configuredLocalFingerprint, type EngineMultiEval } from '../chess/stockfish.js';
+import { sameLocalIdentity, reusableLocalIdentity } from '../chess/localEngineIdentity.js';
 import { AD_HOC_OPTIONS, adHocProvenance, reusableAdHoc, type AdHocProvenance } from '../chess/adHocProvenance.js';
 import { AnalysisAdmission, AnalysisResultCache, stopEngineOnAbort } from '../chess/analysisAgentWork.js';
 import { scoreVariationMove, VariationScoringError, type VariationMoveQuality } from '../chess/variationScoring.js';
@@ -66,24 +67,12 @@ function gameOptions() {
   };
 }
 
-function sameLocalIdentity(a: LocalEngineIdentity | null, b: LocalEngineIdentity | null): boolean {
-  return a !== null && b !== null
-    && a.uci_name === b.uci_name && a.binary_sha256 === b.binary_sha256
-    && a.options_sent.threads === b.options_sent.threads
-    && a.options_sent.hash_mb === b.options_sent.hash_mb
-    && a.options_sent.skill_level === b.options_sent.skill_level;
-}
-
 function reusableGameProvenance(p: EngineProvenance | null | undefined, depth: number): boolean {
   if (!p || engineBackend() !== 'local' || p.configured_backend !== 'local'
     || p.actual_backend !== 'local' || !p.local?.uci_name || !p.local.binary_sha256
     || p.requested_depth < depth
     || !p.positions.every(position => position.kind !== 'search' || position.depth >= depth)) return false;
-  const options = gameOptions();
-  return p.local.binary_sha256 === configuredLocalBinaryDigest()
-    && p.local.options_sent.threads === options.threads
-    && p.local.options_sent.hash_mb === options.hash_mb
-    && p.local.options_sent.skill_level === options.skill_level;
+  return reusableLocalIdentity(p.local, configuredLocalFingerprint(), gameOptions(), 3);
 }
 
 const positionSchema = z.object({
@@ -192,7 +181,7 @@ router.post('/position', async (c) => {
   }
 
   const backend = engineBackend();
-  const digest = backend === 'local' ? configuredLocalBinaryDigest() : null;
+  const digest = backend === 'local' ? configuredLocalFingerprint() : null;
   const cacheKey = digest ? JSON.stringify([digest, AD_HOC_OPTIONS, SCORING_VERSION, user.id, depth, lines, fen]) : null;
   const cached = cacheKey ? positionCache.get(cacheKey) : undefined;
   if (cached) return c.json(cached);
@@ -279,7 +268,7 @@ router.post('/variation-move', async (c) => {
   if (!parsed.success) return c.json({ error: 'invalid_input' }, 400);
   const r = parsed.data;
   const backend = engineBackend();
-  const digest = backend === 'local' ? configuredLocalBinaryDigest() : null;
+  const digest = backend === 'local' ? configuredLocalFingerprint() : null;
   const cacheKey = digest ? JSON.stringify([digest, AD_HOC_OPTIONS, SCORING_VERSION, user.id, r.fen_before, r.move_uci, r.depth, r.ply ?? null, 3, 1]) : null;
   const cached = cacheKey ? variationCache.get(cacheKey) : undefined;
   if (cached) return c.json({ quality: { ...cached, score_perspective: 'white' } });

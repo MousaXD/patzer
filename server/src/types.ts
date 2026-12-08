@@ -81,6 +81,25 @@ export interface LocalEngineIdentity {
   uci_name: string | null;
   binary_sha256: string | null;
   options_sent: { threads: number | null; hash_mb: number | null; skill_level: number | null };
+  /** Absent in the original v1 descriptor. UCI does not attest to loaded
+   * embedded bytes or read back most options. Never infer those facts. */
+  uci_observations?: {
+    spin_options: { threads: UciSpinOption | null; hash_mb: UciSpinOption | null; skill_level: UciSpinOption | null; multipv: UciSpinOption | null };
+    threads_reported: number | null;
+    limit_strength_default: boolean | null;
+    other_options_sent: boolean;
+    eval_file: UciNetworkObservation;
+    eval_file_small: UciNetworkObservation;
+  };
+}
+
+export interface UciSpinOption { default: number; min: number; max: number }
+export interface UciNetworkObservation {
+  advertised_name: string | null;
+  reported_name: string | null;
+  /** Explicit absolute option path sent, matching search report, file stable
+   * before/after. This hashes the selected file, not engine memory. */
+  explicit_file_sha256: string | null;
 }
 
 export interface EngineSearchCoverage {

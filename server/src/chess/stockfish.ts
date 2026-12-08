@@ -1,11 +1,11 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { existsSync, statSync, openSync, readSync, closeSync } from 'node:fs';
-import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { Chess } from 'chess.js';
 import { config } from '../config.js';
 import { getSetting } from '../db.js';
-import type { LocalEngineIdentity } from '../types.js';
+import type { LocalEngineIdentity, UciSpinOption } from '../types.js';
+import { digestFile, explicitNetworkPaths, fileStamp, localFingerprint, safeNetworkName, type LocalFingerprint } from './localEngineIdentity.js';
 
 function discoverStockfishPath(): string | null {
   // Only well-known absolute paths and the explicit user hint are accepted.
@@ -30,37 +30,10 @@ function discoverStockfishPath(): string | null {
   return null;
 }
 
-// Cache only the digest of the current file identity, not its path alone.
-// A changed binary (including an atomic replacement at the same path) is
-// rehashed. No executable path or command line leaves the process.
-let lastDigest: { key: string; hash: string } | null = null;
-function binaryDigest(path: string): string | null {
-  try {
-    const identity = () => {
-      const s = statSync(path, { bigint: true });
-      return s.isFile() ? [path, s.dev, s.ino, s.size, s.mtimeNs, s.ctimeNs].join('|') : null;
-    };
-    const key = identity();
-    if (!key) return null;
-    if (lastDigest?.key === key) return lastDigest.hash;
-    const hash = createHash('sha256');
-    const buffer = Buffer.allocUnsafe(1024 * 1024);
-    const fd = openSync(path, 'r');
-    try {
-      let n: number;
-      while ((n = readSync(fd, buffer, 0, buffer.length, null)) > 0) hash.update(buffer.subarray(0, n));
-    } finally { closeSync(fd); }
-    if (identity() !== key) return null;
-    const digest = hash.digest('hex');
-    lastDigest = { key, hash: digest };
-    return digest;
-  } catch { return null; }
-}
-
-/** Current configured local binary, for cache admission only. */
-export function configuredLocalBinaryDigest(): string | null {
+/** Current configured executable and explicitly selected network files. */
+export function configuredLocalFingerprint(): LocalFingerprint | null {
   const path = discoverStockfishPath();
-  return path ? binaryDigest(path) : null;
+  return path ? localFingerprint(path) : null;
 }
 
 // UCI commands are line-delimited. Any FEN or move string that smuggles a
@@ -126,7 +99,62 @@ export class StockfishEngine {
   private readonly path: string;
   private uciName: string | null = null;
   private binarySha256: string | null = null;
+  private binaryStamp: string | null = null;
   private optionsSent: LocalEngineIdentity['options_sent'] = { threads: null, hash_mb: null, skill_level: null };
+  private observations = this.emptyObservations();
+  private selectedNetworks: Record<'eval_file' | 'eval_file_small', { path: string; stamp: string; digest: string } | null> = { eval_file: null, eval_file_small: null };
+  private emptyObservations(): NonNullable<LocalEngineIdentity['uci_observations']> {
+    return {
+      spin_options: { threads: null, hash_mb: null, skill_level: null, multipv: null },
+      threads_reported: null, limit_strength_default: null, other_options_sent: false,
+      eval_file: { advertised_name: null, reported_name: null, explicit_file_sha256: null },
+      eval_file_small: { advertised_name: null, reported_name: null, explicit_file_sha256: null },
+    };
+  }
+
+  private observeHandshake(line: string): void {
+    const spin = /^option name (Threads|Hash|Skill Level|MultiPV) type spin default (-?\d+) min (-?\d+) max (-?\d+)$/.exec(line);
+    if (spin) {
+      const key = spin[1] === 'Threads' ? 'threads' : spin[1] === 'Hash' ? 'hash_mb' : spin[1] === 'Skill Level' ? 'skill_level' : 'multipv';
+      const option: UciSpinOption = { default: Number(spin[2]), min: Number(spin[3]), max: Number(spin[4]) };
+      if (Object.values(option).every(Number.isSafeInteger) && option.min <= option.default && option.default <= option.max)
+        this.observations.spin_options[key] = option;
+    }
+    const network = /^option name (EvalFile|EvalFileSmall) type string default (.+)$/.exec(line);
+    if (network) this.observations[network[1] === 'EvalFile' ? 'eval_file' : 'eval_file_small'].advertised_name = safeNetworkName(network[2]!);
+    const strength = /^option name UCI_LimitStrength type check default (true|false)$/.exec(line);
+    if (strength) this.observations.limit_strength_default = strength[1] === 'true';
+  }
+
+  private observeSearch(line: string): void {
+    const threads = /^info string Using (\d+) threads?$/.exec(line);
+    if (threads && Number.isSafeInteger(Number(threads[1]))) this.observations.threads_reported = Number(threads[1]);
+    const network = /^info string NNUE evaluation using (.+?) \(/.exec(line);
+    if (!network) return;
+    const reported = network[1]!;
+    // Explicit paths are only attested when the engine reports the exact
+    // selected absolute path; a default/basename report proves no origin.
+    for (const key of ['eval_file', 'eval_file_small'] as const) {
+      const selected = this.selectedNetworks[key];
+      const obs = this.observations[key];
+      if (selected?.path === reported || (!selected && obs.advertised_name === safeNetworkName(reported))) {
+        obs.reported_name = safeNetworkName(reported);
+        obs.explicit_file_sha256 = selected && selected.path === reported && fileStamp(selected.path) === selected.stamp
+          ? selected.digest : null;
+      }
+    }
+  }
+
+  private checkFiles(): void {
+    if (fileStamp(this.path) !== this.binaryStamp) this.binarySha256 = null;
+    for (const key of ['eval_file', 'eval_file_small'] as const) {
+      const selected = this.selectedNetworks[key];
+      if (selected && fileStamp(selected.path) !== selected.stamp) {
+        this.selectedNetworks[key] = null;
+        this.observations[key].explicit_file_sha256 = null;
+      }
+    }
+  }
   private ready = false;
   // One UCI process has a single stdin/stdout command stream. Overlapping
   // searches would consume the same bestmove and corrupt both results.
@@ -162,7 +190,10 @@ export class StockfishEngine {
     if (this.proc) throw new Error('stockfish: already started');
     this.uciName = null;
     this.optionsSent = { threads: null, hash_mb: null, skill_level: null };
-    this.binarySha256 = binaryDigest(this.path);
+    this.observations = this.emptyObservations();
+    this.selectedNetworks = { eval_file: null, eval_file_small: null };
+    this.binaryStamp = fileStamp(this.path);
+    this.binarySha256 = digestFile(this.path);
     const proc = spawn(this.path, [], { stdio: ['pipe', 'pipe', 'pipe'] });
     this.proc = proc;
     proc.stdout.setEncoding('utf8');
@@ -183,6 +214,7 @@ export class StockfishEngine {
     });
     try {
       await this.sendAndWait('uci', (line) => {
+        this.observeHandshake(line);
         if (line.startsWith('id name ')) {
           const name = line.slice(8).trim();
           // Keep bounded, printable engine identifiers; never expose paths.
@@ -190,7 +222,23 @@ export class StockfishEngine {
         }
         return line === 'uciok';
       }, StockfishEngine.HANDSHAKE_TIMEOUT_MS);
-      if (binaryDigest(this.path) !== this.binarySha256) this.binarySha256 = null;
+      this.checkFiles();
+      // Optional operator selection, not a new default. Both absent is the
+      // ordinary engine behavior. Invalid explicit configuration fails loudly.
+      const paths = explicitNetworkPaths();
+      for (const [key, env, option] of [
+        ['eval_file', 'STOCKFISH_EVAL_FILE', 'EvalFile'],
+        ['eval_file_small', 'STOCKFISH_EVAL_FILE_SMALL', 'EvalFileSmall'],
+      ] as const) {
+        if (process.env[env] === undefined) continue;
+        const path = paths[key];
+        const stamp = path && fileStamp(path);
+        const digest = path && digestFile(path);
+        if (!path || !stamp || !digest || fileStamp(path) !== stamp || !this.observations[key].advertised_name)
+          throw new Error('engine_invalid_network_configuration');
+        await this.send(`setoption name ${option} value ${path}`);
+        this.selectedNetworks[key] = { path, stamp, digest };
+      }
       this.ready = true;
     } catch (error) {
       await this.quit();
@@ -368,7 +416,7 @@ export class StockfishEngine {
     if (key) {
       const n = Number(value);
       this.optionsSent[key] = Number.isSafeInteger(n) ? n : null;
-    }
+    } else if (name !== 'MultiPV') this.observations.other_options_sent = true;
   }
 
   async setOption(name: string, value: string | number): Promise<void> {
@@ -430,11 +478,18 @@ export class StockfishEngine {
     assertNoNewline(fen, 'fen');
     return this.withSearch(async () => {
       const numLines = Math.max(1, Math.min(8, n));
+      this.checkFiles();
+      this.observations.threads_reported = null;
+      for (const key of ['eval_file', 'eval_file_small'] as const) {
+        this.observations[key].reported_name = null;
+        this.observations[key].explicit_file_sha256 = null;
+      }
       await this.sendOption('MultiPV', numLines);
       try {
         await this.send(`position fen ${fen}`);
         const perRank = new Map<number, { cp: number | null; mate: number | null; pv: string[]; depth: number; seldepth: number }>();
         const bestMove = await this.runSearch(`go depth ${depth}`, (line) => {
+          this.observeSearch(line);
           const parsed = parseInfoLine(line);
           if (!parsed || (parsed.cp === null && parsed.mate === null) || parsed.bound) return;
           const rank = parsed.multipv;
@@ -474,6 +529,7 @@ export class StockfishEngine {
             expectedRank++;
           }
         }
+        this.checkFiles();
         return {
           cp: top?.cp ?? null,
           mate: top?.mate ?? null,
@@ -484,6 +540,7 @@ export class StockfishEngine {
           local_identity: {
             uci_name: this.uciName, binary_sha256: this.binarySha256,
             options_sent: { ...this.optionsSent },
+            uci_observations: structuredClone(this.observations),
           },
         };
       } finally {

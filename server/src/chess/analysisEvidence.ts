@@ -87,13 +87,33 @@ export function validEngineProvenance(value: unknown, result: AnalysisResult): v
   if (value.actual_backend === 'local') {
     const local = value.local;
     if (!record(local) || !record(local.options_sent)
-      || !exactKeys(local, ['uci_name', 'binary_sha256', 'options_sent'])
+      || !exactKeys(local, ['uci_name', 'binary_sha256', 'options_sent', ...(Object.hasOwn(local, 'uci_observations') ? ['uci_observations'] : [])])
       || !exactKeys(local.options_sent, ['threads', 'hash_mb', 'skill_level'])
       || !(local.uci_name === null || (typeof local.uci_name === 'string' && /^[a-zA-Z0-9 ._+()-]{1,128}$/.test(local.uci_name)))
       || !(local.binary_sha256 === null || (typeof local.binary_sha256 === 'string' && /^[a-f0-9]{64}$/.test(local.binary_sha256)))) return false;
     const o = local.options_sent;
     for (const [n, lo, hi] of [[o.threads, 1, 16], [o.hash_mb, 16, 4096], [o.skill_level, 0, 20]] as const) {
       if (n !== null && (!Number.isInteger(n) || !range(n, lo, hi))) return false;
+    }
+    if (Object.hasOwn(local, 'uci_observations')) {
+      const obs = local.uci_observations;
+      if (!record(obs) || !exactKeys(obs, ['spin_options', 'threads_reported', 'limit_strength_default', 'other_options_sent', 'eval_file', 'eval_file_small'])
+        || !record(obs.spin_options) || !exactKeys(obs.spin_options, ['threads', 'hash_mb', 'skill_level', 'multipv'])
+        || !(obs.threads_reported === null || (Number.isSafeInteger(obs.threads_reported) && range(obs.threads_reported, 1, 1024)))
+        || !(obs.limit_strength_default === null || typeof obs.limit_strength_default === 'boolean')
+        || typeof obs.other_options_sent !== 'boolean') return false;
+      for (const spin of Object.values(obs.spin_options)) {
+        if (spin !== null && (!record(spin) || !exactKeys(spin, ['default', 'min', 'max'])
+          || !Number.isSafeInteger(spin.min) || !Number.isSafeInteger(spin.max) || !Number.isSafeInteger(spin.default)
+          || (spin.min as number) > (spin.default as number) || (spin.default as number) > (spin.max as number))) return false;
+      }
+      const validName = (n: unknown) => n === null || (typeof n === 'string' && /^[a-zA-Z0-9._-]{1,128}\.nnue$/i.test(n));
+      for (const net of [obs.eval_file, obs.eval_file_small]) {
+        if (!record(net) || !exactKeys(net, ['advertised_name', 'reported_name', 'explicit_file_sha256'])
+          || !validName(net.advertised_name) || !validName(net.reported_name)
+          || !(net.explicit_file_sha256 === null || (net.reported_name !== null && net.advertised_name !== null
+            && typeof net.explicit_file_sha256 === 'string' && /^[a-f0-9]{64}$/.test(net.explicit_file_sha256)))) return false;
+      }
     }
   } else if (value.local !== null) return false;
   const depths: number[] = [];

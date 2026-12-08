@@ -74,7 +74,7 @@ suite('actual authenticated Hono engine-source cache, bounded Stockfish depth 8'
     expect((await games('/1', { headers: { Cookie: otherCookie } })).status).toBe(404);
   });
 
-  it('returns a genuine valid cache hit for unchanged source', async () => {
+  it('preserves default network observations but does not reuse ambiguous origin', async () => {
     const fresh = await post(1);
     expect(fresh.status).toBe(200);
     const freshBody = await fresh.json() as { analysis: Record<string, unknown> };
@@ -84,7 +84,11 @@ suite('actual authenticated Hono engine-source cache, bounded Stockfish depth 8'
         score_perspective: 'white', requested_depth: 8, requested_multipv: 3,
         local: { uci_name: expect.stringMatching(/Stockfish/i),
           binary_sha256: createHash('sha256').update(readFileSync(enginePath!)).digest('hex'),
-          options_sent: { skill_level: 20 } },
+          options_sent: { skill_level: 20 },
+          uci_observations: {
+            eval_file: { advertised_name: expect.stringMatching(/\.nnue$/), reported_name: expect.stringMatching(/\.nnue$/), explicit_file_sha256: null },
+            eval_file_small: { advertised_name: expect.stringMatching(/\.nnue$/), reported_name: expect.stringMatching(/\.nnue$/), explicit_file_sha256: null },
+          } },
         positions: expect.arrayContaining([{ kind: 'terminal', depth: 0, candidate_count: 0 }]) },
     } });
     const provenance = freshBody.analysis.engine_provenance as EngineProvenance;
@@ -95,9 +99,10 @@ suite('actual authenticated Hono engine-source cache, bounded Stockfish depth 8'
     expect(source(1)!.source_hash).toMatch(/^[a-f0-9]{64}$/);
     const cached = await post(1);
     expect(cached.status).toBe(200);
-    expect(await cached.json()).toMatchObject({ cached: true, analysis: freshBody.analysis });
+    const repeated = await cached.json() as { analysis: { engine_provenance: EngineProvenance } };
+    expect(repeated).toMatchObject({ cached: false, analysis: { analysis_generation: 2 } });
     const game = await games('/1', { headers: { Cookie: cookie } });
-    expect(await game.json()).toMatchObject({ analysis_stale: false, analysis: { engine_provenance: provenance } });
+    expect(await game.json()).toMatchObject({ analysis_stale: false, analysis: { engine_provenance: repeated.analysis.engine_provenance } });
   }, 60_000);
 
   it('keeps legacy provenance visible but does not reuse unknown, wrong-build, shallow or corrupt evidence', async () => {
@@ -143,7 +148,7 @@ suite('actual authenticated Hono engine-source cache, bounded Stockfish depth 8'
     db.prepare('DELETE FROM analyses WHERE game_id = 5').run();
   }, 60_000);
 
-  it('returns observed local provenance for both ad-hoc score perspectives and reuses only a matching search', async () => {
+  it('returns observed local provenance for both ad-hoc score perspectives but bypasses ambiguous network cache', async () => {
     const fen = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
     const spy = vi.spyOn(stockfish.prototype, 'evaluateMulti');
     const request = async (path: string, body: object) => {
@@ -166,8 +171,8 @@ suite('actual authenticated Hono engine-source cache, bounded Stockfish depth 8'
           searches: [{ requested_multipv: 2, depth: 8, candidate_count: 2, kind: 'search' }],
         },
       });
-      expect(await request('/position', positionBody)).toEqual(position);
-      expect(spy).toHaveBeenCalledTimes(1);
+      expect(await request('/position', positionBody)).toMatchObject({ engine_provenance: { actual_backend: 'local' } });
+      expect(spy).toHaveBeenCalledTimes(2);
       const variationBody = { fen_before: fen, move_uci: 'e2e4', depth: 8 };
       const variation = await request('/variation-move', variationBody);
       expect(variation).toMatchObject({ quality: { score_perspective: 'white', engine_provenance: {
@@ -176,8 +181,8 @@ suite('actual authenticated Hono engine-source cache, bounded Stockfish depth 8'
         searches: [{ requested_multipv: 3, depth: 8, candidate_count: 3, kind: 'search' },
           { requested_multipv: 1, depth: 8, candidate_count: 1, kind: 'search' }],
       } } });
-      expect(await request('/variation-move', variationBody)).toEqual(variation);
-      expect(spy).toHaveBeenCalledTimes(3);
+      expect(await request('/variation-move', variationBody)).toMatchObject({ quality: { engine_provenance: { actual_backend: 'local' } } });
+      expect(spy).toHaveBeenCalledTimes(6);
     } finally { spy.mockRestore(); }
   }, 60_000);
 
