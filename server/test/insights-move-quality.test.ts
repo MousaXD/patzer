@@ -41,7 +41,7 @@ beforeAll(async () => {
   add(2,1,'black','Anna','me',blackGame,{best:{10:'Nf6',14:'Bb4'},scores:Array.from({length:15},(_,i)=>i===13?150:0)});
   add(3,2,'white','other','x',whiteSac,{best:{13:'Nxe5'}});
   // Black-first PGN whose database start_fen metadata is absent.
-  const blackStart=new Chess().fen().replace(' w ',' b ');
+  const blackStart=new Chess().fen().replace(' w ',' b ').replace(/ 1$/, ' 42');
   const blackPrep=['Nc6','Nc3','Nb8','Nb1','Nc6','Nc3','Nb8','Nb1'];
   const blackSac=legalPgn([...blackPrep,'e5','e4','Nf6','d3','Nxe4'],blackStart);
   add(4,1,'black','Fen opponent','me',blackSac,{best:{13:'Nxe4'},scores:Array.from({length:14},(_,i)=>i===1?300:0)});
@@ -61,12 +61,12 @@ describe('Insights: move quality', () => {
   it('counts only your own moves, per classification', async () => {
     const res = await router.request('/', { headers: { Cookie: cookie } });
     expect(res.status).toBe(200);
-    const { move_quality, mistake_taxonomy } = await res.json() as { move_quality: { counts: Record<string, number>; brilliant: { game_id: number; ply: number; san: string; opponent: string }[] }; mistake_taxonomy: Record<string, number> };
+    const { move_quality, mistake_taxonomy } = await res.json() as { move_quality: { counts: Record<string, number>; brilliant: { game_id: number; ply: number; san: string; move_number:number; side:string; opponent: string }[] }; mistake_taxonomy: Record<string, number> };
     expect(move_quality.counts).toMatchObject({brilliant:2,great:1,best:2,excellent:14,book:1,blunder:1,mistake:0,miss:0});
     expect(mistake_taxonomy).toMatchObject({hung_pieces:1,opening_pitfalls:1,one_move_blunders:1,missed_mate:0});
-    expect(move_quality.brilliant.map(({ game_id, ply, san, opponent }) => ({ game_id, ply, san, opponent }))).toEqual([
-      {game_id:4,ply:13,san:'Nxe4',opponent:'Fen opponent'},
-      {game_id:1,ply:13,san:'Nxe5',opponent:'Bot'},
+    expect(move_quality.brilliant).toEqual([
+      {game_id:4,ply:13,san:'Nxe4',move_number:48,side:'black',opponent:'Fen opponent',end_time:'2026-09-04 10:00:00'},
+      {game_id:1,ply:13,san:'Nxe5',move_number:7,side:'white',opponent:'Bot',end_time:'2026-09-01 10:00:00'},
     ]);
 
   });

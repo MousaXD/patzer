@@ -102,14 +102,32 @@ export interface UciNetworkObservation {
   explicit_file_sha256: string | null;
 }
 
+/** Observed side-to-move score and bounded legal evidence actually used by
+ * the classifier. Candidate tuples are in contiguous rank order. No
+ * historical candidate values are reconstructed from summary counts. */
+export interface ArchivedSearchEvidence {
+  cp: number | null;
+  mate: number | null;
+  best: string | null;
+  pv: string[];
+  candidates: [uci: string, cp: number | null, mate: number | null][];
+  /** Null only at the final position (no played move to classify). */
+  book_eligible: boolean | null;
+}
+
 export interface EngineSearchCoverage {
   depth: number;
   candidate_count: number;
   kind: 'search' | 'terminal' | 'claimed_draw';
+  /** Required for v2; absent in historical v1. */
+  evidence?: ArchivedSearchEvidence;
 }
 
 export interface EngineProvenance {
-  version: 1;
+  version: 1 | 2;
+  /** Required on v2: the nested raw scores use STM, not White POV. */
+  evidence_score_perspective?: 'side_to_move';
+  position_mode?: 'fen_only';
   configured_backend: 'local' | 'chessapi';
   actual_backend: 'local' | 'unknown';
   local: LocalEngineIdentity | null;

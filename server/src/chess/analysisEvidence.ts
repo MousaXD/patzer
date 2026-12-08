@@ -3,11 +3,15 @@ import {
   BOOK_PLIES, CLASSIFICATION_ORDER, SCORING_VERSION, classifyByWpDrop,
   cpLossForPly, cpToWinPct, normalizeEval, refineClassification, winDropForPly,
 } from './classifier.js';
+import { validBoardScore, validRawScore } from './engineScore.js';
 import { recalculateAnalysisFromMoves } from './accuracyBackfill.js';
-import type { AnalysisResult, AnalyzedMove, EngineProvenance, KeyMomentSummary, PhaseSplit } from '../types.js';
+import type { AnalysisResult, AnalyzedMove, ArchivedSearchEvidence, EngineProvenance, KeyMomentSummary, PhaseSplit } from '../types.js';
 
 export const MAX_ANALYSIS_JSON = 4_000_000;
-export const MAX_ENGINE_PROVENANCE_JSON = 256_000;
+const MAX_LEGACY_PROVENANCE_JSON = 256_000;
+// At most 2,049 roots, three bounded candidate tuples and six PV plies.
+// Legacy v1 retains its original smaller limit.
+export const MAX_ENGINE_PROVENANCE_JSON = 1_048_576;
 const MAX_PLIES = 2048;
 const classes = new Set<string>(CLASSIFICATION_ORDER);
 const momentClasses = new Set<string>(['brilliant', 'great', 'miss', 'blunder', 'mistake', 'inaccuracy']);
@@ -56,7 +60,8 @@ export function parseAnalysisPayload(row: AnalysisPayloadRow): unknown {
     provenance = JSON.parse(row.engine_provenance_json);
     // SQL NULL means absent. A non-null column must contain a descriptor,
     // not JSON null (or any other scalar).
-    if (!record(provenance)) throw new Error('invalid_analysis_json');
+    if (!record(provenance) || (provenance.version === 1 && row.engine_provenance_json.length > MAX_LEGACY_PROVENANCE_JSON))
+      throw new Error('invalid_analysis_json');
   }
   return {
     depth: row.depth,
@@ -77,8 +82,10 @@ export function validEngineProvenance(value: unknown, result: AnalysisResult): v
   if (value == null) return true;
   const exactKeys = (o: Record<string, unknown>, keys: string[]) =>
     Object.keys(o).length === keys.length && keys.every(k => Object.hasOwn(o, k));
-  if (!record(value) || value.version !== 1 || value.score_perspective !== 'white'
-    || !exactKeys(value, ['version', 'configured_backend', 'actual_backend', 'local', 'score_perspective', 'requested_depth', 'requested_multipv', 'positions'])
+  if (!record(value) || (value.version !== 1 && value.version !== 2) || value.score_perspective !== 'white'
+    || (value.version === 2 && (value.evidence_score_perspective !== 'side_to_move' || value.position_mode !== 'fen_only' || !result.moves.length))
+    || !exactKeys(value, ['version', 'configured_backend', 'actual_backend', 'local', 'score_perspective', 'requested_depth', 'requested_multipv', 'positions',
+      ...(value.version === 2 ? ['evidence_score_perspective', 'position_mode'] : [])])
     || (value.configured_backend !== 'local' && value.configured_backend !== 'chessapi')
     || (value.actual_backend !== 'local' && value.actual_backend !== 'unknown')
     || !Number.isInteger(value.requested_depth) || !range(value.requested_depth, 1, 22)
@@ -119,12 +126,13 @@ export function validEngineProvenance(value: unknown, result: AnalysisResult): v
   const depths: number[] = [];
   for (let i = 0; i < value.positions.length; i++) {
     const p: unknown = value.positions[i];
-    if (!record(p) || !exactKeys(p, ['depth', 'candidate_count', 'kind'])
+    if (!record(p) || !exactKeys(p, ['depth', 'candidate_count', 'kind', ...(value.version === 2 ? ['evidence'] : [])])
       || !Number.isInteger(p.depth) || !range(p.depth, 0, 255)
       || !Number.isInteger(p.candidate_count) || !range(p.candidate_count, 0, 3)) return false;
+    if (value.version === 2 && !validArchivedSearch(p, result.moves, i)) return false;
     if (p.depth > 0) depths.push(p.depth);
     if (p.kind === 'search') continue;
-    if (p.depth !== 0) return false;
+    if (p.depth !== 0 || p.candidate_count !== 0) return false;
     if (p.kind === 'claimed_draw') {
       if (i === 0 || i !== result.moves.length || p.candidate_count !== 0
         || result.moves[i - 1]?.eval_after_cp !== 0) return false;
@@ -136,8 +144,80 @@ export function validEngineProvenance(value: unknown, result: AnalysisResult): v
       }
     } else return false;
   }
+  if (value.version === 2) {
+    const roots = value.positions.map(p => (p as { evidence: ArchivedSearchEvidence }).evidence);
+    let leftBook = false;
+    for (let i = 0; i < result.moves.length; i++) {
+      const m = result.moves[i]!, before = roots[i]!, after = roots[i+1]!;
+      if (before.book_eligible && (leftBook || i >= 20)) return false;
+      if (!before.book_eligible) leftBook = true;
+      const sign = sideOf(m.fen_before) === 'white' ? 1 : -1;
+      const playerBefore = sign * m.eval_before_cp!, playerAfter = sign * m.eval_after_cp!;
+      const loss = cpLossForPly(playerBefore, playerAfter);
+      if (!approximately(m.centipawn_loss, loss)) return false;
+      const isBest = m.uci === before.best;
+      const drop = winDropForPly(playerBefore, playerAfter, cpToWinPct(playerBefore), cpToWinPct(playerAfter));
+      const expected = refineClassification({
+        base: classifyByWpDrop(drop, loss, isBest), isBest, cpLoss: loss,
+        fenBefore: m.fen_before, fenAfter: m.fen_after, sideToMove: sideOf(m.fen_before),
+        playerEvalBeforeCp: playerBefore, playerEvalAfterCp: playerAfter,
+        ply: m.ply, legalMoveCount: new Chess(m.fen_before).moves().length,
+        candidatePlayerCps: before.candidates.map(([, cp, mate]) => normalizeEval(cp, mate, 'w')),
+        pvAfterPlayed: after.pv, inBook: before.book_eligible!,
+      });
+      if (m.classification !== expected) return false;
+    }
+  }
   depths.sort((a, b) => a - b);
   return result.depth === Math.min(value.requested_depth, depths[Math.floor(depths.length / 2)] ?? 0);
+}
+
+/** v2 ties raw root scores and actual legal alternatives to the exact
+ * timeline. This proves internal consistency, not engine authenticity. */
+function validArchivedSearch(position: Record<string, unknown>, moves: AnalyzedMove[], index: number): boolean {
+  const e = position.evidence;
+  const final = index === moves.length;
+  const move = final ? moves[index-1]! : moves[index]!;
+  const fen = final ? move.fen_after : move.fen_before;
+  const board = new Chess(fen);
+  if (!record(e) || Object.keys(e).length !== 6
+    || !['cp','mate','best','pv','candidates','book_eligible'].every(k => Object.hasOwn(e,k))
+    || !score(e.cp) || !(e.mate === null || Number.isSafeInteger(e.mate))
+    || !(final ? e.book_eligible === null : typeof e.book_eligible === 'boolean')
+    || !Array.isArray(e.pv) || e.pv.length > 6
+    || !Array.isArray(e.candidates) || e.candidates.length !== position.candidate_count) return false;
+  const raw = {cp: e.cp as number|null, mate: e.mate as number|null};
+  const terminal = board.isCheckmate() || board.isStalemate() || board.isInsufficientMaterial();
+  const searched = position.kind === 'search';
+  if (!validBoardScore(raw, board, position.kind === 'claimed_draw')
+    || (searched && terminal) || (position.kind === 'terminal' && !terminal)
+    || (!searched && (e.best !== null || e.pv.length || e.candidates.length))) return false;
+  const white = normalizeEval(raw.cp, raw.mate, board.turn());
+  const whiteMate = raw.mate === null ? null : board.turn() === 'w' ? raw.mate : -raw.mate;
+  if ((final ? move.eval_after_cp : move.eval_before_cp) !== white
+    || (final ? move.mate_after : move.mate_before) !== whiteMate) return false;
+  if (index > 0 && (moves[index-1]!.eval_after_cp !== white || moves[index-1]!.mate_after !== whiteMate)) return false;
+  const legal = new Set(board.moves({verbose:true}).map(m=>m.lan));
+  if (!(e.best === null || (typeof e.best === 'string' && legal.has(e.best)))) return false;
+  const roots = new Set<string>();
+  for (const tuple of e.candidates) {
+    if (!Array.isArray(tuple) || tuple.length !== 3) return false;
+    const [uci,cp,mate] = tuple;
+    if (typeof uci !== 'string' || !legal.has(uci) || roots.has(uci)
+      || !validRawScore({cp,mate})) return false;
+    if (!roots.size && (uci !== e.best || cp !== raw.cp || mate !== raw.mate)) return false;
+    roots.add(uci);
+  }
+  if (e.pv.length && e.pv[0] !== e.best) return false;
+  const san: string[] = [];
+  for (const uci of e.pv) {
+    if (typeof uci !== 'string' || !uciPattern.test(uci)) return false;
+    const applied = board.move(uci);
+    if (applied.lan !== uci) return false;
+    san.push(applied.san);
+  }
+  return final || (move.best_move_uci === e.best && san.length === move.best_pv.length
+    && san.every((value,i)=>value === move.best_pv[i]));
 }
 
 /** Only call after admission on the same snapshot. The side of an old
@@ -302,7 +382,7 @@ export function validateAnalysisPayload(value: unknown, scoringVersion: number):
       const previous = moves[i - 1];
       if (previous && previous.eval_after_cp !== null && m.eval_before_cp !== null
         && !approximately(previous.eval_after_cp, m.eval_before_cp)) return null;
-      if (currentModel && !validScoredMove(m, legalCount)) return null;
+      if (currentModel && (!record(value.engine_provenance) || value.engine_provenance.version !== 2) && !validScoredMove(m, legalCount)) return null;
     }
     const seen = new Set<number>();
     if (!value.key_moments.every((moment) => validMoment(moment, moves, seen))) return null;

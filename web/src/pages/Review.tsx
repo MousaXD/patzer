@@ -36,7 +36,7 @@ const FILTER_OPTIONS = {
   source: [['', 'All sources'], ['chesscom', 'Chess.com'], ['lichess', 'Lichess'], ['played', 'Played'], ['pvp', 'Friends'], ['imported', 'PGN import']],
   time_class: [['', 'All speeds'], ['bullet', 'Bullet'], ['blitz', 'Blitz'], ['rapid', 'Rapid'], ['daily', 'Daily']],
   result: [['', 'All results'], ['win', 'Wins'], ['draw', 'Draws'], ['loss', 'Losses']],
-  analyzed: [['', 'Any status'], ['1', 'Analyzed'], ['0', 'Not analyzed']],
+  analyzed: [['', 'Any status'], ['1', 'Current analysis record'], ['0', 'No current record']],
   sort: [['newest', 'Newest first'], ['oldest', 'Oldest first']],
 } as const;
 type FilterName = keyof typeof FILTER_OPTIONS;
@@ -1110,6 +1110,10 @@ export default function Review() {
         {(activeFilters || bookmarkedOnly || q) && !emptyFilteredResults && <button type="button" className="btn-secondary col-span-2 text-xs sm:w-auto"
           onClick={clearLibraryFilters}>{t('review.clearLibraryFilters', { defaultValue: 'Clear filters' })}</button>}
       </div>
+
+      {filters.analyzed && <p role="status" className="text-xs text-chesscom-500">
+        {t('review.libraryAnalysisFilterHelp', {defaultValue:'This filter checks stored analysis records, not verified scores. Some records may need reanalysis.'})}
+      </p>}
 
       {hiddenBookmarkFailures.length > 0 && (
         <div role="alert" className="card flex flex-wrap items-center justify-between gap-2 border-bad/30 p-3">

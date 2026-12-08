@@ -153,7 +153,7 @@ router.get('/', (c) => {
     // Move quality — your moves only, per classification; the brilliant ones
     // (newest game first) also as a list to jump back to.
     const quality = emptyQuality();
-    const brilliant: { game_id: number; ply: number; san: string; end_time: string | null; opponent: string }[] = [];
+    const brilliant: { game_id: number; ply: number; san: string; move_number:number; side:Color; end_time: string | null; opponent: string }[] = [];
 
     // Accuracy trend — most recent N games (ascending for the chart)
     const accTrend: { t: string; acc: number; result: string | null }[] = [];

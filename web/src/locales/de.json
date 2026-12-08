@@ -507,6 +507,7 @@
     "providerImportSkipped": "{{count}} nicht unterstützt oder ungültig.",
     "providerImportEnriched": "{{count}} vorhandene Partien haben neue Eröffnungsdetails erhalten.",
     "providerImportRecentOnly": "Es werden nur die letzten Partien importiert, nicht dein vollständiger Spielverlauf.",
+    "libraryAnalysisFilterHelp": "Dieser Filter prüft gespeicherte Analyse-Einträge, keine verifizierten Bewertungen. Einige Einträge müssen möglicherweise erneut analysiert werden.",
     "libraryFilterOptions": {
       "source": {
         "all": "Alle Quellen", "chesscom": "Chess.com", "lichess": "Lichess",
@@ -520,7 +521,7 @@
         "all": "Alle Ergebnisse", "win": "Siege", "draw": "Remis", "loss": "Niederlagen"
       },
       "analyzed": {
-        "all": "Alle Status", "1": "Analysiert", "0": "Nicht analysiert"
+        "all": "Alle Status", "1": "Aktueller Analyse-Eintrag", "0": "Kein aktueller Eintrag"
       },
       "sort": {
         "newest": "Neueste zuerst", "oldest": "Älteste zuerst"

@@ -26,7 +26,7 @@ export interface PersonalSummary {
   readonly taxonomy: Readonly<Taxonomy>;
   readonly legacyHung: number;
   readonly hasPuzzle: boolean;
-  readonly brilliant: readonly Readonly<{ply:number;san:string}>[];
+  readonly brilliant: readonly Readonly<{ply:number;san:string;move_number:number;side:'white'|'black'}>[];
 }
 
 // All inputs consumed by admission, including nullable optional scalars and
@@ -71,7 +71,7 @@ function deriveValidated(row:PersonalEvidenceInput,analysis:AnalysisResult):Pers
   const phaseAccuracy: Partial<Record<GamePhase,number>>={};
   const phaseQuality={opening:emptyQuality(),middlegame:emptyQuality(),endgame:emptyQuality()};
   const quality=emptyQuality(),taxonomy=emptyTaxonomy();
-  const brilliant:{ply:number;san:string}[]=[];
+  const brilliant:{ply:number;san:string;move_number:number;side:'white'|'black'}[]=[];
   let legacyHung=0,hasPuzzle=false;
   const color=row.user_color;
   if(color==='white'||color==='black') {
@@ -91,7 +91,7 @@ function deriveValidated(row:PersonalEvidenceInput,analysis:AnalysisResult):Pers
       if(!hasPuzzle && isPuzzleMove(m,color)) {
         try {hasPuzzle=puzzleLine(m.fen_before,m.best_move_uci!,m.best_pv).uci.length>0;} catch { /* unavailable */ }
       }
-      if(m.classification==='brilliant'&&brilliant.length<10) brilliant.push(Object.freeze({ply:m.ply,san:m.san}));
+      if(m.classification==='brilliant'&&brilliant.length<10) brilliant.push(Object.freeze({ply:m.ply,san:m.san,move_number:Number(m.fen_before.split(' ')[5]),side:color}));
       if(m.classification==='blunder'||m.classification==='mistake') {
         if(m.centipawn_loss>=200) taxonomy.hung_pieces++;
         if(m.classification==='blunder'&&hasBackRankSignature(m.fen_after,color)) taxonomy.back_rank++;
@@ -116,13 +116,13 @@ function deriveValidated(row:PersonalEvidenceInput,analysis:AnalysisResult):Pers
 // database-only edit cannot bless arbitrary evidence or a forged summary:
 // the signature uses the installation's separately stored session secret,
 // domain-separated from session/grant signatures. Rotation causes cold misses.
-const SUMMARY_DOMAIN='patzer-personal-evidence-v1';
+export const PERSONAL_SUMMARY_DOMAIN='patzer-personal-evidence-v2';
 const registered=new WeakMap<Database.Database,string>();
 export function registerPersonalSummaryDatabase(db:Database.Database,secret:string) {
   if(typeof secret==='string'&&secret.length>=16) registered.set(db,secret);
 }
 const signature=(secret:string,digest:string,json:string)=>createHmac('sha256',secret)
-  .update(JSON.stringify([SUMMARY_DOMAIN,SCORING_VERSION,digest,json])).digest('hex');
+  .update(JSON.stringify([PERSONAL_SUMMARY_DOMAIN,SCORING_VERSION,digest,json])).digest('hex');
 function freezeSummary(value:PersonalSummary):PersonalSummary {
   for(const entry of value.brilliant) Object.freeze(entry);
   for(const phase of PHASES) Object.freeze(value.phaseQuality[phase]);

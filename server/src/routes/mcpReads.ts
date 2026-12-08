@@ -78,6 +78,9 @@ function project(id: number, owner: number) {
     score_perspective: provenance.score_perspective,
     requested_depth: provenance.requested_depth,
     requested_multipv: provenance.requested_multipv,
+    search_evidence: provenance.version === 2 ? {
+      archived: true, score_perspective: provenance.evidence_score_perspective, position_mode: provenance.position_mode,
+    } : { archived: false },
     coverage: {
       positions: provenance.positions.length,
       searched: searched.length,

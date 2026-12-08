@@ -25,7 +25,7 @@ import {
   type OwnedAnalysisGameSource,
 } from '../chess/analysisSource.js';
 import { canonicalAnalysis, parseAnalysisPayload, type AnalysisPayloadRow } from '../chess/analysisEvidence.js';
-import type { AnalysisResult, AnalyzedMove, Color, EngineProvenance, EngineSearchCoverage, KeyMomentSummary, LocalEngineIdentity, PhaseSplit } from '../types.js';
+import type { AnalysisResult, AnalyzedMove, ArchivedSearchEvidence, Color, EngineProvenance, EngineSearchCoverage, KeyMomentSummary, LocalEngineIdentity, PhaseSplit } from '../types.js';
 
 const router = new Hono();
 router.use('*', requireAuth);
@@ -73,7 +73,7 @@ function gameOptions() {
 
 function reusableGameProvenance(analysis: AnalysisResult, depth: number): boolean {
   const p = analysis.engine_provenance;
-  if (!p || engineBackend() !== 'local' || p.configured_backend !== 'local'
+  if (!p || p.version !== 2 || engineBackend() !== 'local' || p.configured_backend !== 'local'
     || p.actual_backend !== 'local' || !p.local?.uci_name || !p.local.binary_sha256
     || p.requested_depth < depth
     || !analysis.moves.length || !analysis.moves.every(m => m.eval_before_cp !== null && m.eval_after_cp !== null)
@@ -426,7 +426,9 @@ export async function analyzePgnFull(
     const terminal = evaluation.depth === 0 &&
       (replay.isCheckmate() || replay.isStalemate() || replay.isInsufficientMaterial());
     const kind = claimedDraw ? 'claimed_draw' : terminal ? 'terminal' : 'search';
-    positions.push({ depth: evaluation.depth, candidate_count: kind === 'search' ? rankedLegalCandidates(evaluation, replay, 3).length : 0, kind });
+    const evidence = archiveSearchEvidence(evaluation, replay, kind === 'search');
+    positions.push({ depth: evaluation.depth, candidate_count: evidence.candidates.length, kind,
+      ...(history.length ? { evidence } : {}) });
     if (evaluation.local_identity) {
       if (localIdentity && !sameLocalIdentity(localIdentity, evaluation.local_identity)) unobservedSearch = true;
       localIdentity = evaluation.local_identity;
@@ -463,39 +465,13 @@ export async function analyzePgnFull(
     if (!move) continue;
     const sideToMove: Color = replay.turn() === 'w' ? 'white' : 'black';
     const fenBefore = replay.fen();
-    let bestUci = prevEval.bestMoveUci;
-
-    let bestSan: string | null = null;
-    if (bestUci) {
-      try {
-        const probe = new Chess(fenBefore);
-        const m = probe.move({ from: bestUci.slice(0, 2), to: bestUci.slice(2, 4), promotion: bestUci.slice(4) || undefined });
-        if (m) bestSan = m.san;
-        else bestUci = null;
-      } catch {
-        // PV is advisory; a malformed move from a remote/failed UCI engine
-        // must not discard the valid search score and entire game analysis.
-        bestUci = null;
-      }
-    }
-
-    const pvSan: string[] = [];
-    if (prevEval.pv.length) {
-      const pvProbe = new Chess(fenBefore);
-      for (const u of prevEval.pv.slice(0, 6)) {
-        try {
-          const m = pvProbe.move({ from: u.slice(0, 2), to: u.slice(2, 4), promotion: u.slice(4) || undefined });
-          if (!m) break;
-          pvSan.push(m.san);
-        } catch { break; }
-      }
-    }
-
-    const legalMoveCount = new Chess(fenBefore).moves().length;
-
-    const candidatePlayerCps = rankedLegalCandidates(prevEval, replay, 3).map(cand =>
-      normalizeEval(cand.cp, cand.mate, 'w'));
-
+    const beforeEvidence = positions[i]!.evidence!;
+    const bestUci = beforeEvidence.best;
+    const pvProbe = new Chess(fenBefore);
+    const bestSan = bestUci ? new Chess(fenBefore).move(bestUci).san : null;
+    const pvSan = beforeEvidence.pv.map(uci => pvProbe.move(uci).san);
+    const legalMoveCount = replay.moves().length;
+    const candidatePlayerCps = beforeEvidence.candidates.map(([, cp, mate]) => normalizeEval(cp, mate, 'w'));
 
     replay.move({ from: move.from, to: move.to, promotion: move.promotion });
     const fenAfter = replay.fen();
@@ -561,6 +537,7 @@ export async function analyzePgnFull(
     // Safety ceiling — chess.com almost never tags book past ply 20.
     if ((i + 1) > 20) inBookEpd = false;
 
+    beforeEvidence.book_eligible = inBookEpd;
     const cls = refineClassification({
       base: baseCls,
       isBest,
@@ -573,7 +550,7 @@ export async function analyzePgnFull(
       ply: i + 1,
       legalMoveCount,
       candidatePlayerCps,
-      pvAfterPlayed: nextEval.pv,
+      pvAfterPlayed: positions[i + 1]!.evidence!.pv,
       inBook: inBookEpd,
     });
 
@@ -688,7 +665,9 @@ export async function analyzePgnFull(
     key_moments,
     phase_split,
     engine_provenance: {
-      version: 1, configured_backend: engine.kind,
+      version: history.length ? 2 : 1,
+      ...(history.length ? { evidence_score_perspective: 'side_to_move' as const, position_mode: 'fen_only' as const } : {}),
+      configured_backend: engine.kind,
       actual_backend: localIdentity && !unobservedSearch ? 'local' : 'unknown',
       local: localIdentity && !unobservedSearch ? localIdentity : null,
       score_perspective: 'white', requested_depth: depth, requested_multipv: 3,
@@ -727,6 +706,31 @@ function rankedLegalCandidates(e: EngineMultiEval, board: Chess, limit: number) 
     seen.add(uci);ranked.push(candidate);
   }
   return ranked;
+}
+
+/** Capture only legal, bounded evidence that will actually enter the
+ * classification decision. A malformed optional line cannot add candidates
+ * or manufacture a score. Root scores were already validated separately. */
+function archiveSearchEvidence(evaluation: EngineMultiEval, board: Chess, searched: boolean): ArchivedSearchEvidence {
+  const legal = new Set(board.moves({ verbose: true }).map(m => m.lan));
+  const best = searched && evaluation.bestMoveUci && legal.has(evaluation.bestMoveUci)
+    ? evaluation.bestMoveUci : null;
+  const pv: string[] = [];
+  if (best && evaluation.pv[0] === best) {
+    const probe = new Chess(board.fen());
+    for (const uci of evaluation.pv.slice(0, 6)) {
+      try {
+        if (!/^[a-h][1-8][a-h][1-8][qrbn]?$/.test(uci)) break;
+        const move = probe.move(uci);
+        if (move.lan !== uci) break;
+        pv.push(uci);
+      } catch { break; }
+    }
+  }
+  const candidates: ArchivedSearchEvidence['candidates'] = searched
+    ? rankedLegalCandidates(evaluation, board, 3).map(c => [c.pv[0]!, c.cp, c.mate])
+    : [];
+  return { cp: evaluation.cp, mate: evaluation.mate, best, pv, candidates, book_eligible: null };
 }
 
 function medianDepth(depths: number[]): number {

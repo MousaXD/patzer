@@ -507,6 +507,7 @@
     "providerImportSkipped": "{{count}} unsupported or invalid.",
     "providerImportEnriched": "{{count}} existing games gained opening details.",
     "providerImportRecentOnly": "This imports recent games only, not your entire history.",
+    "libraryAnalysisFilterHelp": "This filter checks stored analysis records, not verified scores. Some records may need reanalysis.",
     "libraryFilterOptions": {
       "source": {
         "all": "All sources", "chesscom": "Chess.com", "lichess": "Lichess",
@@ -520,7 +521,7 @@
         "all": "All results", "win": "Wins", "draw": "Draws", "loss": "Losses"
       },
       "analyzed": {
-        "all": "Any status", "1": "Analyzed", "0": "Not analyzed"
+        "all": "Any status", "1": "Current analysis record", "0": "No current record"
       },
       "sort": {
         "newest": "Newest first", "oldest": "Oldest first"

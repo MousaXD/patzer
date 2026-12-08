@@ -3,7 +3,8 @@ import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { readFileSync, appendFileSync, truncateSync, statSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import type { EngineProvenance } from '../src/types.js';
 
 // Real Hono + authenticated disposable SQLite + actual local Stockfish.
@@ -80,7 +81,7 @@ suite('actual authenticated Hono engine-source cache, bounded Stockfish depth 8'
     const freshBody = await fresh.json() as { analysis: Record<string, unknown> };
     expect(freshBody).toMatchObject({ cached: false, analysis: {
       source_revision: 0, analysis_generation: 1, score_perspective: 'white',
-      engine_provenance: { version: 1, configured_backend: 'local', actual_backend: 'local',
+      engine_provenance: { version: 2, evidence_score_perspective: 'side_to_move', position_mode: 'fen_only', configured_backend: 'local', actual_backend: 'local',
         score_perspective: 'white', requested_depth: 8, requested_multipv: 3,
         local: { uci_name: expect.stringMatching(/Stockfish/i),
           binary_sha256: createHash('sha256').update(readFileSync(enginePath!)).digest('hex'),
@@ -89,7 +90,7 @@ suite('actual authenticated Hono engine-source cache, bounded Stockfish depth 8'
             eval_file: { advertised_name: expect.stringMatching(/\.nnue$/), reported_name: expect.stringMatching(/\.nnue$/), explicit_file_sha256: null },
             eval_file_small: { advertised_name: expect.stringMatching(/\.nnue$/), reported_name: expect.stringMatching(/\.nnue$/), explicit_file_sha256: null },
           } },
-        positions: expect.arrayContaining([{ kind: 'terminal', depth: 0, candidate_count: 0 }]) },
+        positions: expect.arrayContaining([expect.objectContaining({ kind: 'terminal', depth: 0, candidate_count: 0, evidence: {cp:null,mate:0,best:null,pv:[],candidates:[],book_eligible:null} })]) },
     } });
     const provenance = freshBody.analysis.engine_provenance as EngineProvenance;
     expect(provenance.positions).toHaveLength(5);
@@ -103,6 +104,87 @@ suite('actual authenticated Hono engine-source cache, bounded Stockfish depth 8'
     expect(repeated).toMatchObject({ cached: false, analysis: { analysis_generation: 2 } });
     const game = await games('/1', { headers: { Cookie: cookie } });
     expect(await game.json()).toMatchObject({ analysis_stale: false, analysis: { engine_provenance: repeated.analysis.engine_provenance } });
+  }, 60_000);
+
+  it('archives real root evidence, rejects corrupt ranks/scores, and reuses explicit networks across a fresh process', async () => {
+    const dir = mkdtempSync(join(tmp, 'nnue-'));
+    const big = join(dir, 'big.nnue'), small = join(dir, 'small.nnue');
+    db.prepare("INSERT INTO games(id,user_id,source,pgn,user_color,result) VALUES(6,1,'imported',?,'white',NULL)").run(altFour);
+    const oldThreads = process.env.STOCKFISH_THREADS;
+    const oldHash = process.env.STOCKFISH_HASH;
+    const oldBig = process.env.STOCKFISH_EVAL_FILE, oldSmall = process.env.STOCKFISH_EVAL_FILE_SMALL;
+    const restore = (key: string, old: string | undefined) => {
+      if (old === undefined) delete process.env[key]; else process.env[key] = old;
+    };
+    try {
+      execFileSync(enginePath!, [], {cwd:dir,input:'export_net big.nnue small.nnue\nquit\n',timeout:20_000,stdio:['pipe','pipe','pipe']});
+      Object.assign(process.env,{STOCKFISH_THREADS:'1',STOCKFISH_HASH:'16',STOCKFISH_EVAL_FILE:big,STOCKFISH_EVAL_FILE_SMALL:small});
+      const first = await post(6);
+      expect(first.status).toBe(200);
+      const saved = await first.json() as {cached:boolean;analysis:{analysis_generation:number;engine_provenance:EngineProvenance}};
+      expect(saved.cached).toBe(false);
+      const descriptor = saved.analysis.engine_provenance;
+      expect(descriptor.positions).toHaveLength(5);
+      expect(descriptor.positions.every(p=>p.candidate_count===3 && p.evidence?.candidates.length===3)).toBe(true);
+      const initial = descriptor.positions[0]!.evidence!;
+      expect(initial.candidates[0]).toEqual([initial.best,initial.cp,initial.mate]);
+      const spy = vi.spyOn(stockfish.prototype,'evaluateMulti');
+      try {
+        const second = await post(6);
+        expect(second.status).toBe(200);
+        expect(await second.json()).toMatchObject({cached:true,analysis:{analysis_generation:saved.analysis.analysis_generation}});
+        expect(spy).not.toHaveBeenCalled();
+      } finally {spy.mockRestore();}
+      // Fresh Node process, same disposable SQLite and exact network bytes.
+      const sessionSecret = (await import('../src/config.js')).config.sessionSecret;
+      const child = execFileSync(process.execPath,['--import','tsx','--input-type=module','-e',
+        `const {default:route}=await import('./server/src/routes/analyze.ts');
+          const response=await route.request('/',{method:'POST',headers:{Cookie:process.env.PATZER_QA_COOKIE,'Content-Type':'application/json'},body:JSON.stringify({game_id:6,depth:8})});
+          const data=await response.json();console.log(JSON.stringify({status:response.status,cached:data.cached,generation:data.analysis?.analysis_generation}));`],
+        {encoding:'utf8',timeout:30_000,env:{PATH:process.env.PATH,HOME:process.env.HOME,DB_PATH:process.env.DB_PATH,
+          SESSION_SECRET:sessionSecret,ENGINE_BACKEND:'local',STOCKFISH_PATH:enginePath,STOCKFISH_THREADS:'1',STOCKFISH_HASH:'16',
+          STOCKFISH_EVAL_FILE:big,STOCKFISH_EVAL_FILE_SMALL:small,PATZER_QA_COOKIE:cookie}});
+      expect(JSON.parse(child.trim().split('\n').at(-1)!)).toEqual({status:200,cached:true,generation:saved.analysis.analysis_generation});
+      const update = db.prepare('UPDATE analyses SET engine_provenance_json=? WHERE game_id=6');
+      const original = JSON.stringify(descriptor);
+      for (const corrupt of [
+        (p:EngineProvenance)=>{p.positions[0]!.evidence!.cp=123456;},
+        (p:EngineProvenance)=>{p.positions[0]!.evidence!.candidates[1]=p.positions[0]!.evidence!.candidates[0]!;},
+        (p:EngineProvenance)=>{p.positions[0]!.evidence!.candidates[0]![0]='a1a8';},
+        (p:EngineProvenance)=>{p.positions[1]!.evidence!.pv=['a1a8'];},
+        (p:EngineProvenance)=>{p.positions[4]!.evidence!.book_eligible=true;},
+      ]) {
+        const bad=structuredClone(descriptor); corrupt(bad); update.run(JSON.stringify(bad));
+        expect(await (await games('/6',{headers:{Cookie:cookie}})).json()).toMatchObject({analysis_status:'invalid',analysis:null});
+      }
+      update.run(original);
+      // A legacy v1 descriptor remains readable but cannot prove candidate
+      // evidence and cannot satisfy the current computation cache.
+      const historical=structuredClone(descriptor);
+      historical.version=1;delete historical.evidence_score_perspective;delete historical.position_mode;
+      historical.positions.forEach(p=>delete p.evidence);
+      update.run(JSON.stringify(historical));
+      expect(await (await games('/6',{headers:{Cookie:cookie}})).json()).toMatchObject({analysis_status:'valid'});
+      update.run(original);
+      // Mutate real selected network bytes; force startup to fail so the
+      // assertion is specifically a cache miss, not a new invalid NNUE run.
+      const size=statSync(big).size;
+      const start=vi.spyOn(stockfish.prototype,'start').mockRejectedValueOnce(new Error('injected cache-miss probe'));
+      try {
+        appendFileSync(big,Buffer.from([0]));
+        expect((await post(6)).status).toBe(503);
+        expect(start).toHaveBeenCalledTimes(1);
+      } finally {truncateSync(big,size);start.mockRestore();}
+      expect(await (await post(6)).json()).toMatchObject({cached:true,analysis:{analysis_generation:saved.analysis.analysis_generation}});
+      process.env.STOCKFISH_HASH='32';
+      const changed=await post(6);
+      expect(changed.status).toBe(200);
+      expect(await changed.json()).toMatchObject({cached:false,analysis:{engine_provenance:{local:{options_sent:{hash_mb:32}}}}});
+    } finally {
+      restore('STOCKFISH_THREADS',oldThreads);restore('STOCKFISH_HASH',oldHash);
+      restore('STOCKFISH_EVAL_FILE',oldBig);restore('STOCKFISH_EVAL_FILE_SMALL',oldSmall);
+      db.prepare('DELETE FROM games WHERE id=6').run();rmSync(dir,{recursive:true,force:true});
+    }
   }, 60_000);
 
   it('keeps legacy provenance visible but does not reuse unknown, wrong-build, shallow or corrupt evidence', async () => {

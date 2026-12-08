@@ -500,6 +500,7 @@
     "providerImportSkipped": "{{count}} no válidas o no compatibles.",
     "providerImportEnriched": "Se añadieron detalles de apertura a {{count}} partidas existentes.",
     "providerImportRecentOnly": "Solo se importan partidas recientes, no todo tu historial.",
+    "libraryAnalysisFilterHelp": "Este filtro comprueba registros de análisis guardados, no puntuaciones verificadas. Algunos registros pueden requerir un nuevo análisis.",
     "libraryFilterOptions": {
       "source": {
         "all": "Todos los orígenes", "chesscom": "Chess.com", "lichess": "Lichess",
@@ -513,7 +514,7 @@
         "all": "Todos los resultados", "win": "Victorias", "draw": "Tablas", "loss": "Derrotas"
       },
       "analyzed": {
-        "all": "Cualquier estado", "1": "Analizadas", "0": "Sin analizar"
+        "all": "Cualquier estado", "1": "Registro de análisis actual", "0": "Sin registro actual"
       },
       "sort": {
         "newest": "Más recientes primero", "oldest": "Más antiguas primero"
