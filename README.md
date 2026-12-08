@@ -384,6 +384,7 @@ All user-facing configuration is done **through the UI** and persisted in SQLite
 | `STOCKFISH_MAX_PROCESSES` | `6` | Per-server-process local engine ceiling (2–32), one slot reserved for live bot play; saturated requests fail fast |
 | `STOCKFISH_MAX_THREADS` | `8` | Total configured UCI search threads (2–512), one reserved for play |
 | `STOCKFISH_MAX_HASH_MB` | `768` | Total configured UCI Hash in MiB (48–131072), 32 MiB reserved for play; excludes NNUE and other engine/OS memory |
+| `STOCKFISH_SHARED_BUDGET_DB` | unset | Optional absolute canonical path to a dedicated private SQLite ledger for cooperating Linux processes sharing one PID namespace and identical caps |
 | `LICHESS_EXPLORER_URL` | `https://explorer.lichess.ovh` | Opening-explorer upstream for the *Master games* panel (a self-hosted `lila-openingexplorer` works) |
 | `UPDATE_CHECK` | `1` | Set to `0` to disable the six-hourly "a newer release exists" check for the whole deployment (there's also a toggle in *Admin → System*) |
 | `SESSION_SECRET` | (auto-generated) | Cookie signing secret. Persisted on first run. |
@@ -491,3 +492,7 @@ See [SECURITY.md](SECURITY.md). For vulnerabilities, **don't** disclose exploita
 ## License
 
 MIT — see [LICENSE](./LICENSE). Note the GPL-3.0 components (chessground, Stockfish) — see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+### Optional shared native engine budget
+
+Use a dedicated ledger in a private operator-owned local directory (not the application database, not NFS). All cooperating processes must use the same path, UID, boot/PID namespace and resource caps. Leave unset for the existing process-local policy. The ledger reserves processes, configured UCI threads and hash before spawn or growth, retaining live-play headroom. A killed parent does not release an attached live child. Unknown spawn/identity state retains its charge; inspect and repair/reset the ledger only after stopping all cooperating servers and engine children. Do not replace a ledger while running. This is not a distributed broker, FIFO/owner-fair scheduler, cgroup/RSS limit, or protection against engines that bypass the ledger.

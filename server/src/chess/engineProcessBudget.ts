@@ -1,3 +1,4 @@
+import { acquireSharedEngineBudget } from './sharedEngineBudget.js';
 // Process-local reservations for every native Stockfish child, including
 // hosted fallback, background analysis, coaching, practice and live play.
 // These account for configured UCI search Threads and transposition Hash,
@@ -10,6 +11,7 @@ const DEFAULT_ALLOCATION: Allocation = { threads: 1, hashMb: 16 };
 const PLAY_RESERVE: Resources = { processes: 1, threads: 1, hashMb: 32 };
 const active: Resources = { processes: 0, threads: 0, hashMb: 0 };
 let rejected = 0;
+let sharedPath:string|undefined;
 
 function limit(name: string, fallback: number, min: number, max: number): number {
   const raw = process.env[name];
@@ -47,6 +49,7 @@ export interface EngineProcessLease {
    * available only after the engine acknowledges the new configuration. */
   reserve(next: Allocation): boolean;
   confirm(next: Allocation): void;
+  attach(pid:number|undefined):void;
   release(): void;
 }
 
@@ -59,6 +62,15 @@ export function acquireEngineProcess(priority: EnginePriority): EngineProcessLea
     rejected++;
     return null;
   }
+  const path=process.env.STOCKFISH_SHARED_BUDGET_DB;
+  if(sharedPath!==undefined&&path!==sharedPath)throw Error('engine_shared_budget_mismatch');
+  if(path!==undefined){
+    if(sharedPath===undefined&&active.processes>0)throw Error('engine_shared_budget_mismatch');
+    sharedPath=path;
+  }
+  const shared=path!==undefined?acquireSharedEngineBudget(path,limits(),
+    priority==='analysis'?PLAY_RESERVE:{processes:0,threads:0,hashMb:0},initial):undefined;
+  if(path!==undefined&&!shared){rejected++;return null;}
   let allocation = { ...initial };
   active.processes++;
   active.threads += allocation.threads;
@@ -83,6 +95,7 @@ export function acquireEngineProcess(priority: EnginePriority): EngineProcessLea
         rejected++;
         return false;
       }
+      if(shared&&!shared.reserve(high)){rejected++;return false;}
       update(high);
       return true;
     },
@@ -90,11 +103,14 @@ export function acquireEngineProcess(priority: EnginePriority): EngineProcessLea
       if (released) return;
       if (!valid(next) || next.threads > allocation.threads || next.hashMb > allocation.hashMb)
         throw new Error('engine_unreserved_resources');
+      shared?.confirm(next);
       update(next);
     },
+    attach(pid){shared?.attach(pid);},
     release() {
       if (released) return;
       released = true;
+      shared?.release();
       active.processes--;
       active.threads -= allocation.threads;
       active.hashMb -= allocation.hashMb;
