@@ -2,6 +2,8 @@ import { afterAll, describe, expect, it, vi } from 'vitest';
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 
 // Importing StockfishEngine must never initialize a real SQLite connection.
 vi.mock('../src/db.js', () => ({ getSetting: () => null }));
@@ -144,6 +146,34 @@ describeUnix('analysis-agent Stockfish subprocess lifecycle', () => {
       await engine.quit();
     }
     expect(engine.isReady()).toBe(false);
+  });
+
+  it('observes actual handshake identity, executable digest and commands from each new session', async () => {
+    const path = fakeUci('normal');
+    const first = new StockfishEngine(path);
+    await first.start();
+    try {
+      await first.setOption('Threads', 1);
+      await first.setOption('Hash', 16);
+      await first.setOption('Skill Level', 20);
+      await first.newGame();
+      const result = await first.evaluateMulti(START_FEN, 16, 2);
+      expect(result.local_identity).toEqual({
+        uci_name: 'FakeFish', binary_sha256: createHash('sha256').update(readFileSync(path)).digest('hex'),
+        options_sent: { threads: 1, hash_mb: 16, skill_level: 20 },
+      });
+      expect(await first.name()).toBe('FakeFish');
+      const originalDigest = result.local_identity!.binary_sha256;
+      writeFileSync(path, readFileSync(path, 'utf8').replace('FakeFish', 'FakeFish 2'));
+      const next = new StockfishEngine(path);
+      await next.start();
+      try {
+        const result = await next.evaluateMulti(START_FEN, 16, 2);
+        expect(result.local_identity?.uci_name).toBe('FakeFish 2');
+        expect(result.local_identity?.binary_sha256).not.toBe(originalDigest);
+        expect(result.local_identity?.options_sent).toEqual({ threads: null, hash_mb: null, skill_level: null });
+      } finally { await next.quit(); }
+    } finally { await first.quit(); }
   });
 
   it('does not compare candidate scores from different completed depths', async () => {

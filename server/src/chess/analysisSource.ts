@@ -51,6 +51,18 @@ export type AnalysisPersistence =
   | { status: 'saved'; stamp: AnalysisStamp; analysis: AnalysisResult }
   | { status: 'stale' | 'invalid' };
 
+// Rule-derived final coverage may omit a search only when the original
+// PGN actually records a claimable draw. FEN alone cannot prove repetition.
+function provenanceMatchesSource(pgn: string, result: AnalysisResult): boolean {
+  if (!result.engine_provenance?.positions.some(p => p.kind === 'claimed_draw')) return true;
+  try {
+    const chess = new Chess();
+    chess.loadPgn(pgn, { strict: false });
+    return chess.getHeaders().Result === '1/2-1/2'
+      && (chess.isThreefoldRepetition() || chess.isDrawByFiftyMoves());
+  } catch { return false; }
+}
+
 /** A reproducible, metadata-independent source fingerprint. The starting FEN
  * (including side-to-move and move counters), entire legal UCI line and all
  * scoring inputs are part of the key. A different seven-ply line cannot match
@@ -144,7 +156,7 @@ export function admitStoredAnalysis(
     const payload = parseAnalysisPayload(row);
     const analysis = validateAnalysisPayload(payload, row.scoring_version);
     if (!analysis) return { status: 'invalid', reason: 'analysis_malformed' };
-    if (!analysisMovesMatchPgn(game.pgn, analysis.moves)) {
+    if (!analysisMovesMatchPgn(game.pgn, analysis.moves) || !provenanceMatchesSource(game.pgn, analysis)) {
       return { status: 'invalid', reason: 'analysis_game_mismatch' };
     }
     return {
@@ -203,15 +215,16 @@ export function persistAnalysisSnapshotIfFresh(
   const hash = analysisSourceHash(source);
   const validated = validateAnalysisPayload(result, scoringVersion);
   if (!Number.isSafeInteger(scoringVersion) || scoringVersion < 1
-    || !hash || !validated || !analysisMovesMatchPgn(source.pgn, validated.moves)) return { status: 'invalid' };
+    || !hash || !validated || !analysisMovesMatchPgn(source.pgn, validated.moves)
+    || !provenanceMatchesSource(source.pgn, validated)) return { status: 'invalid' };
   return database.transaction(() => {
     const updated = database.prepare(`
       INSERT INTO analyses (game_id, depth, accuracy_white, accuracy_black,
         estimated_elo_white, estimated_elo_black,
         performance_white, performance_black, opening_eco, opening_name,
         key_moments_json, phase_split_json, moves_json, scoring_version,
-        source_hash, source_revision, analysis_generation)
-      SELECT g.id, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1
+        source_hash, source_revision, engine_provenance_json, analysis_generation)
+      SELECT g.id, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1
         FROM games g
        WHERE g.id = ? AND g.source_revision = ?
          AND g.pgn IS ? AND g.start_fen IS ? AND g.user_color IS ?
@@ -225,6 +238,7 @@ export function persistAnalysisSnapshotIfFresh(
         key_moments_json = excluded.key_moments_json, phase_split_json = excluded.phase_split_json,
         moves_json = excluded.moves_json, scoring_version = excluded.scoring_version,
         source_hash = excluded.source_hash, source_revision = excluded.source_revision,
+        engine_provenance_json = excluded.engine_provenance_json,
         analysis_generation = analyses.analysis_generation + 1,
         prose_json = NULL, prose_version = 0, prose_lang = NULL, prose_audience = NULL,
         created_at = datetime('now')
@@ -237,6 +251,7 @@ export function persistAnalysisSnapshotIfFresh(
       JSON.stringify(validated.key_moments),
       validated.phase_split ? JSON.stringify(validated.phase_split) : null,
       JSON.stringify(validated.moves), scoringVersion, hash, source.source_revision,
+      validated.engine_provenance ? JSON.stringify(validated.engine_provenance) : null,
       gameId, source.source_revision, source.pgn, source.start_fen,
       source.user_color, source.result, source.opponent_rating_before, source.user_rd_before,
     ) as AnalysisStamp | undefined;

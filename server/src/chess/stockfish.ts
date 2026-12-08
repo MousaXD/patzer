@@ -1,9 +1,11 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, statSync, openSync, readSync, closeSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { resolve } from 'node:path';
 import { Chess } from 'chess.js';
 import { config } from '../config.js';
 import { getSetting } from '../db.js';
+import type { LocalEngineIdentity } from '../types.js';
 
 function discoverStockfishPath(): string | null {
   // Only well-known absolute paths and the explicit user hint are accepted.
@@ -26,6 +28,39 @@ function discoverStockfishPath(): string | null {
     if (existsSync(p)) return p;
   }
   return null;
+}
+
+// Cache only the digest of the current file identity, not its path alone.
+// A changed binary (including an atomic replacement at the same path) is
+// rehashed. No executable path or command line leaves the process.
+let lastDigest: { key: string; hash: string } | null = null;
+function binaryDigest(path: string): string | null {
+  try {
+    const identity = () => {
+      const s = statSync(path, { bigint: true });
+      return s.isFile() ? [path, s.dev, s.ino, s.size, s.mtimeNs, s.ctimeNs].join('|') : null;
+    };
+    const key = identity();
+    if (!key) return null;
+    if (lastDigest?.key === key) return lastDigest.hash;
+    const hash = createHash('sha256');
+    const buffer = Buffer.allocUnsafe(1024 * 1024);
+    const fd = openSync(path, 'r');
+    try {
+      let n: number;
+      while ((n = readSync(fd, buffer, 0, buffer.length, null)) > 0) hash.update(buffer.subarray(0, n));
+    } finally { closeSync(fd); }
+    if (identity() !== key) return null;
+    const digest = hash.digest('hex');
+    lastDigest = { key, hash: digest };
+    return digest;
+  } catch { return null; }
+}
+
+/** Current configured local binary, for cache admission only. */
+export function configuredLocalBinaryDigest(): string | null {
+  const path = discoverStockfishPath();
+  return path ? binaryDigest(path) : null;
 }
 
 // UCI commands are line-delimited. Any FEN or move string that smuggles a
@@ -76,6 +111,8 @@ export interface PvCandidate {
 
 export interface EngineMultiEval extends EngineEval {
   candidates: PvCandidate[]; // sorted by multipv ascending; index 0 == best
+  /** Present only when the actual UCI session produced this result. */
+  local_identity?: LocalEngineIdentity;
 }
 
 export class StockfishEngine {
@@ -87,6 +124,9 @@ export class StockfishEngine {
   // this set so callers never deadlock when the engine dies mid-search.
   private deathHandlers = new Set<(err: Error) => void>();
   private readonly path: string;
+  private uciName: string | null = null;
+  private binarySha256: string | null = null;
+  private optionsSent: LocalEngineIdentity['options_sent'] = { threads: null, hash_mb: null, skill_level: null };
   private ready = false;
   // One UCI process has a single stdin/stdout command stream. Overlapping
   // searches would consume the same bestmove and corrupt both results.
@@ -120,6 +160,9 @@ export class StockfishEngine {
 
   async start(): Promise<void> {
     if (this.proc) throw new Error('stockfish: already started');
+    this.uciName = null;
+    this.optionsSent = { threads: null, hash_mb: null, skill_level: null };
+    this.binarySha256 = binaryDigest(this.path);
     const proc = spawn(this.path, [], { stdio: ['pipe', 'pipe', 'pipe'] });
     this.proc = proc;
     proc.stdout.setEncoding('utf8');
@@ -139,7 +182,15 @@ export class StockfishEngine {
       this.failWaiters(new Error('engine_terminated'));
     });
     try {
-      await this.sendAndWait('uci', (line) => line === 'uciok', StockfishEngine.HANDSHAKE_TIMEOUT_MS);
+      await this.sendAndWait('uci', (line) => {
+        if (line.startsWith('id name ')) {
+          const name = line.slice(8).trim();
+          // Keep bounded, printable engine identifiers; never expose paths.
+          if (/^[a-zA-Z0-9 ._+()-]{1,128}$/.test(name)) this.uciName = name;
+        }
+        return line === 'uciok';
+      }, StockfishEngine.HANDSHAKE_TIMEOUT_MS);
+      if (binaryDigest(this.path) !== this.binarySha256) this.binarySha256 = null;
       this.ready = true;
     } catch (error) {
       await this.quit();
@@ -312,6 +363,12 @@ export class StockfishEngine {
     assertNoNewline(name, 'option name');
     assertNoNewline(String(value), 'option value');
     await this.send(`setoption name ${name} value ${value}`);
+    const key = name === 'Threads' ? 'threads' : name === 'Hash' ? 'hash_mb'
+      : name === 'Skill Level' ? 'skill_level' : null;
+    if (key) {
+      const n = Number(value);
+      this.optionsSent[key] = Number.isSafeInteger(n) ? n : null;
+    }
   }
 
   async setOption(name: string, value: string | number): Promise<void> {
@@ -326,11 +383,9 @@ export class StockfishEngine {
   }
 
   async name(): Promise<string> {
-    return this.withControl(async () => {
-      const line = await this.sendAndWait('uci', (l) => l.startsWith('id name') || l === 'uciok');
-      if (line.startsWith('id name')) return line.replace('id name ', '');
-      return 'Stockfish';
-    });
+    // The startup handshake already completed. Do not issue a second uci
+    // command and leave its trailing uciok in the command stream.
+    return this.withControl(async () => this.uciName ?? 'Unknown UCI engine');
   }
 
   async evaluate(fen: string, depth: number): Promise<EngineEval> {
@@ -426,6 +481,10 @@ export class StockfishEngine {
           pv: candidates[0]?.pv ?? [],
           depth: top?.depth ?? 0,
           candidates,
+          local_identity: {
+            uci_name: this.uciName, binary_sha256: this.binarySha256,
+            options_sent: { ...this.optionsSent },
+          },
         };
       } finally {
         if (this.ready) await this.sendOption('MultiPV', 1);

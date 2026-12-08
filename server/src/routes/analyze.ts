@@ -4,6 +4,7 @@ import { Chess } from 'chess.js';
 import { db } from '../db.js';
 import { requireAuth } from '../auth/middleware.js';
 import { createAnalysisEngine, engineBackend } from '../chess/engine.js';
+import { configuredLocalBinaryDigest, type EngineMultiEval } from '../chess/stockfish.js';
 import { AnalysisAdmission, AnalysisResultCache, stopEngineOnAbort } from '../chess/analysisAgentWork.js';
 import { scoreVariationMove, VariationScoringError, type VariationMoveQuality } from '../chess/variationScoring.js';
 import {
@@ -20,7 +21,7 @@ import {
   type AnalysisGameSource,
 } from '../chess/analysisSource.js';
 import { canonicalAnalysis, parseAnalysisPayload, type AnalysisPayloadRow } from '../chess/analysisEvidence.js';
-import type { AnalysisResult, AnalyzedMove, Color, KeyMomentSummary, PhaseSplit } from '../types.js';
+import type { AnalysisResult, AnalyzedMove, Color, EngineProvenance, EngineSearchCoverage, KeyMomentSummary, LocalEngineIdentity, PhaseSplit } from '../types.js';
 
 const router = new Hono();
 router.use('*', requireAuth);
@@ -54,6 +55,34 @@ const positionCache = new AnalysisResultCache<PositionResult>(128, 60_000);
 const variationCache = new AnalysisResultCache<VariationMoveQuality>(128, 60_000);
 const MAX_PGN_LENGTH = 256_000;
 const MAX_PGN_PLIES = 2048;
+
+function gameOptions() {
+  return {
+    threads: Math.trunc(Math.max(1, Math.min(16, Number(process.env.STOCKFISH_THREADS) || 2))),
+    hash_mb: Math.trunc(Math.max(16, Math.min(4096, Number(process.env.STOCKFISH_HASH) || 128))),
+    skill_level: 20,
+  };
+}
+
+function sameLocalIdentity(a: LocalEngineIdentity | null, b: LocalEngineIdentity | null): boolean {
+  return a !== null && b !== null
+    && a.uci_name === b.uci_name && a.binary_sha256 === b.binary_sha256
+    && a.options_sent.threads === b.options_sent.threads
+    && a.options_sent.hash_mb === b.options_sent.hash_mb
+    && a.options_sent.skill_level === b.options_sent.skill_level;
+}
+
+function reusableGameProvenance(p: EngineProvenance | null | undefined, depth: number): boolean {
+  if (!p || engineBackend() !== 'local' || p.configured_backend !== 'local'
+    || p.actual_backend !== 'local' || !p.local?.uci_name || !p.local.binary_sha256
+    || p.requested_depth < depth
+    || !p.positions.every(position => position.kind !== 'search' || position.depth >= depth)) return false;
+  const options = gameOptions();
+  return p.local.binary_sha256 === configuredLocalBinaryDigest()
+    && p.local.options_sent.threads === options.threads
+    && p.local.options_sent.hash_mb === options.hash_mb
+    && p.local.options_sent.skill_level === options.skill_level;
+}
 
 const positionSchema = z.object({
   fen: z.string().min(10).max(128),
@@ -94,9 +123,9 @@ router.post('/', async (c) => {
 
   if (!force && existing && existing.depth >= depth) {
     const admitted = admitStoredAnalysis(game, existing);
-    if (admitted.status === 'valid') {
+    if (admitted.status === 'valid' && reusableGameProvenance(admitted.analysis.engine_provenance, depth)) {
       return c.json({ analysis: { ...admitted.analysis, ...admitted.stamp,
-        score_perspective: 'white', engine_provenance: null,
+        score_perspective: 'white', engine_provenance: admitted.analysis.engine_provenance ?? null,
         legacy_key_moment_actor_corrected: admitted.legacyActorCorrected }, cached: true });
     }
   }
@@ -117,7 +146,7 @@ router.post('/', async (c) => {
     const saved = persistAnalysisSnapshotIfFresh(db, game_id, result, game, SCORING_VERSION);
     if (saved.status !== 'saved') throw new Error(saved.status === 'stale'
       ? 'analysis_source_changed' : 'analysis_invalid_evidence');
-    return { ...saved.analysis, ...saved.stamp, score_perspective: 'white', engine_provenance: null,
+    return { ...saved.analysis, ...saved.stamp, score_perspective: 'white', engine_provenance: saved.analysis.engine_provenance ?? null,
       legacy_key_moment_actor_corrected: false };
   })();
 
@@ -327,8 +356,7 @@ export async function analyzePgnFull(
   await engine.start();
   await engine.setOption('Skill Level', 20);
   // Operational tunables — bigger boxes can spend more. Defaults match v6.
-  const threads = Math.max(1, Math.min(16, Number(process.env.STOCKFISH_THREADS) || 2));
-  const hashMb = Math.max(16, Math.min(4096, Number(process.env.STOCKFISH_HASH) || 128));
+  const { threads, hash_mb: hashMb } = gameOptions();
   await engine.setOption('Threads', String(threads));
   await engine.setOption('Hash', String(hashMb));
   // `ucinewgame` clears the transposition table so this analysis isn't
@@ -340,6 +368,19 @@ export async function analyzePgnFull(
   // from a position.
   const replay = new Chess(startFenOf(chess));
   const moves: AnalyzedMove[] = [];
+  const positions: EngineSearchCoverage[] = [];
+  let localIdentity: LocalEngineIdentity | null = null;
+  let unobservedSearch = false;
+  const recordCoverage = (evaluation: EngineMultiEval, claimedDraw = false) => {
+    const terminal = evaluation.depth === 0 &&
+      (replay.isCheckmate() || replay.isStalemate() || replay.isInsufficientMaterial());
+    const kind = claimedDraw ? 'claimed_draw' : terminal ? 'terminal' : 'search';
+    positions.push({ depth: evaluation.depth, candidate_count: evaluation.candidates.length, kind });
+    if (evaluation.local_identity) {
+      if (localIdentity && !sameLocalIdentity(localIdentity, evaluation.local_identity)) unobservedSearch = true;
+      localIdentity = evaluation.local_identity;
+    } else if (kind === 'search') unobservedSearch = true;
+  };
 
   // Pre-evaluate starting position with MultiPV=3 so we can detect "Great"
   // (only-good-move) and gap-aware "Brilliant" via the second-best candidate.
@@ -348,6 +389,7 @@ export async function analyzePgnFull(
   // does not authorize inventing 0cp when an engine returns no evaluation.
   // True terminals must supply a factual cp 0 or mate 0 as well.
   if (!validPositionScore(prevEval)) throw new Error('engine_invalid_score');
+  recordCoverage(prevEval);
   // Depth each search actually reached. The local engine always reaches the
   // requested depth; a time-capped remote one (chess-api.com) stops short.
   const reachedDepths: number[] = [prevEval.depth];
@@ -420,6 +462,7 @@ export async function analyzePgnFull(
       ? { cp: 0, mate: null, bestMoveUci: null, pv: [], depth: 0, candidates: [] }
       : await engine.evaluateMulti(fenAfter, depth, 3);
     if (!validPositionScore(nextEval)) throw new Error('engine_invalid_score');
+    recordCoverage(nextEval, claimedDraw);
     reachedDepths.push(nextEval.depth);
     const nextWhiteCp = normalizeEval(nextEval.cp, nextEval.mate, replay.turn());
 
@@ -594,6 +637,13 @@ export async function analyzePgnFull(
     opening_name: opening?.name ?? null,
     key_moments,
     phase_split,
+    engine_provenance: {
+      version: 1, configured_backend: engine.kind,
+      actual_backend: localIdentity && !unobservedSearch ? 'local' : 'unknown',
+      local: localIdentity && !unobservedSearch ? localIdentity : null,
+      score_perspective: 'white', requested_depth: depth, requested_multipv: 3,
+      positions,
+    },
   };
   } finally {
     signal?.removeEventListener('abort', onAbort);

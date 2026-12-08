@@ -200,6 +200,9 @@ ensureColumn('analyses', 'source_revision', `INTEGER`);
 // Every successful analysis write advances its own generation, even when a
 // forced rerun produces identical moves and scores. AI prose must bind to it.
 ensureColumn('analyses', 'analysis_generation', `INTEGER NOT NULL DEFAULT 0`);
+// Engine/search identity is independent of PGN source identity. Do not
+// backfill an engine descriptor for historical scores.
+ensureColumn('analyses', 'engine_provenance_json', `TEXT`);
 
 // v6.0.0 — bookmarks + notes (per-game, per-user). Lets users star a game and
 // jot personal notes. Both are user-scoped because games rows are per-user

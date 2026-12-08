@@ -75,6 +75,32 @@ export interface KeyMomentSummary {
   best_pv: string[];
 }
 
+/** UCI observations, not an assertion about a hosted build or NNUE network.
+ * UCI has no option readback: these are commands sent to this session. */
+export interface LocalEngineIdentity {
+  uci_name: string | null;
+  binary_sha256: string | null;
+  options_sent: { threads: number | null; hash_mb: number | null; skill_level: number | null };
+}
+
+export interface EngineSearchCoverage {
+  depth: number;
+  candidate_count: number;
+  kind: 'search' | 'terminal' | 'claimed_draw';
+}
+
+export interface EngineProvenance {
+  version: 1;
+  configured_backend: 'local' | 'chessapi';
+  actual_backend: 'local' | 'unknown';
+  local: LocalEngineIdentity | null;
+  score_perspective: 'white';
+  requested_depth: number;
+  requested_multipv: 3;
+  /** Initial position followed by the position after each played ply. */
+  positions: EngineSearchCoverage[];
+}
+
 export interface AnalysisResult {
   depth: number;
   moves: AnalyzedMove[];
@@ -89,4 +115,6 @@ export interface AnalysisResult {
   opening_name: string | null;
   key_moments: KeyMomentSummary[];
   phase_split: PhaseSplit | null;
+  /** Absent or null for historical analysis with no observed search identity. */
+  engine_provenance?: EngineProvenance | null;
 }

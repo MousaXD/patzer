@@ -2,6 +2,9 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import type { EngineProvenance } from '../src/types.js';
 
 // Real Hono + authenticated disposable SQLite + actual local Stockfish.
 // Explicitly opt in to the bounded engine run, rather than invoking any
@@ -76,8 +79,18 @@ suite('actual authenticated Hono engine-source cache, bounded Stockfish depth 8'
     expect(fresh.status).toBe(200);
     const freshBody = await fresh.json() as { analysis: Record<string, unknown> };
     expect(freshBody).toMatchObject({ cached: false, analysis: {
-      source_revision: 0, analysis_generation: 1, score_perspective: 'white', engine_provenance: null,
+      source_revision: 0, analysis_generation: 1, score_perspective: 'white',
+      engine_provenance: { version: 1, configured_backend: 'local', actual_backend: 'local',
+        score_perspective: 'white', requested_depth: 8, requested_multipv: 3,
+        local: { uci_name: expect.stringMatching(/Stockfish/i),
+          binary_sha256: createHash('sha256').update(readFileSync(enginePath!)).digest('hex'),
+          options_sent: { skill_level: 20 } },
+        positions: expect.arrayContaining([{ kind: 'terminal', depth: 0, candidate_count: 0 }]) },
     } });
+    const provenance = freshBody.analysis.engine_provenance as EngineProvenance;
+    expect(provenance.positions).toHaveLength(5);
+    const raw = db.prepare('SELECT engine_provenance_json FROM analyses WHERE game_id = 1').get() as { engine_provenance_json: string };
+    expect(JSON.parse(raw.engine_provenance_json)).toEqual(provenance);
     expect(JSON.parse(source(1)!.moves_json)).toHaveLength(4);
     expect(source(1)!.source_hash).toMatch(/^[a-f0-9]{64}$/);
     const cached = await post(1);
@@ -85,6 +98,45 @@ suite('actual authenticated Hono engine-source cache, bounded Stockfish depth 8'
     expect(await cached.json()).toMatchObject({ cached: true, analysis: freshBody.analysis });
     const game = await games('/1', { headers: { Cookie: cookie } });
     expect((await game.json() as { analysis_stale: boolean }).analysis_stale).toBe(false);
+  }, 60_000);
+
+  it('keeps legacy provenance visible but does not reuse unknown, wrong-build, shallow or corrupt evidence', async () => {
+    const fresh = await post(5);
+    expect(fresh.status).toBe(200);
+    let body = await fresh.json() as { analysis: { engine_provenance: EngineProvenance; analysis_generation: number } };
+    const update = db.prepare('UPDATE analyses SET engine_provenance_json = ? WHERE game_id = 5');
+    const rerun = async () => {
+      const previous = body.analysis.analysis_generation;
+      const response = await post(5);
+      expect(response.status).toBe(200);
+      const next = await response.json() as typeof body & { cached: boolean };
+      expect(next.cached).toBe(false);
+      expect(next.analysis.analysis_generation).toBe(previous + 1);
+      body = next;
+    };
+    update.run(null);
+    expect(await (await games('/5', { headers: { Cookie: cookie } })).json()).toMatchObject({ analysis_status: 'valid', analysis: { engine_provenance: null } });
+    await rerun();
+    const wrongBuild = structuredClone(body.analysis.engine_provenance);
+    wrongBuild.local!.binary_sha256 = '0'.repeat(64);
+    update.run(JSON.stringify(wrongBuild));
+    await rerun();
+    const shallow = structuredClone(body.analysis.engine_provenance);
+    shallow.positions[0]!.depth = 2; // median remains 8; one critical root did not reach depth
+    update.run(JSON.stringify(shallow));
+    await rerun();
+    const invalid = structuredClone(body.analysis.engine_provenance);
+    invalid.positions.pop();
+    update.run(JSON.stringify(invalid));
+    expect(await (await games('/5', { headers: { Cookie: cookie } })).json()).toMatchObject({ analysis_status: 'invalid', analysis: null });
+    await rerun();
+    const oldThreads = process.env.STOCKFISH_THREADS;
+    process.env.STOCKFISH_THREADS = body.analysis.engine_provenance.local!.options_sent.threads === 1 ? '2' : '1';
+    try { await rerun(); } finally {
+      if (oldThreads === undefined) delete process.env.STOCKFISH_THREADS;
+      else process.env.STOCKFISH_THREADS = oldThreads;
+    }
+    db.prepare('DELETE FROM analyses WHERE game_id = 5').run();
   }, 60_000);
 
   it('same game, different PGN rejects the old cache and persists new evidence', async () => {

@@ -59,7 +59,7 @@ function fixture(pgn: string, db = new Database(':memory:')) {
       estimated_elo_black REAL, performance_white REAL, performance_black REAL,
       opening_eco TEXT, opening_name TEXT, key_moments_json TEXT,
       phase_split_json TEXT, moves_json TEXT, scoring_version INTEGER,
-      source_hash TEXT, source_revision INTEGER,
+      source_hash TEXT, source_revision INTEGER, engine_provenance_json TEXT,
       analysis_generation INTEGER NOT NULL DEFAULT 0, prose_json TEXT,
       prose_version INTEGER DEFAULT 0, prose_lang TEXT, prose_audience TEXT,
       created_at TEXT);

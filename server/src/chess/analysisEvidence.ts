@@ -4,7 +4,7 @@ import {
   cpLossForPly, cpToWinPct, normalizeEval, refineClassification, winDropForPly,
 } from './classifier.js';
 import { recalculateAnalysisFromMoves } from './accuracyBackfill.js';
-import type { AnalysisResult, AnalyzedMove, KeyMomentSummary, PhaseSplit } from '../types.js';
+import type { AnalysisResult, AnalyzedMove, EngineProvenance, KeyMomentSummary, PhaseSplit } from '../types.js';
 
 export const MAX_ANALYSIS_JSON = 4_000_000;
 const MAX_PLIES = 2048;
@@ -36,6 +36,7 @@ export interface AnalysisPayloadRow {
   key_moments_json: string | null;
   phase_split_json: string | null;
   moves_json: string;
+  engine_provenance_json?: string | null;
 }
 
 /** JSON is untrusted even when its source revision/hash is correct. Null
@@ -56,7 +57,57 @@ export function parseAnalysisPayload(row: AnalysisPayloadRow): unknown {
     moves: parse(row.moves_json, null),
     key_moments: parse(row.key_moments_json, []),
     phase_split: parse(row.phase_split_json, null),
+    ...(row.engine_provenance_json == null ? {} : { engine_provenance: parse(row.engine_provenance_json, null) }),
   };
+}
+
+/** A nullable legacy descriptor is not a claim about a historical engine.
+ * New descriptors are bounded and consistent with the recorded timeline. */
+export function validEngineProvenance(value: unknown, result: AnalysisResult): value is EngineProvenance | null | undefined {
+  if (value == null) return true;
+  const exactKeys = (o: Record<string, unknown>, keys: string[]) =>
+    Object.keys(o).length === keys.length && keys.every(k => Object.hasOwn(o, k));
+  if (!record(value) || value.version !== 1 || value.score_perspective !== 'white'
+    || !exactKeys(value, ['version', 'configured_backend', 'actual_backend', 'local', 'score_perspective', 'requested_depth', 'requested_multipv', 'positions'])
+    || (value.configured_backend !== 'local' && value.configured_backend !== 'chessapi')
+    || (value.actual_backend !== 'local' && value.actual_backend !== 'unknown')
+    || !Number.isInteger(value.requested_depth) || !range(value.requested_depth, 1, 22)
+    || value.requested_multipv !== 3 || !Array.isArray(value.positions)
+    || value.positions.length !== result.moves.length + 1) return false;
+  if (value.actual_backend === 'local') {
+    const local = value.local;
+    if (!record(local) || !record(local.options_sent)
+      || !exactKeys(local, ['uci_name', 'binary_sha256', 'options_sent'])
+      || !exactKeys(local.options_sent, ['threads', 'hash_mb', 'skill_level'])
+      || !(local.uci_name === null || (typeof local.uci_name === 'string' && /^[a-zA-Z0-9 ._+()-]{1,128}$/.test(local.uci_name)))
+      || !(local.binary_sha256 === null || (typeof local.binary_sha256 === 'string' && /^[a-f0-9]{64}$/.test(local.binary_sha256)))) return false;
+    const o = local.options_sent;
+    for (const [n, lo, hi] of [[o.threads, 1, 16], [o.hash_mb, 16, 4096], [o.skill_level, 0, 20]] as const) {
+      if (n !== null && (!Number.isInteger(n) || !range(n, lo, hi))) return false;
+    }
+  } else if (value.local !== null) return false;
+  const depths: number[] = [];
+  for (let i = 0; i < value.positions.length; i++) {
+    const p: unknown = value.positions[i];
+    if (!record(p) || !exactKeys(p, ['depth', 'candidate_count', 'kind'])
+      || !Number.isInteger(p.depth) || !range(p.depth, 0, 255)
+      || !Number.isInteger(p.candidate_count) || !range(p.candidate_count, 0, 3)) return false;
+    if (p.depth > 0) depths.push(p.depth);
+    if (p.kind === 'search') continue;
+    if (p.depth !== 0) return false;
+    if (p.kind === 'claimed_draw') {
+      if (i === 0 || i !== result.moves.length || p.candidate_count !== 0
+        || result.moves[i - 1]?.eval_after_cp !== 0) return false;
+    } else if (p.kind === 'terminal') {
+      const fen = i === 0 ? result.moves[0]?.fen_before : result.moves[i - 1]?.fen_after;
+      if (fen) {
+        const board = new Chess(fen);
+        if (!board.isCheckmate() && !board.isStalemate() && !board.isInsufficientMaterial()) return false;
+      }
+    } else return false;
+  }
+  depths.sort((a, b) => a - b);
+  return result.depth === Math.min(value.requested_depth, depths[Math.floor(depths.length / 2)] ?? 0);
 }
 
 /** Only call after admission on the same snapshot. The side of an old
@@ -226,6 +277,7 @@ export function validateAnalysisPayload(value: unknown, scoringVersion: number):
     const seen = new Set<number>();
     if (!value.key_moments.every((moment) => validMoment(moment, moves, seen))) return null;
     const analysis = value as unknown as AnalysisResult;
+    if (!validEngineProvenance(analysis.engine_provenance, analysis)) return null;
     if (currentModel && moves.every((m) => m.eval_before_cp !== null && m.eval_after_cp !== null)) {
       // Performance uses the same own-strength estimate when opponent RD is
       // unknown, as it is for every persisted analysis in the current model.
