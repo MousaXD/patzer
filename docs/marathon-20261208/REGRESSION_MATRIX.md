@@ -37,3 +37,11 @@ Exact tested application commit `0b67d9e7f0fc3d1d423adab925af5c7a11ab05cf`: diff
 - 4c5cf0d797dc27ca28769d84cf2072f13e4cf033: diff check, typecheck, pinned real Stockfish full suite 1615/1615 (165 files, 121.46s), production build, MCP mock 16/16, real local MCP+Stockfish integration, isolated PvP negotiation, extended resume, local OIDC and synthetic review migration/backup/restore/retry rehearsal PASS.
 - Disposable approximation of pre-1c schema upgraded and reopened in separate processes; game/analysis/opening/goal rows preserved, legacy provenance null, new tables empty, quick_check and foreign_key_check clean. Does not certify all receipt crash/restart paths or actual production upgrades.
 - Logs /tmp/patzer-phase1c-checks.YJJYM3. Earlier full-browser, Node20/Docker, cloud, performance and independent final certification gaps remain. Existing large bundle warning persists. No phase acceptance claimed.
+
+## Phase 1d partial integration
+
+- ab9eadc459d88fd294773c809224a97cc5580ba9: typecheck, full suite 1623/1623 (167 files, pinned real Stockfish), build, 18/18 MCP mock, actual scoped/legacy local MCP+Stockfish seven checkpoints PASS. Logs /tmp/patzer-phase1d-checks.rRFxZg.
+- 502d652984288ea7fb942c67ec39b417cc43d0ec: final combined typecheck, full suite 1627/1627 (167 files, 86.51s), build and diff check PASS. Logs /tmp/patzer-phase1d-final.YBn427.
+- Prior grant-scope upgrade on disposable synthetic DB: preserve existing grant as cached_game_reads on two separate process reopenings, integrity/FK checks PASS.
+- Complete legal synthetic Insights diagnostic 30 games/1200 plies: 845,792,853 ms; exact same-stamp corruption omitted PASS. Not a latency target or lifetime-scale pass. Original aggregate-only benchmark oracle no longer matches intentionally stricter evidence semantics.
+- Real external NNUE-file engine proof, lifetime performance, full browser/Node20/Docker/cloud, and independent certification remain open. No phase acceptance claimed.
