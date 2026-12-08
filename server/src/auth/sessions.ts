@@ -92,5 +92,22 @@ export function lookupUser(signed: string | undefined): AuthedUser | null {
   return { ...user, profile };
 }
 
+/** Validate the socket's original signed session, not a replacement cookie.
+ * Outbound events must not keep an otherwise idle session alive. */
+export function sessionBelongsTo(signed: string, userId: number, touch = false): boolean {
+  const token = verifySigned(signed);
+  if (!token) return false;
+  const row = db.prepare(`SELECT 1 FROM sessions s
+    JOIN users u ON u.id=s.user_id JOIN profiles p ON p.user_id=u.id
+    WHERE s.token=? AND s.user_id=?
+      AND datetime(s.expires_at)>datetime('now')
+      AND datetime(s.last_active_at)>datetime('now',?)`)
+    .get(token,userId,`-${SESSION_IDLE_DAYS} days`);
+  if (!row) return false;
+  if (touch) db.prepare(`UPDATE sessions SET last_active_at=datetime('now')
+    WHERE token=? AND datetime(last_active_at)<datetime('now','-1 minute')`).run(token);
+  return true;
+}
+
 export const SESSION_COOKIE_NAME = SESSION_COOKIE;
 export const SESSION_MAX_AGE_SECONDS = SESSION_DAYS * 86400;

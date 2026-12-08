@@ -1,3 +1,4 @@
+import { bindSocketSession, socketAuthorized } from './sessionGuard.js';
 import { WebSocketServer, type WebSocket } from 'ws';
 import type { Server } from 'node:http';
 import { lookupUser, SESSION_COOKIE_NAME } from '../auth/sessions.js';
@@ -9,7 +10,7 @@ const presence = new Map<number, Set<WebSocket>>();
 
 export function isOnline(userId: number): boolean {
   const set = presence.get(userId);
-  return !!set && set.size > 0;
+  return !!set && Array.from(set).some(ws => socketAuthorized(ws));
 }
 
 export function onlineUserIds(): number[] {
@@ -20,10 +21,11 @@ export function notifyUser(userId: number, payload: Record<string, unknown>): bo
   const set = presence.get(userId);
   if (!set || set.size === 0) return false;
   const msg = JSON.stringify(payload);
+  let delivered = false;
   for (const ws of set) {
-    if (ws.readyState === ws.OPEN) ws.send(msg);
+    if (socketAuthorized(ws)) { ws.send(msg); delivered = true; }
   }
-  return true;
+  return delivered;
 }
 
 export function broadcastPresence() {
@@ -31,13 +33,13 @@ export function broadcastPresence() {
   const payload = JSON.stringify({ type: 'presence_update', online: ids });
   for (const set of presence.values()) {
     for (const ws of set) {
-      if (ws.readyState === ws.OPEN) ws.send(payload);
+      if (socketAuthorized(ws)) ws.send(payload);
     }
   }
 }
 
 export function attachLobbyWebSocket(server: Server) {
-  const wss = new WebSocketServer({ noServer: true });
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 });
 
   server.on('upgrade', (req, socket, head) => {
     if (!req.url?.startsWith('/ws/lobby')) return;
@@ -47,9 +49,9 @@ export function attachLobbyWebSocket(server: Server) {
       return;
     }
     let user: AuthedUser | null = null;
+    const signed = parseCookies(req.headers.cookie)[SESSION_COOKIE_NAME];
     try {
-      const cookies = parseCookies(req.headers.cookie);
-      user = lookupUser(cookies[SESSION_COOKIE_NAME]);
+      user = lookupUser(signed);
     } catch {
       user = null;
     }
@@ -59,6 +61,7 @@ export function attachLobbyWebSocket(server: Server) {
       return;
     }
     wss.handleUpgrade(req, socket, head, (ws) => {
+      bindSocketSession(ws, signed!, user.id);
       handleConnection(ws, user);
     });
   });
@@ -69,15 +72,17 @@ function handleConnection(ws: WebSocket, user: AuthedUser) {
   if (!set) { set = new Set(); presence.set(user.id, set); }
   set.add(ws);
 
-  ws.send(JSON.stringify({ type: 'lobby_hello', user_id: user.id }));
-  ws.send(JSON.stringify({ type: 'presence_update', online: onlineUserIds() }));
-  broadcastPresence();
-
   ws.on('close', () => {
     set!.delete(ws);
     if (set!.size === 0) presence.delete(user.id);
     broadcastPresence();
   });
 
+  ws.on('message', () => { socketAuthorized(ws); });
   ws.on('error', () => { /* ignore */ });
+
+  if (!socketAuthorized(ws)) return;
+  ws.send(JSON.stringify({ type: 'lobby_hello', user_id: user.id }));
+  ws.send(JSON.stringify({ type: 'presence_update', online: onlineUserIds() }));
+  broadcastPresence();
 }

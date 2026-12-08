@@ -1,3 +1,4 @@
+import { bindSocketSession, socketAuthorized } from './sessionGuard.js';
 import { WebSocketServer, type WebSocket } from 'ws';
 import type { Server, IncomingMessage } from 'node:http';
 import { Chess } from 'chess.js';
@@ -155,7 +156,7 @@ function parsePlayEnvelope(raw: string): (Record<string, unknown> & { type: stri
 }
 
 function send(ws: WebSocket, type: string, data: Record<string, unknown> = {}) {
-  if (ws.readyState === ws.OPEN) ws.send(JSON.stringify({ type, ...data }));
+  if (socketAuthorized(ws)) ws.send(JSON.stringify({ type, ...data }));
 }
 
 async function ensureAnalysisEngine(holder: { analysisEngine: StockfishEngine | null }): Promise<StockfishEngine> {
@@ -270,9 +271,9 @@ export function attachPlayWebSocket(server: Server) {
       return;
     }
     let user: AuthedUser | null = null;
+    const signed = parseCookies(req.headers.cookie)[SESSION_COOKIE_NAME];
     try {
-      const cookies = parseCookies(req.headers.cookie);
-      user = lookupUser(cookies[SESSION_COOKIE_NAME]);
+      user = lookupUser(signed);
     } catch {
       user = null;
     }
@@ -285,6 +286,7 @@ export function attachPlayWebSocket(server: Server) {
       // Protocol/size errors can occur after upgrade; consume the socket error
       // and let the close handler release the session.
       ws.on('error', () => {});
+      bindSocketSession(ws, signed!, user.id);
       routeConnection(ws, user, req);
     });
   });
@@ -333,6 +335,7 @@ async function handleBotConnection(ws: WebSocket, user: AuthedUser) {
   send(ws, 'hello', { user: { id: user.id, username: user.username, display_name: user.profile.display_name } });
 
   ws.on('message', async (raw) => {
+    if (!socketAuthorized(ws,true)) return;
     const msg = parsePlayEnvelope(raw.toString());
     if (!msg) return;
     const type = msg.type;
@@ -374,7 +377,7 @@ async function handleBotConnection(ws: WebSocket, user: AuthedUser) {
           engine.quit().catch(() => { /* ignore */ });
           throw err;
         }
-        if (closed || gen !== sessionGen) {
+        if (closed || gen !== sessionGen || !socketAuthorized(ws)) {
           engine.quit().catch(() => { /* ignore */ });
           return;
         }
@@ -406,7 +409,10 @@ async function handleBotConnection(ws: WebSocket, user: AuthedUser) {
           history: session.chess.history(),
         });
 
-        if (session.chess.turn() !== userColor[0]) await playBotMove(ws, session);
+        if (session.chess.turn() !== userColor[0]) {
+          const active = session;
+          await playBotMove(ws, active, () => !closed && session === active);
+        }
       } else if (type === 'resume') {
         const row = loadLiveBotGame(user.id);
         if (!row) { send(ws, 'resume_failed', { message: 'no_game' }); return; }
@@ -450,7 +456,7 @@ async function handleBotConnection(ws: WebSocket, user: AuthedUser) {
           engine.quit().catch(() => { /* ignore */ });
           throw err;
         }
-        if (closed || gen !== sessionGen) {
+        if (closed || gen !== sessionGen || !socketAuthorized(ws)) {
           engine.quit().catch(() => { /* ignore */ });
           return;
         }
@@ -488,7 +494,10 @@ async function handleBotConnection(ws: WebSocket, user: AuthedUser) {
         });
 
         // You may have moved and then closed the tab before the bot replied.
-        if (session.chess.turn() !== session.userColor[0]) await playBotMove(ws, session);
+        if (session.chess.turn() !== session.userColor[0]) {
+          const active = session;
+          await playBotMove(ws, active, () => !closed && session === active);
+        }
       } else if (type === 'move' && session) {
         if (session.saved) return;
         const uci = typeof msg.uci === 'string' ? msg.uci : '';
@@ -528,13 +537,17 @@ async function handleBotConnection(ws: WebSocket, user: AuthedUser) {
         // (Reading session.chess.fen() inside the async IIFE was racing with playBotMove.)
         const fenAfterUserMove = session.chess.fen();
         const userPly = session.chess.history().length;
-        void runOnAnalysisEngine(session, async () => {
+        const active = session;
+        void runOnAnalysisEngine(active, async () => {
+          if (session !== active || !socketAuthorized(ws)) return;
           try {
-            const a = await ensureAnalysisEngine(session!);
+            const a = await ensureAnalysisEngine(active);
+            if (session !== active || !socketAuthorized(ws)) return;
             const result = await quickClassify({
               engine: a, fenBefore, fenAfter: fenAfterUserMove,
               moveUci: uci, depth: 10,
             });
+            if (session !== active || !socketAuthorized(ws)) return;
             send(ws, 'move_classified', {
               ply: userPly, uci,
               classification: result.classification,
@@ -543,6 +556,7 @@ async function handleBotConnection(ws: WebSocket, user: AuthedUser) {
               best_san: result.best_san,
               by: 'user',
             });
+            if (session !== active || !socketAuthorized(ws)) return;
             // Auto-pedagogical coach: when the user's coach_behavior is
             // `always_on_pedagogical` AND the move was a blunder/mistake,
             // fire a 2-sentence "what went wrong" stream. Gated by the coach
@@ -575,8 +589,8 @@ async function handleBotConnection(ws: WebSocket, user: AuthedUser) {
 
         snapshot(session);
 
-        if (await checkBotGameOver(ws, session)) return;
-        await playBotMove(ws, session);
+        if (await checkBotGameOver(ws, active)) return;
+        await playBotMove(ws, active, () => !closed && session === active);
       } else if (type === 'preview_move' && session) {
         // Used by kid mode — pre-evaluate before committing
         const uci = typeof msg.uci === 'string' ? msg.uci : '';
@@ -586,13 +600,17 @@ async function handleBotConnection(ws: WebSocket, user: AuthedUser) {
         const m = probe.move({ from: uci.slice(0, 2), to: uci.slice(2, 4), promotion: uci.slice(4) || undefined });
         if (!m) { send(ws, 'preview_result', { ok: false, message: 'illegal' }); return; }
         const fenAfter = probe.fen();
-        await runOnAnalysisEngine(session, async () => {
+        const active = session;
+        await runOnAnalysisEngine(active, async () => {
+          if (session !== active || !socketAuthorized(ws)) return;
           try {
-            const a = await ensureAnalysisEngine(session!);
+            const a = await ensureAnalysisEngine(active);
+            if (session !== active || !socketAuthorized(ws)) return;
             const result = await quickClassify({
               engine: a, fenBefore, fenAfter,
               moveUci: uci, depth: 10,
             });
+            if (session !== active || !socketAuthorized(ws)) return;
             send(ws, 'preview_result', { ok: true, uci, ...result });
           } catch (err) {
             send(ws, 'preview_result', { ok: false, message: (err as Error).message });
@@ -604,10 +622,14 @@ async function handleBotConnection(ws: WebSocket, user: AuthedUser) {
         // Use the analysis engine, NOT the bot engine — avoids contention
         // and keeps the bot game state clean.
         const fen = session.chess.fen();
-        await runOnAnalysisEngine(session, async () => {
+        const active = session;
+        await runOnAnalysisEngine(active, async () => {
+          if (session !== active || !socketAuthorized(ws)) return;
           try {
-            const a = await ensureAnalysisEngine(session!);
+            const a = await ensureAnalysisEngine(active);
+            if (session !== active || !socketAuthorized(ws)) return;
             const ev = await a.evaluate(fen, 12);
+            if (session !== active || !socketAuthorized(ws)) return;
             send(ws, 'hint', { best_uci: ev.bestMoveUci, eval_cp: ev.cp });
           } catch (err) {
             send(ws, 'hint', { best_uci: null, error: (err as Error).message });
@@ -629,7 +651,8 @@ async function handleBotConnection(ws: WebSocket, user: AuthedUser) {
   });
 }
 
-async function playBotMove(ws: WebSocket, session: BotSession) {
+async function playBotMove(ws: WebSocket, session: BotSession, current: () => boolean) {
+  if (!current() || !socketAuthorized(ws) || session.saved) return;
   const conf = DIFFICULTY[session.difficulty];
   // Strength is now baked in via UCI_LimitStrength/UCI_Elo at session start —
   // we only pass the search budget here.
@@ -643,7 +666,7 @@ async function playBotMove(ws: WebSocket, session: BotSession) {
     movetimeMs: Math.max(50, Math.round((conf.movetimeMs * .72) + (Math.random() * timeMod))),
     depth: conf.depth
   });
-  if (!uci) return;
+  if (!uci || !current() || !socketAuthorized(ws) || session.saved) return;
   if (session.timeControl) {
     const elapsed = Date.now() - session.lastMoveAt;
     const turn = session.chess.turn();
@@ -864,6 +887,7 @@ async function handlePvpConnection(ws: WebSocket, user: AuthedUser, gameId: numb
   if (opp.ws) send(opp.ws, 'opponent_status', { online: true });
 
   ws.on('message', async (raw) => {
+    if (!socketAuthorized(ws,true)) return;
     const msg = parsePlayEnvelope(raw.toString());
     if (!msg) return;
     const type = msg.type;
@@ -940,6 +964,7 @@ async function handlePvpConnection(ws: WebSocket, user: AuthedUser, gameId: numb
         if (!m) { send(ws, 'preview_result', { ok: false, message: 'illegal' }); return; }
         const fenAfter = probe.fen();
         await runOnAnalysisEngine(session, async () => {
+          if (!socketAuthorized(ws)) return;
           try {
             const a = await ensureAnalysisEngine(session!);
             const result = await quickClassify({
@@ -1044,6 +1069,7 @@ async function handlePvpConnection(ws: WebSocket, user: AuthedUser, gameId: numb
         if (!isMyTurn) { send(ws, 'hint', { best_uci: null, error: 'not_your_turn' }); return; }
         const fen = session.chess.fen();
         await runOnAnalysisEngine(session, async () => {
+          if (!socketAuthorized(ws)) return;
           try {
             const a = await ensureAnalysisEngine(session!);
             const ev = await a.evaluate(fen, 12);

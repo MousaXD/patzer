@@ -13,7 +13,8 @@ process.env.SESSION_SECRET = 'synthetic-envelope-test';
 const { db } = await import('../src/db.js');
 const { attachPlayWebSocket } = await import('../src/ws/play.js');
 const { createPvpGamePair } = await import('../src/chess/pvpGames.js');
-const { createSession, SESSION_COOKIE_NAME } = await import('../src/auth/sessions.js');
+const { createSession, destroySession, SESSION_COOKIE_NAME } = await import('../src/auth/sessions.js');
+const { attachLobbyWebSocket, notifyUser, isOnline } = await import('../src/ws/lobby.js');
 const server = createServer();
 const sockets: WebSocket[] = [];
 let port: number;
@@ -25,6 +26,7 @@ beforeAll(async () => {
   cookie = SESSION_COOKIE_NAME + '=' + encodeURIComponent(createSession(1));
   gameId = createPvpGamePair({ externalId:'ws-test', whiteUserId:1, blackUserId:2, whiteName:'A', blackName:'B', timeControl:'untimed' }).whiteGameId;
   attachPlayWebSocket(server);
+  attachLobbyWebSocket(server);
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   port = (server.address() as AddressInfo).port;
 });
@@ -34,8 +36,8 @@ afterAll(async () => {
   db.close();
   rmSync(scratch, {recursive:true,force:true});
 });
-async function connect(path: string) {
-  const ws = new WebSocket('ws://127.0.0.1:' + port + path, { headers: {Cookie:cookie} });
+async function connect(path: string, sessionCookie = cookie) {
+  const ws = new WebSocket('ws://127.0.0.1:' + port + path, { headers: {Cookie:sessionCookie} });
   sockets.push(ws);
   const messages: Record<string, unknown>[] = [];
   ws.on('message', raw => messages.push(JSON.parse(raw.toString())));
@@ -68,5 +70,49 @@ describe('play WebSocket input envelope', () => {
     const next = await connect('/ws/play');
     expect(next.ws.readyState).toBe(WebSocket.OPEN);
     next.ws.close();
+  });
+});
+
+describe('WebSocket session revocation', () => {
+  const signedCookie = (signed: string) => SESSION_COOKIE_NAME + '=' + encodeURIComponent(signed);
+  it('rejects revoked play mutations while a separate session stays authorized', async () => {
+    const pair = createPvpGamePair({externalId:'ws-revoked',whiteUserId:1,blackUserId:2,whiteName:'A',blackName:'B',timeControl:'untimed'});
+    const signed = createSession(1);
+    const {ws,messages} = await connect('/ws/play?game='+pair.whiteGameId,signedCookie(signed));
+    await until(()=>messages.some(m=>m.type==='pvp_hello'));
+    destroySession(signed);
+    const closed = once(ws,'close');
+    ws.send(JSON.stringify({type:'move',uci:'e2e4'}));
+    await until(()=>ws.readyState===WebSocket.CLOSED || messages.some(m=>m.type==='move_made'));
+    expect(ws.readyState).toBe(WebSocket.CLOSED);
+    expect((await closed)[0]).toBe(4001);
+    expect(db.prepare('SELECT pgn FROM games WHERE id=?').get(pair.whiteGameId)).toEqual({pgn:''});
+    const fresh=await connect('/ws/play?game='+pair.whiteGameId,signedCookie(createSession(1)));
+    fresh.ws.send(JSON.stringify({type:'move',uci:'e2e4'}));
+    await until(()=>fresh.messages.some(m=>m.type==='move_made'));
+    fresh.ws.close();
+  });
+  it.each(['expired','idle'])('rejects %s session before a bot action',async kind=>{
+    const signed=createSession(1), {ws,messages}=await connect('/ws/play',signedCookie(signed));
+    await until(()=>messages.some(m=>m.type==='hello'));
+    const token=signed.split('.')[0];
+    db.prepare(kind==='expired' ? "UPDATE sessions SET expires_at=datetime('now','-1 minute') WHERE token=?" :
+      "UPDATE sessions SET last_active_at=datetime('now','-8 days') WHERE token=?").run(token);
+    ws.send(JSON.stringify({type:'resume'}));
+    await until(()=>ws.readyState===WebSocket.CLOSED || messages.some(m=>m.type==='resume_failed'));
+    expect(ws.readyState).toBe(WebSocket.CLOSED);
+    expect(messages.some(m=>m.type==='resume_failed')).toBe(false);
+  });
+  it('does not deliver private lobby events to revoked sessions',async()=>{
+    const signed=createSession(2), old=await connect('/ws/lobby',signedCookie(signed));
+    const good=await connect('/ws/lobby',signedCookie(createSession(2)));
+    await until(()=>old.messages.some(m=>m.type==='lobby_hello') && good.messages.some(m=>m.type==='lobby_hello'));
+    destroySession(signed);
+    expect(notifyUser(2,{type:'private_test'})).toBe(true);
+    await until(()=>good.messages.some(m=>m.type==='private_test'));
+    await until(()=>old.ws.readyState===WebSocket.CLOSED || old.messages.some(m=>m.type==='private_test'));
+    expect(old.messages.some(m=>m.type==='private_test')).toBe(false);
+    expect(isOnline(2)).toBe(true);
+    good.ws.close();
   });
 });
