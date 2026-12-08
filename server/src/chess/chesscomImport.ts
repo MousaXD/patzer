@@ -3,11 +3,12 @@
 
 import { db } from '../db.js';
 import { fetchRecentGames, type ChessComGame } from './chesscom.js';
+import { completedPublicPgn, type ImportPermit } from './importPermit.js';
 import { Chess } from 'chess.js';
 import { importOpeningMetadata, prepareImportedOpeningEnrichment } from './importOpening.js';
 
-export async function importChessComGames(userId: number, username: string, limit: number): Promise<{ imported: number; total: number; skipped: number; duplicates: number; enriched: number }> {
-  const games = await fetchRecentGames(username, limit);
+export async function importChessComGames(userId: number, username: string, limit: number,permit?:ImportPermit): Promise<{ imported: number; total: number; skipped: number; duplicates: number; enriched: number }> {
+  const games = await fetchRecentGames(username, limit,permit);
   // Imported chess.com games are NEVER rated in Patzer's pool — they have their
   // own chess.com rating that lives there. Only PvP games inside Patzer count.
   const stmt = db.prepare(`
@@ -21,7 +22,7 @@ export async function importChessComGames(userId: number, username: string, limi
   const rows: ImportRow[] = [];
   for (const game of games) {
     const row = validImportRow(game, username);
-    if (row) rows.push(row);
+    if (row && (!permit||completedPublicPgn(row.pgn,row.userColor,row.result))) rows.push(row);
   }
   const skipped = games.length - rows.length;
 
@@ -30,6 +31,7 @@ export async function importChessComGames(userId: number, username: string, limi
   // cannot be attributed to the newly linked username. A failed insert rolls
   // back the whole manual/auto-sync batch instead of leaving partial claims.
   return db.transaction(() => {
+    permit?.assert();
     const linked = db.prepare('SELECT chesscom_username AS username FROM profiles WHERE user_id = ?')
       .get(userId) as { username: string | null } | undefined;
     if (linked?.username?.toLowerCase() !== username.toLowerCase()) throw new Error('linked_account_changed');
@@ -45,8 +47,9 @@ export async function importChessComGames(userId: number, username: string, limi
         if (enrichOpening(userId, 'chesscom', row.url, row.pgn, {eco: row.eco, openingName: row.openingName})) enriched++;
       }
     }
+    permit?.assert();
     return { imported, total: games.length, skipped, duplicates, enriched };
-  })();
+  }).immediate();
 }
 
 

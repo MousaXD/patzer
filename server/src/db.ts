@@ -264,6 +264,36 @@ db.exec(`CREATE TABLE IF NOT EXISTS pvp_rematch_receipts (
 
 // Lichess username for the game importer, next to the Chess.com one.
 ensureColumn('profiles', 'lichess_username', 'TEXT');
+// Separate table and token domain: an older binary can never interpret a
+// public-import credential as a read/analysis grant. No existing grant rows
+// are rewritten. Bind an import grant to a particular linked account epoch.
+ensureColumn('profiles', 'mcp_import_link_revision', 'INTEGER NOT NULL DEFAULT 0');
+db.exec(`
+  CREATE TABLE IF NOT EXISTS mcp_import_grants (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    token_hash TEXT NOT NULL UNIQUE,
+    owner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    session_token TEXT NOT NULL REFERENCES sessions(token) ON DELETE CASCADE,
+    expires_at TEXT NOT NULL,
+    provider TEXT NOT NULL CHECK(provider IN ('chesscom','lichess')),
+    linked_username TEXT NOT NULL,
+    link_revision INTEGER NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+  CREATE INDEX IF NOT EXISTS idx_mcp_import_grants_session ON mcp_import_grants(session_token);
+  CREATE INDEX IF NOT EXISTS idx_mcp_import_grants_owner ON mcp_import_grants(owner_id);
+  CREATE TRIGGER IF NOT EXISTS trg_profiles_mcp_import_delete
+  AFTER DELETE ON profiles BEGIN DELETE FROM mcp_import_grants WHERE owner_id=OLD.user_id; END;
+  CREATE TRIGGER IF NOT EXISTS trg_profiles_mcp_import_link_revision
+  AFTER UPDATE OF chesscom_username, lichess_username ON profiles
+  WHEN OLD.chesscom_username IS NOT NEW.chesscom_username
+    OR OLD.lichess_username IS NOT NEW.lichess_username
+  BEGIN
+    UPDATE profiles SET mcp_import_link_revision = mcp_import_link_revision + 1
+    WHERE user_id = NEW.user_id;
+    DELETE FROM mcp_import_grants WHERE owner_id = NEW.user_id;
+  END;
+`);
 
 // v6.0.0 — Tactic Trainer attempts. Each row is one user attempt at a puzzle
 // extracted from one of their own blunders / missed mates.

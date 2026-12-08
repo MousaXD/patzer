@@ -1,6 +1,7 @@
 import type { MiddlewareHandler } from 'hono';
 import { getCookie } from 'hono/cookie';
 import { lookupUser, SESSION_COOKIE_NAME } from '../auth/sessions.js';
+import { admitMcpImport } from './importPolicy.js';
 import { mcpPositionSchema } from './computePolicy.js';
 import { hasActiveRatedGame } from './computeGuard.js';
 import { directLocalMcpRequest } from './grants.js';
@@ -28,11 +29,12 @@ export const legacyMcpBoundary: MiddlewareHandler = async (c, next) => {
   if (!user) return c.json({ error: 'unauthorized' }, 401);
   // Require a deployment-level pin: a mutable DB setting is not enough to
   // ensure the subsequent handler cannot select the hosted backend.
-  if (process.env.ENGINE_BACKEND !== 'local') return deny('legacy_mcp_local_engine_required');
+  if (!importGame && process.env.ENGINE_BACKEND !== 'local') return deny('legacy_mcp_local_engine_required');
   // All supported legacy bodies are small JSON objects. Require a bounded
   // Content-Length (the real Node HTTP parser enforces the framing).
   const length = c.req.header('Content-Length');
   if (!length || !/^\d+$/.test(length) || Number(length) > 4096) return deny('legacy_mcp_invalid_body');
+  if(importGame) { const denied=await admitMcpImport(c,user.id); if(denied) return denied; }
   // Parse before the active-game check, so it is not separated from
   // admission by the asynchronous body read.
   const data = position || gameAnalysis ? await c.req.json().catch(() => null) : null;

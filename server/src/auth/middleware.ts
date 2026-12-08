@@ -3,7 +3,8 @@ import { getCookie } from 'hono/cookie';
 import { lookupUser, SESSION_COOKIE_NAME } from './sessions.js';
 import { userCount } from '../db.js';
 import type { AuthedUser } from '../types.js';
-import { isGrantReadRoute, isGrantComputeRoute, readGrantUser, type GrantScope } from '../mcp/grants.js';
+import { isGrantReadRoute, isGrantComputeRoute, isGrantImportRoute, readGrantUser, type GrantScope } from '../mcp/grants.js';
+import { admitMcpImport } from '../mcp/importPolicy.js';
 import { admitGrantCompute } from '../mcp/computePolicy.js';
 
 declare module 'hono' {
@@ -22,8 +23,8 @@ export const requireAuth: MiddlewareHandler = async (c, next) => {
   if (c.req.header('Authorization') !== undefined) {
     const grant = readGrantUser(c);
     if (!grant) return c.json({ error: 'unauthorized' }, 401);
-    if (isGrantComputeRoute(c.req.method, c.req.path)) {
-      const denied = await admitGrantCompute(c, grant.user.id);
+    if (isGrantComputeRoute(c.req.method, c.req.path) || isGrantImportRoute(c.req.method,c.req.path)) {
+      const denied = isGrantImportRoute(c.req.method,c.req.path) ? await admitMcpImport(c,grant.user.id) : await admitGrantCompute(c, grant.user.id);
       if (denied) return denied;
       // Body parsing yields to other work; recheck revocation and owner before
       // entering the downstream handler.
@@ -56,10 +57,10 @@ export const requireAdmin: MiddlewareHandler = async (c, next) => {
 export const grantRouteBoundary: MiddlewareHandler = async (c, next) => {
   if (c.req.header('Authorization') !== undefined) {
     c.header('Cache-Control', 'no-store');
-    if (!isGrantReadRoute(c.req.method, c.req.path) && !isGrantComputeRoute(c.req.method, c.req.path)) return c.json({ error: 'forbidden' }, 403);
+    if (!isGrantReadRoute(c.req.method, c.req.path) && !isGrantComputeRoute(c.req.method, c.req.path) && !isGrantImportRoute(c.req.method,c.req.path)) return c.json({ error: 'forbidden' }, 403);
     // Enforce at the global boundary even if a later route is accidentally
     // mounted without requireAuth. The actual analyze router checks again.
-    if (isGrantComputeRoute(c.req.method, c.req.path)) {
+    if (isGrantComputeRoute(c.req.method, c.req.path) || isGrantImportRoute(c.req.method,c.req.path)) {
       const grant = readGrantUser(c);
       if (!grant) return c.json({ error: 'forbidden' }, 403);
       return requireAuth(c, next);

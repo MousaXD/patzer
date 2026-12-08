@@ -4,6 +4,7 @@ import { decodeGameListCursor, encodeGameListCursor } from './gameListCursor.js'
 import { z } from 'zod';
 import { db } from '../db.js';
 import { requireAuth } from '../auth/middleware.js';
+import { mcpImportPermit } from '../mcp/importPolicy.js';
 import { getPlayer } from '../chess/chesscom.js';
 import { importChessComGames } from '../chess/chesscomImport.js';
 import { importRecentLichessGames } from '../chess/lichessImport.js';
@@ -364,11 +365,15 @@ router.post('/import/chesscom', async (c) => {
   }
   chesscomImportsRunning.add(user.id);
   try {
-    const player = await getPlayer(username);
+    const permit=mcpImportPermit(c,user.id,'chesscom',username);
+    const player = await getPlayer(username,permit);
     if (!player) return c.json({ error: 'player_not_found' }, 404);
-    return c.json(await importChessComGames(user.id, username, parsed.data.limit));
+    return c.json(await importChessComGames(user.id, username, parsed.data.limit,permit));
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
+    if(message==='mcp_import_revoked') return c.json({error:message},403);
+    if(message==='mcp_import_timeout') return c.json({error:message},504);
+    if(message.startsWith('mcp_import_')) return c.json({error:'mcp_import_unavailable'},502);
     if (message === 'linked_account_changed') return c.json({ error: 'linked_account_changed' }, 409);
     if (message === 'chesscom_429') return c.json({ error: 'chesscom_rate_limited' }, 429);
     if (message === 'invalid_username') return c.json({ error: 'invalid_input' }, 400);
@@ -411,9 +416,13 @@ router.post('/import/lichess', async (c) => {
 
   lichessImportsRunning.add(user.id);
   try {
-    return c.json(await importRecentLichessGames(user.id, username, parsed.data.limit, parsed.data.since));
+    const permit=mcpImportPermit(c,user.id,'lichess',username);
+    return c.json(await importRecentLichessGames(user.id, username, parsed.data.limit, parsed.data.since,permit));
   } catch (e) {
     const code = (e as Error).message;
+    if(code==='mcp_import_revoked') return c.json({error:code},403);
+    if(code==='mcp_import_timeout') return c.json({error:code},504);
+    if(code.startsWith('mcp_import_')) return c.json({error:'mcp_import_unavailable'},502);
     if (code === 'linked_account_changed') return c.json({ error: code }, 409);
     if (code === 'not_found') return c.json({ error: 'player_not_found' }, 404);
     if (code === 'rate_limited') return c.json({ error: 'lichess_rate_limited' }, 429);

@@ -1,3 +1,4 @@
+import { completedPublicPgn,type ImportPermit } from './importPermit.js';
 import { db } from '../db.js';
 import { fetchRecentGames, toImportRow, type LichessGame } from './lichess.js';
 import { prepareImportedOpeningEnrichment } from './importOpening.js';
@@ -13,8 +14,8 @@ export interface ImportCounts {
 /** Shared by bounded imports and full-history batches. Existing game content,
  * annotations, analysis and ratings are never replaced; every batch is atomic.
  */
-export function storeLichessGames(userId: number, username: string, games: LichessGame[]): ImportCounts {
-  const rows = games.map((game) => toImportRow(game, username)).filter((row) => row !== null);
+export function storeLichessGames(userId: number, username: string, games: LichessGame[],permit?:ImportPermit): ImportCounts {
+  const rows = games.map((game) => toImportRow(game, username)).filter((row) => row !== null).filter(row=>!permit||completedPublicPgn(row.pgn,row.user_color,row.result));
   const insert = db.prepare(`
     INSERT INTO games (user_id, source, external_id, pgn, white, black, result, time_control, time_class, end_time, user_color, rated, eco, opening_name)
     VALUES (?, 'lichess', ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
@@ -22,6 +23,7 @@ export function storeLichessGames(userId: number, username: string, games: Liche
   `);
   const enrichOpening = prepareImportedOpeningEnrichment(db);
   return db.transaction(() => {
+    permit?.assert();
     // Verify on every batch, *after* fetching and *before* writing anything.
     const linked = db.prepare('SELECT lichess_username AS username FROM profiles WHERE user_id = ?')
       .get(userId) as { username: string | null } | undefined;
@@ -39,11 +41,12 @@ export function storeLichessGames(userId: number, username: string, games: Liche
           { eco: row.eco, openingName: row.opening_name })) enriched++;
       }
     }
+    permit?.assert();
     return { imported, total: games.length, skipped: games.length - rows.length, duplicates, enriched };
-  })();
+  }).immediate();
 }
 
-export async function importRecentLichessGames(userId: number, username: string, limit: number, since?: number): Promise<ImportCounts> {
-  const games = await fetchRecentGames(username, { max: limit, since });
-  return storeLichessGames(userId, username, games);
+export async function importRecentLichessGames(userId: number, username: string, limit: number, since?: number,permit?:ImportPermit): Promise<ImportCounts> {
+  const games = await fetchRecentGames(username, { max: limit, since },undefined,permit);
+  return storeLichessGames(userId, username, games,permit);
 }

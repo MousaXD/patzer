@@ -26,7 +26,9 @@ if (expectedId !== undefined && (!/^[1-9]\d*$/.test(expectedId) || !Number.isSaf
 const grantFile = process.env.PATZER_MCP_GRANT_FILE;
 const grantMode = grantFile !== undefined;
 const grantScope = process.env.PATZER_MCP_GRANT_SCOPE ?? 'cached_game_reads';
-if (grantMode && !['cached_game_reads','local_analysis'].includes(grantScope)) throw Error('Invalid MCP grant scope');
+if (grantMode && !['cached_game_reads','local_analysis','local_public_imports'].includes(grantScope)) throw Error('Invalid MCP grant scope');
+const importProvider=process.env.PATZER_MCP_IMPORT_PROVIDER;
+if(grantMode&&grantScope==='local_public_imports'&&!['chesscom','lichess'].includes(importProvider)) throw Error('Select PATZER_MCP_IMPORT_PROVIDER');
 const legacyTools = !grantMode && process.env.PATZER_ALLOW_LEGACY_TOOLS === 'true';
 const password = grantMode ? '' : process.env.PATZER_PASSWORD_FILE
   ? readFileSync(process.env.PATZER_PASSWORD_FILE, 'utf8').replace(/\r?\n$/, '')
@@ -51,7 +53,7 @@ if (grantMode) {
     if (!stat.isFile() || (stat.mode & 0o077) !== 0) throw Error('invalid');
     grant = readFileSync(grantFile, 'utf8').trim();
   } catch { throw Error('Read grant file is unavailable or not private'); }
-  if (!/^patzer_mcp_[0-9a-f]{64}$/.test(grant)) throw Error('Invalid read grant format');
+  if (!(grantScope==='local_public_imports'?/^patzer_import_[0-9a-f]{64}$/:/^patzer_mcp_[0-9a-f]{64}$/).test(grant)) throw Error('Invalid read grant format');
 }
 if (!isLoopback && process.env.PATZER_ALLOW_REMOTE !== 'true') {
   throw Error('Refusing to transmit Patzer credentials to a non-loopback host without PATZER_ALLOW_REMOTE=true');
@@ -71,8 +73,8 @@ const defs = [
   { name: 'analyze_position', description: 'Analyze a FEN for independent study or post-game review only; never during competitive play. Declare purpose explicitly.', inputSchema: { type: 'object', properties: { fen: { type: 'string', minLength: 10, maxLength: 128 }, purpose: { type: 'string', enum: ['study','post_game'] }, depth: { type: 'integer', minimum: 8, maximum: 22, default: 16 }, lines: { type: 'integer', minimum: 1, maximum: 5, default: 3 } }, required: ['fen','purpose'], additionalProperties: false } },
   { name: 'get_game_review', description: 'Get validated review evidence for a completed saved game; cached prose is not exposed or generated.', inputSchema: { type: 'object', properties: { game_id: { type: 'integer', minimum: 1 } }, required: ['game_id'], additionalProperties: false } },
   { name: 'generate_game_review', description: 'Generate the AI coach game review (requires a configured LLM and completed Stockfish analysis); writes a review cache.', inputSchema: { type: 'object', properties: { game_id: { type: 'integer', minimum: 1 } }, required: ['game_id'], additionalProperties: false } },
-  { name: 'import_chesscom_games', description: 'Import up to 200 public Chess.com games by username into your Patzer account.', inputSchema: { type: 'object', properties: { username: { type: 'string', pattern: '^[A-Za-z0-9_-]{2,40}$' }, limit: { type: 'integer', minimum: 1, maximum: 200, default: 20 } }, required: ['username'], additionalProperties: false } },
-  { name: 'import_lichess_games', description: 'Import up to 200 public Lichess games by username into your Patzer account.', inputSchema: { type: 'object', properties: { username: { type: 'string', pattern: '^[A-Za-z0-9_-]{2,30}$' }, limit: { type: 'integer', minimum: 1, maximum: 200, default: 20 } }, required: ['username'], additionalProperties: false } },
+  { name: 'import_chesscom_games', description: 'Import up to 200 completed public Chess.com games for your linked account, only after explicit confirmation.', inputSchema: { type: 'object', properties: { username: { type: 'string', pattern: '^[A-Za-z0-9_-]{2,40}$' }, limit: { type: 'integer', minimum: 1, maximum: 200, default: 20 }, confirm_import:{type:'boolean',const:true} }, required: ['username','confirm_import'], additionalProperties: false } },
+  { name: 'import_lichess_games', description: 'Import up to 200 completed public Lichess games for your linked account, only after explicit confirmation.', inputSchema: { type: 'object', properties: { username: { type: 'string', pattern: '^[A-Za-z0-9_-]{2,30}$' }, limit: { type: 'integer', minimum: 1, maximum: 200, default: 20 }, confirm_import:{type:'boolean',const:true} }, required: ['username','confirm_import'], additionalProperties: false } },
 ];
 // Advertise correct read/write semantics in MCP tool discovery.
 for (const d of defs) {
@@ -83,6 +85,7 @@ const byName = new Map(defs.map(d => [d.name, d]));
 const cachedReads = new Set(['list_games', 'get_game', 'get_game_review']);
 const enabled = n => grantMode && grantScope === 'local_analysis'
   ? ['analyze_game','analyze_position'].includes(n)
+  : grantMode && grantScope==='local_public_imports' ? n===('import_'+importProvider+'_games')
   : cachedReads.has(n) || (legacyTools && isLoopback && byName.has(n));
 function fail(message) { throw new Error(message); }
 function integer(v, name, min, max, fallback) {
@@ -101,7 +104,7 @@ function checkArgs(n, a) {
   if (['get_game','get_game_review','generate_game_review','analyze_game'].includes(n)) gameId(a);
   if (n === 'analyze_game') { integer(a.depth,'depth',8,22,16); if(a.force !== undefined && typeof a.force !== 'boolean') fail('force must be boolean'); if(a.confirm_force !== undefined && typeof a.confirm_force !== 'boolean') fail('confirm_force must be boolean'); if(!grantMode && a.force === true && a.confirm_force !== true) fail('Explicit confirm_force=true required for forced refresh'); }
   if (n === 'analyze_position') { if (typeof a.fen !== 'string' || a.fen.length < 10 || a.fen.length > 128) fail('Invalid FEN'); if(!['study','post_game'].includes(a.purpose)) fail('Declare purpose: study or post_game'); integer(a.depth,'depth',8,22,16); integer(a.lines,'lines',1,5,3); }
-  if (n.startsWith('import_')) { name(a.username,n==='import_chesscom_games'?40:30); integer(a.limit,'limit',1,200,20); }
+  if (n.startsWith('import_')) { name(a.username,n==='import_chesscom_games'?40:30); integer(a.limit,'limit',1,200,20); if(a.confirm_import!==true) fail('Explicit confirm_import=true required'); }
   if (n==='list_games') {if(a.limit!==undefined) integer(a.limit,'limit',1,100); }
 }
 function revoke(message) {
@@ -149,6 +152,7 @@ async function request(path, method='GET', data) {
   const account = await identity.json().catch(() => null);
   checkActive();
   if (grantMode && account?.scope !== grantScope) revoke('Patzer grant scope mismatch; reconnect explicitly');
+  if(grantMode && grantScope==='local_public_imports' && account?.provider!==importProvider) revoke('Patzer grant provider mismatch; reconnect explicitly');
   verifyOwner(account?.user);
   const response=await fetch(new URL(path,apiBase),{method,redirect:'error',headers:{...authHeaders,'X-Requested-With':'patzer',...(!grantMode&&method!=='GET'?{'X-Patzer-MCP':'legacy-v1'}:{}),...(data!==undefined?{'Content-Type':'application/json'}:{})},body:data===undefined?undefined:JSON.stringify(data),signal:AbortSignal.timeout(180000)});
   if(response.status===401) revoke('Patzer session expired; reconnect explicitly');
@@ -177,8 +181,8 @@ async function callTool(n,a) {
     case 'generate_game_review': return request(`/api/games/${gameId(a)}/review`,'POST',{});
     case 'analyze_game': return request('/api/analyze','POST',{game_id:gameId(a),depth:a.depth??16,force:a.force??false,...(!grantMode&&a.confirm_force!==undefined?{confirm_force:a.confirm_force}:{})});
     case 'analyze_position': return request('/api/analyze/position','POST',{fen:a.fen,purpose:a.purpose,depth:a.depth??16,lines:a.lines??3});
-    case 'import_chesscom_games': return request('/api/games/import/chesscom','POST',{username:a.username,limit:a.limit??20});
-    case 'import_lichess_games': return request('/api/games/import/lichess','POST',{username:a.username,limit:a.limit??20});
+    case 'import_chesscom_games': return request('/api/games/import/chesscom','POST',{username:a.username,limit:a.limit??20,confirm_import:true});
+    case 'import_lichess_games': return request('/api/games/import/lichess','POST',{username:a.username,limit:a.limit??20,confirm_import:true});
   }
 }
 function rpc(id,result){return {jsonrpc:'2.0',id,result};}

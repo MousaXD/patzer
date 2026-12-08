@@ -86,8 +86,16 @@ try {
   // Preload a fetch guard in the server process. Only literal loopback HTTP
   // is allowed; no external imports, hosted engines, or inference endpoints.
   const guard=join(tmp,'network-guard.mjs');
-  writeFileSync(guard,`const original=globalThis.fetch; globalThis.fetch=(input,opts)=>{const url=new URL(typeof input==='string'||input instanceof URL?input:input.url); if(url.protocol!=='http:'||url.hostname!=='127.0.0.1'||url.port!==process.env.PORT) throw Error('external network disabled in integration test'); return original(input,{...opts,redirect:'error'});};`);
-  const app=launch(join(source,'node_modules/.bin/tsx'),['server/src/index.ts'],{cwd:source,env:{...cleanEnv,NODE_OPTIONS:'--import='+guard,DB_PATH:dbPath,STOCKFISH_PATH:stockfish,PORT:String(appPort),HOST:'127.0.0.1',ENGINE_BACKEND:'local',CHESSCOM_SYNC_MINUTES:'0',PATZER_LOCAL_MCP_LEGACY:'true',PATZER_LOCAL_MCP_GRANTS:'true',PATZER_LOCAL_MCP_COMPUTE:'true',SESSION_SECRET:'AuditOnly_NotProduction_OnlyTest_2026'}});
+  writeFileSync(guard,`const original=globalThis.fetch; globalThis.fetch=(input,opts)=>{const url=new URL(typeof input==='string'||input instanceof URL?input:input.url); if(url.hostname==='api.chess.com'&&url.protocol==='https:'&&opts?.redirect==='error'){
+    const h=new Headers(opts.headers);if(h.has('authorization')||h.has('cookie'))throw Error('public provider credentials leaked');
+    const root='/pub/player/audit_public';const month='https://api.chess.com'+root+'/games/2026/11';
+    const respond=v=>Promise.resolve(new Response(JSON.stringify(v),{headers:{'content-type':'application/json'}}));
+    if(url.pathname===root)return respond({username:'audit_public'});
+    if(url.pathname===root+'/games/archives')return respond({archives:[month]});
+    if(url.href===month)return respond({games:[{url:'https://www.chess.com/game/live/456',rules:'chess',pgn:'1. e4 e5 1-0',end_time:1700000000,white:{username:'audit_public',result:'win',rating:1200},black:{username:'opponent',result:'resigned',rating:1200},time_class:'blitz',time_control:'180'}]});
+    throw Error('unexpected public provider route');
+  } if(url.protocol!=='http:'||url.hostname!=='127.0.0.1'||url.port!==process.env.PORT) throw Error('external network disabled in integration test'); return original(input,{...opts,redirect:'error'});};`);
+  const app=launch(join(source,'node_modules/.bin/tsx'),['server/src/index.ts'],{cwd:source,env:{...cleanEnv,NODE_OPTIONS:'--import='+guard,DB_PATH:dbPath,STOCKFISH_PATH:stockfish,PORT:String(appPort),HOST:'127.0.0.1',ENGINE_BACKEND:'local',CHESSCOM_SYNC_MINUTES:'0',PATZER_LOCAL_MCP_LEGACY:'true',PATZER_LOCAL_MCP_GRANTS:'true',PATZER_LOCAL_MCP_COMPUTE:'true',PATZER_LOCAL_MCP_IMPORTS:'true',SESSION_SECRET:'AuditOnly_NotProduction_OnlyTest_2026'}});
   const api=`http://127.0.0.1:${appPort}`;
   try{await wait(api+'/api/health');}catch(e){throw Error(e.message+'; Patzer stderr '+app._err);}
   const setup=await fetch(api+'/api/setup/init',{method:'POST',headers:{'Content-Type':'application/json','X-Requested-With':'patzer'},body:JSON.stringify({username,password,display_name:'Audit User',language:'en'})});
@@ -130,10 +138,10 @@ try {
   const stdioGuard=join(tmp,'stdio-guard.mjs');
   const requestLog=join(tmp,'stdio-requests.log');
   writeFileSync(requestLog,'',{mode:0o600});
-  writeFileSync(stdioGuard,`import {appendFileSync} from 'node:fs'; const original=globalThis.fetch; globalThis.fetch=(input,opts)=>{const url=new URL(typeof input==='string'||input instanceof URL?input:input.url); const headers=new Headers(opts?.headers); const method=opts?.method||'GET'; appendFileSync(process.env.AUDIT_REQUEST_LOG,JSON.stringify({method,path:url.pathname})+'\\n'); if(url.origin!==process.env.PATZER_URL||url.pathname==='/api/auth/login'||headers.has('cookie')||!headers.get('authorization')?.startsWith('Bearer patzer_mcp_')||opts?.redirect!=='error') throw Error('unexpected grant transport request'); return original(input,opts);};`);
+  writeFileSync(stdioGuard,`import {appendFileSync} from 'node:fs'; const original=globalThis.fetch; globalThis.fetch=(input,opts)=>{const url=new URL(typeof input==='string'||input instanceof URL?input:input.url); const headers=new Headers(opts?.headers); const method=opts?.method||'GET'; appendFileSync(process.env.AUDIT_REQUEST_LOG,JSON.stringify({method,path:url.pathname})+'\\n'); if(url.origin!==process.env.PATZER_URL||url.pathname==='/api/auth/login'||headers.has('cookie')||!/^Bearer patzer_(?:mcp|import)_/.test(headers.get('authorization')||'')||opts?.redirect!=='error') throw Error('unexpected grant transport request'); return original(input,opts);};`);
   const requests=()=>readFileSync(requestLog,'utf8').trim().split('\n').filter(Boolean).map(line=>JSON.parse(line));
   const grantEnv=(g,scope,overrides={})=>{
-    const file=join(tmp,'grant-'+g.id);
+    const file=join(tmp,'grant-'+scope+'-'+g.id);
     writeFileSync(file,g.grant,{mode:0o600});
     return {...cleanEnv,NODE_OPTIONS:'--import='+stdioGuard,AUDIT_REQUEST_LOG:requestLog,
       PATZER_URL:api,PATZER_USERNAME:username,PATZER_OWNER_ID:'1',
@@ -239,6 +247,31 @@ try {
   assert.equal((await post('/api/analyze/position',httpCompute.grant,positionBody,cookie)).status,403);
   assert.equal((await apiCall('/api/mcp-grants/identity',{token:httpCompute.grant,cookieHeader:cookie})).status,401);
   console.log('PASS: active rated-game denial, unfinished game denial, revocation and no cookie fallback');
+  const importDb=new Database(dbPath);
+  importDb.prepare("UPDATE profiles SET chesscom_username='audit_public' WHERE user_id=1").run();
+  importDb.close();
+  const importing=await issue({scope:'local_public_imports',provider:'chesscom',confirm_imports:true});
+  await withStdio(grantEnv(importing,'local_public_imports',{PATZER_MCP_IMPORT_PROVIDER:'chesscom'}),async call=>{
+    assert.deepEqual((await call('tools/list')).tools.map(t=>t.name),['import_chesscom_games']);
+    const mark=requests().length;
+    denied(await tool(call,'get_game',{game_id:id}),/unavailable/);
+    denied(await tool(call,'import_lichess_games',{username:'audit_public',confirm_import:true}),/unavailable/);
+    denied(await tool(call,'import_chesscom_games',{username:'audit_public'}),/confirm_import/);
+    assert.equal(requests().length,mark);
+    denied(await tool(call,'import_chesscom_games',{username:'wrong',confirm_import:true}),/HTTP 403/);
+    assert.deepEqual(resultData(await tool(call,'import_chesscom_games',{username:'audit_public',confirm_import:true})),
+      {imported:1,total:1,skipped:0,duplicates:0,enriched:0});
+    const check=new Database(dbPath);
+    assert.equal(check.prepare("SELECT COUNT(*) AS n FROM games WHERE user_id=1 AND source='chesscom'").get().n,1);
+    check.prepare("DELETE FROM games WHERE user_id=1 AND source='chesscom'").run();
+    check.close();
+    assert.equal((await apiCall(importing.revoke_path,{method:'DELETE',cookieHeader:cookie})).status,200);
+    const after=requests().length;
+    denied(await tool(call,'import_chesscom_games',{username:'audit_public',confirm_import:true}),/session expired/);
+    denied(await tool(call,'import_chesscom_games',{username:'audit_public',confirm_import:true}),/connection invalidated/);
+    assert.deepEqual(requests().slice(after),[{method:'GET',path:'/api/mcp-grants/identity'}]);
+  });
+  console.log('PASS: real exclusive import-grant stdio with mock public provider, consent, ownership, and revocation');
   const bridge=launch(process.execPath,[resolve(fileURLToPath(new URL('./server.mjs',import.meta.url)))],{env:{...cleanEnv,MCP_API_KEY:key,PATZER_USERNAME:username,PATZER_PASSWORD_FILE:passwordFile,PATZER_PASSWORD:'',PATZER_URL:api,PATZER_OWNER_ID:'1',PATZER_ALLOW_LEGACY_TOOLS:'true',MCP_PORT:String(mcpPort)}});
   const mcp=`http://127.0.0.1:${mcpPort}/mcp`;
   try{await wait(`http://127.0.0.1:${mcpPort}/healthz`);}catch(e){throw Error(e.message+'; MCP stderr '+bridge._err);}

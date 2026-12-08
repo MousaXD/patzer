@@ -5,6 +5,7 @@
 // a 429 is surfaced to the user instead of retried.
 
 import { classifyTimeControl, type TimeClass } from './timeClass.js';
+import { boundedPublicBody, type ImportPermit } from './importPermit.js';
 import { Chess } from 'chess.js';
 import { importOpeningMetadata } from './importOpening.js';
 
@@ -17,7 +18,7 @@ export function isValidLichessUsername(u: string): boolean {
   return USERNAME_RE.test(u);
 }
 
-export type FetchLike = (url: string, init: { headers: Record<string, string>; signal: AbortSignal }) =>
+export type FetchLike = (url: string, init: { headers: Record<string, string>; signal: AbortSignal; redirect?:'error'|'follow'|'manual' }) =>
   Promise<{ ok: boolean; status: number; text: () => Promise<string> }>;
 
 interface LichessPlayer {
@@ -163,6 +164,7 @@ export function fetchRecentGames(
   username: string,
   opts: { max: number; since?: number },
   fetchImpl: FetchLike = fetch as unknown as FetchLike,
+  permit?:ImportPermit,
 ): Promise<LichessGame[]> {
   if (!isValidLichessUsername(username)) return Promise.reject(new Error('invalid_username'));
   const params = new URLSearchParams({
@@ -178,14 +180,18 @@ export function fetchRecentGames(
 
   return serialized(async () => {
     // The export streams; 30s is plenty for the ≤200 games a request asks for.
+    permit?.assert();
     const res = await fetchImpl(url, {
       headers: { 'User-Agent': UA, Accept: 'application/x-ndjson' },
-      signal: AbortSignal.timeout(30_000),
+      signal: permit?AbortSignal.any([permit.signal,AbortSignal.timeout(30_000)]):AbortSignal.timeout(30_000),
+      ...(permit?{redirect:'error' as const}:{}),
     });
     if (res.status === 404) throw new Error('not_found');
     if (res.status === 429) throw new Error('rate_limited');
     if (!res.ok) throw new Error(`lichess_${res.status}`);
-    return parseNdjson(await res.text());
+    const games=parseNdjson(permit?await boundedPublicBody(res as Response,permit):await res.text());
+    if(permit&&games.length>opts.max) throw new Error('mcp_import_response_too_large');
+    return games;
   });
 }
 
