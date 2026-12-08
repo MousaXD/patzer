@@ -22,17 +22,36 @@ if (process.argv[2] === '--read') {
     const {createSession,SESSION_COOKIE_NAME}=await import('../server/src/auth/sessions.ts');
     const route=(await import('../server/src/routes/insightsV2.ts')).default;
     const headers={Cookie:SESSION_COOKIE_NAME+'='+createSession(1)};
-    const times=[];
+    const gamesRoute=(await import('../server/src/routes/games.ts')).default;
+    const times=[],library=[],stall=[];
+    let insightBytes=0,libraryBytes=0;
     for(let i=0;i<3;i++) {
       const start=performance.now();
       const response=await route.request('/',{headers});
       assert.equal(response.status,200);
-      const data=await response.json();
+      const raw=await response.text();
+      insightBytes=Buffer.byteLength(raw);
+      const data=JSON.parse(raw);
       assert.equal(data.games_total,count);
       assert.equal(data.games_analyzed,expected);
       times.push(Math.round(performance.now()-start));
+      // One scheduled turn spanning synchronous route work. This is a
+      // diagnostic delay sample, not a sustained-load event-loop p95.
+      const begin=performance.now();
+      const timer=new Promise(resolve=>setImmediate(()=>resolve(Math.round(performance.now()-begin))));
+      const page=await gamesRoute.request('/?limit=40',{headers});
+      assert.equal(page.status,200);
+      const pageRaw=await page.text();
+      libraryBytes=Buffer.byteLength(pageRaw);
+      const result=JSON.parse(pageRaw);
+      assert.equal(result.total,count);
+      assert.equal(result.games.length,Math.min(40,count));
+      assert.deepEqual(result.games.map(g=>g.id),Array.from({length:Math.min(40,count)},(_,j)=>count-j));
+      assert.equal(result.games.filter(g=>g.analyzed===1).length,Math.min(count,40)-(expected<count&&count<=40?1:0));
+      library.push(Math.round(performance.now()-begin));
+      stall.push(await timer);
     }
-    console.log(JSON.stringify(times));
+    console.log(JSON.stringify({insights_ms:times,library_ms:library,library_turn_delay_ms:stall,insights_bytes:insightBytes,library_bytes:libraryBytes,max_rss_kib:process.resourceUsage().maxRSS}));
   } finally {db.close();}
   process.exit(0);
 }
@@ -72,9 +91,9 @@ try {
     ['--import','tsx',fileURLToPath(import.meta.url),'--read',join(scratch,'test.db'),String(count),String(expected)],
     {encoding:'utf8',timeout:300_000}).trim().split('\n').at(-1));
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM analysis_personal_summaries').get().n,count);
-  const signed_restart_ms=fresh();
+  const signed_restart=fresh();
   db.prepare('DELETE FROM analysis_personal_summaries').run();
-  const legacy_restart_ms=fresh();
+  const legacy_restart=fresh();
   const start=performance.now();
   let after=0,written=0;
   for (;;) {
@@ -84,11 +103,11 @@ try {
   }
   assert.equal(written,count);
   const backfill_ms=Math.round(performance.now()-start);
-  const backfilled_restart_ms=fresh();
+  const backfilled_restart=fresh();
   db.prepare("UPDATE analysis_personal_summaries SET signature=? WHERE game_id=1").run('0'.repeat(64));
-  const tampered_summary_restart_ms=fresh();
+  const tampered_summary_restart=fresh();
   db.prepare("UPDATE analyses SET moves_json='[]' WHERE game_id=1").run();
-  const corrupt_evidence_restart_ms=fresh(count-1);
-  console.log(JSON.stringify({games:count,plies,max_plies:maxPlies,signed_restart_ms,legacy_restart_ms,
-    backfill_ms,backfilled_restart_ms,tampered_summary_restart_ms,corrupt_evidence_restart_ms,corruption_control:'PASS'},null,2));
+  const corrupt_evidence_restart=fresh(count-1);
+  console.log(JSON.stringify({games:count,plies,max_plies:maxPlies,signed_restart,legacy_restart,
+    backfill_ms,backfilled_restart,tampered_summary_restart,corrupt_evidence_restart,corruption_control:'PASS'},null,2));
 } finally { db?.close(); rmSync(scratch, { recursive: true, force: true }); }
