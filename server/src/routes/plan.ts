@@ -8,9 +8,8 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import { db } from '../db.js';
 import { requireAuth } from '../auth/middleware.js';
-import { SCORING_VERSION } from '../chess/classifier.js';
 import type { Color } from '../types.js';
-import { computeProgress, reconcileGoals, parseMeta, CURRENT_ANALYSIS_SQL, type GoalKind, type GoalRow } from '../chess/goals.js';
+import { computeProgress, reconcileGoals, parseMeta, measuredAnalysisCount, type GoalKind, type GoalRow } from '../chess/goals.js';
 
 const router = new Hono();
 router.use('*', requireAuth);
@@ -64,14 +63,9 @@ function pickSeedGoals(userId: number): SeedSpec[] {
 
   // Weakest-opening detection: any (eco, color) pair played at least 3 times
   // with the worst win-rate. Skip if user has fewer than 5 analyzed games.
-  const analyzedCount = db.prepare(`
-    SELECT COUNT(*) AS c FROM analyses a
-    JOIN games g ON g.id = a.game_id
-    WHERE g.user_id = ? AND g.user_color IN ('white','black')
-      AND (${CURRENT_ANALYSIS_SQL})
-  `).get(userId, SCORING_VERSION) as { c: number };
+  const analyzedCount = measuredAnalysisCount(db,userId);
 
-  if (analyzedCount.c >= 5) {
+  if (analyzedCount >= 5) {
     interface WeakRow { eco: string; opening_name: string | null; color: Color; played: number; wins: number; score: number }
     const weak = db.prepare(`
       SELECT g.eco AS eco, g.opening_name AS opening_name, g.user_color AS color,
@@ -109,7 +103,7 @@ function pickSeedGoals(userId: number): SeedSpec[] {
     metadata: null,
   });
 
-  if (analyzedCount.c >= 1) {
+  if (analyzedCount >= 1) {
     seeds.push({
       kind: 'accuracy',
       title: 'Score 75%+ accuracy in 5 games',

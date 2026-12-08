@@ -1,13 +1,12 @@
 import { Hono } from 'hono';
 import { db } from '../db.js';
 import { requireAuth } from '../auth/middleware.js';
-import { SCORING_VERSION } from '../chess/classifier.js';
+import { admitUserAnalysis, measuredUserAccuracy, USER_ANALYSIS_COLUMNS, CURRENT_USER_EVIDENCE_SQL, type UserAnalysisRow } from '../chess/currentUserAnalysis.js';
 
 const router = new Hono();
 router.use('*', requireAuth);
 
 interface ResultRow { result: string }
-interface AccRow { accuracy_white: number | null; accuracy_black: number | null; user_color: 'white' | 'black' | null }
 
 router.get('/me', (c) => {
   const me = c.get('user');
@@ -23,16 +22,16 @@ router.get('/me', (c) => {
 
   // Average accuracy across analyses (player's side)
   const accs = db.prepare(`
-    SELECT g.user_color, a.accuracy_white, a.accuracy_black
+    SELECT ${USER_ANALYSIS_COLUMNS}
     FROM analyses a JOIN games g ON g.id = a.game_id
-    WHERE g.user_id = ? AND a.scoring_version >= ?
-      AND a.source_hash IS NOT NULL AND a.source_revision = g.source_revision
-      AND a.analysis_generation > 0
-  `).all(me.id, SCORING_VERSION) as AccRow[];
+    WHERE g.user_id = ? AND g.user_color IN ('white','black') AND (${CURRENT_USER_EVIDENCE_SQL})
+  `).iterate(me.id) as IterableIterator<UserAnalysisRow>;
   let accSum = 0; let accN = 0;
   for (const r of accs) {
-    const v = r.user_color === 'white' ? r.accuracy_white : r.accuracy_black;
-    if (typeof v === 'number') { accSum += v; accN++; }
+    const admitted=admitUserAnalysis(r);
+    if (admitted.status !== 'valid') continue;
+    const v=measuredUserAccuracy(r,admitted.analysis);
+    if (v !== null) { accSum += v; accN++; }
   }
   const avg_accuracy = accN > 0 ? Math.round((accSum / accN) * 10) / 10 : null;
 
@@ -54,6 +53,7 @@ router.get('/me', (c) => {
     losses: counts.losses ?? 0,
     draws: counts.draws ?? 0,
     avg_accuracy,
+    accuracy_games: accN,
     streak: streakKind ? { kind: streakKind, count: streak } : null,
   });
 });

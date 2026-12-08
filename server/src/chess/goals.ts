@@ -1,7 +1,7 @@
 // Shared goal reconciliation. Accept the initialized database rather than importing
 // db.ts: startup maintenance and HTTP handlers use the same scoring rules.
 import type Database from 'better-sqlite3';
-import { SCORING_VERSION } from '../chess/classifier.js';
+import { admitUserAnalysis, measuredUserAccuracy, USER_ANALYSIS_COLUMNS, CURRENT_USER_EVIDENCE_SQL, type UserAnalysisRow } from './currentUserAnalysis.js';
 
 export type GoalKind = 'puzzles_solve' | 'opening_play' | 'review_games' | 'accuracy' | 'win_streak';
 
@@ -19,11 +19,43 @@ export interface GoalRow {
   completed_at: string | null;
 }
 
-// Progress based on engine quality must never use a row made obsolete by a
-// game edit or a legacy analysis without authoritative source provenance.
-// Reuse the same current-source gate as Insights and personal Training.
-export const CURRENT_ANALYSIS_SQL = `a.scoring_version >= ? AND a.source_hash IS NOT NULL
-  AND a.source_revision = g.source_revision AND a.analysis_generation > 0`;
+// Read one joined snapshot at a time. Weekly progress must not latch a
+// false achievement from a matching revision, forged scalar, or stale PGN.
+function analyzedProgress(db: Database.Database, userId: number, row: GoalRow, minimum: number | null): number {
+  const candidates = db.prepare(`
+    SELECT ${USER_ANALYSIS_COLUMNS}
+    FROM analyses a JOIN games g ON g.id = a.game_id
+    WHERE g.user_id = ? AND datetime(a.created_at) >= datetime(?)
+      AND datetime(a.created_at) < datetime(?) AND (${CURRENT_USER_EVIDENCE_SQL})
+  `).iterate(userId, row.created_at, row.completes_at) as IterableIterator<UserAnalysisRow>;
+  let count = 0;
+  for (const candidate of candidates) {
+    const evidence = admitUserAnalysis(candidate);
+    if (evidence.status !== 'valid' || !evidence.analysis.moves.length ||
+        !evidence.analysis.moves.every(m => m.eval_before_cp !== null && m.eval_after_cp !== null)) continue;
+    if (minimum !== null) {
+      const accuracy = measuredUserAccuracy(candidate, evidence.analysis);
+      if (accuracy === null || accuracy < minimum) continue;
+    }
+    count++;
+    // Plan displays capped progress and closure only needs the target.
+    if (count >= row.target) break;
+  }
+  return count;
+}
+
+export function measuredAnalysisCount(db: Database.Database, userId: number, limit = 5): number {
+  const rows = db.prepare(`
+    SELECT ${USER_ANALYSIS_COLUMNS} FROM analyses a JOIN games g ON g.id=a.game_id
+    WHERE g.user_id=? AND g.user_color IN ('white','black') AND (${CURRENT_USER_EVIDENCE_SQL})
+  `).iterate(userId) as IterableIterator<UserAnalysisRow>;
+  let count=0;
+  for (const row of rows) {
+    const evidence=admitUserAnalysis(row);
+    if (evidence.status==='valid' && measuredUserAccuracy(row,evidence.analysis)!==null && ++count>=limit) break;
+  }
+  return count;
+}
 
 export function parseMeta(s: string | null): Record<string, unknown> | null {
   if (!s) return null;
@@ -60,27 +92,12 @@ export function computeProgress(db: Database.Database, userId: number, row: Goal
       `).get(userId, eco, color, row.created_at, row.completes_at) as { c: number };
       return r.c;
     }
-    case 'review_games': {
-      const r = db.prepare(`
-        SELECT COUNT(*) AS c FROM analyses a
-        JOIN games g ON g.id = a.game_id
-        WHERE g.user_id = ? AND datetime(a.created_at) >= datetime(?) AND datetime(a.created_at) < datetime(?)
-          AND (${CURRENT_ANALYSIS_SQL})
-      `).get(userId, row.created_at, row.completes_at, SCORING_VERSION) as { c: number };
-      return r.c;
-    }
+    case 'review_games':
+      return analyzedProgress(db,userId,row,null);
     case 'accuracy': {
       const meta = parseMeta(row.metadata);
-      const min = typeof meta?.min_accuracy === 'number' ? meta.min_accuracy : 75;
-      const r = db.prepare(`
-        SELECT COUNT(*) AS c FROM analyses a
-        JOIN games g ON g.id = a.game_id
-        WHERE g.user_id = ? AND datetime(a.created_at) >= datetime(?) AND datetime(a.created_at) < datetime(?)
-          AND (${CURRENT_ANALYSIS_SQL})
-          AND ((g.user_color='white' AND a.accuracy_white >= ?)
-            OR (g.user_color='black' AND a.accuracy_black >= ?))
-      `).get(userId, row.created_at, row.completes_at, SCORING_VERSION, min, min) as { c: number };
-      return r.c;
+      const min = typeof meta?.min_accuracy === 'number' && Number.isFinite(meta.min_accuracy) && meta.min_accuracy >= 0 && meta.min_accuracy <= 100 ? meta.min_accuracy : 75;
+      return analyzedProgress(db,userId,row,min);
     }
     case 'win_streak': {
       // A weekly goal is earned by the *best* run within its window, not the

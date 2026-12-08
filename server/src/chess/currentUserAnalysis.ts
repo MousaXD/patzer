@@ -1,4 +1,6 @@
 import { admitStoredAnalysis, type AnalysisGameSource, type StoredAnalysisRow } from './analysisSource.js';
+import { MAX_ANALYSIS_JSON, MAX_ENGINE_PROVENANCE_JSON } from './analysisEvidence.js';
+import { SCORING_VERSION } from './classifier.js';
 import type { AnalyzedMove, Color } from '../types.js';
 
 /** Select these fields together from games g JOIN analyses a. Aliasing the
@@ -36,4 +38,27 @@ export function scoredChoice(move: AnalyzedMove, color: Color): boolean {
 export function hasMeasuredAccuracy(moves: readonly AnalyzedMove[], color: Color): boolean {
   return moves.every(m => m.eval_before_cp !== null && m.eval_after_cp !== null)
     && moves.some(m => scoredChoice(m, color));
+}
+
+
+// SQL is only a cheap candidate filter, never an evidence decision. Keep
+// arbitrarily large corrupted text out of the JS heap before replay.
+export const CURRENT_USER_EVIDENCE_SQL = `
+  a.scoring_version = ${SCORING_VERSION}
+  AND length(a.source_hash) = 64 AND a.source_hash NOT GLOB '*[^0-9a-f]*'
+  AND a.source_revision = g.source_revision AND a.analysis_generation > 0
+  AND length(CAST(g.pgn AS BLOB)) <= 256000
+  AND COALESCE(length(CAST(g.start_fen AS BLOB)), 0) <= 128
+  AND length(CAST(a.moves_json AS BLOB)) <= ${MAX_ANALYSIS_JSON}
+  AND COALESCE(length(CAST(a.key_moments_json AS BLOB)), 0) <= ${MAX_ANALYSIS_JSON}
+  AND COALESCE(length(CAST(a.phase_split_json AS BLOB)), 0) <= ${MAX_ANALYSIS_JSON}
+  AND COALESCE(length(CAST(a.engine_provenance_json AS BLOB)), 0) <= ${MAX_ENGINE_PROVENANCE_JSON}
+  AND COALESCE(length(CAST(a.opening_eco AS BLOB)), 0) <= 32
+  AND COALESCE(length(CAST(a.opening_name AS BLOB)), 0) <= 256
+`;
+
+export function measuredUserAccuracy(row: UserAnalysisRow, analysis: import('../types.js').AnalysisResult): number | null {
+  if (row.user_color !== 'white' && row.user_color !== 'black') return null;
+  if (!hasMeasuredAccuracy(analysis.moves, row.user_color)) return null;
+  return row.user_color === 'white' ? analysis.accuracy_white : analysis.accuracy_black;
 }

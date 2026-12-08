@@ -1,3 +1,4 @@
+import { saveFixtureAnalysis } from './fixtures/admittedAnalysis.js';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -221,8 +222,12 @@ describe('weekly Plan uses real play and training progress', () => {
     const initial = (await goals(10)).goals;
     expect(initial.some((g) => g.kind === 'accuracy')).toBe(false);
 
-    db.prepare(`UPDATE analyses SET source_hash='fresh-fixture',source_revision=0,analysis_generation=1
-      WHERE game_id=1001`).run();
+    // A current stamp alone cannot make an empty analysis valid.
+    db.prepare(`UPDATE analyses SET source_hash='fresh-fixture',source_revision=0,analysis_generation=1 WHERE game_id=1001`).run();
+    const invalid = await plan.request('/regenerate',{method:'POST',headers:{Cookie:cookie(10)}});
+    expect((await invalid.json() as {goals:{kind:string;status:string}[]}).goals.some(g=>g.kind==='accuracy'&&g.status==='active')).toBe(false);
+    saveFixtureAnalysis(db,1001);
+    db.prepare("UPDATE analyses SET created_at=datetime('now','-1 minute') WHERE game_id=1001").run();
     const regenerate = await plan.request('/regenerate', { method: 'POST', headers: { Cookie: cookie(10) } });
     expect(regenerate.status).toBe(200);
     const result = await regenerate.json() as { goals: { kind: string; status: string; progress: number }[] };
@@ -243,9 +248,11 @@ describe('weekly Plan uses real play and training progress', () => {
     db.prepare(`UPDATE games SET pgn='1. d4 d5' WHERE id=1101`).run();
 
     expect((await goals(11)).goals).toMatchObject([{ kind: 'accuracy',status: 'active',progress: 0 }]);
-    db.prepare(`UPDATE analyses SET source_hash='current-fixture',
-      source_revision=(SELECT source_revision FROM games WHERE id=1101),
-      analysis_generation=analysis_generation+1 WHERE game_id=1101`).run();
+    saveFixtureAnalysis(db,1101);
+    // A corrupt scalar with an otherwise valid stamp must not earn a latch.
+    db.prepare('UPDATE analyses SET accuracy_white=91 WHERE game_id=1101').run();
+    expect((await goals(11)).goals).toMatchObject([{kind:'accuracy',status:'active',progress:0}]);
+    saveFixtureAnalysis(db,1101);
     expect((await goals(11)).goals).toMatchObject([{ kind: 'accuracy',status: 'completed',progress: 1 }]);
   });
 
@@ -264,7 +271,7 @@ describe('weekly Plan uses real play and training progress', () => {
       (game_id,depth,moves_json,scoring_version,source_hash,source_revision,analysis_generation)
       VALUES (?,14,'[]',?,?,0,?)`);
     addAnalysis.run(1201,SCORING_VERSION,null,0);  // Legacy/unverified
-    addAnalysis.run(1202,SCORING_VERSION,'valid-current-source',1);
+    saveFixtureAnalysis(db,1202);
 
     expect((await goals(12)).goals).toMatchObject([{
       kind: 'review_games', progress: 1, status: 'active',
@@ -274,16 +281,12 @@ describe('weekly Plan uses real play and training progress', () => {
       kind: 'review_games', progress: 0, status: 'active',
     }]);
 
-    db.prepare(`UPDATE analyses SET source_hash='reanalyzed-current-source',
-      source_revision=(SELECT source_revision FROM games WHERE id=1202),
-      analysis_generation=analysis_generation+1 WHERE game_id=1202`).run();
+    saveFixtureAnalysis(db,1202);
     expect((await goals(12)).goals).toMatchObject([{
       kind: 'review_games', progress: 1, status: 'active',
     }]);
 
-    db.prepare(`UPDATE analyses SET source_hash='proven-current-source',
-      source_revision=(SELECT source_revision FROM games WHERE id=1201),
-      analysis_generation=1 WHERE game_id=1201`).run();
+    saveFixtureAnalysis(db,1201);
     expect((await goals(12)).goals).toMatchObject([{
       kind: 'review_games', progress: 2, status: 'completed',
     }]);
