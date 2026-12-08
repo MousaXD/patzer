@@ -41,7 +41,13 @@ const stockfishLines: CoachEngine = async (fen, n) => {
       await engine.setOption("Threads", "1");
       await engine.setOption("Hash", "16");
       const r = await engine.evaluateMulti(fen, COACH_DEPTH, n);
-      return r.candidates.map((c) => ({ cp: c.cp, mate: c.mate, pv: c.pv }));
+      // AnalysisEngine scores are side-to-move; CoachEngine promises White POV.
+      const sign = new Chess(fen).turn() === "w" ? 1 : -1;
+      return r.candidates.map((c) => ({
+        cp: c.cp == null ? null : c.cp === 0 ? 0 : sign * c.cp,
+        mate: c.mate == null ? null : c.mate === 0 ? 0 : sign * c.mate,
+        pv: c.pv,
+      }));
     })();
     const timeout = new Promise<null>((res) => { timer = setTimeout(() => res(null), COACH_ENGINE_TIMEOUT_MS); });
     return await Promise.race([run, timeout]);
