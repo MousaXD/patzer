@@ -28,6 +28,11 @@ describe('recorded move actor', () => {
     expect(isPuzzleMove(move, color === 'white' ? 'black' : 'white')).toBe(false);
   });
 
+  it('does not fabricate a key-moment swing for missing evaluations', () => {
+    expect(extractKeyMoments([{ ...fixture('b', 1), eval_before_cp:null }])).toEqual([]);
+    expect(extractKeyMoments([{ ...fixture('w', 2), eval_after_cp:null }])).toEqual([]);
+  });
+
   it('does not infer an actor for malformed FEN', () => {
     const move = { ...fixture('b', 1), fen_before: 'invalid b' };
     expect(extractKeyMoments([move])).toEqual([]);

@@ -38,11 +38,11 @@ export function extractKeyMoments(moves: AnalyzedMove[], max = 5): KeyMoment[] {
   const candidates: KeyMoment[] = [];
   for (const m of moves) {
     const weight = CLASS_WEIGHT[m.classification];
-    if (!weight) continue;
+    if (!weight || m.eval_before_cp===null || m.eval_after_cp===null || !Number.isFinite(m.eval_before_cp) || !Number.isFinite(m.eval_after_cp)) continue;
     const side = moveActor(m.fen_before);
     if (!side) continue;
-    const wpBeforeWhite = cpToWinPct(m.eval_before_cp ?? 0);
-    const wpAfterWhite = cpToWinPct(m.eval_after_cp ?? 0);
+    const wpBeforeWhite = cpToWinPct(m.eval_before_cp);
+    const wpAfterWhite = cpToWinPct(m.eval_after_cp);
     const wpBefore = side === 'white' ? wpBeforeWhite : 100 - wpBeforeWhite;
     const wpAfter = side === 'white' ? wpAfterWhite : 100 - wpAfterWhite;
     const delta = Math.abs(wpBefore - wpAfter);

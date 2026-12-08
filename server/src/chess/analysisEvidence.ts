@@ -133,7 +133,7 @@ export function validEngineProvenance(value: unknown, result: AnalysisResult): v
       || !Number.isInteger(p.candidate_count) || !range(p.candidate_count, 0, 3)) return false;
     if(value.version===3 && p.history_sha256!==(p.kind==='search'
       ?searchHistoryDigest(result.moves[0]!.fen_before,result.moves.slice(0,i).map(m=>m.uci)):null)) return false;
-    if (value.version !== 1 && !validArchivedSearch(p, result.moves, i)) return false;
+    if (value.version !== 1 && !validArchivedSearch(p, result.moves, i, value.version===3)) return false;
     if (p.depth > 0) depths.push(p.depth);
     if (p.kind === 'search') continue;
     if (p.depth !== 0 || p.candidate_count !== 0) return false;
@@ -178,7 +178,7 @@ export function validEngineProvenance(value: unknown, result: AnalysisResult): v
 
 /** v2 ties raw root scores and actual legal alternatives to the exact
  * timeline. This proves internal consistency, not engine authenticity. */
-function validArchivedSearch(position: Record<string, unknown>, moves: AnalyzedMove[], index: number): boolean {
+function validArchivedSearch(position: Record<string, unknown>, moves: AnalyzedMove[], index: number, strictRanks:boolean): boolean {
   const e = position.evidence;
   const final = index === moves.length;
   const move = final ? moves[index-1]! : moves[index]!;
@@ -203,13 +203,21 @@ function validArchivedSearch(position: Record<string, unknown>, moves: AnalyzedM
   if (index > 0 && (moves[index-1]!.eval_after_cp !== white || moves[index-1]!.mate_after !== whiteMate)) return false;
   const legal = new Set(board.moves({verbose:true}).map(m=>m.lan));
   if (!(e.best === null || (typeof e.best === 'string' && legal.has(e.best)))) return false;
+  // Newly written history-aware archives cannot assert a root score
+  // without its actual scored legal rank one. Legacy descriptors remain
+  // readable under their original (weaker) historical contract.
+  if(strictRanks && searched && (!e.best || !e.pv.length || !e.candidates.length || position.depth===0))return false;
   const roots = new Set<string>();
+  let previous=Infinity;
   for (const tuple of e.candidates) {
     if (!Array.isArray(tuple) || tuple.length !== 3) return false;
     const [uci,cp,mate] = tuple;
     if (typeof uci !== 'string' || !legal.has(uci) || roots.has(uci)
       || !validRawScore({cp,mate})) return false;
     if (!roots.size && (uci !== e.best || cp !== raw.cp || mate !== raw.mate)) return false;
+    const candidateScore=normalizeEval(cp,mate,'w');
+    if(strictRanks&&candidateScore>previous)return false;
+    previous=candidateScore;
     roots.add(uci);
   }
   if (e.pv.length && e.pv[0] !== e.best) return false;
@@ -317,7 +325,7 @@ function validScoredMove(m: AnalyzedMove, legalCount: number): boolean {
   return false;
 }
 
-function validMoment(value: unknown, moves: AnalyzedMove[], seen: Set<number>): value is KeyMomentSummary {
+function validMoment(value: unknown, moves: AnalyzedMove[], seen: Set<number>, allowLegacyActor:boolean): value is KeyMomentSummary {
   if (!record(value) || !Number.isSafeInteger(value.ply)) return false;
   const ply = value.ply as number;
   const m = moves[ply - 1];
@@ -330,7 +338,7 @@ function validMoment(value: unknown, moves: AnalyzedMove[], seen: Set<number>): 
     || !range(value.win_pct_delta, 0, 100)) return false;
   const actualSide = sideOf(m.fen_before);
   // Accept only the known historical parity bug in Black-first FEN games.
-  if (value.side !== actualSide && !(sideOf(moves[0]!.fen_before) === 'black'
+  if (value.side !== actualSide && !(allowLegacyActor && sideOf(moves[0]!.fen_before) === 'black'
     && value.side === (ply % 2 ? 'white' : 'black'))) return false;
   if (m.eval_before_cp !== null && m.eval_after_cp !== null
     && !approximately(value.win_pct_delta, Math.abs(cpToWinPct(m.eval_before_cp) - cpToWinPct(m.eval_after_cp)), 0.55)) return false;
@@ -389,7 +397,7 @@ export function validateAnalysisPayload(value: unknown, scoringVersion: number):
       if (currentModel && (!record(value.engine_provenance) || (value.engine_provenance.version !== 2 && value.engine_provenance.version !== 3)) && !validScoredMove(m, legalCount)) return null;
     }
     const seen = new Set<number>();
-    if (!value.key_moments.every((moment) => validMoment(moment, moves, seen))) return null;
+    if (!value.key_moments.every((moment) => validMoment(moment, moves, seen, !(record(value.engine_provenance)&&value.engine_provenance.version===3)))) return null;
     const analysis = value as unknown as AnalysisResult;
     if (!validEngineProvenance(analysis.engine_provenance, analysis)) return null;
     if (currentModel && moves.every((m) => m.eval_before_cp !== null && m.eval_after_cp !== null)) {

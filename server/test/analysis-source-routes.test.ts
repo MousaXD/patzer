@@ -151,6 +151,8 @@ suite('actual authenticated Hono engine-source cache, bounded Stockfish depth 8'
       for (const corrupt of [
         (p:EngineProvenance)=>{p.positions[1]!.history_sha256='0'.repeat(64);},
         (p:EngineProvenance)=>{p.positions[0]!.evidence!.cp=123456;},
+        (p:EngineProvenance)=>{p.positions[0]!.evidence!.candidates[1]![1]=999999;p.positions[0]!.evidence!.candidates[1]![2]=null;},
+        (p:EngineProvenance)=>{p.positions[0]!.candidate_count=0;p.positions[0]!.evidence!.candidates=[];},
         (p:EngineProvenance)=>{p.positions[0]!.evidence!.candidates[1]=p.positions[0]!.evidence!.candidates[0]!;},
         (p:EngineProvenance)=>{p.positions[0]!.evidence!.candidates[0]![0]='a1a8';},
         (p:EngineProvenance)=>{p.positions[1]!.evidence!.pv=['a1a8'];},
@@ -188,6 +190,28 @@ suite('actual authenticated Hono engine-source cache, bounded Stockfish depth 8'
       db.prepare('DELETE FROM games WHERE id=6').run();rmSync(dir,{recursive:true,force:true});
     }
   }, 60_000);
+
+  it('rejects a newly archived Black-first actor mismatch without rewriting historical rows',async()=>{
+    const pgn='[SetUp "1"]\n[FEN "rnbqkbnr/pppppppp/8/8/8/5P2/PPPPP1PP/RNBQKBNR b KQkq - 0 1"]\n\n1... e5 2. g4 Qh4# 0-1';
+    db.prepare("INSERT INTO games(id,user_id,source,pgn,user_color,result) VALUES(7,1,'imported',?,'black','win')").run(pgn);
+    try {
+      const fresh=await post(7);
+      expect(fresh.status).toBe(200);
+      const json=await fresh.json() as {analysis:{key_moments:{side:string;ply:number}[];engine_provenance:EngineProvenance}};
+      const moments=json.analysis.key_moments;
+      expect(moments.length).toBeGreaterThan(0);
+      const bad=moments.map(m=>({...m,side:m.ply%2===1?'white':'black'}));
+      db.prepare('UPDATE analyses SET key_moments_json=? WHERE game_id=7').run(JSON.stringify(bad));
+      expect(await (await games('/7',{headers:{Cookie:cookie}})).json()).toMatchObject({analysis_status:'invalid',analysis:null});
+      // A v2 historical descriptor explicitly preserves the old projection
+      // behavior, but can no longer qualify as a fresh local cache hit.
+      const legacy=structuredClone(json.analysis.engine_provenance);
+      legacy.version=2;legacy.position_mode='fen_only';legacy.positions.forEach(p=>delete p.history_sha256);
+      db.prepare('UPDATE analyses SET engine_provenance_json=? WHERE game_id=7').run(JSON.stringify(legacy));
+      expect(await (await games('/7',{headers:{Cookie:cookie}})).json()).toMatchObject({analysis_status:'valid',analysis:{legacy_key_moment_actor_corrected:true}});
+      expect(db.prepare('SELECT key_moments_json AS raw FROM analyses WHERE game_id=7').get()).toEqual({raw:JSON.stringify(bad)});
+    }finally{db.prepare('DELETE FROM games WHERE id=7').run();}
+  },60000);
 
   it('keeps legacy provenance visible but does not reuse unknown, wrong-build, shallow or corrupt evidence', async () => {
     const fresh = await post(5);
