@@ -190,3 +190,39 @@ Exact application `1d895ab3a4808dbbbf37b7f715d9d8ab20038e5a`; same nonneutral le
 1000-game corruption control: PASS.
 
 Raw logs /tmp/patzer-phase1k.sIB10Y/bench30.log, bench300.log, bench1000.log. Previous 30/300/1000 cold signed/unsigned Insights 42/910, 127/7845, 532/20468 ms and library 59/1139, 60/1057, 36/1225 ms. 10k deferred under host pressure; no extrapolation.
+
+## Phase 1l representative workload rerun
+
+Application `8b1b22288d3b919b9068c4265b74d04de73096a9`. Separate first-request processes, nonneutral synthetic scores and legal histories; nine cases per size. All 18 independent oracle/owner cases and two corruption controls passed.
+
+| Games / plies | Cold signed/unsigned Insights ms | Cold signed/unsigned library-first ms | Materialization ms | Oracle + owner |
+|---|---:|---:|---:|---:|
+| 30 / 1200 | 34/458 | 33/491 | 316 | 9/9 |
+| 300 / 12000 | 108/4162 | 43/805 | 3995 | 9/9 |
+
+| Games / plies | Case | Insights ms (cold/warm/warm) | Library ms (cold/warm/warm) | Scheduled-turn delays ms (I / L) | Peak RSS KiB | Bytes (I / L) |
+|---|---|---|---|---|---:|---|
+| 30 / 1200 | signed_restart | 34/5/7 | 8/5/4 | 34/5/7 / 9/7/4 | 119116 | 6197 / 14565 |
+| 30 / 1200 | legacy_restart | 458/7/6 | 8/4/6 | 458/7/6 / 8/5/6 | 126112 | 6197 / 14565 |
+| 30 / 1200 | rotated_restart | 8/7/6 | 590/5/5 | 9/7/7 / 591/5/5 | 124876 | 6197 / 14565 |
+| 30 / 1200 | signed_library_first_restart | 8/7/6 | 33/5/5 | 10/9/6 / 33/6/5 | 114040 | 6197 / 14565 |
+| 30 / 1200 | legacy_library_first_restart | 7/7/5 | 491/6/5 | 7/8/5 / 491/6/5 | 126840 | 6197 / 14565 |
+| 30 / 1200 | backfilled_restart | 28/6/6 | 7/5/4 | 28/6/6 / 8/7/4 | 119336 | 6197 / 14565 |
+| 30 / 1200 | tampered_summary_restart | 9/6/9 | 82/8/5 | 9/6/10 / 82/8/5 | 118352 | 6197 / 14565 |
+| 30 / 1200 | aba_restart | 10/6/7 | 88/8/5 | 11/6/8 / 88/8/5 | 125396 | 6197 / 14565 |
+| 30 / 1200 | corrupt_evidence_restart | 7/5/7 | 50/9/5 | 8/5/8 / 50/9/5 | 117800 | 6138 / 14577 |
+| 300 / 12000 | signed_restart | 108/42/38 | 12/7/6 | 108/42/39 / 12/7/6 | 135532 | 17295 / 19531 |
+| 300 / 12000 | legacy_restart | 4162/41/36 | 10/5/4 | 4162/42/36 / 10/6/4 | 151436 | 17295 / 19531 |
+| 300 / 12000 | rotated_restart | 3044/48/42 | 502/8/8 | 3044/48/42 / 502/8/8 | 154808 | 17295 / 19531 |
+| 300 / 12000 | signed_library_first_restart | 77/42/39 | 43/7/8 | 77/42/39 / 43/7/9 | 128556 | 17295 / 19531 |
+| 300 / 12000 | legacy_library_first_restart | 3738/56/45 | 805/9/8 | 3738/56/45 / 805/10/8 | 151712 | 17295 / 19531 |
+| 300 / 12000 | backfilled_restart | 111/42/44 | 11/6/6 | 111/42/44 / 11/6/6 | 131784 | 17295 / 19531 |
+| 300 / 12000 | tampered_summary_restart | 75/45/45 | 92/7/7 | 76/45/45 / 92/8/7 | 139804 | 17295 / 19531 |
+| 300 / 12000 | aba_restart | 87/53/48 | 114/7/9 | 87/53/48 / 114/8/9 | 132136 | 17295 / 19531 |
+| 300 / 12000 | corrupt_evidence_restart | 76/43/36 | 63/8/7 | 76/43/37 / 63/9/7 | 127052 | 17295 / 19544 |
+
+Raw logs /tmp/patzer-phase1l.k0CE4O/bench30.log and bench300.log. No controlled cross-revision speedup claim. Previous 1000-game run retained, not rerun; 10k deferred under disk/swap pressure.
+
+Supplemental diagnostic a964b2a90bfaad01a2f2c399153fa4ed1e60720e (script-only; tested application unchanged): three published historical scores, 155 actually played plies, six owner-perspective stored rows, actual pinned local Stockfish depth 8 with history, exact trajectory/provenance and API aggregation/owner isolation. Seven published move anchors recorded with actual classifier labels, not independent adjudication. Reti score stops at contemporary reported resignation; no invented final moves. Source URLs in script and raw log. Not a representative independent curated label-quality corpus.
+
+Raw history results /tmp/patzer-phase1l.k0CE4O/real-history.log.
