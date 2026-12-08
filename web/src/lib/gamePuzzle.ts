@@ -7,6 +7,7 @@ export interface GamePuzzle {
   /** The authoritative source and analysis version used to build this puzzle. */
   source_revision: number;
   analysis_generation: number;
+  analysis_epoch?: number;
   fen: string;
   side_to_move: 'white' | 'black';
   played_san: string;
