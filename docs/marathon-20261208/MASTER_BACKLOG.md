@@ -23,12 +23,12 @@ Baseline `f94e34df86d0700e1376b85d8a35aff76a5e73b9`; audit integration `cbdfd5f`
 | PZ-017 | P1 | C | 1 | Training | T02 | 003 | IMPLEMENTED | Neutral engine/busy/network/stale alternatives; actual UCI/step persisted; no penalty on unavailable evidence. |
 | PZ-018 | P1 | C | 1 | Opening saves | T05 REL-07 | - | IMPLEMENTED | Acknowledged and retryable miss/review saves, stable operation IDs and transactional dedup; lost ack, queue full, account switch. |
 | PZ-019 | P1 | C | 2 | Engine broker | SF-03 PF-02 | 003 | IN PROGRESS | Global process/thread/hash limits, priority for timed play, bounded queues, cancellation/dedup; all entrypoints instrumented. |
-| PZ-020 | P2 | C | 2 | Engine lifecycle | SF-04 SF-06 | 019 | OPEN | Timeout invalidates and reaps child; safe next-request lazy restart; fake late-ready/crash and ordered queue. |
-| PZ-021 | P2 | C | 2 | UCI parser | SF-07 | 003 | OPEN | Reject fractional/nonterminal zero mate and malformed outputs; accept actual terminal evidence; legal PV regressions. |
-| PZ-022 | P3 | S | 2 | Engine cleanup | SF-08 | 019 020 | OPEN | Prove PID exit before release after forced kill; bounded non-cooperative subprocess test. |
+| PZ-020 | P2 | C | 2 | Engine lifecycle | SF-04 SF-06 | 019 | IN PROGRESS | Timeout invalidates and reaps child; safe next-request lazy restart; fake late-ready/crash and ordered queue. |
+| PZ-021 | P2 | C | 2 | UCI parser | SF-07 | 003 | IMPLEMENTED | Reject fractional/nonterminal zero mate and malformed outputs; accept actual terminal evidence; legal PV regressions. |
+| PZ-022 | P3 | S | 2 | Engine cleanup | SF-08 | 019 020 | IMPLEMENTED | Prove PID exit before release after forced kill; bounded non-cooperative subprocess test. |
 | PZ-023 | P2 | C/S | 2 | Search history | R05 | 005 | OPEN | Compare FEN vs history-aware UCI and claimable vs actual terminal draws; bounded history, no unnecessary external disclosure. |
-| PZ-024 | P2 | C/S | 2 | Classification | R06 | 005 019 | OPEN | Paired same-root/child budget and book/custom-FEN fixtures; classify only supported evidence, no unvalidated thresholds; independent holdout before empirical claims. |
-| PZ-025 | P2 | C | 2 | Accuracy | R04 | 004 | OPEN | Expose counts/availability per color/phase; actual 0 distinct from no eligible; test all-book and forced asymmetric cases. |
+| PZ-024 | P2 | C/S | 2 | Classification | R06 | 005 019 | IN PROGRESS | Paired same-root/child budget and book/custom-FEN fixtures; classify only supported evidence, no unvalidated thresholds; independent holdout before empirical claims. |
+| PZ-025 | P2 | C | 2 | Accuracy | R04 | 004 | IN PROGRESS | Expose counts/availability per color/phase; actual 0 distinct from no eligible; test all-book and forced asymmetric cases. |
 | PZ-026 | P2 | S | 3 | Review source | R07 | 004 005 | IN PROGRESS | Synchronously gate UI by exact source+generation and before/after FEN; same-game refetch A/B, late responses, notes unaffected. |
 | PZ-027 | P2 | C | 4 | Opening population | F2 T03 U6 | 007 | OPEN | All legally replayable standard-start games inform frequencies; validated analysis only for errors/accuracy; explicit exposure/known/measured coverage. |
 | PZ-028 | P2 | C/S | 3 | Notes | R08 | - | OPEN | Note-specific revision/CAS and conflict draft recovery, no analysis invalidation; two-session and retry tests. |
@@ -80,3 +80,14 @@ Cross-cutting: preserve existing optional integrations and data; never introduce
 - PZ-055: fresh-process signed and unsigned full-ply benchmarks with exact corruption controls are now available; optional historical materialization costs measured separately. No 10k full-history RSS/event-loop/rating-series certificate yet.
 
 Counts: 15 IMPLEMENTED, 7 IN PROGRESS, 41 OPEN, 0 VERIFIED (63 total). Status changes are narrow implementation assessments, not phase acceptance.
+
+## Phase 1g/1h implementation ledger supplement
+
+- PZ-001/004/005 remain IN PROGRESS: epoch fences, actual FEN actors, bounded v2 archive and explicit-NNUE cache proof materially improve admission. Still need independent full historical/all-consumer coverage, history-aware search and runtime identity evidence.
+- PZ-015 remains IMPLEMENTED: narrower concurrency, revocation during body read, completed-result/actor checks and real stdio regression. No external competitive-game detection or cloud certificate.
+- PZ-019/020 remain IN PROGRESS: process-local child/Threads/configured-Hash budget, live headroom, bounded live FIFO, timeout cleanup and restart improved. Broader shared fair scheduler, all-entrypoint contention/recovery and cross-process accounting remain open.
+- PZ-021/022 IMPLEMENTED (not VERIFIED): actual malformed score/bestmove/terminal controls and pinned-engine legal PV regressions, non-cooperative child forced-kill exit proof before releasing reserved resources; real PID checks. Narrow implementation only, not full Phase 2 acceptance.
+- PZ-024/025 IN PROGRESS: archived observed classifier inputs and independently measured bilateral accuracy; no matched-budget history-aware quality holdout, complete per-phase counts or full true-zero/forced-asymmetric gate yet.
+- PZ-026/030/055 remain IN PROGRESS: epoch-aware source/UI, unmeasured/unknown handling, signed bilateral library summaries with exact corruption controls and 1k full-ply diagnostics. No exact lifetime admitted filter membership, independent aggregate oracle, 10k-scale or comprehensive browser/accessibility proof.
+
+Counts: 17 IMPLEMENTED, 10 IN PROGRESS, 36 OPEN, 0 VERIFIED (63 total). No phase acceptance or remote operations authorized.

@@ -35,3 +35,32 @@ Same pinned Stockfish SHA-256 (see above) and Node v22.23.2/npm 11.18.0. This di
 | 300 / 29,623 | not measured | 131 / 71,63 | 16,280 / 148,123 | 18,274 | 180 |
 
 Signed-summary tamper cold 144/146/260ms; evidence corruption cold 69/110/241ms respectively; all exact corruption controls PASS. Initial historical validation remains costly. Raw evidence bytes are still digested; materialization is not yet an indexed lifetime aggregation certificate. Shared host load varies, no formal p95/RSS/event-loop measurement for these cases. Logs `/tmp/patzer-phase1f.rJDopd/bench{30,300,300long-rerun}.log`. Initial long-case failure retained in bench300long.log, corrected synthetic fixture, not a loosened terminal gate.
+
+## Phase 1g/1h realistic 1,000-game diagnostic
+
+Workload 1,000 complete synthetic legal games, 39,889 plies, synthetic scores (not independent engine evidence). Same diagnostic with three sequential Insights/library requests in each fresh child process, signed/unsigned/backfilled/tampered/corrupt cases; library page size 40, follows Insights in same process. Therefore library first request is not an independent cold-library-only measurement; unsigned library also benefits from warmed in-process summaries. Scheduled immediate delay measures that library turn, not sustained event-loop lag distribution. RSS is child maxRSS, not whole host/Stockfish process group. Compare separate runs under variable host load; first run overlapped earlier suite. No p95, production SLA or independent aggregate-oracle claim.
+
+| Metric | Before bilateral summary reuse | After bilateral summary reuse |
+|---|---:|---:|
+| Signed Insights first / next two (ms) | 285 / 122,107 | 243 / 133,132 |
+| Signed library first / next two (ms) | 830 / 864,717 | 15 / 8,8 |
+| Signed library scheduled-turn delay (ms) | 830 / 864,717 | 15 / 9,9 |
+| Unsigned Insights first / next two (ms) | 38141 / 244,129 | 19634 / 189,106 |
+| Unsigned library first / next two (ms) | 807 / 1001,754 | 13 / 6,6 |
+| Signed child maxRSS (KiB) | 158496 | 141220 |
+| Unsigned child maxRSS (KiB) | 164184 | 158000 |
+| Signed Insights / library response bytes | 3709 / 19545 | 3709 / 19545 |
+| Explicit backfill (ms) | 29688 | 24113 |
+| Backfilled Insights first / next two (ms) | 262 / 128,114 | 253 / 99,105 |
+| Tampered / corrupted first Insights (ms) | 541 / 276 | 278 / 261 |
+
+Both runs exact corruption-exclusion controls PASS. Before at a055338; after b56159d (same relevant application source as integrated 8edf1ae). Logs /tmp/patzer-phase1g.nLXABm/bench1000.log and bench1000-optimized.log. Observed first library request 55.3x faster; do not attribute entire difference to one change under uncontrolled load. No 10k full-ply run, independent library-first cold workload, full aggregate oracle, rated-history load or sustained latency certificate. Host near 96% disk utilization with heavy swap; avoid concurrent large jobs.
+
+Refreshed 30/300-game diagnostics on application 253e292, serial after operational gates (same method as 1k, exact corruption controls PASS):
+
+| Games / plies | Signed Insights first / next two (ms) | Unsigned Insights first / next two (ms) | Signed library first / next two (ms) | Library turn delay (ms) | Signed child maxRSS (KiB) | Insights / library bytes | Backfill (ms) |
+|---|---|---|---|---|---:|---|---:|
+| 30 / 1,200 | 36 / 4,6 | 565 / 5,4 | 10 / 8,5 | 10 / 9,6 | 113056 | 2532 / 14576 | 443 |
+| 300 / 12,000 | 100 / 39,38 | 5462 / 32,29 | 11 / 8,6 | 11 / 9,7 | 126704 | 3700 / 19542 | 5106 |
+
+Backfilled restart first Insights 36/102 ms respectively; tampered 79/159 ms, corrupted 67/152 ms. Raw logs /tmp/patzer-phase1h.TOxHOO/bench30.log and bench300.log. No 10k workload or independent rating-history/aggregate oracle certificate.
