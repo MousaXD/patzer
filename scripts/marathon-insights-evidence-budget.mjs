@@ -9,6 +9,8 @@ import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { Chess } from 'chess.js';
 
+const count = Number(process.argv[2] ?? 30);
+assert(Number.isSafeInteger(count) && count >= 1 && count <= 12000, 'game count must be 1..12000');
 const scratch = mkdtempSync(join(tmpdir(), 'patzer-insights-evidence-budget-'));
 Object.assign(process.env, { DB_PATH: join(scratch, 'test.db'), SESSION_SECRET: 'synthetic-evidence-budget', ENGINE_BACKEND: 'local', OIDC_ISSUER: '', OIDC_CLIENT_ID: '' });
 let db;
@@ -23,7 +25,7 @@ try {
   let seed = 3789532;
   let plies = 0;
   db.transaction(() => {
-    for (let i = 1; i <= 30; i++) {
+    for (let i = 1; i <= count; i++) {
       const board = new Chess();
       for (let j = 0; j < 40 && !board.isGameOver(); j++) {
         const moves = board.moves({ verbose: true });
@@ -41,8 +43,8 @@ try {
     const response = await route.request('/', { headers });
     assert.equal(response.status, 200);
     const data = await response.json();
-    assert.equal(data.games_total, 30);
-    assert.equal(data.games_analyzed, 30);
+    assert.equal(data.games_total, count);
+    assert.equal(data.games_analyzed, count);
     times.push(Math.round(performance.now() - start));
   }
   // Keep the same stamps and mutate only the evidence. No cached summary
@@ -50,6 +52,6 @@ try {
   db.prepare("UPDATE analyses SET moves_json='[]' WHERE game_id=1").run();
   const changed = await route.request('/', { headers });
   assert.equal(changed.status, 200);
-  assert.equal((await changed.json()).games_analyzed, 29);
-  console.log(JSON.stringify({ games: 30, plies, samples_ms: times, corruption_control: 'PASS' }, null, 2));
+  assert.equal((await changed.json()).games_analyzed, count - 1);
+  console.log(JSON.stringify({ games: count, plies, samples_ms: times, corruption_control: 'PASS' }, null, 2));
 } finally { db?.close(); rmSync(scratch, { recursive: true, force: true }); }
