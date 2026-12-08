@@ -36,7 +36,7 @@ try {
   const pgn='[Event "Audit"]\n[Site "Local"]\n[Date "2026.11.07"]\n[Round "1"]\n[White "Test"]\n[Black "Opponent"]\n[Result "1-0"]\n\n1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 1-0';
   const id=Number(db.prepare('INSERT INTO games (user_id,source,pgn,white,black,result,user_color) VALUES (1,\'imported\',?,?,?,?,?)').run(pgn,'Test','Opponent','win','white').lastInsertRowid);
   db.close();
-  const bridge=launch(process.execPath,[resolve(fileURLToPath(new URL('./server.mjs',import.meta.url)))],{env:{...process.env,MCP_API_KEY:key,PATZER_USERNAME:username,PATZER_PASSWORD_FILE:passwordFile,PATZER_PASSWORD:'',PATZER_URL:api,MCP_PORT:String(mcpPort)}});
+  const bridge=launch(process.execPath,[resolve(fileURLToPath(new URL('./server.mjs',import.meta.url)))],{env:{...process.env,MCP_API_KEY:key,PATZER_USERNAME:username,PATZER_PASSWORD_FILE:passwordFile,PATZER_PASSWORD:'',PATZER_URL:api,PATZER_OWNER_ID:'1',PATZER_ALLOW_LEGACY_TOOLS:'true',MCP_PORT:String(mcpPort)}});
   const mcp=`http://127.0.0.1:${mcpPort}/mcp`;
   try{await wait(`http://127.0.0.1:${mcpPort}/healthz`);}catch(e){throw Error(e.message+'; MCP stderr '+bridge._err);}
   const list=await rpc(mcp,'tools/call',{name:'list_games',arguments:{limit:10}});

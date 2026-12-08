@@ -4,16 +4,20 @@
 
 ## Architecture and current limitations
 
-Patzer's existing API is cookie-authenticated and is not natively an MCP server. This fork adds two separate transports for the same eight tools:
+Patzer's existing API is cookie-authenticated and is not natively an MCP server. This fork adds two separate transports for the same capability-gated tools:
 
 - **`stdio.mjs` (recommended for ChatGPT):** A stdio MCP process that OpenAI `tunnel-client` launches locally, using OpenAI Secure MCP Tunnel. No inbound TCP port or Tailscale Funnel is needed.
 - **`server.mjs` (local debugging and clients supporting arbitrary headers):** HTTP Streamable MCP, loopback-only at 127.0.0.1:8811, requiring a 32+ character `MCP_API_KEY` Bearer token. **Do not use this as a direct ChatGPT web connection:** ChatGPT does not present custom API keys to third-party MCP services. This transport must not be exposed via an unauthenticated public proxy.
 
-Both transports authenticate to Patzer through `/api/auth/login` using locally configured Patzer credentials. They access games only through Patzer's existing account-scoped API. Neither reads or modifies your historical `data/chess.db` directly. No database migrations or original gateway changes.
+Both transports authenticate to Patzer through `/api/auth/login` using locally configured Patzer credentials. They verify the returned username and numeric account ID, then check the session principal through `/api/auth/me` before forwarding each tool request. Set `PATZER_OWNER_ID` to the expected numeric account ID to also bind the initial login to that ID. A mismatched identity or expired session invalidates the process's connection; the bridge will not automatically log in again after a 401. Explicitly reconnect after reviewing the account configuration. Redirects are not followed. Neither transport reads or modifies your historical `data/chess.db` directly.
 
 ### Available tools
 
-`list_games`, `get_game`, `analyze_game`, `analyze_position`, `get_game_review`, `generate_game_review`, `import_chesscom_games`, `import_lichess_games`.
+By default, only cached reads are discoverable and callable: `list_games`, `get_game`, and `get_game_review`.
+
+For a trusted single-owner legacy workflow, explicitly set `PATZER_ALLOW_LEGACY_TOOLS=true` in the private local configuration and restart the bridge to enable `analyze_game`, `analyze_position`, `generate_game_review`, `import_chesscom_games`, and `import_lichess_games`. Disabled tool calls are rejected before contacting Patzer. Use engine tools only for completed games or independent study, never during competitive play.
+
+This restriction is enforced in the bridge, not by a scoped REST delegation token. The legacy opt-in still uses the full account session and the server's configured engine backend; it does not enforce local-only engine use or completed-game admission. The bridge does not authenticate individual ChatGPT callers. Keep it private to its configured owner; do not share it across users.
 
 Importing games and generating reviews create/modify Patzer records. Stockfish analysis caches results and uses CPU; generating AI prose requires a separately configured LLM in Patzer. Patzer's `/api/games` **supports server-side pagination**, but this version of the MCP `list_games` tool makes **one request capped at 100 recent games**. For the complete stored history, use the web Library's pagination and search. The MCP import tools remain limited to 200 **recent** games per call; **Library → Import all games** handles full public Chess.com/Lichess history.
 

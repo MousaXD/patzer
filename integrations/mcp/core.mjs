@@ -17,7 +17,12 @@ if (existsSync(envFile)) {
   }
 }
 const apiBase = process.env.PATZER_URL || 'http://127.0.0.1:8800';
-const username = process.env.PATZER_USERNAME || '';
+const username = (process.env.PATZER_USERNAME || '').trim();
+const expectedId = process.env.PATZER_OWNER_ID;
+if (expectedId !== undefined && (!/^[1-9]\d*$/.test(expectedId) || !Number.isSafeInteger(Number(expectedId)))) {
+  throw Error('PATZER_OWNER_ID must be a positive integer');
+}
+const legacyTools = process.env.PATZER_ALLOW_LEGACY_TOOLS === 'true';
 const password = process.env.PATZER_PASSWORD_FILE
   ? readFileSync(process.env.PATZER_PASSWORD_FILE, 'utf8').replace(/\r?\n$/, '')
   : (process.env.PATZER_PASSWORD || '');
@@ -38,6 +43,8 @@ if (!isLoopback && parsedApi.protocol !== 'https:') {
 }
 let cookie = '';
 let authInProgress;
+let ownerId;
+let revoked = false;
 
 const defs = [
   { name: 'list_games', description: 'List your saved Patzer chess games. Read only.', inputSchema: { type: 'object', properties: { limit: { type: 'integer', minimum: 1, maximum: 100, description: 'Maximum recent games to return' } }, additionalProperties: false } },
@@ -55,6 +62,8 @@ for (const d of defs) {
   d.annotations = { readOnlyHint: readOnly, destructiveHint: false, openWorldHint: d.name.startsWith('import_'), idempotentHint: !d.name.startsWith('import_') && d.name !== 'generate_game_review' };
 }
 const byName = new Map(defs.map(d => [d.name, d]));
+const cachedReads = new Set(['list_games', 'get_game', 'get_game_review']);
+const enabled = n => cachedReads.has(n) || (legacyTools && byName.has(n));
 function fail(message) { throw new Error(message); }
 function integer(v, name, min, max, fallback) {
   if (v === undefined && fallback !== undefined) return fallback;
@@ -75,11 +84,31 @@ function checkArgs(n, a) {
   if (n.startsWith('import_')) { name(a.username,n==='import_chesscom_games'?40:30); integer(a.limit,'limit',1,200,20); }
   if (n==='list_games') {if(a.limit!==undefined) integer(a.limit,'limit',1,100); }
 }
+function revoke(message) {
+  revoked = true;
+  cookie = '';
+  fail(message);
+}
+function checkActive() {
+  if (revoked) fail('Patzer connection invalidated; reconnect explicitly');
+}
+function verifyOwner(user) {
+  if (!user || !Number.isSafeInteger(user.id) || user.id <= 0 || user.username !== username
+    || (expectedId !== undefined && user.id !== Number(expectedId))
+    || (ownerId !== undefined && user.id !== ownerId)) {
+    revoke('Patzer account identity mismatch; reconnect explicitly');
+  }
+  ownerId = user.id;
+}
 async function login() {
+  checkActive();
   if (authInProgress) return authInProgress;
   authInProgress = (async () => {
-    const res = await fetch(new URL('/api/auth/login', apiBase), {method:'POST', headers:{'Content-Type':'application/json','X-Requested-With':'patzer'}, body:JSON.stringify({username,password}), signal:AbortSignal.timeout(12000)});
+    const res = await fetch(new URL('/api/auth/login', apiBase), {method:'POST', redirect:'error', headers:{'Content-Type':'application/json','X-Requested-With':'patzer'}, body:JSON.stringify({username,password}), signal:AbortSignal.timeout(12000)});
+    if (res.status === 401) revoke('Patzer authentication failed; reconnect explicitly');
     if (!res.ok) throw Error(`Patzer login failed (HTTP ${res.status})`);
+    const body = await res.json().catch(() => null);
+    verifyOwner(body?.user);
     const header = res.headers.get('set-cookie') || '';
     const first = header.split(';')[0];
     if (!first.includes('=')) throw Error('Patzer did not return a session cookie');
@@ -87,11 +116,21 @@ async function login() {
   })();
   try { await authInProgress; } finally { authInProgress=undefined; }
 }
-async function request(path, method='GET', data, retry=true) {
+async function request(path, method='GET', data) {
+  checkActive();
   if (!cookie) await login();
-  const response=await fetch(new URL(path,apiBase),{method,headers:{'Cookie':cookie,'X-Requested-With':'patzer',...(data!==undefined?{'Content-Type':'application/json'}:{})},body:data===undefined?undefined:JSON.stringify(data),signal:AbortSignal.timeout(180000)});
-  if(response.status===401 && retry){cookie=''; return request(path,method,data,false);}
-  if(response.status===401) throw Error('Patzer session expired / authentication failed');
+  checkActive();
+  const session = cookie;
+  // Check the cookie's actual principal before forwarding any game request.
+  const identity = await fetch(new URL('/api/auth/me', apiBase), {redirect:'error', headers:{Cookie:session,'X-Requested-With':'patzer'}, signal:AbortSignal.timeout(12000)});
+  if (identity.status === 401) revoke('Patzer session expired; reconnect explicitly');
+  if (!identity.ok) fail(`Patzer identity check failed (HTTP ${identity.status})`);
+  const account = await identity.json().catch(() => null);
+  checkActive();
+  verifyOwner(account?.user);
+  const response=await fetch(new URL(path,apiBase),{method,redirect:'error',headers:{'Cookie':session,'X-Requested-With':'patzer',...(data!==undefined?{'Content-Type':'application/json'}:{})},body:data===undefined?undefined:JSON.stringify(data),signal:AbortSignal.timeout(180000)});
+  if(response.status===401) revoke('Patzer session expired; reconnect explicitly');
+  checkActive();
   if(!response.ok) {const body=(await response.text()).slice(0,500); throw Error(`Patzer HTTP ${response.status}: ${body}`);}
   if(response.headers.get('content-type')?.includes('text/event-stream')) {
     const raw=await response.text();
@@ -103,6 +142,7 @@ async function request(path, method='GET', data, retry=true) {
   return response.json();
 }
 async function callTool(n,a) {
+  if (!enabled(n)) fail('Tool unavailable in this connection');
   checkArgs(n,a);
   switch(n) {
     case 'list_games': { const p=new URLSearchParams();if(a.limit!==undefined)p.set('limit',String(a.limit));return request(`/api/games${p.size?'?'+p:''}`); }
@@ -122,7 +162,7 @@ export async function dispatch(msg) {
   if(msg.id===undefined) return null; // JSON-RPC notification
   if(msg.method==='initialize') return rpc(msg.id,{protocolVersion:'2025-03-26',capabilities:{tools:{listChanged:false}},serverInfo:{name:'patzer-mcp',version:'0.2.0'}});
   if(msg.method==='ping') return rpc(msg.id,{});
-  if(msg.method==='tools/list') return rpc(msg.id,{tools:defs});
+  if(msg.method==='tools/list') return rpc(msg.id,{tools:defs.filter(d => enabled(d.name))});
   if(msg.method==='tools/call') {
     try { const n=msg.params?.name;const out=await callTool(n,msg.params?.arguments??{});return rpc(msg.id,{content:[{type:'text',text:JSON.stringify(out)}]}); }
     catch(e){return rpc(msg.id,{isError:true,content:[{type:'text',text:e.message}]});}
