@@ -18,10 +18,13 @@ const stamp = { source_revision: 0, analysis_generation: 1 };
 const unavailable = { ok: null, engine: false, error: 'evaluation_unavailable' };
 const score = (cp: unknown, mate: unknown) => ({ cp, mate });
 
-async function check(uci = 'g1f3', game_id = 1) {
+function currentStamp(gameId = 1) {
+  return db.prepare('SELECT g.analysis_epoch, g.source_revision, a.analysis_generation FROM games g JOIN analyses a ON a.game_id=g.id WHERE g.id=?').get(gameId) as typeof stamp & { analysis_epoch: number };
+}
+async function check(uci = 'g1f3', game_id = 1, captured: typeof stamp & { analysis_epoch?: number } = currentStamp(game_id)) {
   const response = await router.request('/check', {
     method: 'POST', headers: { Cookie: cookie, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ game_id, ply: 1, ...stamp, step: 0, uci }),
+    body: JSON.stringify({ game_id, ply: 1, ...captured, step: 0, uci }),
   });
   return { status: response.status, body: await response.json() };
 }
@@ -131,6 +134,27 @@ describe('personal puzzle alternative evidence', () => {
     } finally {
       db.prepare('UPDATE analyses SET moves_json = ? WHERE game_id = 1').run(original.moves_json);
     }
+  });
+
+  it('rejects byte-identical evidence ABA during engine shutdown and stale submission', async () => {
+    const captured = currentStamp();
+    const original = db.prepare('SELECT moves_json FROM analyses WHERE game_id=1').get() as { moves_json: string };
+    mocks.evaluate.mockResolvedValue(score(0, null));
+    mocks.quit.mockImplementationOnce(async () => {
+      db.prepare('UPDATE analyses SET moves_json=? WHERE game_id=1').run('[]');
+      db.prepare('UPDATE analyses SET moves_json=? WHERE game_id=1').run(original.moves_json);
+    });
+    expect(await check('g1f3', 1, captured)).toEqual({ status: 409, body: { error: 'stale_puzzle' } });
+    expect(await check('g1f3', 1, stamp)).toEqual({ status: 409, body: { error: 'stale_puzzle' } });
+    expect(await check()).toEqual({ status: 200, body: { ok: true } });
+    const attempt = (snapshot: typeof captured) => router.request('/attempt', {
+      method:'POST', headers:{Cookie:cookie,'Content-Type':'application/json'},
+      body:JSON.stringify({game_id:1,ply:1,...snapshot,solved:true,attempted_uci:'e2e4'}),
+    });
+    expect((await attempt(captured)).status).toBe(409);
+    expect(db.prepare('SELECT COUNT(*) AS n FROM puzzle_attempts').get()).toEqual({ n: 0 });
+    expect((await attempt(currentStamp())).status).toBe(200);
+    db.prepare('DELETE FROM puzzle_attempts WHERE game_id=1').run();
   });
 
   it('rejects PGN ABA during a successful search', async () => {

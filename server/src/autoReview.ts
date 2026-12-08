@@ -24,6 +24,7 @@ interface ReviewRow extends AnalysisRow {
   opponent_rating_before: number | null;
   user_rd_before: number | null;
   current_source_revision: number;
+  current_analysis_epoch: number;
   created_at: string;
   scoring_version: number;
   prose_json: string | null;
@@ -66,7 +67,7 @@ async function sweep(): Promise<void> {
   const selectNext = db.prepare(`
     SELECT g.id AS game_id, g.pgn, g.user_id, g.user_color, g.result,
            g.start_fen, g.opponent_rating_before, g.user_rd_before,
-           g.source_revision AS current_source_revision,
+           g.source_revision AS current_source_revision, g.analysis_epoch AS current_analysis_epoch,
            a.depth, a.accuracy_white, a.accuracy_black,
            a.estimated_elo_white, a.estimated_elo_black,
            a.performance_white, a.performance_black,

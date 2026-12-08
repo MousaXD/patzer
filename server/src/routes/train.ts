@@ -27,6 +27,7 @@ interface PuzzleCandidate extends UserAnalysisRow {
   user_color: 'white' | 'black';
   source_revision: number;
   analysis_generation: number;
+  current_analysis_epoch: number;
   end_time: string | null;
   white: string;
   black: string;
@@ -47,11 +48,12 @@ function samePuzzle(attempt: AttemptRow, move: AnalyzedMove): boolean {
 const todayOf = (v: unknown) => dayOf(typeof v === 'string' ? v : null);
 
 const GAME_SQL = `
-  SELECT ${USER_ANALYSIS_COLUMNS}, g.end_time, g.white, g.black
+  SELECT ${USER_ANALYSIS_COLUMNS}, g.analysis_epoch AS current_analysis_epoch, g.end_time, g.white, g.black
   FROM analyses a JOIN games g ON g.id = a.game_id
   WHERE g.user_id = ? AND g.user_color IN ('white', 'black') AND (${CURRENT_USER_EVIDENCE_SQL})`;
 
 function admittedMoves(row: PuzzleCandidate): AnalyzedMove[] | null {
+  if (!Number.isSafeInteger(row.current_analysis_epoch) || row.current_analysis_epoch < row.analysis_generation) return null;
   const admitted = admitUserAnalysis(row);
   return admitted.status === 'valid' ? admitted.analysis.moves : null;
 }
@@ -82,6 +84,7 @@ function toPuzzle(r: PuzzleCandidate, m: AnalyzedMove, review: boolean) {
     ply: m.ply,
     source_revision: r.source_revision,
     analysis_generation: r.analysis_generation,
+    analysis_epoch: r.current_analysis_epoch,
     fen: m.fen_before,
     side_to_move: r.user_color,
     played_san: m.san,
@@ -243,10 +246,14 @@ const uciSchema = z.string().regex(/^[a-h][1-8][a-h][1-8][nbrq]?$/i);
 const snapshotSchema = {
   source_revision: z.number().int().nonnegative(),
   analysis_generation: z.number().int().positive(),
+  analysis_epoch: z.number().int().nonnegative().optional(),
 };
-function matchesSnapshot(game: PuzzleCandidate, snapshot: { source_revision: number; analysis_generation: number }) {
+function matchesSnapshot(game: PuzzleCandidate, snapshot: { source_revision: number; analysis_generation: number; analysis_epoch?: number }) {
   return game.source_revision === snapshot.source_revision
-    && game.analysis_generation === snapshot.analysis_generation;
+    && game.analysis_generation === snapshot.analysis_generation
+    // Old clients can submit only if no intervening evidence mutation occurred
+    // after the generation was written. A new client must echo the exact epoch.
+    && game.current_analysis_epoch === (snapshot.analysis_epoch ?? snapshot.analysis_generation);
 }
 
 // Compare exact raw evidence, not only the generation/revision or puzzle's

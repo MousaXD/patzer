@@ -16,6 +16,7 @@ export interface ReviewEvidenceGame {
   opponent_rating_before?: number | null;
   user_rd_before?: number | null;
   current_source_revision?: number;
+  current_analysis_epoch?: number;
 }
 
 export interface ReviewEvidenceAnalysis {
@@ -47,7 +48,9 @@ export function checkReviewAnalysisSource(
   game: ReviewEvidenceGame,
   analysis: ReviewEvidenceAnalysis,
 ): ReviewSourceIssue | null {
-  if (typeof game.current_source_revision !== 'number'
+  if (!Number.isSafeInteger(game.current_analysis_epoch)
+    || (game.current_analysis_epoch ?? -1) < (analysis.analysis_generation ?? 1)
+    || typeof game.current_source_revision !== 'number'
     || game.start_fen === undefined || game.opponent_rating_before === undefined
     || game.user_rd_before === undefined) return 'analysis_source_stale';
   const admitted = admitStoredAnalysis({
@@ -106,5 +109,8 @@ export function reviewSourceDigest(
   // Non-null descriptors bind the original bytes, including their presence,
   // so an edit without a generation increment cannot reuse earlier prose.
   if (source.engine_provenance_json != null) evidence.push('engine-provenance-v1', source.engine_provenance_json);
+  // Actual report snapshots always supply this epoch. Pre-epoch prose stays
+  // stored, but cannot be attested as current by the live report route.
+  if (game.current_analysis_epoch !== undefined) evidence.push('analysis-epoch-v1', game.current_analysis_epoch);
   return createHash('sha256').update(JSON.stringify(evidence)).digest('hex');
 }

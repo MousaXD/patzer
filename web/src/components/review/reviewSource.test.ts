@@ -72,3 +72,8 @@ describe('AI report source identity', () => {
     expect(reviewSourceKey(1, pgn, old, true, 0)).toBeNull();
   });
 });
+
+it('fences byte-identical evidence at a newer write epoch', () => {
+  expect(reviewSourceKey(1, pgn, first, false, 0, 1)).not.toBe(reviewSourceKey(1, pgn, first, false, 0, 3));
+  expect(reviewSourceKey(1, pgn, first, false, 0, 0)).toBeNull();
+});

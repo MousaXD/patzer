@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Chess } from 'chess.js';
+import Database from 'better-sqlite3';
 import type { AnalyzedMove } from '../src/types.js';
 import { SCORING_VERSION, normalizeEval } from '../src/chess/classifier.js';
 import { recalculateAnalysisFromMoves } from '../src/chess/accuracyBackfill.js';
@@ -130,6 +131,33 @@ describe('authenticated Review source consistency (actual Hono + SQLite)', () =>
     expect(analysisRow()?.prose_json).toContain('source_integrity');
     db.prepare(`UPDATE games SET notes = 'harmless', bookmarked = 1 WHERE id = 1`).run();
     expect((await get()).body.review).toEqual(initial.body.review);
+  });
+
+  it('rejects cached and in-flight prose across exact-payload ABA from another connection', async () => {
+    expect((await generate()).body).toContain('event: done');
+    const original = analysisRow()!;
+    const writer = new Database(join(dir, 'fixture.db'));
+    const aba = () => {
+      writer.prepare('UPDATE analyses SET moves_json=? WHERE game_id=1').run('[]');
+      writer.prepare('UPDATE analyses SET moves_json=? WHERE game_id=1').run(original.moves_json);
+    };
+    try {
+      aba();
+      expect((await get()).body).toMatchObject({review:null, stale:true, reason:'unverifiable_or_changed_source'});
+      expect(analysisRow()?.prose_json).toBe(original.prose_json);
+      expect((await generate()).body).toContain('event: done');
+      const refreshed = analysisRow()?.prose_json;
+      model.enabled = true;
+      const entered = new Promise<void>(resolve => { model.entered = resolve; });
+      const pending = generate();
+      await entered;
+      aba();
+      const outcome = await pending;
+      expect(model.aborted).toBe(true);
+      expect(outcome.body).toContain('review_source_changed');
+      expect(outcome.body).not.toContain('event: done');
+      expect(analysisRow()?.prose_json).toBe(refreshed);
+    } finally { writer.close(); }
   });
 
   it('does not serve or generate a personal report with unknown ownership', async () => {

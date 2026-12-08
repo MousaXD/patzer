@@ -223,7 +223,7 @@ type Status = 'play' | 'checking' | 'unavailable' | 'wrong' | 'solved' | 'shown'
 
 interface AttemptResult { counted: boolean; done: boolean; due_on: string | null }
 interface AttemptPayload {
-  game_id: number; ply: number; source_revision: number; analysis_generation: number;
+  game_id: number; ply: number; source_revision: number; analysis_generation: number; analysis_epoch?: number;
   solved: boolean; attempted_uci?: string; today: string;
 }
 type AttemptSaveState = 'idle' | 'pending' | 'saved' | 'error' | 'stale';
@@ -302,7 +302,7 @@ function OwnPuzzle({ puzzle, onNext, onLeaveUnsaved }: { puzzle: Puzzle; onNext:
     if (attemptRef.current) return;
     const body: AttemptPayload = {
       game_id: puzzle.game_id, ply: puzzle.ply,
-      source_revision: puzzle.source_revision, analysis_generation: puzzle.analysis_generation,
+      source_revision: puzzle.source_revision, analysis_generation: puzzle.analysis_generation, analysis_epoch: puzzle.analysis_epoch,
       solved, attempted_uci: attempted, today: localDay(),
     };
     attemptRef.current = body;
@@ -388,7 +388,7 @@ function OwnPuzzle({ puzzle, onNext, onLeaveUnsaved }: { puzzle: Puzzle; onNext:
     setStatus('checking');
     api.post<{ ok: boolean | null; engine?: boolean }>('/api/train/check', {
       game_id: puzzle.game_id, ply: puzzle.ply,
-      source_revision: puzzle.source_revision, analysis_generation: puzzle.analysis_generation,
+      source_revision: puzzle.source_revision, analysis_generation: puzzle.analysis_generation, analysis_epoch: puzzle.analysis_epoch,
       step: n, uci,
     })
       .then((r) => {

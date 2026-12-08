@@ -45,7 +45,7 @@ import { parseFromPosition, playFromPosition, playFromUrl } from '../lib/fromPos
 import type { AnalysisResult, AnalyzedMove } from '../types';
 
 interface GameDetail {
-  game: { id: number; pgn: string; white: string; black: string; result: string; user_color: 'white' | 'black' | null; eco?: string | null; opening_name?: string | null; bookmarked?: number | null; notes?: string | null; start_fen?: string | null; source_revision: number };
+  game: { id: number; pgn: string; white: string; black: string; result: string; user_color: 'white' | 'black' | null; eco?: string | null; opening_name?: string | null; bookmarked?: number | null; notes?: string | null; start_fen?: string | null; source_revision: number; analysis_epoch?: number };
   analysis: {
     scoring_version: number; source_hash: string | null;
     source_revision: number | null; analysis_generation: number;
@@ -235,8 +235,8 @@ function GameAnalyzerView() {
   // Render only the analysis carried by the current stamped detail response.
   // Never install an independent POST result or an effect-delayed snapshot.
   const displaySource = useMemo(() => data && !data.analysis_unverified
-    ? reviewSourceKey(gameId, data.game.pgn, data.analysis, data.analysis_stale, data.game.source_revision)
-    : null, [gameId, data?.game.pgn, data?.analysis, data?.analysis_stale, data?.analysis_unverified, data?.game.source_revision]);
+    ? reviewSourceKey(gameId, data.game.pgn, data.analysis, data.analysis_stale, data.game.source_revision, data.game.analysis_epoch)
+    : null, [gameId, data?.game.pgn, data?.analysis, data?.analysis_stale, data?.analysis_unverified, data?.game.source_revision, data?.game.analysis_epoch]);
   const cachedAnalysisInvalid = needsFreshReviewAnalysis(data?.analysis, decodedStoredReview)
     || (!!data?.analysis && !displaySource);
   const analysis = useMemo<AnalysisResult | null>(() => {

@@ -40,6 +40,7 @@ export interface ReviewCacheGame {
   opponent_rating_before?: number | null;
   user_rd_before?: number | null;
   current_source_revision?: number;
+  current_analysis_epoch?: number;
 }
 
 /** Read-only LLM watchdog. Checks the exact same evidence as the final CAS,
@@ -55,7 +56,7 @@ export function isReviewSourceUnchanged(
   const current = database.prepare(`
     SELECT a.*, g.pgn, g.user_color, g.result, g.user_id,
            g.start_fen, g.opponent_rating_before, g.user_rd_before,
-           g.source_revision AS current_source_revision,
+           g.source_revision AS current_source_revision, g.analysis_epoch AS current_analysis_epoch,
            p.language, p.audience
       FROM analyses a JOIN games g ON g.id = a.game_id
       JOIN profiles p ON p.user_id = g.user_id
@@ -67,6 +68,9 @@ export function isReviewSourceUnchanged(
     && Number.isSafeInteger(source.source_revision)
     && Number.isSafeInteger(source.analysis_generation)
     && (source.analysis_generation ?? 0) > 0
+    && Number.isSafeInteger(game.current_analysis_epoch)
+    && (game.current_analysis_epoch ?? -1) >= (source.analysis_generation ?? 1)
+    && current.current_analysis_epoch === game.current_analysis_epoch
     && current.current_source_revision === game.current_source_revision
     && current.current_source_revision === source.source_revision
     && current.source_hash === source.source_hash
@@ -99,6 +103,8 @@ export function saveReviewIfFresh(
   if (!source.source_hash || !Number.isSafeInteger(source.source_revision)
     || !Number.isSafeInteger(source.analysis_generation)
     || (source.analysis_generation ?? 0) < 1
+    || !Number.isSafeInteger(game.current_analysis_epoch)
+    || (game.current_analysis_epoch ?? -1) < (source.analysis_generation ?? 1)
     || game.current_source_revision !== source.source_revision) return false;
   const payload = withProvenance && review && typeof review === 'object' && !Array.isArray(review)
     ? { ...review, accuracy_model_version: source.scoring_version,
@@ -123,7 +129,7 @@ export function saveReviewIfFresh(
          SELECT 1 FROM games g
           WHERE g.id = analyses.game_id AND g.user_id = ?
             AND g.pgn IS ? AND g.user_color IS ?
-            AND g.source_revision = ? AND g.start_fen IS ?
+            AND g.source_revision = ? AND g.analysis_epoch = ? AND g.start_fen IS ?
             AND g.opponent_rating_before IS ? AND g.user_rd_before IS ?
             AND (? = 0 OR g.result IS ?)
        )
@@ -145,7 +151,7 @@ export function saveReviewIfFresh(
     source.prose_lang, source.prose_audience,
     Number(source.created_at !== undefined), source.created_at ?? null,
     game.user_id, game.pgn, game.user_color,
-    game.current_source_revision, game.start_fen ?? null,
+    game.current_source_revision, game.current_analysis_epoch, game.start_fen ?? null,
     game.opponent_rating_before ?? null, game.user_rd_before ?? null,
     Number(Object.hasOwn(game, 'result')), game.result ?? null,
     game.user_id, language, audience,
