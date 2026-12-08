@@ -96,7 +96,12 @@ interface PvpPlayer { user_id: number; ws: WebSocket | null; display_name: strin
 interface PvpSession {
   kind: 'pvp';
   game_id: number;
+  whiteGameId: number;
+  blackGameId: number;
   external_id: string;
+  persistedPgn: string;
+  persistedWhiteRevision: number;
+  persistedBlackRevision: number;
   chess: Chess;
   white: PvpPlayer;
   black: PvpPlayer;
@@ -117,11 +122,9 @@ interface PvpSession {
   rematchGame: { whiteGameId: number; blackGameId: number } | null;
 }
 
-// Keyed by the pair's shared external_id, NOT a games row id: each player has
-// their own row (own id) for the same game, and both must land in one session.
-// Keying by row id (pre-7.10) put the two players in two sessions that never
-// saw each other's moves.
-const pvpSessions = new Map<string, PvpSession>(); // external_id → session
+// Both authenticated perspectives resolve to the exact White game row.
+// external_id is not globally unique across users or providers.
+const pvpSessions = new Map<number, PvpSession>();
 
 // Drop PvP sessions where neither side has been connected for a long time.
 // Without this, an abandoned game accumulates a Chess instance + an idle
@@ -302,7 +305,10 @@ function routeConnection(ws: WebSocket, user: AuthedUser, req: IncomingMessage) 
       ws.close();
       return;
     }
-    handlePvpConnection(ws, user, gameId);
+    void handlePvpConnection(ws, user, gameId).catch(() => {
+      send(ws,'error',{message:'game_connection_failed'});
+      ws.close();
+    });
   } else {
     handleBotConnection(ws, user);
   }
@@ -771,37 +777,86 @@ interface GameDbRow {
   user_color: 'white' | 'black'; time_control: string;
   external_id: string; pgn: string; result: string | null;
   white_time_ms: number | null; black_time_ms: number | null; last_move_at: string | null;
-  rated: number | null; time_class: string | null;
+  rated: number | null; time_class: string | null; source_revision: number;
 }
 
 // Persist clocks + last-move timestamp on every PvP move so a refresh / server
 // restart can rehydrate the session without rolling clocks back to "initial"
 // or, worse, gifting the opponent the time elapsed since their last move.
 function persistPvpClocks(session: PvpSession): void {
-  db.prepare(`UPDATE games SET white_time_ms = ?, black_time_ms = ?, last_move_at = ?, pgn = ?
-              WHERE external_id = ?`)
-    .run(session.whiteTimeMs, session.blackTimeMs, new Date(session.lastMoveAt).toISOString(),
-         session.chess.pgn(), session.external_id);
+  const revisions = db.transaction(() => {
+    const {white,black} = currentPvpRows(session);
+    if (!unfinished(white.result) || !unfinished(black.result)) throw new Error('game_over');
+    if (white.pgn !== session.persistedPgn || white.source_revision !== session.persistedWhiteRevision ||
+      black.source_revision !== session.persistedBlackRevision) throw new Error('stale_pvp_state');
+    const updated = db.prepare(`UPDATE games SET white_time_ms=?,black_time_ms=?,last_move_at=?,pgn=?
+      WHERE source='pvp' AND id IN (?,?)`)
+      .run(session.whiteTimeMs,session.blackTimeMs,new Date(session.lastMoveAt).toISOString(),
+        session.chess.pgn(),white.id,black.id);
+    if (updated.changes !== 2) throw new Error('inconsistent_pair');
+    return currentPvpRows(session);
+  }).immediate();
+  session.persistedPgn = session.chess.pgn();
+  session.persistedWhiteRevision=revisions.white.source_revision;
+  session.persistedBlackRevision=revisions.black.source_revision;
+}
+
+function unfinished(result: string | null): boolean {
+  return result === null || result === 'unknown';
+}
+function compatibleResults(a: string | null,b: string | null): boolean {
+  return (unfinished(a) && unfinished(b)) ||
+    (a === 'draw' && b === 'draw') || (a === 'win' && b === 'loss') || (a === 'loss' && b === 'win');
+}
+
+function currentPvpRows(session: PvpSession) {
+  const rows = db.prepare(`SELECT id,user_id,opponent_user_id,user_color,result,pgn,rated,time_class,time_control,
+      user_rating_after,source_revision FROM games WHERE source='pvp' AND external_id=? AND id IN (?,?)`)
+    .all(session.external_id,session.whiteGameId,session.blackGameId) as (GameDbRow & {user_rating_after:number|null})[];
+  const white = rows.find(r=>r.id===session.whiteGameId);
+  const black = rows.find(r=>r.id===session.blackGameId);
+  if (!white || !black || white.user_color !== 'white' || black.user_color !== 'black' ||
+      white.user_id !== session.white.user_id || black.user_id !== session.black.user_id ||
+      white.opponent_user_id !== black.user_id || black.opponent_user_id !== white.user_id ||
+      !compatibleResults(white.result,black.result) || white.pgn !== black.pgn ||
+      white.rated !== black.rated || white.time_class !== black.time_class ||
+      white.time_control !== black.time_control) throw new Error('inconsistent_pair');
+  return {white,black};
 }
 
 async function handlePvpConnection(ws: WebSocket, user: AuthedUser, gameId: number) {
   // Resolve game (this user's perspective row)
-  const row = db.prepare(`SELECT id, user_id, opponent_user_id, white, black, user_color, time_control, external_id, pgn, result, white_time_ms, black_time_ms, last_move_at, rated, time_class FROM games WHERE id = ? AND user_id = ?`).get(gameId, user.id) as GameDbRow | undefined;
+  const row = db.prepare(`SELECT id, user_id, opponent_user_id, white, black, user_color, time_control, external_id, pgn, result, white_time_ms, black_time_ms, last_move_at, rated, time_class, source_revision FROM games WHERE id = ? AND user_id = ? AND source='pvp'`).get(gameId, user.id) as GameDbRow | undefined;
   if (!row) {
     send(ws, 'error', { message: 'game_not_found' });
     ws.close();
     return;
   }
 
-  let session = pvpSessions.get(row.external_id);
+  const opponentId = row.opponent_user_id;
+  const peer = db.prepare(`SELECT id,user_id,opponent_user_id,user_color,pgn,result,time_control,rated,time_class,source_revision
+    FROM games WHERE source='pvp' AND external_id=? AND user_id=? AND opponent_user_id=?
+      AND user_color=?`).get(row.external_id,opponentId,user.id,row.user_color==='white'?'black':'white') as GameDbRow | undefined;
+  if (!peer || !opponentId || !['white','black'].includes(row.user_color) ||
+    peer.pgn !== row.pgn || peer.time_control !== row.time_control || peer.rated !== row.rated ||
+    peer.time_class !== row.time_class || !compatibleResults(row.result,peer.result)) {
+    send(ws,'error',{message:'inconsistent_pair'});
+    ws.close();
+    return;
+  }
+  const whiteGameId = row.user_color === 'white' ? row.id : peer.id;
+  const blackGameId = row.user_color === 'black' ? row.id : peer.id;
+  const whiteRevision = row.user_color==='white' ? row.source_revision : peer.source_revision;
+  const blackRevision = row.user_color==='black' ? row.source_revision : peer.source_revision;
+  let session = pvpSessions.get(whiteGameId);
+  if (session && (session.persistedPgn !== row.pgn || session.persistedWhiteRevision !== whiteRevision ||
+    session.persistedBlackRevision !== blackRevision)) {
+    for (const player of [session.white, session.black]) player.ws?.close(4000,'session_replaced');
+    void session.analysisEngine?.quit().catch(() => {});
+    pvpSessions.delete(whiteGameId);
+    session = undefined;
+  }
   if (!session) {
-    // Find paired (opponent's) game row to discover opponent user id
-    const opponentId = row.opponent_user_id ?? null;
-    if (!opponentId) {
-      send(ws, 'error', { message: 'no_opponent' });
-      ws.close();
-      return;
-    }
     // The row holds a "<base>+<inc>" seconds string (or 'untimed'), never a
     // preset keyword — resolveTimeControl handles both.
     const tc = resolveTimeControl(row.time_control);
@@ -809,7 +864,11 @@ async function handlePvpConnection(ws: WebSocket, user: AuthedUser, gameId: numb
     // a server restart or a F5 refresh in the middle of a game).
     const chess = new Chess();
     if (row.pgn && row.pgn.trim()) {
-      try { chess.loadPgn(row.pgn, { strict: false }); } catch (err) { console.warn('[pvp] pgn restore failed', err); }
+      try { chess.loadPgn(row.pgn, { strict: false }); } catch {
+        send(ws, 'error', { message: 'invalid_saved_game' });
+        ws.close();
+        return;
+      }
     }
     // Restore the running clocks so a refresh doesn't reset the game to its
     // initial time control. Charge the side-to-move for any wall time elapsed
@@ -831,8 +890,11 @@ async function handlePvpConnection(ws: WebSocket, user: AuthedUser, gameId: numb
     }
     session = {
       kind: 'pvp',
-      game_id: gameId,
+      game_id: whiteGameId,
+      whiteGameId, blackGameId,
       external_id: row.external_id,
+      persistedPgn: row.pgn,
+      persistedWhiteRevision:whiteRevision, persistedBlackRevision:blackRevision,
       chess,
       white: row.user_color === 'white'
         ? { user_id: user.id, ws: null, display_name: row.white, color: 'white' }
@@ -853,7 +915,7 @@ async function handlePvpConnection(ws: WebSocket, user: AuthedUser, gameId: numb
       rematchOffer: null,
       rematchGame: null,
     };
-    pvpSessions.set(row.external_id, session);
+    pvpSessions.set(whiteGameId, session);
   }
 
   const myColor: 'white' | 'black' = row.user_color;
@@ -895,9 +957,10 @@ async function handlePvpConnection(ws: WebSocket, user: AuthedUser, gameId: numb
     if (!session) return;
     // A stale tab must not play moves, offer draws or resign on behalf of a
     // player after the newer tab takes ownership, even if close races a send.
-    if (me.ws !== ws) return;
+    if (me.ws !== ws || pvpSessions.get(session.whiteGameId) !== session) return;
 
     try {
+      if (!session.saved && session.chess.isGameOver()) { await checkPvpGameOver(session); return; }
       if (type === 'move') {
         if (session.saved) { send(ws, 'error', { message: 'game_over' }); return; }
         const uci = typeof msg.uci === 'string' ? msg.uci : '';
@@ -908,6 +971,7 @@ async function handlePvpConnection(ws: WebSocket, user: AuthedUser, gameId: numb
           return;
         }
 
+        const priorClock = {whiteTimeMs:session.whiteTimeMs,blackTimeMs:session.blackTimeMs,lastMoveAt:session.lastMoveAt};
         let move;
         try {
           move = session.chess.move({ from: uci.slice(0, 2), to: uci.slice(2, 4), promotion: uci.slice(4) || undefined });
@@ -921,13 +985,17 @@ async function handlePvpConnection(ws: WebSocket, user: AuthedUser, gameId: numb
           if (turn === 'w') session.whiteTimeMs -= elapsed; else session.blackTimeMs -= elapsed;
           if ((turn === 'w' ? session.whiteTimeMs : session.blackTimeMs) <= 0) {
             session.chess.undo();
-            await endPvpGame(session, turn === 'w' ? '0-1' : '1-0', 'time');
+            try { await endPvpGame(session, turn === 'w' ? '0-1' : '1-0', 'time'); }
+            catch (err) { Object.assign(session,priorClock); throw err; }
             return;
           }
           if (turn === 'w') session.whiteTimeMs += session.timeControl.increment;
           else session.blackTimeMs += session.timeControl.increment;
           session.lastMoveAt = Date.now();
         }
+        // Commit both perspectives before telling either client that the move succeeded.
+        try { persistPvpClocks(session); }
+        catch (err) { session.chess.undo(); Object.assign(session,priorClock); throw err; }
         // A move answers any standing offer: the position it referred to is gone.
         session.drawOffer = null;
         session.takebackRequest = null;
@@ -939,10 +1007,6 @@ async function handlePvpConnection(ws: WebSocket, user: AuthedUser, gameId: numb
         // To opponent: the move came from "opponent". To self: came from "user".
         if (opp.ws) send(opp.ws, 'move_made', payload);
         send(ws, 'move_made', { ...payload, by: 'user' });
-
-        // Persist clocks + PGN so a refresh on either side picks up exactly
-        // here, charging only wall time elapsed since this update.
-        try { persistPvpClocks(session); } catch (err) { console.warn('[pvp] persist failed', err); }
 
         if (await checkPvpGameOver(session)) return;
       } else if (type === 'preview_move') {
@@ -1012,7 +1076,15 @@ async function handlePvpConnection(ws: WebSocket, user: AuthedUser, gameId: numb
         if (opp.ws) send(opp.ws, 'takeback_requested', { by: myColor });
       } else if (type === 'accept_takeback') {
         if (session.saved || session.takebackRequest !== opp.color) return;
+        const priorPgn = session.chess.pgn(), priorTime = session.lastMoveAt;
         applyTakeback(session, opp.color);
+        try { persistPvpClocks(session); }
+        catch (err) {
+          const prior = new Chess();
+          prior.loadPgn(priorPgn);
+          session.chess=prior; session.lastMoveAt=priorTime;
+          throw err;
+        }
         session.takebackRequest = null;
         session.drawOffer = null;
         const payload = {
@@ -1021,7 +1093,7 @@ async function handlePvpConnection(ws: WebSocket, user: AuthedUser, gameId: numb
         };
         send(ws, 'takeback_applied', payload);
         if (opp.ws) send(opp.ws, 'takeback_applied', payload);
-        try { persistPvpClocks(session); } catch (err) { console.warn('[pvp] persist failed', err); }
+
       } else if (type === 'decline_takeback') {
         if (session.takebackRequest !== opp.color) return;
         session.takebackRequest = null;
@@ -1093,6 +1165,10 @@ async function handlePvpConnection(ws: WebSocket, user: AuthedUser, gameId: numb
     // If neither side connected and game not saved, keep session for reconnect (ephemeral)
     // GC: drop after a while if both gone — left simple for v1.
   });
+  if (!session.saved && session.chess.isGameOver()) {
+    try { await checkPvpGameOver(session); }
+    catch { send(ws,'error',{message:'game_finalization_pending'}); }
+  }
 }
 
 async function checkPvpGameOver(session: PvpSession): Promise<boolean> {
@@ -1112,42 +1188,58 @@ async function checkPvpGameOver(session: PvpSession): Promise<boolean> {
 
 async function endPvpGame(session: PvpSession, result: '1-0' | '0-1' | '1/2-1/2', reason: string) {
   if (session.saved) return;
+  const finalChess=new Chess();
+  finalChess.loadPgn(session.chess.pgn());
+  finalChess.header('Event', 'Local PvP game');
+  finalChess.header('White', session.white.display_name);
+  finalChess.header('Black', session.black.display_name);
+  finalChess.header('Result', result);
+  finalChess.header('Date', new Date().toISOString().slice(0, 10).replace(/-/g, '.'));
+  const pgn = finalChess.pgn();
+
+  const userResult = (color: 'white'|'black') => result==='1/2-1/2' ? 'draw' :
+    (result==='1-0') === (color==='white') ? 'win' : 'loss';
+  const receipt = db.transaction(() => {
+    const {white,black} = currentPvpRows(session);
+    if (!unfinished(white.result) || !unfinished(black.result)) {
+      // Another controller/process may have committed this exact result.
+      if (white.result !== userResult('white') || black.result !== userResult('black') ||
+        white.pgn !== pgn || (white.rated === 1 && (white.user_rating_after === null || black.user_rating_after === null))) {
+        throw new Error('game_finalization_conflict');
+      }
+      return {newlyCommitted:false,whiteId:white.id,blackId:black.id,whiteRevision:white.source_revision,blackRevision:black.source_revision};
+    }
+    if (white.pgn !== session.persistedPgn || white.source_revision !== session.persistedWhiteRevision ||
+      black.source_revision !== session.persistedBlackRevision) throw new Error('stale_pvp_state');
+    const endTime = new Date().toISOString();
+    const update = db.prepare(`UPDATE games SET pgn=?,result=?,end_time=?,white_time_ms=?,black_time_ms=?,last_move_at=?
+      WHERE id=? AND source='pvp' AND (result IS NULL OR result='unknown')`);
+    for (const row of [white,black]) {
+      const changed = update.run(pgn,userResult(row.user_color),endTime,session.whiteTimeMs,
+        session.blackTimeMs,new Date(session.lastMoveAt).toISOString(),row.id);
+      if (changed.changes !== 1) throw new Error('game_finalization_conflict');
+    }
+    applyRatedUpdate(session,result);
+    const committed=currentPvpRows(session);
+    return {newlyCommitted:true,whiteId:white.id,blackId:black.id,whiteRevision:committed.white.source_revision,blackRevision:committed.black.source_revision};
+  }).immediate();
+  session.chess = finalChess;
+  session.persistedPgn = pgn;
+  session.persistedWhiteRevision=receipt.whiteRevision;
+  session.persistedBlackRevision=receipt.blackRevision;
   session.saved = true;
-  const payload = { result, reason, fen: session.chess.fen() };
-  if (session.white.ws) send(session.white.ws, 'game_over', payload);
-  if (session.black.ws) send(session.black.ws, 'game_over', payload);
-
-  session.chess.header('Event', 'Local PvP game');
-  session.chess.header('White', session.white.display_name);
-  session.chess.header('Black', session.black.display_name);
-  session.chess.header('Result', result);
-  session.chess.header('Date', new Date().toISOString().slice(0, 10).replace(/-/g, '.'));
-  const pgn = session.chess.pgn();
-
-  // Update both DB rows (one per user) with PGN + result
-  function userResult(color: 'white' | 'black'): 'win' | 'loss' | 'draw' {
-    if (result === '1/2-1/2') return 'draw';
-    if (result === '1-0') return color === 'white' ? 'win' : 'loss';
-    return color === 'black' ? 'win' : 'loss';
+  for (const color of ['white','black'] as const) {
+    const player = session[color];
+    const id = color==='white' ? receipt.whiteId : receipt.blackId;
+    if (player.ws) {
+      send(player.ws,'game_over',{result,reason,fen:session.chess.fen(),game_id:id});
+      send(player.ws,'game_saved',{game_id:id});
+    }
   }
-  const endTime = new Date().toISOString();
-  db.prepare(`UPDATE games SET pgn = ?, result = ?, end_time = ? WHERE external_id = ? AND user_color = 'white'`)
-    .run(pgn, userResult('white'), endTime, session.external_id);
-  db.prepare(`UPDATE games SET pgn = ?, result = ?, end_time = ? WHERE external_id = ? AND user_color = 'black'`)
-    .run(pgn, userResult('black'), endTime, session.external_id);
-
-  // Notify both with their personal game id so they can navigate to review
-  for (const color of ['white', 'black'] as const) {
-    const player = color === 'white' ? session.white : session.black;
-    const row = db.prepare(`SELECT id FROM games WHERE external_id = ? AND user_color = ?`).get(session.external_id, color) as { id: number } | undefined;
-    if (player.ws && row) send(player.ws, 'game_saved', { game_id: row.id });
-  }
-
   if (session.analysisEngine) session.analysisEngine.quit().catch(() => { /* ignore */ });
-  pvpSessions.delete(session.external_id);
-
-  // Apply Glicko-1 rating updates if the game was rated.
-  applyRatedUpdate(session, result);
+  // Retain the saved in-memory session for the existing rematch protocol.
+  // Its normal idle TTL will clean it up.
+  if (!receipt.newlyCommitted) return;
 
   // Background analyze for both rows
   setImmediate(async () => {
@@ -1155,7 +1247,7 @@ async function endPvpGame(session: PvpSession, result: '1-0' | '0-1' | '1/2-1/2'
       // Look up the games row (any color) to get rating + opponent context for the
       // performance-rating estimator. The rating-before columns were stamped by
       // applyRatedUpdate above (or remain null for unrated games).
-      const ids = db.prepare(`SELECT id, user_color, opponent_rating_before, user_rd_before FROM games WHERE external_id = ?`).all(session.external_id) as { id: number; user_color: 'white' | 'black' | null; opponent_rating_before: number | null; user_rd_before: number | null }[];
+      const ids = db.prepare(`SELECT id, user_color, opponent_rating_before, user_rd_before FROM games WHERE source='pvp' AND id IN (?,?)`).all(session.whiteGameId,session.blackGameId) as { id: number; user_color: 'white' | 'black' | null; opponent_rating_before: number | null; user_rd_before: number | null }[];
       const eligible = ids
         .map((r) => ({ row: r, source: loadAnalysisGameSource(db, r.id) }))
         .filter((item): item is { row: typeof ids[number]; source: NonNullable<ReturnType<typeof loadAnalysisGameSource>> } => !!item.source && item.source.pgn === pgn);
@@ -1199,12 +1291,13 @@ function applyRatedUpdate(session: PvpSession, result: '1-0' | '0-1' | '1/2-1/2'
   // Look up both rows + the rating context.
   const rows = db.prepare(`
     SELECT id, user_id, user_color, opponent_user_id, time_class, rated, user_rating_after
-    FROM games WHERE external_id = ?
-  `).all(session.external_id) as { id: number; user_id: number; user_color: 'white' | 'black'; opponent_user_id: number | null; time_class: string | null; rated: number | null; user_rating_after: number | null }[];
+    FROM games WHERE source='pvp' AND id IN (?,?)
+  `).all(session.whiteGameId,session.blackGameId) as { id: number; user_id: number; user_color: 'white' | 'black'; opponent_user_id: number | null; time_class: string | null; rated: number | null; user_rating_after: number | null }[];
 
-  if (rows.length === 0) return;
-  // Already updated? Skip.
-  if (rows.some((r) => r.user_rating_after != null)) return;
+  if (rows.length !== 2) throw new Error('inconsistent_pair');
+  // Outer finalization transaction owns the one-time receipt. Never silently
+  // repair an ambiguous pre-existing partial rating update.
+  if (rows.some((r) => r.user_rating_after != null)) throw new Error('inconsistent_rating_receipt');
   // Pull the rated flag + time class from any row (they're equal across the pair).
   const sample = rows[0]!;
   if (sample.rated !== 1) return;

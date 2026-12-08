@@ -230,7 +230,7 @@ router.get('/live', (c) => {
   const MAX_RESULTS = 20;
   const MAX_SCANNED = 100;
   const pvp: { game_id: number; opponent: string; user_color: 'white' | 'black';
-    time_control: string; ply: number; updated_at: string }[] = [];
+    time_control: string; ply: number; updated_at: string; finalization_pending?: boolean }[] = [];
   let scanned = 0;
   while (pvp.length < MAX_RESULTS && scanned < MAX_SCANNED) {
     const batchSize = Math.min(MAX_RESULTS, MAX_SCANNED - scanned);
@@ -239,11 +239,12 @@ router.get('/live', (c) => {
     scanned += batch.length;
     for (const row of batch) {
       let ply = 0;
+      let finalizationPending = false;
       try {
         const probe = new Chess();
         if (row.pgn && row.pgn.trim()) probe.loadPgn(row.pgn, { strict: false });
-        // A finished position without end_time cannot be resumed.
-        if (probe.isGameOver()) continue;
+        // A terminal position without a receipt is recoverable by reconnecting.
+        finalizationPending = probe.isGameOver();
         ply = probe.history().length;
       } catch {
         continue;
@@ -255,6 +256,7 @@ router.get('/live', (c) => {
         time_control: row.time_control,
         ply,
         updated_at: row.last_move_at ?? row.created_at,
+        ...(finalizationPending ? {finalization_pending:true} : {}),
       });
       if (pvp.length >= MAX_RESULTS) break;
     }
@@ -327,8 +329,13 @@ router.delete('/:id', (c) => {
   const user = c.get('user');
   const id = parseGameId(c.req.param('id'));
   if (id === null) return c.json({ error: 'invalid_input' }, 400);
-  const r = db.prepare('DELETE FROM games WHERE id = ? AND user_id = ?').run(id, user.id);
-  if (r.changes === 0) return c.json({ error: 'not_found' }, 404);
+  const r = db.prepare(`DELETE FROM games WHERE id=? AND user_id=?
+    AND NOT (source='pvp' AND (result IS NULL OR result='unknown'))`).run(id,user.id);
+  if (r.changes === 0) {
+    const live = db.prepare(`SELECT 1 FROM games WHERE id=? AND user_id=? AND source='pvp'
+      AND (result IS NULL OR result='unknown')`).get(id,user.id);
+    return live ? c.json({error:'live_pvp_game'},409) : c.json({error:'not_found'},404);
+  }
   return c.json({ ok: true });
 });
 
