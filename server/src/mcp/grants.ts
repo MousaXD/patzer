@@ -34,8 +34,8 @@ export function localGrantRequest(c: Context): boolean {
 }
 
 export function isGrantReadRoute(method: string, path: string): boolean {
-  return method === 'GET' && (path === '/api/games' || path === '/api/mcp-grants/identity'
-    || /^\/api\/games\/[1-9]\d*(?:\/review)?$/.test(path));
+  return method === 'GET' && (path === '/api/mcp-read/games' || path === '/api/mcp-grants/identity'
+    || /^\/api\/mcp-read\/games\/[1-9]\d*(?:\/review)?$/.test(path));
 }
 
 function digest(raw: string): string {

@@ -43,7 +43,7 @@ try {
   assert.equal(JSON.parse(list.result.content[0].text).games[0].id,id);
   console.log('PASS: Patzer session login and real games listing');
   const game=await rpc(mcp,'tools/call',{name:'get_game',arguments:{game_id:id}});
-  assert.match(JSON.parse(game.result.content[0].text).game.pgn,/e4 e5/);
+  assert.deepEqual(JSON.parse(game.result.content[0].text).game.moves.slice(0,2),['e2e4','e7e5']);
   console.log('PASS: retrieve real stored PGN');
   const position=await rpc(mcp,'tools/call',{name:'analyze_position',arguments:{fen:'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1',depth:8}});
   assert.equal(position.result.isError,undefined,JSON.stringify(position.result));

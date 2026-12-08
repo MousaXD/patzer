@@ -28,8 +28,8 @@ const mock=http.createServer(async(req,res)=>{
     if(req.url==='/api/mcp-grants/identity') {res.setHeader('content-type','application/json');res.end(JSON.stringify({user:sessionUser,scope:grantScope}));return;}
   } else if(req.headers.cookie !== 'patzer_session=testsession') {res.writeHead(401);res.end('{}');return;}
   if(req.url==='/api/auth/me') {res.setHeader('content-type','application/json');res.end(JSON.stringify({user:sessionUser}));return;}
-  if(req.url==='/api/games?limit=2') {res.setHeader('content-type','application/json');res.end('{"games":[{"id":42}]}');return;}
-  if(req.url==='/api/games/42') {if(denyGame){res.writeHead(401);res.end('{}');return;}res.setHeader('content-type','application/json');res.end('{"id":42,"pgn":"1. e4 e5"}');return;}
+  if(req.url==='/api/mcp-read/games?limit=2') {res.setHeader('content-type','application/json');res.end('{"games":[{"id":42}]}');return;}
+  if(req.url==='/api/mcp-read/games/42') {if(denyGame){res.writeHead(401);res.end('{}');return;}res.setHeader('content-type','application/json');res.end('{"id":42,"pgn":"1. e4 e5"}');return;}
   if(req.url==='/api/analyze') {res.setHeader('content-type','application/json');res.end('{"analysis":{"accuracy_white":90}}');return;}
   if(req.url==='/api/games/42/review' && req.method==='POST') {res.writeHead(200,{'content-type':'text/event-stream'});res.end('event: progress\ndata: {"step":1}\n\nevent: done\ndata: {"review":{"summary":"Good game"}}\n\n');return;}
   res.writeHead(404);res.end('{}');
@@ -115,11 +115,11 @@ try {
     try{
       const results=await run([game,game]);
       assert.ok(results.every(r=>r.isError));
-      assert.deepEqual(calls.slice(before),['/api/auth/login','/api/auth/me','/api/games/42']);
+      assert.deepEqual(calls.slice(before),['/api/auth/login','/api/auth/me','/api/mcp-read/games/42']);
     }finally{denyGame=false;}
   });
   await test('redirects are never followed during login, identity or game request',async()=>{
-    for(const path of ['/api/auth/login','/api/auth/me','/api/games/42']){
+    for(const path of ['/api/auth/login','/api/auth/me','/api/mcp-read/games/42']){
       redirectPath=path;
       const before=calls.length;
       try{
@@ -137,7 +137,7 @@ try {
     assert.deepEqual(list.tools.map(t=>t.name),['list_games','get_game','get_game_review']);
     assert.equal(denied.isError,true);
     assert.equal(JSON.parse(result.content[0].text).id,42);
-    assert.deepEqual(calls.slice(before),['/api/mcp-grants/identity','/api/games/42']);
+    assert.deepEqual(calls.slice(before),['/api/mcp-grants/identity','/api/mcp-read/games/42']);
   });
   await test('grant mismatch, wrong scope and expiry fail closed without password login',async()=>{
     for(const scenario of ['owner','scope','expiry']){

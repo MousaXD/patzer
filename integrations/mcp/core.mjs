@@ -63,11 +63,11 @@ let ownerId;
 let revoked = false;
 
 const defs = [
-  { name: 'list_games', description: 'List your saved Patzer chess games. Read only.', inputSchema: { type: 'object', properties: { limit: { type: 'integer', minimum: 1, maximum: 100, description: 'Maximum recent games to return' } }, additionalProperties: false } },
-  { name: 'get_game', description: 'Retrieve a saved game, its PGN and any existing Stockfish analysis by numeric game ID.', inputSchema: { type: 'object', properties: { game_id: { type: 'integer', minimum: 1 } }, required: ['game_id'], additionalProperties: false } },
+  { name: 'list_games', description: 'List a bounded recent window of your completed saved games. Read only; invalid records may be omitted.', inputSchema: { type: 'object', properties: { limit: { type: 'integer', minimum: 1, maximum: 100, description: 'Maximum recent candidates to scan' } }, additionalProperties: false } },
+  { name: 'get_game', description: 'Retrieve bounded replay and current validated evidence for a completed saved game. No notes or PGN comments.', inputSchema: { type: 'object', properties: { game_id: { type: 'integer', minimum: 1 } }, required: ['game_id'], additionalProperties: false } },
   { name: 'analyze_game', description: 'Run or retrieve Stockfish analysis for a saved game. Can use significant CPU.', inputSchema: { type: 'object', properties: { game_id: { type: 'integer', minimum: 1 }, depth: { type: 'integer', minimum: 8, maximum: 22, default: 16 }, force: { type: 'boolean', default: false } }, required: ['game_id'], additionalProperties: false } },
   { name: 'analyze_position', description: 'Analyze a FEN position with Stockfish and return up to five principal variations.', inputSchema: { type: 'object', properties: { fen: { type: 'string', minLength: 10, maxLength: 180 }, depth: { type: 'integer', minimum: 8, maximum: 22, default: 16 }, lines: { type: 'integer', minimum: 1, maximum: 5, default: 3 } }, required: ['fen'], additionalProperties: false } },
-  { name: 'get_game_review', description: 'Get existing cached AI-coach prose for a game; does not generate new prose.', inputSchema: { type: 'object', properties: { game_id: { type: 'integer', minimum: 1 } }, required: ['game_id'], additionalProperties: false } },
+  { name: 'get_game_review', description: 'Get validated review evidence for a completed saved game; cached prose is not exposed or generated.', inputSchema: { type: 'object', properties: { game_id: { type: 'integer', minimum: 1 } }, required: ['game_id'], additionalProperties: false } },
   { name: 'generate_game_review', description: 'Generate the AI coach game review (requires a configured LLM and completed Stockfish analysis); writes a review cache.', inputSchema: { type: 'object', properties: { game_id: { type: 'integer', minimum: 1 } }, required: ['game_id'], additionalProperties: false } },
   { name: 'import_chesscom_games', description: 'Import up to 200 public Chess.com games by username into your Patzer account.', inputSchema: { type: 'object', properties: { username: { type: 'string', pattern: '^[A-Za-z0-9_-]{2,40}$' }, limit: { type: 'integer', minimum: 1, maximum: 200, default: 20 } }, required: ['username'], additionalProperties: false } },
   { name: 'import_lichess_games', description: 'Import up to 200 public Lichess games by username into your Patzer account.', inputSchema: { type: 'object', properties: { username: { type: 'string', pattern: '^[A-Za-z0-9_-]{2,30}$' }, limit: { type: 'integer', minimum: 1, maximum: 200, default: 20 } }, required: ['username'], additionalProperties: false } },
@@ -166,9 +166,9 @@ async function callTool(n,a) {
   if (!enabled(n)) fail('Tool unavailable in this connection');
   checkArgs(n,a);
   switch(n) {
-    case 'list_games': { const p=new URLSearchParams();if(a.limit!==undefined)p.set('limit',String(a.limit));return request(`/api/games${p.size?'?'+p:''}`); }
-    case 'get_game': return request(`/api/games/${gameId(a)}`);
-    case 'get_game_review': return request(`/api/games/${gameId(a)}/review`);
+    case 'list_games': { const p=new URLSearchParams();if(a.limit!==undefined)p.set('limit',String(a.limit));return request(`/api/mcp-read/games${p.size?'?'+p:''}`); }
+    case 'get_game': return request(`/api/mcp-read/games/${gameId(a)}`);
+    case 'get_game_review': return request(`/api/mcp-read/games/${gameId(a)}/review`);
     case 'generate_game_review': return request(`/api/games/${gameId(a)}/review`,'POST',{});
     case 'analyze_game': return request('/api/analyze','POST',{game_id:gameId(a),depth:a.depth??16,force:a.force??false});
     case 'analyze_position': return request('/api/analyze/position','POST',{fen:a.fen,depth:a.depth??16,lines:a.lines??3});

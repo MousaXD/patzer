@@ -11,6 +11,7 @@ import settingsRoutes from './routes/settings.js';
 import adminRoutes from './routes/admin.js';
 import mcpRoutes from './routes/mcp.js';
 import mcpGrantRoutes from './routes/mcpGrants.js';
+import mcpReadRoutes from './routes/mcpReads.js';
 import { grantRouteBoundary } from './auth/middleware.js';
 import localUpdatesRoutes from './routes/localUpdates.js';
 import gamesRoutes from './routes/games.js';
@@ -100,6 +101,7 @@ app.route('/api/settings', settingsRoutes);
 app.route('/api/admin', adminRoutes);
 app.route('/api/admin/mcp', mcpRoutes);
 app.route('/api/mcp-grants', mcpGrantRoutes);
+app.route('/api/mcp-read', mcpReadRoutes);
 app.route('/api/admin/local-updates', localUpdatesRoutes);
 app.route('/api/games', gamesRoutes);
 // Game Review (AI prose) lives under /api/games/:id/review — mount the review
