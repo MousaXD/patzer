@@ -18,22 +18,22 @@ Baseline `f94e34df86d0700e1376b85d8a35aff76a5e73b9`; audit integration `cbdfd5f`
 | PZ-012 | P1 | C | 1 | Auth | REL-05 | - | IMPLEMENTED | Issue/spend recovery token and credential/verification/revocation atomically; prevent login race; admin patch all-or-nothing; injected failure. |
 | PZ-013 | P1 | C | 1 | Plan | T04 REL-06 | - | IMPLEMENTED | One transactional goal closure before expiry, restart/regenerate/seed idempotency, fixed window and no blind retro-awards. |
 | PZ-014 | P1 | C | 1 | MCP | M01 | 010 012 | IMPLEMENTED | Immutable single-owner binding and revocable delegation; A/B isolation and mismatch/rotation controls; no password re-login after revocation. |
-| PZ-015 | P1 | C | 1 | MCP | M02 | 014 | IN PROGRESS | Read-only default and server-side enforced capabilities; opt-in writes/compute, local-only, completed-game gating; no live competitive assistance. |
+| PZ-015 | P1 | C | 1 | MCP | M02 | 014 | IMPLEMENTED | Read-only default and server-side enforced capabilities; opt-in writes/compute, local-only, completed-game gating; no live competitive assistance. |
 | PZ-016 | P1 | C | 1 | MCP | M03 | 004 014 015 | IMPLEMENTED | Minimize list/detail (no notes/prose default), bounded projection with explicit evidence status and score perspective; hostile text/corruption tests. |
 | PZ-017 | P1 | C | 1 | Training | T02 | 003 | IMPLEMENTED | Neutral engine/busy/network/stale alternatives; actual UCI/step persisted; no penalty on unavailable evidence. |
 | PZ-018 | P1 | C | 1 | Opening saves | T05 REL-07 | - | IMPLEMENTED | Acknowledged and retryable miss/review saves, stable operation IDs and transactional dedup; lost ack, queue full, account switch. |
-| PZ-019 | P1 | C | 2 | Engine broker | SF-03 PF-02 | 003 | OPEN | Global process/thread/hash limits, priority for timed play, bounded queues, cancellation/dedup; all entrypoints instrumented. |
+| PZ-019 | P1 | C | 2 | Engine broker | SF-03 PF-02 | 003 | IN PROGRESS | Global process/thread/hash limits, priority for timed play, bounded queues, cancellation/dedup; all entrypoints instrumented. |
 | PZ-020 | P2 | C | 2 | Engine lifecycle | SF-04 SF-06 | 019 | OPEN | Timeout invalidates and reaps child; safe next-request lazy restart; fake late-ready/crash and ordered queue. |
 | PZ-021 | P2 | C | 2 | UCI parser | SF-07 | 003 | OPEN | Reject fractional/nonterminal zero mate and malformed outputs; accept actual terminal evidence; legal PV regressions. |
 | PZ-022 | P3 | S | 2 | Engine cleanup | SF-08 | 019 020 | OPEN | Prove PID exit before release after forced kill; bounded non-cooperative subprocess test. |
 | PZ-023 | P2 | C/S | 2 | Search history | R05 | 005 | OPEN | Compare FEN vs history-aware UCI and claimable vs actual terminal draws; bounded history, no unnecessary external disclosure. |
 | PZ-024 | P2 | C/S | 2 | Classification | R06 | 005 019 | OPEN | Paired same-root/child budget and book/custom-FEN fixtures; classify only supported evidence, no unvalidated thresholds; independent holdout before empirical claims. |
 | PZ-025 | P2 | C | 2 | Accuracy | R04 | 004 | OPEN | Expose counts/availability per color/phase; actual 0 distinct from no eligible; test all-book and forced asymmetric cases. |
-| PZ-026 | P2 | S | 3 | Review source | R07 | 004 005 | OPEN | Synchronously gate UI by exact source+generation and before/after FEN; same-game refetch A/B, late responses, notes unaffected. |
+| PZ-026 | P2 | S | 3 | Review source | R07 | 004 005 | IN PROGRESS | Synchronously gate UI by exact source+generation and before/after FEN; same-game refetch A/B, late responses, notes unaffected. |
 | PZ-027 | P2 | C | 4 | Opening population | F2 T03 U6 | 007 | OPEN | All legally replayable standard-start games inform frequencies; validated analysis only for errors/accuracy; explicit exposure/known/measured coverage. |
 | PZ-028 | P2 | C/S | 3 | Notes | R08 | - | OPEN | Note-specific revision/CAS and conflict draft recovery, no analysis invalidation; two-session and retry tests. |
 | PZ-029 | P3 | C | 3 | Review navigation | R09 | 004 026 | OPEN | Verified starting score, graph/keyboard/export bytes, correct flip, responsive and branch source; preserve board-first. |
-| PZ-030 | P1 | C | 3 | Review identity | U1 | 001 004 | OPEN | Nullable player identity end-to-end; neutral board fallback, no personal phase/coach attribution. |
+| PZ-030 | P1 | C | 3 | Review identity | U1 | 001 004 | IN PROGRESS | Nullable player identity end-to-end; neutral board fallback, no personal phase/coach attribution. |
 | PZ-031 | P1 | C | 3 | Deterministic coach | U2 | 002 004 | OPEN | Expose facts-only explanations/report without model, optional model clearly labeled and no automatic external inference. |
 | PZ-032 | P2 | C | 4 | Opening denominators | F3 U6 | 027 | OPEN | Known W/D/L only for score, separate unknown and accuracy sample; null for none; REST/UI parity. |
 | PZ-033 | P2 | C | 4 | Weakness patterns | F4 U7 | 006 004 | OPEN | Distinct affected/eligible games, tagged moves/opportunity counts and bounded verified examples, honest support, actionable practice. |
@@ -58,7 +58,7 @@ Baseline `f94e34df86d0700e1376b85d8a35aff76a5e73b9`; audit integration `cbdfd5f`
 | PZ-052 | P1 | C | 8 | Auto-analysis fairness | PF-01 REL-08 | 019 | OPEN | Bounded retry/backoff and older-game progress with permanently failing recent games, no bogus completion. |
 | PZ-053 | P2 | C | 8 | Durable analysis jobs | REL-08 | 004 019 052 | OPEN | Durable lease/source-bound receipts and restart recovery across sources; no unapproved bulk reanalysis or shallow stale overwrite. |
 | PZ-054 | P2 | C | 8 | Import jobs | PF-03 PF-07 REL-09 | - | OPEN | Durable bounded queue/progress/month checkpoint and linked revision, fair shared fetch/retry admission, restart/unlink/ABA and dedup. |
-| PZ-055 | P2 | C/S | 8 | Insights scale | F8 PF-04 | 034 | OPEN | Real-shape history timings/RSS/event loop/bytes; exact lifetime oracle, safe invalidation and bounded rating series. |
+| PZ-055 | P2 | C/S | 8 | Insights scale | F8 PF-04 | 034 | IN PROGRESS | Real-shape history timings/RSS/event loop/bytes; exact lifetime oracle, safe invalidation and bounded rating series. |
 | PZ-056 | P2 | C/S | 8 | Library search | PF-05 | - | OPEN | Measure plans, Unicode literal search/count under load; only index if evidence, no account/semantics drift. |
 | PZ-057 | P2 | C/S | 8 | Library rendering | PF-06 | - | OPEN | Profile 40/400/2000 cards, window or cap mounted pages preserving focus/scroll/filter/cursor. |
 | PZ-058 | P3 | C | 8 | Static/explorer | PF-08 | 005 | OPEN | Measured safe immutable static cache and same-key explorer coalescing, abort/negative cache. |
@@ -69,3 +69,14 @@ Baseline `f94e34df86d0700e1376b85d8a35aff76a5e73b9`; audit integration `cbdfd5f`
 | PZ-063 | P1 | C | 10 | Independent certification | cross-cutting | 001-062 | OPEN | Independent reviewers verify all accepted gates, no-LLM journey, real-engine benchmarks, migration/recovery, MCP, accessibility and performance; no release claims without proof. |
 
 Cross-cutting: preserve existing optional integrations and data; never introduce paid inference, public unauthenticated MCP, upstream sync, destructive migrations or automatic deployment. Historical audit observations are not current runtime proofs.
+
+
+## Phase 1f implementation ledger supplement
+
+- PZ-015: IMPLEMENTED, not VERIFIED. Exclusive local read, analysis and provider-bound public-import grants are now independently enforced through actual Hono routes and persistent stdio. Explicit consent, linked account epoch and revocation rechecks protect import commit; no claim of detecting external competitive play or instant reversal of an already issued provider request. Legacy cookie mode is cooperative, not scoped. Cloud and independent certification remain open.
+- PZ-001/004/005: remain IN PROGRESS. Actor and source coverage, authenticated summary materialization and actual explicit NNUE tests improved; historical/all-consumer proof, evidence epoch admission at remaining async consumers, complete search provenance and independent coverage remain incomplete.
+- PZ-019: process-local child ceiling and reserved live-play slot implemented. Thread/hash limits, queue fairness, cancellation/dedup across all entrypoints and multiple server processes are not yet certified.
+- PZ-026/030: source-bound review rendering, account-specific queries, exact-FEN positions, delayed-response fences and nullable actor UI substantially implemented. Do not certify every route, legacy history, branch navigation or accessibility solely from the targeted React tests.
+- PZ-055: fresh-process signed and unsigned full-ply benchmarks with exact corruption controls are now available; optional historical materialization costs measured separately. No 10k full-history RSS/event-loop/rating-series certificate yet.
+
+Counts: 15 IMPLEMENTED, 7 IN PROGRESS, 41 OPEN, 0 VERIFIED (63 total). Status changes are narrow implementation assessments, not phase acceptance.

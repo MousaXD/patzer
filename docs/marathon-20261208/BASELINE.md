@@ -22,3 +22,16 @@ Environment: Linux x86_64, Node v22.23.2, npm 11.18.0, SQLite 3.49.2 (in-memory 
 Measured read budget (ms): library p50 8.348, p95 9.865, max 12.335; Insights p50 48.591, p95 56.836, max 61.431. Aggregate-only fixture, not realistic full-ply load. Independent UCI 3 positions/3 trials, no score spread per position, mean elapsed rounded 2/0/2ms; shallow tiny corpus, not a classification quality certificate. Real-engine tests enabled, not a sealed independent holdout. No observed baseline application test failures in core typecheck/test/build; install audit warnings and bundle warning retained as existing risks. Local raw logs under /tmp/patzer-marathon-20261208.N8vBHo; UCI report ignored under qa/review-excellence/results/uci-reference.json.
 
 CI normal triggers main pushes/PRs, other dedicated named branches and release tags; integration branch pushes will not trigger ordinary CI. Local equivalent checks remain required. Do not infer Node 20, Docker or physical-device certification from current results.
+
+
+## Phase 1f cold-process comparison (additional diagnostic, original baseline retained)
+
+Same pinned Stockfish SHA-256 (see above) and Node v22.23.2/npm 11.18.0. This diagnostic uses legal synthetic trajectories with synthetic evaluations, not an engine quality benchmark or production performance SLA. Run `node --import tsx scripts/marathon-insights-evidence-budget.mjs 30 40`, `300 40` and `300 100` on disposable data. Fresh child processes for signed, unsigned, materialized and tampered/corrupted cases; three successive request timings in ms, separate bounded backfill timing. Full owner population and coverage checked; no data loss. Longer-game generator stops before a terminal position that would make synthetic zero scores false.
+
+| Games / actual plies | Phase 1e cold / warm | Phase 1f signed cold / warm | Unsigned cold / warm | Backfill | Backfilled cold |
+|---|---|---|---|---:|---:|
+| 30 / 1,200 | 727 / 7,6 | 50 / 7,11 | 1,161 / 7,7 | 973 | 54 |
+| 300 / 12,000 | 5,666 / 97,30 | 102 / 34,34 | 5,452 / 30,30 | 5,424 | 88 |
+| 300 / 29,623 | not measured | 131 / 71,63 | 16,280 / 148,123 | 18,274 | 180 |
+
+Signed-summary tamper cold 144/146/260ms; evidence corruption cold 69/110/241ms respectively; all exact corruption controls PASS. Initial historical validation remains costly. Raw evidence bytes are still digested; materialization is not yet an indexed lifetime aggregation certificate. Shared host load varies, no formal p95/RSS/event-loop measurement for these cases. Logs `/tmp/patzer-phase1f.rJDopd/bench{30,300,300long-rerun}.log`. Initial long-case failure retained in bench300long.log, corrected synthetic fixture, not a loosened terminal gate.

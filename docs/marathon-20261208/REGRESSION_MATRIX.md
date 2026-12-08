@@ -53,3 +53,12 @@ Exact tested application commit `0b67d9e7f0fc3d1d423adab925af5c7a11ab05cf`: diff
 - Complete legal synthetic Insights workloads: 30 games/1200 plies 727 ms cold, 7/6 ms warm; 300 games/12000 plies 5666 ms cold, 97/30 ms warm; exact same-stamp corruption excluded. Bounded process-local memo, not durable or lifetime-scale certification. No browser, Docker/Node20, external-game detection, cloud or independent certification proof added.
 - Logs /tmp/patzer-phase1e-final.nAJH8M and /tmp/patzer-phase1e-target.Prx3Vd.
 - Final pinned-engine serial suite at 10e8fd2824eea24826499e76620d0c3d9bd41802: 1646/1646 tests, 168/168 files PASS (220.78s); no timeout changes. Application code identical to ab71800. Phase 1 acceptance still incomplete.
+
+## Phase 1f partial integration
+
+- Application 5a652df748044f370c531f24191282e156dcc6d9: pinned Stockfish full suite 1666/1666 (170 files, 192.56s), PASS. Prior targeted failures (old generation exact-increment assertion, cascading state, old stamp-only list fixture) corrected without relaxing admission; long benchmark fixture corrected for terminal-position validity.
+- 6247f49b5f3db8063079d620c7ddc6724003856c (migration rehearsal-only follow-up): typecheck, production build, MCP mock 19/19, persistent stdio + actual local Hono/Stockfish 11 checkpoints incl import with simulated public provider, synthetic fresh/legacy schema, exact epoch advance, failed-backfill rollback, verified online backup restoration and idempotent reopen PASS.
+- Actual pinned Stockfish 17 explicit NNUE observation/identity and engine process-cap tests included; no hosted inference or live provider request. Existing bundle warning retained.
+- Fresh-process synthetic full-ply Insights diagnostic: 30/1,200 signed cold 50ms vs unsigned 1,161ms; 300/12,000 102 vs 5,452ms; 300/29,623 131 vs 16,280ms. Both tamper and exact-payload corruption controls PASS; separate initial validation cost and warm results in BASELINE.md. Not a 10k lifetime, independent engine quality or resource-budget certification.
+- Logs /tmp/patzer-phase1f.rJDopd; Node22 verified, Node20/Docker/cloud and comprehensive a11y/independent review remain open.
+- Additional local isolated gates at same application revision: PvP protocol 20 checks, resume/fault recovery 32, OIDC 23, Chrome PvP UI 35, Chrome resume UI 17 — all PASS/exit 0. Existing Playwright scratch installation, Chrome 158.0.8127.88, fresh production assets. Includes mobile/desktop gameplay and finished review entry, not comprehensive review UX or accessibility certification.
