@@ -11,6 +11,8 @@ declare module 'hono' {
   interface ContextVariableMap {
     user: AuthedUser;
     grantScope: GrantScope | undefined;
+    /** Original authenticated browser credential, never returned to clients. */
+    authenticatedCookie: string | undefined;
   }
 }
 
@@ -39,6 +41,7 @@ export const requireAuth: MiddlewareHandler = async (c, next) => {
   const user = lookupUser(cookie);
   if (!user) return c.json({ error: 'unauthorized' }, 401);
   c.set('user', user);
+  c.set('authenticatedCookie',cookie);
   await next();
 };
 

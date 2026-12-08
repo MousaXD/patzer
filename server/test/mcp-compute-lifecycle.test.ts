@@ -49,7 +49,7 @@ function issue() {
   if (!grant) throw new Error('grant issue failed');
   return grant;
 }
-function request(path: string, body: unknown, token?: string) {
+function request(path: string, body: unknown, token?: string, cookie?:string) {
   const json = JSON.stringify(body);
   return app.request(base + path, {
     method: 'POST',
@@ -57,6 +57,7 @@ function request(path: string, body: unknown, token?: string) {
       Host: '127.0.0.1:8800', 'X-Requested-With': 'patzer',
       'Content-Type': 'application/json', 'Content-Length': String(Buffer.byteLength(json)),
       ...(token ? { Authorization: 'Bearer ' + token } : {}),
+      ...(cookie?{Cookie:cookie}:{}),
     },
     body: json,
   }, local);
@@ -131,6 +132,64 @@ describe('MCP engine request lifecycle', () => {
     await next.searching;
     next.finish(score);
     expect((await again).status).toBe(200);
+  });
+  it('shares owner admission across browser and MCP without blocking a different owner',async()=>{
+    const sessions=await import('../src/auth/sessions.js');
+    db.exec("INSERT INTO users(id,username,password_hash,role) VALUES(2,'other','x','user'); INSERT INTO profiles(user_id,display_name) VALUES(2,'Other')");
+    const cookie=sessions.SESSION_COOKIE_NAME+'='+sessions.createSession(2);
+    const browser=sessions.SESSION_COOKIE_NAME+'='+signed;
+    const g=issue(), first=deferredEngine();
+    const pending=request('/api/analyze/position',position,undefined,browser);
+    await first.searching;
+    expect(await (await request('/api/analyze',{game_id:11,depth:8},g.grant)).json()).toEqual({error:'mcp_compute_busy'});
+    const second=deferredEngine();
+    const other=request('/api/analyze/position',position,undefined,cookie);
+    await second.searching;
+    expect(create).toHaveBeenCalledTimes(2);
+    first.finish(score);expect((await pending).status).toBe(200);
+    second.finish(score);expect((await other).status).toBe(200);
+  });
+  it('cancels stalled browser game work on exact-payload epoch ABA',async()=>{
+    const {saveFixtureAnalysis}=await import('./fixtures/admittedAnalysis.js');
+    saveFixtureAnalysis(db,11);
+    const before=db.prepare('SELECT moves_json FROM analyses WHERE game_id=11').get() as {moves_json:string};
+    const {SESSION_COOKIE_NAME}=await import('../src/auth/sessions.js');
+    const job=deferredEngine();
+    const pending=request('/api/analyze',{game_id:11,depth:8,force:true},undefined,SESSION_COOKIE_NAME+'='+signed);
+    await job.searching;
+    db.prepare("UPDATE analyses SET moves_json='[]' WHERE game_id=11").run();
+    db.prepare('UPDATE analyses SET moves_json=? WHERE game_id=11').run(before.moves_json);
+    const response=await pending;
+    expect(response.status).toBe(409);expect(await response.json()).toMatchObject({error:'analysis_source_changed',stale:true});
+    expect(job.quit).toHaveBeenCalled();
+    expect(db.prepare('SELECT moves_json FROM analyses WHERE game_id=11').get()).toEqual(before);
+  });
+  it('cancels a browser search when its original session is destroyed',async()=>{
+    const sessions=await import('../src/auth/sessions.js');
+    const token=sessions.createSession(1),job=deferredEngine();
+    const pending=request('/api/analyze/position',position,undefined,sessions.SESSION_COOKIE_NAME+'='+token);
+    await job.searching;sessions.destroySession(token);
+    const response=await pending;
+    expect(response.status).toBe(403);expect(await response.json()).toEqual({error:'analysis_session_revoked'});
+    expect(job.quit).toHaveBeenCalled();
+  });
+  it('rolls back new analysis if browser authority is revoked inside its write transaction',async()=>{
+    const sessions=await import('../src/auth/sessions.js'),token=sessions.createSession(1);
+    const raw=token.split('.')[0]!;
+    const quit=vi.fn(async()=>{});
+    create.mockReturnValue({kind:'local',start:async()=>{},setOption:async()=>{},newGame:async()=>{},quit,
+      evaluateMulti:async(fen:string)=>{
+        const uci=new Chess(fen).moves({verbose:true})[0]!.lan;
+        return {...score,bestMoveUci:uci,pv:[uci],candidates:[{cp:20,mate:null,pv:[uci],multipv:1}]};
+      }});
+    db.exec(`CREATE TRIGGER revoke_browser_during_analysis AFTER INSERT ON analyses WHEN NEW.game_id=11
+      BEGIN DELETE FROM sessions WHERE token='${raw}'; END`);
+    try {
+      const response=await request('/api/analyze',{game_id:11,depth:8},undefined,sessions.SESSION_COOKIE_NAME+'='+token);
+      expect(response.status).toBe(403);expect(await response.json()).toEqual({error:'analysis_session_revoked'});
+      expect(db.prepare('SELECT * FROM analyses WHERE game_id=11').get()).toBeUndefined();
+      expect(sessions.sessionBelongsTo(token,1)).toBe(true); // transaction rollback, not an actual logout
+    } finally {db.exec('DROP TRIGGER revoke_browser_during_analysis');sessions.destroySession(token);}
   });
   it('cancels the whole MCP position job at its bounded deadline',async()=>{
     const g=issue();

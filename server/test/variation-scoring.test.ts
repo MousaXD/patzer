@@ -14,7 +14,7 @@ function evaluation(cp: number | null, bestMoveUci: string | null, options: {
     cp, mate: options.mate ?? null, bestMoveUci, pv, depth: 16,
     candidates: [
       { cp, mate: options.mate ?? null, pv, multipv: 1 },
-      ...(options.alternate === undefined ? [] : [{ cp: options.alternate, mate: null, pv: [], multipv: 2 }]),
+      ...(options.alternate === undefined ? [] : [{ cp: options.alternate, mate: null, pv: [bestMoveUci==='e2e4'?'d2d4':'e2e4'], multipv: 2 }]),
     ],
   };
 }
@@ -80,6 +80,26 @@ describe('variation scoring', () => {
     expect(result.candidate_count).toBe(2);
   });
 
+  it.each(['illegal','duplicate','duplicate rank','score mismatch','inverted rank'] as const)('does not manufacture a gap from %s candidates',async mode=>{
+    const pre=evaluation(210,'e2e4',{alternate:0});
+    if(mode==='illegal')pre.candidates[1]!.pv=['a1a8'];
+    if(mode==='duplicate')pre.candidates[1]!.pv=['e2e4'];
+    if(mode==='duplicate rank')pre.candidates.push({...pre.candidates[1]!});
+    if(mode==='score mismatch')pre.candidates[0]!.cp=200;
+    if(mode==='inverted rank')pre.candidates[1]!.cp=500;
+    const fake=stubEngine([pre,evaluation(-210,'e7e5')]);
+    const result=await scoreVariationMove({fen_before:START,move_uci:'e2e4',depth:16,ply:15},()=>fake.engine);
+    expect(result.classification).toBe('best');
+    expect(result.candidate_count).toBeLessThan(2);
+  });
+  it('searches claimable fifty-move positions with matched root and child multipv',async()=>{
+    const fen='4k2r/8/8/8/8/8/8/R3K3 w - - 99 60';
+    const fake=stubEngine([evaluation(30,'a1a2'),evaluation(-30,'h8h7')]);
+    const result=await scoreVariationMove({fen_before:fen,move_uci:'a1a2',depth:16},()=>fake.engine);
+    expect(result.terminal).toBeNull();expect(result.draw_claim_available).toBe(true);
+    expect(result.eval_after_cp).toBe(30);expect(fake.evaluateMulti).toHaveBeenCalledTimes(2);
+    expect(fake.evaluateMulti.mock.calls.every(call=>(call as unknown[])[2]===3)).toBe(true);
+  });
   it('never claims Great from a near-best alternative', async () => {
     const fake = stubEngine([evaluation(210, 'e2e4', { alternate: 0 }), evaluation(-200, 'e7e5')]);
     const result = await scoreVariationMove({ fen_before: START, move_uci: 'd2d4', depth: 16, ply: 15 }, () => fake.engine);

@@ -263,7 +263,7 @@ suite('actual authenticated Hono engine-source cache, bounded Stockfish depth 8'
         score_perspective: 'white', actual_backend: 'local',
         local: { binary_sha256: digest },
         searches: [{ requested_multipv: 3, depth: 8, candidate_count: 3, kind: 'search' },
-          { requested_multipv: 1, depth: 8, candidate_count: 1, kind: 'search' }],
+          { requested_multipv: 3, depth: 8, candidate_count: 3, kind: 'search' }],
       } } });
       expect(await request('/variation-move', variationBody)).toMatchObject({ quality: { engine_provenance: { actual_backend: 'local' } } });
       expect(spy).toHaveBeenCalledTimes(6);

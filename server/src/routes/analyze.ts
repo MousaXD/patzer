@@ -6,7 +6,8 @@ import { db } from '../db.js';
 import { requireAuth } from '../auth/middleware.js';
 import { mcpComputeGuard, mcpComputeStatus } from '../mcp/computeGuard.js';
 import { createAnalysisEngine, engineBackend } from '../chess/engine.js';
-import { validBoardScore, validRawScore } from '../chess/engineScore.js';
+import { rankedLegalCandidates } from '../chess/searchCandidates.js';
+import { validBoardScore } from '../chess/engineScore.js';
 import { configuredLocalFingerprint, type EngineMultiEval } from '../chess/stockfish.js';
 import { sameLocalIdentity, reusableLocalIdentity } from '../chess/localEngineIdentity.js';
 import { AD_HOC_OPTIONS, adHocProvenance, reusableAdHoc, type AdHocProvenance } from '../chess/adHocProvenance.js';
@@ -37,16 +38,10 @@ const schema = z.object({
   force: z.boolean().default(false),
 });
 
-// Single-flight guard: only one analysis per user at a time. Without this, a
-// double-click on "Analyze" — or two browser tabs — spawns two concurrent
-// Stockfish processes against the same PGN, doubling CPU and racing inserts.
+// One active compute job per owner across full game, position and
+// variation, independent of browser/MCP credential. Two shared HTTP slots;
+// no queue of stale navigation requests. Native child budget remains separate.
 const inflight = new Map<number, Promise<unknown>>();
-// Same idea for ad-hoc position evals — the "Explorer" view in the frontend
-// keeps the engine fed as the user clicks through moves, and we don't want
-// two boards racing each other.
-const positionInflight = new Map<number, Promise<unknown>>();
-// One process-wide budget prevents many different users from independently
-// spawning unbounded multi-threaded engines. No queue of stale navigation jobs.
 const engineSlots = new AnalysisAdmission(2);
 interface PositionResult {
   fen: string;
@@ -130,14 +125,18 @@ router.post('/', async (c) => {
   const denied = guard.check();
   if (denied) return c.json({ error: denied }, mcpComputeStatus(denied));
 
-  if (inflight.has(user.id)) return c.json({ error: 'already_analyzing' }, 429);
+  const sourceCurrent=(epoch:number)=>!!db.prepare(`SELECT 1 FROM games
+    WHERE id=? AND user_id=? AND source_revision=? AND analysis_epoch=?`)
+    .get(game_id,user.id,game.source_revision,epoch);
+  if (inflight.has(user.id)) return c.json({ error: guard.protectedRequest?'mcp_compute_busy':'already_analyzing' }, 429);
 
   if (!force && existing && existing.depth >= depth) {
     const admitted = admitStoredAnalysis(game, existing);
     if (admitted.status === 'valid' && reusableGameProvenance(admitted.analysis, depth)) {
       const issue = guard.check();
       if (issue) return c.json({ error: issue }, mcpComputeStatus(issue));
-      return c.json({ analysis: { ...admitted.analysis, ...admitted.stamp,
+      if(!sourceCurrent(game.analysis_epoch))return c.json({error:'analysis_source_changed',stale:true},409);
+      return c.json({ analysis: { ...admitted.analysis, ...admitted.stamp, analysis_epoch:game.analysis_epoch,
         score_perspective: 'white', engine_provenance: admitted.analysis.engine_provenance ?? null,
         legacy_key_moment_actor_corrected: admitted.legacyActorCorrected }, cached: true });
     }
@@ -147,8 +146,17 @@ router.post('/', async (c) => {
   if (!release) return c.json({ error: 'engine_busy' }, 429);
 
   guard.start();
+  const sourceController=new AbortController();
+  let obsolete=false;
+  const checkSource=()=>{
+    try {if(sourceCurrent(game.analysis_epoch))return true;}catch{/* fail closed */}
+    obsolete=true;sourceController.abort();return false;
+  };
+  const watch=setInterval(checkSource,200);watch.unref();
+  const signal=AbortSignal.any([guard.signal,sourceController.signal]);
   const work = (async () => {
     guard.assert();
+    if(!checkSource())throw Error('analysis_source_changed');
     const result = await analyzePgnFull(game.pgn, depth, {
       score: scoreFromResultForUser(game.result, game.user_color),
       userColor: game.user_color,
@@ -157,17 +165,20 @@ router.post('/', async (c) => {
       // silently corrupt the performance-blend confidence weighting. Use null;
       // estimateGamePerformance defaults to RD=350 (low confidence).
       opponentRd: null,
-    }, guard.signal);
+    }, signal);
+    clearInterval(watch);
+    if(!checkSource())throw Error('analysis_source_changed');
+    signal.throwIfAborted();
     const persist = () => {
       guard.assert();
       const value = persistAnalysisSnapshotIfFresh(db, game_id, result, game, SCORING_VERSION);
       guard.assert();
       return value;
     };
-    const saved = guard.protectedRequest ? db.transaction(persist).immediate() : persist();
+    const saved = db.transaction(persist).immediate();
     if (saved.status !== 'saved') throw new Error(saved.status === 'stale'
       ? 'analysis_source_changed' : 'analysis_invalid_evidence');
-    return { ...saved.analysis, ...saved.stamp, score_perspective: 'white', engine_provenance: saved.analysis.engine_provenance ?? null,
+    return { ...saved.analysis, ...saved.stamp, analysis_epoch:Math.max(game.analysis_epoch+1,saved.stamp.analysis_generation), score_perspective: 'white', engine_provenance: saved.analysis.engine_provenance ?? null,
       legacy_key_moment_actor_corrected: false };
   })();
 
@@ -176,11 +187,12 @@ router.post('/', async (c) => {
     const result = await work;
     const issue = guard.check();
     if (issue) return c.json({ error: issue }, mcpComputeStatus(issue));
+    if(!sourceCurrent(result.analysis_epoch))return c.json({error:'analysis_source_changed',stale:true},409);
     return c.json({ analysis: result, cached: false });
   } catch (error) {
     const issue = guard.check();
     if (issue) return c.json({ error: issue }, mcpComputeStatus(issue));
-    const code = error instanceof Error ? error.message : '';
+    const code = obsolete?'analysis_source_changed':error instanceof Error ? error.message : '';
     if (code === 'engine_busy') return c.json({ error: code }, 429);
     if (code === 'pgn_too_large') return c.json({ error: code }, 413);
     if (code === 'invalid_pgn') return c.json({ error: code }, 400);
@@ -188,6 +200,7 @@ router.post('/', async (c) => {
     if (code === 'analysis_invalid_evidence') return c.json({ error: code }, 503);
     return c.json({ error: 'analysis_failed' }, 503);
   } finally {
+    clearInterval(watch);
     guard.close();
     inflight.delete(user.id);
     release();
@@ -227,7 +240,7 @@ router.post('/position', async (c) => {
     const issue = guard.check();
     return issue ? c.json({ error: issue }, mcpComputeStatus(issue)) : c.json(cached);
   }
-  if (positionInflight.has(user.id)) return c.json({ error: 'already_analyzing' }, 429);
+  if (inflight.has(user.id)) return c.json({ error: guard.protectedRequest?'mcp_compute_busy':'already_analyzing' }, 429);
   const release = engineSlots.tryAcquire();
   if (!release) return c.json({ error: 'engine_busy' }, 429);
 
@@ -291,12 +304,13 @@ router.post('/position', async (c) => {
     }
   })();
 
-  positionInflight.set(user.id, work);
+  inflight.set(user.id, work);
   try {
     const result = await work;
     const issue = guard.check();
     if (issue) return c.json({ error: issue }, mcpComputeStatus(issue));
-    if (cacheKey && !guard.signal.aborted && reusableAdHoc(result.engine_provenance, digest))
+    if(guard.signal.aborted)return c.json({error:'analysis_cancelled'},503);
+    if (cacheKey && reusableAdHoc(result.engine_provenance, digest))
       positionCache.set(cacheKey, result);
     return c.json(result);
   } catch {
@@ -306,7 +320,7 @@ router.post('/position', async (c) => {
     return c.json({ error: 'engine_error' }, 503);
   } finally {
     guard.close();
-    positionInflight.delete(user.id);
+    inflight.delete(user.id);
     release();
   }
 });
@@ -319,16 +333,20 @@ router.post('/variation-move', async (c) => {
   const parsed = variationSchema.safeParse(body);
   if (!parsed.success) return c.json({ error: 'invalid_input' }, 400);
   const r = parsed.data;
+  const guard=mcpComputeGuard(c,user.id);
+  const denied=guard.check();
+  if(denied)return c.json({error:denied},mcpComputeStatus(denied));
   const backend = engineBackend();
   const digest = backend === 'local' ? configuredLocalFingerprint() : null;
-  const cacheKey = digest ? JSON.stringify([digest, AD_HOC_OPTIONS, SCORING_VERSION, user.id, r.fen_before, r.move_uci, r.depth, r.ply ?? null, 3, 1]) : null;
+  const cacheKey = digest ? JSON.stringify([digest, AD_HOC_OPTIONS, SCORING_VERSION, user.id, r.fen_before, r.move_uci, r.depth, r.ply ?? null, 'matched-multipv-v2', 3, 3]) : null;
   const cached = cacheKey ? variationCache.get(cacheKey) : undefined;
   if (cached) return c.json({ quality: { ...cached, score_perspective: 'white' } });
-  if (positionInflight.has(user.id)) return c.json({ error: 'already_analyzing' }, 429);
-  const signal = c.req.raw.signal;
+  if (inflight.has(user.id)) return c.json({ error: guard.protectedRequest?'mcp_compute_busy':'already_analyzing' }, 429);
+  const signal = guard.signal;
   if (signal.aborted) return c.json({ error: 'analysis_cancelled' }, 503);
   const release = engineSlots.tryAcquire();
   if (!release) return c.json({ error: 'engine_busy' }, 429);
+  guard.start();
   let removeAbort: () => void = () => {};
   const work = scoreVariationMove(parsed.data, () => {
     const engine = createAnalysisEngine(backend);
@@ -337,13 +355,17 @@ router.post('/variation-move', async (c) => {
     removeAbort = stopEngineOnAbort(signal, engine);
     return engine;
   });
-  positionInflight.set(user.id, work);
+  inflight.set(user.id, work);
   try {
     const quality = await work;
+    const issue=guard.check();
+    if(issue)return c.json({error:issue},mcpComputeStatus(issue));
+    if(signal.aborted)return c.json({error:'analysis_cancelled'},503);
     if (cacheKey && !signal.aborted && reusableAdHoc(quality.engine_provenance, digest))
       variationCache.set(cacheKey, quality);
     return c.json({ quality: { ...quality, score_perspective: 'white' } });
   } catch (error) {
+    const issue=guard.check();if(issue)return c.json({error:issue},mcpComputeStatus(issue));
     if (error instanceof VariationScoringError) {
       const status = error.code === 'engine_timeout' ? 504
         : error.code === 'engine_error' ? 503 : 400;
@@ -352,8 +374,9 @@ router.post('/variation-move', async (c) => {
     // Never expose local binary paths or process error messages to the client.
     return c.json({ error: 'engine_error' }, 503);
   } finally {
+    guard.close();
     removeAbort();
-    positionInflight.delete(user.id);
+    inflight.delete(user.id);
     release();
   }
 });
@@ -707,24 +730,6 @@ function validPositionScore(e: { cp: number | null; mate: number | null; depth: 
     && validBoardScore(e, board, claimedDraw);
 }
 
-// Optional PV corruption cannot manufacture a ranked alternative or a
-// candidate gap. Keep the proven root score, but retain only a contiguous
-// legal prefix of distinct ranks agreeing with rank one's reported score.
-function rankedLegalCandidates(e: EngineMultiEval, board: Chess, limit: number) {
-  const ranked: EngineMultiEval['candidates'] = [];
-  const seen = new Set<string>();
-  const legal = new Set(board.moves({verbose:true}).map(m=>m.lan));
-  for (let rank=1;rank<=limit;rank++) {
-    const candidates=e.candidates.filter(c=>c.multipv===rank);
-    if(candidates.length!==1) break;
-    const candidate=candidates[0]!;
-    const uci=candidate.pv[0];
-    if(!uci || !legal.has(uci) || seen.has(uci) || !validRawScore(candidate)) break;
-    if(rank===1 && (uci!==e.bestMoveUci || candidate.cp!==e.cp || candidate.mate!==e.mate)) break;
-    seen.add(uci);ranked.push(candidate);
-  }
-  return ranked;
-}
 
 /** Capture only legal, bounded evidence that will actually enter the
  * classification decision. A malformed optional line cannot add candidates

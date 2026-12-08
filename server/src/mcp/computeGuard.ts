@@ -6,7 +6,7 @@ import { directLocalMcpRequest, readGrantUser } from './grants.js';
 import { completedReplay, loadBoundedGame } from './completedGame.js';
 
 type GameSnapshot = { id: number; revision: number };
-type Denial = 'mcp_compute_revoked' | 'mcp_active_rated_game' | 'mcp_game_changed' | 'mcp_compute_timeout' | 'mcp_compute_busy';
+type Denial = 'mcp_compute_revoked' | 'mcp_active_rated_game' | 'mcp_game_changed' | 'mcp_compute_timeout' | 'mcp_compute_busy' | 'analysis_session_revoked';
 const activeOwners = new Set<number>();
 export const MCP_POSITION_BUDGET_MS = 30_000;
 export const MCP_GAME_BUDGET_MS = 120_000;
@@ -28,6 +28,7 @@ export function mcpComputeGuard(c: Context, owner: number, game?: GameSnapshot) 
   const scoped = c.get('grantScope') === 'local_analysis';
   const legacy = c.req.header('X-Patzer-MCP') === 'legacy-v1';
   const protectedRequest = scoped || legacy;
+  const browserCookie=protectedRequest?undefined:c.get('authenticatedCookie');
   const controller = new AbortController();
   let denial: Denial | null = null;
   let timer: ReturnType<typeof setInterval> | undefined;
@@ -35,7 +36,15 @@ export function mcpComputeGuard(c: Context, owner: number, game?: GameSnapshot) 
   let deadline: number | undefined;
   const stop = () => { if (timer !== undefined) clearInterval(timer); timer = undefined; };
   function check(): Denial | null {
-    if (!protectedRequest || denial) return denial;
+    if (denial) return denial;
+    if(!protectedRequest) {
+      if(browserCookie!==undefined) {
+        try {if(!sessionBelongsTo(browserCookie,owner)) denial='analysis_session_revoked';}
+        catch {denial='analysis_session_revoked';}
+        if(denial){stop();controller.abort();}
+      }
+      return denial;
+    }
     try {
       if (deadline !== undefined && performance.now() >= deadline) denial = 'mcp_compute_timeout';
       if (!denial && scoped) {
@@ -67,10 +76,14 @@ export function mcpComputeGuard(c: Context, owner: number, game?: GameSnapshot) 
   }
   return {
     protectedRequest,
-    signal: protectedRequest ? AbortSignal.any([controller.signal, c.req.raw.signal]) : c.req.raw.signal,
+    signal: AbortSignal.any([controller.signal, c.req.raw.signal]),
     check,
     start() {
-      if (!protectedRequest || check() || acquired) return;
+      if(check()||acquired||timer!==undefined)return;
+      if(!protectedRequest) {
+        if(browserCookie!==undefined){timer=setInterval(check,200);timer.unref();}
+        return;
+      }
       // The ordinary HTTP routes already share a global fail-fast two-slot
       // budget. Also prevent one MCP owner occupying both slots across the
       // distinct game and position endpoints. No queue; lease is held until
