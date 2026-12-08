@@ -507,6 +507,7 @@
     "providerImportSkipped": "{{count}} unsupported or invalid.",
     "providerImportEnriched": "{{count}} existing games gained opening details.",
     "providerImportRecentOnly": "This imports recent games only, not your entire history.",
+    "accuracyCoverage": "{{eligible}} of {{plies}} moves eligible",
     "libraryAnalysisFilterHelp": "This filter checks stored analysis records, not verified scores. Some records may need reanalysis.",
     "libraryFilterOptions": {
       "source": {

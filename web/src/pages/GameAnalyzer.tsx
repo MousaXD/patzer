@@ -16,6 +16,7 @@ import { practiceCandidates } from '../components/review/practiceCandidates';
 import { reconcileReviewNotesDraft } from '../components/review/reviewNotes';
 import { reviewAnalysisErrorKind } from '../components/review/reviewAnalysisErrors';
 import { isCompleteReviewPayload } from '../components/review/reviewStream';
+import { reviewAccuracyCoverage } from '../components/review/accuracyCoverage';
 import { reviewSourceKey } from '../components/review/reviewSource';
 import { useSelectionEpoch } from '../components/review/useSelectionEpoch';
 import MoveList from '../components/MoveList';
@@ -255,6 +256,8 @@ function GameAnalyzerView() {
       ...decodedStoredReview,
     };
   }, [data?.analysis, displaySource, decodedStoredReview]);
+  const measuredWhite=useMemo(()=>reviewAccuracyCoverage(analysis?.moves??[],'white').available,[analysis]);
+  const measuredBlack=useMemo(()=>reviewAccuracyCoverage(analysis?.moves??[],'black').available,[analysis]);
   const timeline = useMemo(
     () => buildSavedReviewTimeline(positions, analysis?.moves),
     [positions, analysis?.moves],
@@ -956,8 +959,8 @@ function GameAnalyzerView() {
         <div className="review-board-column">
           <PlayerHeader
             name={orientation === 'white' ? data.game.black : data.game.white}
-            accuracy={orientation === 'white' ? analysis?.accuracy_black : analysis?.accuracy_white}
-            elo={orientation === 'white' ? analysis?.estimated_elo_black : analysis?.estimated_elo_white}
+            accuracy={orientation === 'white' ? (measuredBlack?analysis?.accuracy_black:undefined) : (measuredWhite?analysis?.accuracy_white:undefined)}
+            elo={orientation === 'white' ? (measuredBlack?analysis?.estimated_elo_black:null) : (measuredWhite?analysis?.estimated_elo_white:null)}
             side={orientation === 'white' ? 'black' : 'white'}
             fen={currentFen}
           />
@@ -996,8 +999,8 @@ function GameAnalyzerView() {
           )}
           <PlayerHeader
             name={orientation === 'white' ? data.game.white : data.game.black}
-            accuracy={orientation === 'white' ? analysis?.accuracy_white : analysis?.accuracy_black}
-            elo={orientation === 'white' ? analysis?.estimated_elo_white : analysis?.estimated_elo_black}
+            accuracy={orientation === 'white' ? (measuredWhite?analysis?.accuracy_white:undefined) : (measuredBlack?analysis?.accuracy_black:undefined)}
+            elo={orientation === 'white' ? (measuredWhite?analysis?.estimated_elo_white:null) : (measuredBlack?analysis?.estimated_elo_black:null)}
             side={orientation}
             fen={currentFen}
             highlighted={userColor === orientation}

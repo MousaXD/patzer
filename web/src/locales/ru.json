@@ -507,6 +507,7 @@
     "providerImportSkipped": "{{count}} не поддерживаются или некорректны.",
     "providerImportEnriched": "У {{count}} сохранённых партий обновлены сведения о дебюте.",
     "providerImportRecentOnly": "Импортируются только недавние партии, а не вся история.",
+    "accuracyCoverage": "Подходящих ходов: {{eligible}} из {{plies}}",
     "libraryAnalysisFilterHelp": "Фильтр проверяет сохранённые записи анализа, а не проверенные оценки. Некоторые записи могут требовать повторного анализа.",
     "libraryFilterOptions": {
       "source": {

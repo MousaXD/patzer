@@ -10,6 +10,7 @@ import AccuracyDonut from './AccuracyDonut';
 import { CLASS_STYLE } from '../lib/classification';
 import ClassificationIcon from './ClassificationIcon';
 import type { AnalyzedMove, Classification, PhaseSplit } from '../types';
+import { reviewAccuracyCoverage } from './review/accuracyCoverage';
 import { moveActorFromFen } from './review/moveHistoryModel';
 
 interface Props {
@@ -37,6 +38,8 @@ export default function GameReportCard({
   eloW, eloB, perfW, perfB, moves, phaseSplit, userColor, onPick, picked,
 }: Props) {
   const { t } = useTranslation();
+  const measuredW=reviewAccuracyCoverage(moves,'white');
+  const measuredB=reviewAccuracyCoverage(moves,'black');
   const w = countByCls(moves, 'white');
   const b = countByCls(moves, 'black');
   const isPicked = (c: Classification, side: MovePick['side']) => picked?.classification === c && picked.side === side;
@@ -64,8 +67,8 @@ export default function GameReportCard({
   return (
     <div className="card overflow-hidden" data-review-report-summary>
       <div className="grid grid-cols-1 gap-3 p-4 sm:grid-cols-2 sm:p-5">
-        <PlayerColumn name={whiteName} accuracy={accuracyW} elo={eloW} perf={perfW} side="white" highlighted={userColor === 'white'} />
-        <PlayerColumn name={blackName} accuracy={accuracyB} elo={eloB} perf={perfB} side="black" highlighted={userColor === 'black'} />
+        <PlayerColumn name={whiteName} accuracy={measuredW.available?accuracyW:null} elo={measuredW.available?eloW:null} perf={measuredW.available?perfW:null} coverage={measuredW} side="white" highlighted={userColor === 'white'} />
+        <PlayerColumn name={blackName} accuracy={measuredB.available?accuracyB:null} elo={measuredB.available?eloB:null} perf={measuredB.available?perfB:null} coverage={measuredB} side="black" highlighted={userColor === 'black'} />
       </div>
 
       <div className="grid grid-cols-[1fr_3rem_3rem] items-center gap-2 border-t border-chesscom-200 bg-chesscom-50 px-4 py-2 text-[11px] font-semibold uppercase tracking-wide text-chesscom-500 dark:border-chesscom-700 dark:bg-chesscom-900/50">
@@ -101,9 +104,9 @@ export default function GameReportCard({
         <div className="border-t border-chesscom-200 bg-chesscom-50 px-4 py-3 text-xs dark:border-chesscom-700 dark:bg-chesscom-900/40">
           <div className="mb-2 text-[11px] font-semibold uppercase tracking-wide text-chesscom-500">{t('review.phases', { defaultValue: 'Phases' })}</div>
           <div className="grid grid-cols-3 gap-2">
-            <PhaseTile label={t('review.opening', { defaultValue: 'Opening' })} phase={phaseSplit.opening} userColor={userColor} />
-            <PhaseTile label={t('review.middlegame', { defaultValue: 'Middlegame' })} phase={phaseSplit.middlegame} userColor={userColor} />
-            <PhaseTile label={t('review.endgame', { defaultValue: 'Endgame' })} phase={phaseSplit.endgame} userColor={userColor} />
+            <PhaseTile label={t('review.opening', { defaultValue: 'Opening' })} phase={phaseSplit.opening} userColor={userColor} moves={moves} />
+            <PhaseTile label={t('review.middlegame', { defaultValue: 'Middlegame' })} phase={phaseSplit.middlegame} userColor={userColor} moves={moves} />
+            <PhaseTile label={t('review.endgame', { defaultValue: 'Endgame' })} phase={phaseSplit.endgame} userColor={userColor} moves={moves} />
           </div>
         </div>
       )}
@@ -111,7 +114,7 @@ export default function GameReportCard({
   );
 }
 
-function PlayerColumn({ name, accuracy, elo, perf, side, highlighted }: { name: string; accuracy: number; elo: number | null; perf: number | null; side: 'white' | 'black'; highlighted?: boolean }) {
+function PlayerColumn({ name, accuracy, elo, perf, side, highlighted, coverage }: { name: string; accuracy: number|null; coverage: ReturnType<typeof reviewAccuracyCoverage>; elo: number | null; perf: number | null; side: 'white' | 'black'; highlighted?: boolean }) {
   const { t } = useTranslation();
   const sideDot = side === 'white' ? 'bg-white border border-chesscom-300' : 'bg-chesscom-900';
   // Gold left border for highlighted player — chess.com's subtle indicator.
@@ -124,6 +127,7 @@ function PlayerColumn({ name, accuracy, elo, perf, side, highlighted }: { name: 
       <div className="mt-1 truncate text-sm font-semibold">{name}</div>
       <div className="mt-3 flex flex-col items-center gap-3">
         <AccuracyDonut value={accuracy} size={96} showBand />
+        <span className="text-xs text-chesscom-500">{t('review.accuracyCoverage',{defaultValue:'{{eligible}} of {{plies}} moves eligible',eligible:coverage.eligible,plies:coverage.plies})}</span>
         <div className="flex flex-col gap-1 text-xs">
           {elo != null && (
             <div className="flex items-center gap-1 text-chesscom-500">
@@ -144,7 +148,7 @@ function PlayerColumn({ name, accuracy, elo, perf, side, highlighted }: { name: 
   );
 }
 
-function PhaseTile({ label, phase, userColor }: { label: string; phase: PhaseSplit['opening'] | PhaseSplit['middlegame'] | PhaseSplit['endgame']; userColor?: 'white' | 'black' | null }) {
+function PhaseTile({ label, phase, userColor, moves }: { label: string; moves:AnalyzedMove[]; phase: PhaseSplit['opening'] | PhaseSplit['middlegame'] | PhaseSplit['endgame']; userColor?: 'white' | 'black' | null }) {
   const { t } = useTranslation();
   if (!phase) {
     return (
@@ -154,22 +158,26 @@ function PhaseTile({ label, phase, userColor }: { label: string; phase: PhaseSpl
       </div>
     );
   }
+  const slice=moves.filter(m=>m.ply>=phase.from_ply&&m.ply<=phase.to_ply);
+  const w=reviewAccuracyCoverage(slice,'white').available?phase.accuracy_white:null;
+  const b=reviewAccuracyCoverage(slice,'black').available?phase.accuracy_black:null;
+  const format=(v:number|null)=>v===null?'—':v.toFixed(1)+'%';
   if (!userColor) {
     return (
       <div className="rounded-md bg-white p-2 text-center shadow-soft dark:bg-chesscom-800">
         <div className="text-[11px] font-semibold uppercase tracking-wide text-chesscom-500">{label}</div>
-        <div className="mt-1 font-mono text-xs tabular-nums">{t('review.sideShort.white')}: {phase.accuracy_white.toFixed(1)}%</div>
-        <div className="font-mono text-xs tabular-nums">{t('review.sideShort.black')}: {phase.accuracy_black.toFixed(1)}%</div>
+        <div className="mt-1 font-mono text-xs tabular-nums">{t('review.sideShort.white')}: {format(w)}</div>
+        <div className="font-mono text-xs tabular-nums">{t('review.sideShort.black')}: {format(b)}</div>
       </div>
     );
   }
-  const accUser = userColor === 'black' ? phase.accuracy_black : phase.accuracy_white;
-  const accOther = userColor === 'black' ? phase.accuracy_white : phase.accuracy_black;
+  const accUser = userColor === 'black' ? b : w;
+  const accOther = userColor === 'black' ? w : b;
   return (
     <div className="rounded-md bg-white p-2 text-center shadow-soft dark:bg-chesscom-800">
       <div className="text-[11px] font-semibold uppercase tracking-wide text-chesscom-500">{label}</div>
-      <div className="mt-1 font-mono text-lg font-bold tabular-nums">{accUser.toFixed(1)}<span className="text-xs text-chesscom-400">%</span></div>
-      <div className="text-[11px] text-chesscom-400">vs {accOther.toFixed(1)}%</div>
+      <div className="mt-1 font-mono text-lg font-bold tabular-nums">{format(accUser)}</div>
+      <div className="text-[11px] text-chesscom-400">vs {format(accOther)}</div>
     </div>
   );
 }

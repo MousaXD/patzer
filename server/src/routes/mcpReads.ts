@@ -1,3 +1,4 @@
+import { accuracyCoverage } from '../chess/currentUserAnalysis.js';
 import { Hono } from 'hono';
 import { db } from '../db.js';
 import { requireAuth } from '../auth/middleware.js';
@@ -105,6 +106,7 @@ function project(id: number, owner: number) {
     analysis: evidence.status === 'valid' ? { ...evidence.stamp, depth: evidence.analysis.depth,
       engine_provenance: engine, total_plies: evidence.analysis.moves.length,
       evaluated_plies: evidence.analysis.moves.filter(m=>m.eval_before_cp!==null&&m.eval_after_cp!==null).length,
+      accuracy_coverage: accuracyCoverage(evidence.analysis.moves),
       score_coverage: evidence.analysis.moves.every(m=>m.eval_before_cp!==null&&m.eval_after_cp!==null) ? 'complete' : 'partial', key_moments: moments } : null };
 }
 

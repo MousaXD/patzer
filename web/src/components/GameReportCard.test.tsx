@@ -18,7 +18,7 @@ function samplesFor(blackFirst = false): AnalyzedMove[] {
   return (blackFirst ? ['e5', 'Nf3', 'Nc6'] : ['e4', 'e5', 'Nf3']).map((san, index) => {
     const fen_before = board.fen();
     board.move(san);
-    return { ply: index + 1, classification: index === 1 ? 'blunder' : 'mistake', fen_before };
+    return { ply: index + 1, classification: index === 1 ? 'blunder' : 'mistake', fen_before, eval_before_cp:0,eval_after_cp:0 };
   }) as AnalyzedMove[];
 }
 const samples = samplesFor();
@@ -52,6 +52,13 @@ describe('Game Review classification counts from FEN starts', () => {
     expect(countByCls(invalid, 'black').mistake).toBe(0);
   });
 
+  it('shows unavailable accuracy for book-only or absent-side evidence, not a synthetic perfect score',()=>{
+    const moves=samples.slice(0,1).map(m=>({...m,classification:'book' as const}));
+    const markup=renderToStaticMarkup(createElement(GameReportCard,{whiteName:'White',blackName:'Black',
+      accuracyW:100,accuracyB:100,eloW:1500,eloB:1500,perfW:1500,perfB:1500,moves}));
+    expect(markup).not.toContain('Accuracy 100%');expect(markup).not.toContain('1500');
+    expect(markup.match(/Accuracy —%/g)).toHaveLength(2);
+  });
   it('labels both phase scores explicitly without a known player color', () => {
     const markup = renderToStaticMarkup(createElement(GameReportCard, {
       whiteName: 'White', blackName: 'Black', accuracyW: 80, accuracyB: 70,

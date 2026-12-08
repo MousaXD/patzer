@@ -496,6 +496,7 @@
     "providerImportSkipped": "{{count}} невалидни или неподдържани.",
     "providerImportEnriched": "{{count}} съществуващи партии получиха допълнителни подробности за дебютите.",
     "providerImportRecentOnly": "Това импортира само скорошни партии, не цялата ти история.",
+    "accuracyCoverage": "{{eligible}} от {{plies}} хода отговарят на условията",
     "libraryAnalysisFilterHelp": "Филтърът проверява запазени записи на анализ, а не потвърдени оценки. Някои записи може да изискват повторен анализ.",
     "libraryFilterOptions": {
       "source": {

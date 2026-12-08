@@ -59,7 +59,7 @@ import type { AnalysisResult, AnalyzedMove, Audience, Classification, GamePhase,
 // v8 = reject explicit reversed mover claims in every supported prose language.
 // v9 = reject fabricated quiet pawn recommendations while allowing square descriptions.
 // v10 = absolute FEN move numbers and no inferred actor from ply parity.
-export const REVIEW_PROSE_VERSION = 10;
+export const REVIEW_PROSE_VERSION = 11;
 
 // JSON-mode rule append-on. R10 in the consolidated 10-rule scheme. We use
 // "R10:" numbering to extend prompts.ts's existing rule block cleanly.
@@ -82,6 +82,7 @@ interface ReviewText {
   fallbackPhase: (phase: string, accuracy: string, plies: number) => string;
   fallbackMoment: (move: number, verdict: string, cpLoss: number) => string;
   fallbackMomentOpponent: (move: number, verdict: string) => string;
+  fallbackUnmeasured: string;
   fallbackSummary: (acc: string, brilliant: number, mistakes: number, blunders: number) => string;
   fallbackSkillNone: string;
   fallbackSkill: (elo: number) => string;
@@ -129,6 +130,7 @@ Schema: { "summary": string (3-5 sentences), "skill_assessment": string (1 sente
     fallbackPhase: (phase, accuracy, plies) => `Your ${phase} accuracy was ${accuracy}% across ${plies} plies.`,
     fallbackMoment: (move, verdict) => `On move ${move}, your move was classified as ${verdict}. Review the position for checks, captures and threats before choosing an alternative.`,
     fallbackMomentOpponent: (move, verdict) => `On move ${move} the opponent played ${verdict}.`,
+    fallbackUnmeasured: 'No measured accuracy is available for this game.',
     fallbackSummary: (acc, brilliant, mistakes, blunders) => `Your accuracy was ${acc}%. You had ${brilliant} brilliant moves, ${mistakes} mistakes, and ${blunders} blunders.`,
     fallbackSkillNone: 'No skill estimate yet.',
     fallbackSkill: () => 'One game cannot establish your playing strength; focus on the decisions you can improve.',
@@ -172,6 +174,7 @@ Schema: { "summary": string (3-5 sentences), "skill_assessment": string (1 sente
     fallbackPhase: (phase, accuracy, plies) => `Във фазата ${phase} точността ти беше ${accuracy}% за ${plies} полу-хода.`,
     fallbackMoment: (move, verdict) => `На ход ${move} твоят ход е оценен като ${verdict}. Провери шаховете, вземанията и заплахите, преди да избереш друг ход.`,
     fallbackMomentOpponent: (move, verdict) => `На ход ${move} противникът изигра ${verdict}.`,
+    fallbackUnmeasured: 'Няма измерена точност за тази партия.',
     fallbackSummary: (acc, brilliant, mistakes, blunders) => `Точността ти беше ${acc}%. Имаше ${brilliant} брилянтни, ${mistakes} грешки и ${blunders} блъндера.`,
     fallbackSkillNone: 'Все още нямаме оценка на нивото.',
     fallbackSkill: () => 'Една партия не е достатъчна, за да определи игровото ти ниво.',
@@ -215,6 +218,7 @@ Esquema: { "summary": string (3-5 frases), "skill_assessment": string (1 frase: 
     fallbackPhase: (phase, accuracy, plies) => `Tu precisión en la ${phase} fue del ${accuracy}% en ${plies} medias jugadas.`,
     fallbackMoment: (move, verdict) => `En la jugada ${move}, tu movimiento se clasificó como ${verdict}. Comprueba jaques, capturas y amenazas antes de elegir otra opción.`,
     fallbackMomentOpponent: (move, verdict) => `En la jugada ${move} el rival jugó ${verdict}.`,
+    fallbackUnmeasured: 'No hay precisión medida para esta partida.',
     fallbackSummary: (acc, brilliant, mistakes, blunders) => `Tu precisión fue del ${acc}%. Tuviste ${brilliant} jugadas brillantes, ${mistakes} errores y ${blunders} errores graves.`,
     fallbackSkillNone: 'Aún no hay una estimación de nivel.',
     fallbackSkill: () => 'Una sola partida no permite medir tu nivel de juego con fiabilidad.',
@@ -258,6 +262,7 @@ Schema: { "summary": string (3-5 Sätze), "skill_assessment": string (1 Satz: wa
     fallbackPhase: (phase, accuracy, plies) => `In der Phase „${phase}“ lag deine Genauigkeit bei ${accuracy} % über ${plies} Halbzüge.`,
     fallbackMoment: (move, verdict) => `Im ${move}. Zug wurde dein Zug als ${verdict} eingestuft. Prüfe Schachs, Schlagzüge und Drohungen, bevor du eine Alternative wählst.`,
     fallbackMomentOpponent: (move, verdict) => `Im ${move}. Zug spielte der Gegner ${verdict}.`,
+    fallbackUnmeasured: 'Für diese Partie liegt keine gemessene Genauigkeit vor.',
     fallbackSummary: (acc, brilliant, mistakes, blunders) => `Deine Genauigkeit lag bei ${acc} %. Du hattest ${brilliant} brillante Züge, ${mistakes} Fehler und ${blunders} Patzer.`,
     fallbackSkillNone: 'Noch keine Einschätzung der Spielstärke.',
     fallbackSkill: () => 'Eine einzelne Partie reicht nicht aus, um deine Spielstärke verlässlich einzuschätzen.',
@@ -301,6 +306,7 @@ Schema: { "summary": string (3-5 Sätze), "skill_assessment": string (1 Satz: wa
     fallbackPhase: (phase, accuracy, plies) => `В стадии «${phase}» твоя точность — ${accuracy}% на ${plies} полуходах.`,
     fallbackMoment: (move, verdict) => `На ${move}-м ходу твой ход оценён как ${verdict}. Проверь шахи, взятия и угрозы, прежде чем выбирать другой ход.`,
     fallbackMomentOpponent: (move, verdict) => `На ${move}-м ходу соперник сыграл: ${verdict}.`,
+    fallbackUnmeasured: 'Для этой партии нет измеренной точности.',
     fallbackSummary: (acc, brilliant, mistakes, blunders) => `Твоя точность — ${acc}%. Блестящих ходов: ${brilliant}, ошибок: ${mistakes}, зевков: ${blunders}.`,
     fallbackSkillNone: 'Оценки уровня пока нет.',
     fallbackSkill: () => 'Одна партия не позволяет надёжно определить твой уровень игры.',
@@ -409,6 +415,11 @@ function moveNumber(fen: string): number | null {
   return Number.isSafeInteger(n) && n > 0 ? n : null;
 }
 
+/** No eligible choices is not a measured zero or perfect accuracy. */
+function measured(moves: readonly AnalyzedMove[], side: 'white'|'black'): boolean {
+  return moves.every(m=>Number.isFinite(m.eval_before_cp)&&Number.isFinite(m.eval_after_cp)&&moverOf(m)!==null)
+    && moves.some(m=>moverOf(m)===side&&m.classification!=='book'&&m.classification!=='forced');
+}
 /** Win chance (0-100) before and after a move, for the side that played it. */
 function moverWinPct(m: Pick<AnalyzedMove, 'ply' | 'fen_before' | 'eval_before_cp' | 'eval_after_cp'>): { before: number; after: number } | null {
   // Unknown engine evaluation is not a 50% win chance. In particular, a
@@ -455,14 +466,15 @@ async function callPhase(
   userColor: 'white' | 'black',
   signal?: AbortSignal,
   llmEnabled = true,
-): Promise<PhaseProse> {
+): Promise<PhaseProse|null> {
+  const slice = moves.filter((m) => m.ply >= data.from_ply && m.ply <= data.to_ply);
+  if (!measured(slice,userColor)) return null;
   const userAcc = userColor === 'white' ? data.accuracy_white : data.accuracy_black;
   const userAcpl = userColor === 'white' ? data.acpl_white : data.acpl_black;
   if (!llmEnabled) return { from_ply: data.from_ply, to_ply: data.to_ply, accuracy: userAcc, acpl: userAcpl, prose: fallbackPhase(phase, userAcc, moves.filter((m) => m.ply >= data.from_ply && m.ply <= data.to_ply).length, language) };
-  const oppAcc = userColor === 'white' ? data.accuracy_black : data.accuracy_white;
+  const oppAcc = measured(slice,userColor==='white'?'black':'white') ? (userColor === 'white' ? data.accuracy_black : data.accuracy_white) : null;
   const text = reviewText(language);
   const phaseLabelLocal = text.phase[phase];
-  const slice = moves.filter((m) => m.ply >= data.from_ply && m.ply <= data.to_ply);
 
   // The moves that tell the phase's story: the player's notable ones (good
   // finds and costly ones) and the opponent's bigger errors, in game order.
@@ -650,9 +662,11 @@ export function summaryFacts(
   audience: Audience,
 ) {
   const text = reviewText(language);
-  const userAcc = userColor === 'white' ? analysis.accuracy_white : analysis.accuracy_black;
-  const oppAcc = userColor === 'white' ? analysis.accuracy_black : analysis.accuracy_white;
-  const userElo = userColor === 'white' ? analysis.estimated_elo_white : analysis.estimated_elo_black;
+  const userMeasured=measured(analysis.moves,userColor);
+  const oppMeasured=measured(analysis.moves,userColor==='white'?'black':'white');
+  const userAcc = userMeasured ? (userColor === 'white' ? analysis.accuracy_white : analysis.accuracy_black) : null;
+  const oppAcc = oppMeasured ? (userColor === 'white' ? analysis.accuracy_black : analysis.accuracy_white) : null;
+  const userElo = userMeasured ? (userColor === 'white' ? analysis.estimated_elo_white : analysis.estimated_elo_black) : null;
   const counts: Record<Classification, number> = {
     brilliant: 0, great: 0, best: 0, excellent: 0, good: 0, book: 0,
     forced: 0, inaccuracy: 0, mistake: 0, blunder: 0, miss: 0,
@@ -680,7 +694,7 @@ export function summaryFacts(
   const phases: Partial<Record<GamePhase, { you: number; opponent: number }>> = {};
   for (const k of ['opening', 'middlegame', 'endgame'] as const) {
     const p = analysis.phase_split?.[k];
-    if (p) phases[k] = userColor === 'white' ? { you: p.accuracy_white, opponent: p.accuracy_black } : { you: p.accuracy_black, opponent: p.accuracy_white };
+    if (p && measured(analysis.moves.filter(m=>m.ply>=p.from_ply&&m.ply<=p.to_ply),userColor)) phases[k] = userColor === 'white' ? { you: p.accuracy_white, opponent: p.accuracy_black } : { you: p.accuracy_black, opponent: p.accuracy_white };
   }
   const weakest = (Object.entries(phases) as [GamePhase, { you: number }][]).sort((a, b) => a[1].you - b[1].you)[0];
   const result = resultFor(pgn, userColor);
@@ -744,7 +758,8 @@ async function callSummary(args: BuildReviewArgs): Promise<{ summary: string; sk
   }
 }
 
-function fallbackSummary(acc: number, counts: Record<Classification, number>, language: Language): string {
+function fallbackSummary(acc: number|null, counts: Record<Classification, number>, language: Language): string {
+  if(acc===null) return reviewText(language).fallbackUnmeasured;
   return reviewText(language).fallbackSummary(acc.toFixed(1), counts.brilliant, counts.mistake, counts.blunder);
 }
 function fallbackSkill(elo: number | null, language: Language): string {

@@ -34,6 +34,19 @@ export function scoredChoice(move: AnalyzedMove, color: Color): boolean {
     && move.eval_before_cp !== null && move.eval_after_cp !== null;
 }
 
+/** Counts are over the exact admitted FEN trajectory, not a ply parity or
+ * aggregate placeholder. A score is measurable only with complete coverage. */
+export function accuracyCoverage(moves: readonly AnalyzedMove[]) {
+  const complete=moves.every(m=>Number.isFinite(m.eval_before_cp)&&Number.isFinite(m.eval_after_cp));
+  const counts=(color:Color)=>{
+    const own=moves.filter(m=>m.fen_before.split(' ')[1]===(color==='white'?'w':'b'));
+    const eligible=own.filter(m=>scoredChoice(m,color)).length;
+    return {plies:own.length,evaluated:own.filter(m=>Number.isFinite(m.eval_before_cp)&&Number.isFinite(m.eval_after_cp)).length,
+      eligible,available:complete&&eligible>0};
+  };
+  return {white:counts('white'),black:counts('black')};
+}
+
 /** Legacy rows with missing evaluations cannot attest an aggregate, even
  * when their legal timeline and other available claims pass admission. */
 export function hasMeasuredAccuracy(moves: readonly AnalyzedMove[], color: Color): boolean {

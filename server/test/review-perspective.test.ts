@@ -167,6 +167,16 @@ describe('Game Review: whose move', () => {
     expect(progress).toEqual(['opening', 'phase:opening', 'moment', 'summary']);
   });
 
+  it('does not present all-book or absent-side accuracy as measured',async()=>{
+    const moves=buildMoves().slice(0,2).map(m=>({...m,classification:'book' as const}));
+    const a={...analysisOf(moves),phase_split:{opening:{from_ply:1,to_ply:2,accuracy_white:100,accuracy_black:100,acpl_white:0,acpl_black:0},middlegame:null,endgame:null}};
+    const facts=review.summaryFacts(a,'*','white','en','beginner').facts;
+    expect(facts).toMatchObject({your_accuracy:null,opponent_accuracy:null,estimated_elo:null,weakest_phase:null});
+    const report=await review.buildGameReview({pgn:'*',analysis:a,userColor:'white',language:'en',audience:'beginner',llmEnabled:false});
+    expect(report.summary).toBe('No measured accuracy is available for this game.');
+    expect(report.phases.opening).toBeNull();
+    expect(review.summaryFacts(analysisOf([buildMoves()[5]!]),'*','white','en','beginner').facts).toMatchObject({your_accuracy:null,opponent_accuracy:40.2});
+  });
   it('stops immediately when a streamed review is canceled, before summary/cache data exists', async () => {
     const controller = new AbortController();
     const observed: string[] = [];
