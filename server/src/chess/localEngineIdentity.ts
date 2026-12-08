@@ -68,10 +68,15 @@ export function explicitNetworkPaths() {
 export function localFingerprint(binary: string): LocalFingerprint | null {
   const paths = explicitNetworkPaths();
   if (!paths.eval_file || !paths.eval_file_small) return null;
+  const files = [binary, paths.eval_file, paths.eval_file_small];
+  const before = files.map(fileStamp);
+  if (before.some(s => s === null) || new Set(before).size !== files.length) return null;
   const binary_sha256 = digestFile(binary);
   const eval_file_sha256 = digestFile(paths.eval_file);
   const eval_file_small_sha256 = digestFile(paths.eval_file_small);
   return binary_sha256 && eval_file_sha256 && eval_file_small_sha256
+    && eval_file_sha256 !== eval_file_small_sha256
+    && files.every((path, i) => fileStamp(path) === before[i])
     ? { binary_sha256, eval_file_sha256, eval_file_small_sha256 } : null;
 }
 
@@ -88,6 +93,7 @@ export function reusableLocalIdentity(id: LocalEngineIdentity | null, fingerprin
   // Unknown default network origin cannot be equated with external or
   // embedded bytes. Old descriptors remain readable, but not reusable.
   return !!id?.uci_name && !!fingerprint && !!obs && !obs.other_options_sent
+    && fingerprint.eval_file_sha256 !== fingerprint.eval_file_small_sha256
     && /^[a-zA-Z0-9 ._+()-]{1,128}$/.test(id.uci_name)
     && id.binary_sha256 === fingerprint.binary_sha256
     && obs.eval_file.explicit_file_sha256 === fingerprint.eval_file_sha256

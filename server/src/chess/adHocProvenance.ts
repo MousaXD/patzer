@@ -42,6 +42,11 @@ export function adHocProvenance(
  * No configured-hosted result (including local fallback) is interchangeable. */
 export function reusableAdHoc(p: AdHocProvenance, fingerprint: LocalFingerprint | null): boolean {
   return p.configured_backend === 'local' && p.actual_backend === 'local'
+    && p.searches.some(s => s.kind === 'search')
     && reusableLocalIdentity(p.local, fingerprint, AD_HOC_OPTIONS, Math.max(...p.searches.map(s => s.requested_multipv)))
-    && p.searches.every(s => s.kind === 'terminal' || (s.depth !== null && s.depth >= p.requested_depth && s.candidate_count > 0));
+    // A partial result remains displayable, but cannot satisfy another
+    // request for the full set. Without legal-root cardinality in this
+    // descriptor, forced-move positions are deliberately not cached either.
+    && p.searches.every(s => s.kind === 'terminal' || (s.depth !== null && s.depth >= p.requested_depth
+      && s.candidate_count === s.requested_multipv));
 }

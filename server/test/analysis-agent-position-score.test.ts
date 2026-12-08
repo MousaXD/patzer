@@ -111,15 +111,20 @@ describe('isolated ad-hoc position engine score contract', () => {
     let threads = 2;
     let known = true;
     let shallow = false;
+    let partial = false;
     let searches = 0;
     mocks.createAnalysisEngine.mockImplementation((): AnalysisEngine => ({
       kind: mocks.backend, start: async () => {}, quit: async () => {},
       setOption: async () => {}, newGame: async () => {},
-      evaluateMulti: async (fen): Promise<EngineMultiEval> => {
+      evaluateMulti: async (fen, _depth, n): Promise<EngineMultiEval> => {
         searches++;
-        const uci = new Chess(fen).turn() === 'w' ? 'e2e4' : 'e7e5';
+        const board = new Chess(fen);
+        const uci = board.turn() === 'w' ? 'e2e4' : 'e7e5';
+        const alternatives = board.moves({ verbose: true })
+          .map(m => m.from + m.to + (m.promotion ?? '')).filter(m => m !== uci);
         return { cp: 20, mate: null, bestMoveUci: uci, pv: [uci], depth: shallow ? 7 : 8,
-          candidates: [{ cp: 20, mate: null, pv: [uci], multipv: 1 }],
+          candidates: [uci, ...alternatives].slice(0, partial ? 1 : n)
+            .map((move, i) => ({ cp: 20 - i, mate: null, pv: [move], multipv: i + 1 })),
           ...(known ? { local_identity: { uci_name: 'Fake Stockfish', binary_sha256: actualDigest,
             options_sent: { threads, hash_mb: 64, skill_level: null },
             uci_observations: {
@@ -181,5 +186,13 @@ describe('isolated ad-hoc position engine score contract', () => {
     actualNet = mocks.net;
     await request(); await request();
     expect(searches).toBe(17 * count);
+    mocks.digest = 'f'.repeat(64);
+    actualDigest = mocks.digest;
+    partial = true;
+    await request(); await request();
+    expect(searches).toBe(19 * count); // incomplete MultiPV must not populate the cache
+    partial = false;
+    await request(); await request();
+    expect(searches).toBe(20 * count);
   });
 });

@@ -103,6 +103,8 @@ export class StockfishEngine {
   private optionsSent: LocalEngineIdentity['options_sent'] = { threads: null, hash_mb: null, skill_level: null };
   private observations = this.emptyObservations();
   private selectedNetworks: Record<'eval_file' | 'eval_file_small', { path: string; stamp: string; digest: string } | null> = { eval_file: null, eval_file_small: null };
+  private reportedNetworks = new Set<string>();
+  private conflictingThreads = false;
   private emptyObservations(): NonNullable<LocalEngineIdentity['uci_observations']> {
     return {
       spin_options: { threads: null, hash_mb: null, skill_level: null, multipv: null },
@@ -128,10 +130,20 @@ export class StockfishEngine {
 
   private observeSearch(line: string): void {
     const threads = /^info string Using (\d+) threads?$/.exec(line);
-    if (threads && Number.isSafeInteger(Number(threads[1]))) this.observations.threads_reported = Number(threads[1]);
+    if (threads) {
+      const count = Number(threads[1]);
+      const previous = this.observations.threads_reported;
+      if (!Number.isSafeInteger(count) || count < 1 || count > 1024
+        || (previous !== null && count !== previous)) this.conflictingThreads = true;
+      this.observations.threads_reported = this.conflictingThreads ? null : count;
+    }
     const network = /^info string NNUE evaluation using (.+?) \(/.exec(line);
     if (!network) return;
     const reported = network[1]!;
+    // Only two distinct network reports can corroborate a two-network
+    // session. Keep one additional entry as evidence of contradiction, even
+    // if an unexpected report is followed by both expected paths.
+    if (this.reportedNetworks.size < 3) this.reportedNetworks.add(reported);
     // Explicit paths are only attested when the engine reports the exact
     // selected absolute path; a default/basename report proves no origin.
     for (const key of ['eval_file', 'eval_file_small'] as const) {
@@ -142,6 +154,17 @@ export class StockfishEngine {
         obs.explicit_file_sha256 = selected && selected.path === reported && fileStamp(selected.path) === selected.stamp
           ? selected.digest : null;
       }
+    }
+  }
+
+  private finalizeNetworkObservations(): void {
+    const big = this.selectedNetworks.eval_file;
+    const small = this.selectedNetworks.eval_file_small;
+    if (!big || !small || big.path === small.path || big.digest === small.digest
+      || this.reportedNetworks.size !== 2 || !this.reportedNetworks.has(big.path)
+      || !this.reportedNetworks.has(small.path)) {
+      this.observations.eval_file.explicit_file_sha256 = null;
+      this.observations.eval_file_small.explicit_file_sha256 = null;
     }
   }
 
@@ -480,12 +503,17 @@ export class StockfishEngine {
       const numLines = Math.max(1, Math.min(8, n));
       this.checkFiles();
       this.observations.threads_reported = null;
+      this.conflictingThreads = false;
+      this.reportedNetworks.clear();
       for (const key of ['eval_file', 'eval_file_small'] as const) {
         this.observations[key].reported_name = null;
         this.observations[key].explicit_file_sha256 = null;
       }
       await this.sendOption('MultiPV', numLines);
       try {
+        // Drain earlier option diagnostics before observing this search.
+        // UCI reports emitted by a previous setoption are not search evidence.
+        await this.sendAndWait('isready', (line) => line === 'readyok');
         await this.send(`position fen ${fen}`);
         const perRank = new Map<number, { cp: number | null; mate: number | null; pv: string[]; depth: number; seldepth: number }>();
         const bestMove = await this.runSearch(`go depth ${depth}`, (line) => {
@@ -530,6 +558,7 @@ export class StockfishEngine {
           }
         }
         this.checkFiles();
+        this.finalizeNetworkObservations();
         return {
           cp: top?.cp ?? null,
           mate: top?.mate ?? null,

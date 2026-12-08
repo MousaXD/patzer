@@ -220,6 +220,46 @@ describeUnix('analysis-agent Stockfish subprocess lifecycle', () => {
       const options = { threads: 2, hash_mb: 64, skill_level: null };
       expect(reusableLocalIdentity(identity, fingerprint, options, 2)).toBe(true);
       expect(reusableLocalIdentity(identity, fingerprint, { ...options, threads: 1 }, 2)).toBe(false);
+      const { uci_observations: _legacyMissing, ...legacy } = identity;
+      expect(reusableLocalIdentity(legacy, fingerprint, options, 2)).toBe(false);
+      vi.stubEnv('STOCKFISH_EVAL_FILE_SMALL', big);
+      expect(localFingerprint(path)).toBeNull();
+      const aliased = new StockfishEngine(path);
+      try {
+        await aliased.start();
+        await aliased.setOption('Threads', 2);
+        await aliased.setOption('Hash', 64);
+        const observations = (await aliased.evaluateMulti(START_FEN, 16, 2)).local_identity?.uci_observations;
+        expect(observations?.eval_file.explicit_file_sha256).toBeNull();
+        expect(observations?.eval_file_small.explicit_file_sha256).toBeNull();
+      } finally { await aliased.quit(); }
+      vi.stubEnv('STOCKFISH_EVAL_FILE_SMALL', small);
+      const script = readFileSync(path, 'utf8');
+      for (const [mode, extra, field] of [
+        ['conflicting-threads', 'info string Using 1 thread\n', 'threads'],
+        ['unexpected-network', 'info string NNUE evaluation using unexpected.nnue (fake)\n', 'network'],
+      ] as const) {
+        const contradictory = join(dir, mode + '.cjs');
+        // Emit a contradictory observation BEFORE the expected ones; later
+        // valid messages must not restore the trust lost in this search.
+        writeFileSync(contradictory, script.replace(
+          "process.stdout.write('info string Using '",
+          'process.stdout.write(' + JSON.stringify(extra) + "); process.stdout.write('info string Using '",
+        ), { mode: 0o700 });
+        const session = new StockfishEngine(contradictory);
+        try {
+          await session.start();
+          await session.setOption('Threads', 2);
+          await session.setOption('Hash', 64);
+          const conflicting = (await session.evaluateMulti(START_FEN, 16, 2)).local_identity!;
+          if (field === 'threads') expect(conflicting.uci_observations?.threads_reported).toBeNull();
+          else {
+            expect(conflicting.uci_observations?.eval_file.explicit_file_sha256).toBeNull();
+            expect(conflicting.uci_observations?.eval_file_small.explicit_file_sha256).toBeNull();
+          }
+          expect(reusableLocalIdentity(conflicting, localFingerprint(contradictory), options, 2)).toBe(false);
+        } finally { await session.quit(); }
+      }
       writeFileSync(big, 'changed network');
       expect(reusableLocalIdentity(identity, localFingerprint(path), options, 2)).toBe(false);
       const changed = await engine.evaluateMulti(START_FEN, 16, 2);
