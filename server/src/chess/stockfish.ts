@@ -90,6 +90,8 @@ export interface EngineMultiEval extends EngineEval {
   local_identity?: LocalEngineIdentity;
   /** Only emitted by a completed native search with a validated prefix. */
   history_sha256?: string;
+  rank_one_nodes?: number;
+  search_limit?: {kind:'depth'|'nodes';value:number};
 }
 
 export class StockfishEngine {
@@ -269,6 +271,7 @@ export class StockfishEngine {
     proc.stdin.on('error', transportError);
     proc.on('error', transportError);
     try {
+      lease.attach(proc.pid);
       await this.sendAndWait('uci', (line) => {
         this.observeHandshake(line);
         if (line.startsWith('id name ')) {
@@ -578,10 +581,12 @@ export class StockfishEngine {
   // requested depth. Required for "Great" (only-good-move detection) and for
   // gap-aware Brilliant gating. Tracks per-multipv lastInfo so a deeper line
   // for rank 2 doesn't overwrite a shallower line for rank 1.
-  async evaluateMulti(fen: string, depth: number, n: number, history?: SearchHistory): Promise<EngineMultiEval> {
+  async evaluateMulti(fen: string, depth: number, n: number, history?: SearchHistory, nodeLimit?:number): Promise<EngineMultiEval> {
     assertNoNewline(fen, 'fen');
     if (!Number.isSafeInteger(depth) || depth < 1 || depth > 256 || !Number.isSafeInteger(n))
       throw new Error('engine_invalid_depth');
+    if(nodeLimit!==undefined&&(!Number.isSafeInteger(nodeLimit)||nodeLimit<1||nodeLimit>10_000_000))throw Error('engine_invalid_nodes');
+    const search_limit={kind:nodeLimit===undefined?'depth' as const:'nodes' as const,value:nodeLimit??depth};
     const prefix=history?checkedSearchHistory(fen,history):null;
     return this.withSearch(async () => {
       const root = new Chess(fen);
@@ -601,8 +606,8 @@ export class StockfishEngine {
         // UCI reports emitted by a previous setoption are not search evidence.
         await this.sendAndWait('isready', (line) => line === 'readyok');
         await this.send(prefix?.command??`position fen ${fen}`);
-        const perRank = new Map<number, { cp: number | null; mate: number | null; pv: string[]; depth: number; seldepth: number }>();
-        const bestMove = await this.runSearch(`go depth ${depth}`, (line) => {
+        const perRank = new Map<number, { cp: number | null; mate: number | null; pv: string[]; depth: number; seldepth: number; nodes:number|null }>();
+        const bestMove = await this.runSearch(`go ${search_limit.kind} ${search_limit.value}`, (line) => {
           this.observeSearch(line);
           const parsed = parseInfoLine(line, terminal);
           if (!parsed || (parsed.cp === null && parsed.mate === null) || parsed.bound) return;
@@ -655,6 +660,7 @@ export class StockfishEngine {
           depth: top?.depth ?? 0,
           candidates,
           ...(prefix?{history_sha256:prefix.digest}:{}),
+          ...(top?.nodes!=null?{rank_one_nodes:top.nodes}:{}),search_limit,
           local_identity: {
             uci_name: this.uciName, binary_sha256: this.binarySha256,
             options_sent: { ...this.optionsSent },
@@ -732,7 +738,7 @@ export class StockfishEngine {
   isReady(): boolean { return this.ready; }
 }
 
-function parseInfoLine(line: string, terminal: 'mate' | 'draw' | null): { cp: number | null; mate: number | null; pv: string[]; depth: number; seldepth: number; bound: boolean; multipv: number } | null {
+function parseInfoLine(line: string, terminal: 'mate' | 'draw' | null): { cp: number | null; mate: number | null; pv: string[]; depth: number; seldepth: number; bound: boolean; multipv: number; nodes:number|null } | null {
   // `info string` is human-readable chatter — never carries a score we care about.
   if (line.startsWith('info string')) return null;
   const tokens = line.trim().split(/\s+/);
@@ -743,17 +749,19 @@ function parseInfoLine(line: string, terminal: 'mate' | 'draw' | null): { cp: nu
   let pv: string[] = [];
   let bound = false;
   let multipv = 1;
+  let nodes:number|null=null;
   const seen = new Set<string>();
   const integer = (token: string | undefined) => token && /^-?\d+$/.test(token) ? Number(token) : NaN;
   for (let i = 0; i < tokens.length; i++) {
     const t = tokens[i]!;
-    if (['depth', 'seldepth', 'multipv', 'score'].includes(t)) {
+    if (['depth', 'seldepth', 'multipv', 'score','nodes'].includes(t)) {
       if (seen.has(t)) return null;
       seen.add(t);
     }
     if (t === 'depth') depth = integer(tokens[++i]);
     else if (t === 'seldepth') seldepth = integer(tokens[++i]);
     else if (t === 'multipv') multipv = integer(tokens[++i]);
+    else if(t==='nodes')nodes=integer(tokens[++i]);
     else if (t === 'score') {
       const kind = tokens[++i];
       const raw = tokens[++i];
@@ -774,10 +782,11 @@ function parseInfoLine(line: string, terminal: 'mate' | 'draw' | null): { cp: nu
   }
   if (!seen.has('depth') || !Number.isSafeInteger(depth) || depth < 0 || depth > 256
       || !Number.isSafeInteger(seldepth) || seldepth < 0 || seldepth > 512
+      || (nodes!==null&&(!Number.isSafeInteger(nodes)||nodes<0))
       || !Number.isInteger(multipv) || multipv < 1 || multipv > 8
       || (cp !== null && (!Number.isSafeInteger(cp) || Math.abs(cp) > 100_000))
       || (mate !== null && (!Number.isSafeInteger(mate) || Math.abs(mate) > 999 || (mate === 0 && terminal !== 'mate')))
       || (terminal === 'mate' && mate !== 0)
       || (terminal === 'draw' && cp !== 0)) return null;
-  return { cp, mate, pv, depth, seldepth, bound, multipv };
+  return { cp, mate, pv, depth, seldepth, bound, multipv,nodes };
 }

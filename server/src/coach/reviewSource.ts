@@ -56,7 +56,7 @@ export function checkReviewAnalysisSource(
   const admitted = admitStoredAnalysis({
     pgn: game.pgn, start_fen: game.start_fen, user_color: game.user_color,
     result: game.result ?? null, opponent_rating_before: game.opponent_rating_before,
-    user_rd_before: game.user_rd_before, source_revision: game.current_source_revision,
+    user_rd_before: game.user_rd_before, source_revision: game.current_source_revision, analysis_epoch:game.current_analysis_epoch!,
   }, {
     ...analysis, source_hash: analysis.source_hash ?? null,
     source_revision: analysis.source_revision ?? null,

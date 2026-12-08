@@ -23,13 +23,13 @@ router.get('/games', (c) => {
   if (limit === null || limit > 100) return c.json({ error: 'invalid_input' }, 400);
   // Bound replay work as well as output. Invalid rows within the scan window
   // are omitted, not replaced with unverified game metadata.
-  const rows = db.prepare(`SELECT id, pgn, start_fen, user_color, result, source_revision,
+  const rows = db.prepare(`SELECT id, pgn, start_fen, user_color, result, source_revision, analysis_epoch,
       opponent_rating_before, user_rd_before, source, end_time IS NOT NULL AS finalized FROM games
       WHERE user_id = ? AND result IN ('win','loss','draw')
         AND length(CAST(pgn AS BLOB)) <= 256000
         AND (start_fen IS NULL OR length(CAST(start_fen AS BLOB)) <= 128)
         ORDER BY id DESC LIMIT ?`)
-    .all(c.get('user').id, limit + 1) as (AnalysisGameSource & { id: number; source: string; finalized: number })[];
+    .all(c.get('user').id, limit + 1) as (AnalysisGameSource & { analysis_epoch:number; id: number; source: string; finalized: number })[];
   const games = rows.slice(0, limit).flatMap(row => {
     const game = replay(row);
     return game ? [{ id: row.id, result: row.result, player_color: game.player_color,
@@ -80,7 +80,7 @@ function project(id: number, owner: number) {
     requested_depth: provenance.requested_depth,
     requested_multipv: provenance.requested_multipv,
     search_evidence: provenance.version !== 1 ? {
-      archived: true, score_perspective: provenance.evidence_score_perspective, position_mode: provenance.position_mode,
+      archived: true, rank_one_nodes_observed:provenance.version===4, score_perspective: provenance.evidence_score_perspective, position_mode: provenance.position_mode,
     } : { archived: false },
     coverage: {
       positions: provenance.positions.length,
@@ -103,7 +103,7 @@ function project(id: number, owner: number) {
   return { ...envelope, game_id: id, source_revision: snapshot.game.source_revision,
     game, evidence_status: evidence.status === 'valid' ? 'current' : evidence.status,
     evidence_reason: 'reason' in evidence ? evidence.reason : null,
-    analysis: evidence.status === 'valid' ? { ...evidence.stamp, depth: evidence.analysis.depth,
+    analysis: evidence.status === 'valid' ? { ...evidence.stamp, analysis_epoch:snapshot.game.analysis_epoch, depth: evidence.analysis.depth,
       engine_provenance: engine, total_plies: evidence.analysis.moves.length,
       evaluated_plies: evidence.analysis.moves.filter(m=>m.eval_before_cp!==null&&m.eval_after_cp!==null).length,
       accuracy_coverage: accuracyCoverage(evidence.analysis.moves),

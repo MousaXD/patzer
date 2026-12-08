@@ -1,3 +1,4 @@
+import { recordedTermination } from './recordedTermination.js';
 import { createHash } from 'node:crypto';
 import Database from 'better-sqlite3';
 import { Chess } from 'chess.js';
@@ -60,14 +61,20 @@ export type AnalysisPersistence =
 
 // Rule-derived final coverage may omit a search only when the original
 // PGN actually records a claimable draw. FEN alone cannot prove repetition.
-function provenanceMatchesSource(pgn: string, result: AnalysisResult): boolean {
-  if (!result.engine_provenance?.positions.some(p => p.kind === 'claimed_draw')) return true;
+function provenanceMatchesSource(chess: Chess, result: AnalysisResult): boolean {
+  const p=result.engine_provenance;
+  if(!p)return true;
+  const automatic=p.positions.some(x=>x.kind==='automatic_draw');
+  const claimed=p.positions.some(x=>x.kind==='claimed_draw');
+  if(!automatic&&!claimed&&p.version!==4)return true;
   try {
-    const chess = new Chess();
-    chess.loadPgn(pgn, { strict: false });
-    return chess.getHeaders().Result === '1/2-1/2'
-      && (chess.isThreefoldRepetition() || chess.isDrawByFiftyMoves());
-  } catch { return false; }
+    const termination=recordedTermination(chess);
+    if((automatic||p.version===4)&&!termination.valid)return false;
+    if(automatic&&(!termination.automatic||termination.automatic==='insufficient_material'))return false;
+    if(p.version===4&&termination.automatic&&termination.automatic!=='insufficient_material'&&!automatic)return false;
+    if(claimed)return chess.getHeaders().Result==='1/2-1/2'&&(chess.isThreefoldRepetition()||chess.isDrawByFiftyMoves());
+    return true;
+  }catch{return false;}
 }
 
 /** A reproducible, metadata-independent source fingerprint. The starting FEN
@@ -139,13 +146,15 @@ export function analysisMatchesGame(
 /** A provenance check by itself cannot attest scores or independent summary
  * JSON. Use this gate for consumers of persisted evidence. */
 export function admitStoredAnalysis(
-  game: AnalysisGameSource, row: StoredAnalysisRow | undefined | null,
+  game: AnalysisGameSource & {analysis_epoch:number}, row: StoredAnalysisRow | undefined | null,
 ): AnalysisAdmission {
   if (!row) return { status: 'missing' };
   if (row.source_hash == null || row.source_revision == null
     || row.analysis_generation == null || row.analysis_generation === 0) {
     return { status: 'unverified', reason: 'analysis_source_stale' };
   }
+  if (!Number.isSafeInteger(game.analysis_epoch) || game.analysis_epoch < (row.analysis_generation ?? 1))
+    return {status:'invalid',reason:'analysis_malformed'};
   if (!Number.isSafeInteger(row.analysis_generation) || row.analysis_generation < 1
     || !Number.isSafeInteger(row.source_revision) || row.source_revision < 0
     || !Number.isSafeInteger(row.scoring_version)) {
@@ -169,7 +178,7 @@ export function admitStoredAnalysis(
     const payload = parseAnalysisPayload(row);
     const analysis = validateAnalysisPayload(payload, row.scoring_version);
     if (!analysis) return { status: 'invalid', reason: 'analysis_malformed' };
-    if (!matchesTrajectory(trajectory, analysis.moves) || !provenanceMatchesSource(game.pgn, analysis)) {
+    if (!matchesTrajectory(trajectory, analysis.moves) || !provenanceMatchesSource(trajectory.chess, analysis)) {
       return { status: 'invalid', reason: 'analysis_game_mismatch' };
     }
     return {
@@ -236,7 +245,7 @@ export function persistAnalysisSnapshotIfFresh(
     || !Number.isSafeInteger(source.analysis_epoch) || source.analysis_epoch<0 || source.analysis_epoch>=Number.MAX_SAFE_INTEGER
     || !Number.isSafeInteger(scoringVersion) || scoringVersion < 1
     || !trajectory || !hash || !validated || !matchesTrajectory(trajectory, validated.moves)
-    || !provenanceMatchesSource(source.pgn, validated)) return { status: 'invalid' };
+    || !provenanceMatchesSource(trajectory.chess, validated)) return { status: 'invalid' };
   const moves_json=JSON.stringify(validated.moves);
   const key_moments_json=JSON.stringify(validated.key_moments);
   const phase_split_json=validated.phase_split?JSON.stringify(validated.phase_split):null;

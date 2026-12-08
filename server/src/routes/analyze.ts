@@ -1,3 +1,4 @@
+import { recordedTermination } from '../chess/recordedTermination.js';
 import { searchHistoryDigest } from '../chess/searchHistory.js';
 import { Hono } from 'hono';
 import { z } from 'zod';
@@ -69,7 +70,7 @@ function gameOptions() {
 
 function reusableGameProvenance(analysis: AnalysisResult, depth: number): boolean {
   const p = analysis.engine_provenance;
-  if (!p || p.version !== 3 || engineBackend() !== 'local' || p.configured_backend !== 'local'
+  if (!p || p.version !== 4 || engineBackend() !== 'local' || p.configured_backend !== 'local'
     || p.actual_backend !== 'local' || !p.local?.uci_name || !p.local.binary_sha256
     || p.requested_depth < depth
     || !analysis.moves.length || !analysis.moves.every(m => m.eval_before_cp !== null && m.eval_after_cp !== null)
@@ -423,6 +424,8 @@ export async function analyzePgnFull(
   const history = chess.history({ verbose: true });
   if (history.length > MAX_PGN_PLIES) throw new Error('pgn_too_large');
 
+  const termination=recordedTermination(chess);
+  if(!termination.valid)throw Error('invalid_pgn');
   const engine = createAnalysisEngine();
   const onAbort = () => { void engine.quit().catch(() => undefined); };
   signal?.addEventListener('abort', onAbort, { once: true });
@@ -452,10 +455,10 @@ export async function analyzePgnFull(
   let unobservedSearch = false;
   let historyObserved=engine.kind==='local';
   let anyHistoryObserved=false;
-  const recordCoverage = (evaluation: EngineMultiEval, claimedDraw = false) => {
+  const recordCoverage = (evaluation: EngineMultiEval, claimedDraw = false, automaticDraw=false) => {
     const terminal = evaluation.depth === 0 &&
       (replay.isCheckmate() || replay.isStalemate() || replay.isInsufficientMaterial());
-    const kind = claimedDraw ? 'claimed_draw' : terminal ? 'terminal' : 'search';
+    const kind = claimedDraw ? 'claimed_draw' : automaticDraw?'automatic_draw':terminal ? 'terminal' : 'search';
     const evidence = archiveSearchEvidence(evaluation, replay, kind === 'search');
     if(kind==='search') {
       if(evaluation.history_sha256!==undefined) {
@@ -463,7 +466,7 @@ export async function analyzePgnFull(
         if(evaluation.history_sha256!==searchHistoryDigest(rootFen,prefix)) throw Error('engine_invalid_history');
       } else historyObserved=false;
     }
-    positions.push({ history_sha256:kind==='search'?evaluation.history_sha256??null:null, depth: evaluation.depth, candidate_count: evidence.candidates.length, kind,
+    positions.push({ rank_one_nodes:kind==='search'&&evaluation.search_limit?.kind==='depth'&&evaluation.search_limit.value===depth?evaluation.rank_one_nodes??null:null, history_sha256:kind==='search'?evaluation.history_sha256??null:null, depth: evaluation.depth, candidate_count: evidence.candidates.length, kind,
       ...(history.length ? { evidence } : {}) });
     if (evaluation.local_identity) {
       if (localIdentity && !sameLocalIdentity(localIdentity, evaluation.local_identity)) unobservedSearch = true;
@@ -473,7 +476,7 @@ export async function analyzePgnFull(
 
   // Pre-evaluate starting position with MultiPV=3 so we can detect "Great"
   // (only-good-move) and gap-aware "Brilliant" via the second-best candidate.
-  let prevEval = await evaluate();
+  let prevEval = history.length===0&&replay.isInsufficientMaterial()?{cp:0,mate:null,bestMoveUci:null,pv:[],depth:0,candidates:[]}:await evaluate();
   // isGameOver() also includes claimable repetition/50-move positions; it
   // does not authorize inventing 0cp when an engine returns no evaluation.
   // True terminals must supply a factual cp 0 or mate 0 as well.
@@ -518,14 +521,15 @@ export async function analyzePgnFull(
     // that history and proves the final score is 0. Do not let a FEN-only
     // engine search overwrite this fact. A claimable repetition in an
     // unfinished game is NOT automatically treated as an accepted draw.
-    const claimedDraw = i === history.length - 1
+    const automaticDraw=i===history.length-1&&termination.automatic!==null;
+    const claimedDraw = !automaticDraw && i === history.length - 1
       && chess.header().Result === '1/2-1/2'
       && (replay.isThreefoldRepetition() || replay.isDrawByFiftyMoves());
-    const nextEval = claimedDraw
+    const nextEval = claimedDraw||automaticDraw
       ? { cp: 0, mate: null, bestMoveUci: null, pv: [], depth: 0, candidates: [] }
       : await evaluate();
-    if (!validPositionScore(nextEval, replay, claimedDraw)) throw new Error('engine_invalid_score');
-    recordCoverage(nextEval, claimedDraw);
+    if (!validPositionScore(nextEval, replay, claimedDraw||automaticDraw)) throw new Error('engine_invalid_score');
+    recordCoverage(nextEval, claimedDraw,automaticDraw&&termination.automatic!=='insufficient_material');
     reachedDepths.push(nextEval.depth);
     const nextWhiteCp = normalizeEval(nextEval.cp, nextEval.mate, replay.turn());
 
@@ -688,7 +692,8 @@ export async function analyzePgnFull(
   const historyArchived=history.length>0&&historyObserved&&!unobservedSearch&&!!localIdentity&&positions.some(p=>p.kind==='search');
   // Never relabel mixed/contradictory history evidence as FEN-only.
   if(history.length&&anyHistoryObserved&&!historyArchived) throw Error('engine_inconsistent_history');
-  if(!historyArchived) for(const p of positions) delete p.history_sha256;
+  const nodesArchived=historyArchived&&positions.every(p=>p.kind!=='search'||(Number.isSafeInteger(p.rank_one_nodes)&&p.rank_one_nodes!>0));
+  for(const p of positions){if(!historyArchived)delete p.history_sha256;if(!nodesArchived)delete p.rank_one_nodes;}
   return {
     // Record what the engine really did, so the stored depth isn't a claim the
     // remote backend never met — and so switching back to local re-analyzes
@@ -706,7 +711,7 @@ export async function analyzePgnFull(
     key_moments,
     phase_split,
     engine_provenance: {
-      version: historyArchived ? 3 : history.length ? 2 : 1,
+      version: nodesArchived?4:historyArchived ? 3 : history.length ? 2 : 1,
       ...(history.length ? { evidence_score_perspective: 'side_to_move' as const, position_mode: historyArchived ? 'uci_history' as const : 'fen_only' as const } : {}),
       configured_backend: engine.kind,
       actual_backend: localIdentity && !unobservedSearch ? 'local' : 'unknown',

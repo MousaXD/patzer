@@ -81,7 +81,7 @@ suite('actual authenticated Hono engine-source cache, bounded Stockfish depth 8'
     const freshBody = await fresh.json() as { analysis: Record<string, unknown> };
     expect(freshBody).toMatchObject({ cached: false, analysis: {
       source_revision: 0, analysis_generation: 1, score_perspective: 'white',
-      engine_provenance: { version: 3, evidence_score_perspective: 'side_to_move', position_mode: 'uci_history', configured_backend: 'local', actual_backend: 'local',
+      engine_provenance: { version: 4, evidence_score_perspective: 'side_to_move', position_mode: 'uci_history', configured_backend: 'local', actual_backend: 'local',
         score_perspective: 'white', requested_depth: 8, requested_multipv: 3,
         local: { uci_name: expect.stringMatching(/Stockfish/i),
           binary_sha256: createHash('sha256').update(readFileSync(enginePath!)).digest('hex'),
@@ -124,7 +124,7 @@ suite('actual authenticated Hono engine-source cache, bounded Stockfish depth 8'
       const saved = await first.json() as {cached:boolean;analysis:{analysis_generation:number;engine_provenance:EngineProvenance}};
       expect(saved.cached).toBe(false);
       const descriptor = saved.analysis.engine_provenance;
-      expect(descriptor).toMatchObject({version:3,position_mode:'uci_history'});
+      expect(descriptor).toMatchObject({version:4,position_mode:'uci_history'});
       expect(descriptor.positions).toHaveLength(5);
       expect(descriptor.positions.every(p=>p.candidate_count===3 && p.evidence?.candidates.length===3)).toBe(true);
       const initial = descriptor.positions[0]!.evidence!;
@@ -150,6 +150,7 @@ suite('actual authenticated Hono engine-source cache, bounded Stockfish depth 8'
       const original = JSON.stringify(descriptor);
       for (const corrupt of [
         (p:EngineProvenance)=>{p.positions[1]!.history_sha256='0'.repeat(64);},
+        (p:EngineProvenance)=>{p.positions[1]!.rank_one_nodes=0;},
         (p:EngineProvenance)=>{p.positions[0]!.evidence!.cp=123456;},
         (p:EngineProvenance)=>{p.positions[0]!.evidence!.candidates[1]![1]=999999;p.positions[0]!.evidence!.candidates[1]![2]=null;},
         (p:EngineProvenance)=>{p.positions[0]!.candidate_count=0;p.positions[0]!.evidence!.candidates=[];},
@@ -166,7 +167,7 @@ suite('actual authenticated Hono engine-source cache, bounded Stockfish depth 8'
       // evidence and cannot satisfy the current computation cache.
       const historical=structuredClone(descriptor);
       historical.version=1;delete historical.evidence_score_perspective;delete historical.position_mode;
-      historical.positions.forEach(p=>{delete p.evidence;delete p.history_sha256;});
+      historical.positions.forEach(p=>{delete p.evidence;delete p.history_sha256;delete p.rank_one_nodes;});
       update.run(JSON.stringify(historical));
       expect(await (await games('/6',{headers:{Cookie:cookie}})).json()).toMatchObject({analysis_status:'valid'});
       update.run(original);
@@ -206,7 +207,7 @@ suite('actual authenticated Hono engine-source cache, bounded Stockfish depth 8'
       // A v2 historical descriptor explicitly preserves the old projection
       // behavior, but can no longer qualify as a fresh local cache hit.
       const legacy=structuredClone(json.analysis.engine_provenance);
-      legacy.version=2;legacy.position_mode='fen_only';legacy.positions.forEach(p=>delete p.history_sha256);
+      legacy.version=2;legacy.position_mode='fen_only';legacy.positions.forEach(p=>{delete p.history_sha256;delete p.rank_one_nodes;});
       db.prepare('UPDATE analyses SET engine_provenance_json=? WHERE game_id=7').run(JSON.stringify(legacy));
       expect(await (await games('/7',{headers:{Cookie:cookie}})).json()).toMatchObject({analysis_status:'valid',analysis:{legacy_key_moment_actor_corrected:true}});
       expect(db.prepare('SELECT key_moments_json AS raw FROM analyses WHERE game_id=7').get()).toEqual({raw:JSON.stringify(bad)});
@@ -293,6 +294,35 @@ suite('actual authenticated Hono engine-source cache, bounded Stockfish depth 8'
       expect(spy).toHaveBeenCalledTimes(6);
     } finally { spy.mockRestore(); }
   }, 60_000);
+
+  it('classifies a real missed mate for the black actor without using white-relative loss',async()=>{
+    // Fool's mate threat: Black has Qh4#, but plays d6 instead.
+    const fen='rnbqkbnr/pppp1ppp/8/4p3/6P1/5P2/PPPPP2P/RNBQKBNR b KQkq g3 0 2';
+    const response=await analyze('/variation-move',{method:'POST',headers:{Cookie:cookie,'Content-Type':'application/json'},
+      body:JSON.stringify({fen_before:fen,move_uci:'d7d6',depth:8})});
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({quality:{
+      classification:'miss',is_best:false,best_move_uci:'d8h4',mate_before:-1,mate_after:null,
+      centipawn_loss:1000,engine_provenance:{version:2,position_mode:'fen_only'},
+    }});
+  },60000);
+
+  it('archives rule-derived automatic draws without fabricating search observations',async()=>{
+    const pgn='[SetUp "1"]\n[FEN "4k2r/8/8/8/8/8/8/R3K3 w - - 149 80"]\n\n80. Ra2 1/2-1/2';
+    const id=Number(db.prepare("INSERT INTO games(user_id,source,external_id,pgn,user_color,result) VALUES(1,'imported','qa-auto-draw',?,'white','draw')").run(pgn).lastInsertRowid);
+    try{
+      const response=await post(id);
+      expect(response.status).toBe(200);
+      const body=await response.json() as {analysis:{engine_provenance:EngineProvenance}};
+      const archive=body.analysis.engine_provenance;
+      expect(archive.version).toBe(4);
+      expect(archive.positions[0]!.rank_one_nodes).toBeGreaterThan(0);
+      expect(archive.positions.at(-1)).toMatchObject({kind:'automatic_draw',rank_one_nodes:null,history_sha256:null,depth:0,candidate_count:0,evidence:{cp:0,mate:null}});
+      archive.positions.at(-1)!.kind='claimed_draw';
+      db.prepare('UPDATE analyses SET engine_provenance_json=? WHERE game_id=?').run(JSON.stringify(archive),id);
+      expect(await (await games('/'+id,{headers:{Cookie:cookie}})).json()).toMatchObject({analysis_stale:true,analysis:null});
+    }finally{db.prepare('DELETE FROM games WHERE id=?').run(id);}
+  },60000);
 
   it('same game, different PGN rejects the old cache and persists new evidence', async () => {
     const oldRevision = source(1)!.source_revision!;

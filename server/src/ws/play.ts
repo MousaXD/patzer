@@ -21,7 +21,7 @@ import { coachExplain } from '../coach/explain.js';
 import type { AuthedUser, Difficulty, Classification } from '../types.js';
 import { notifyUser } from './lobby.js';
 import { startFromPosition, startFenOf } from '../chess/startFen.js';
-import { loadAnalysisGameSource } from '../chess/analysisSource.js';
+import { loadAnalysisSnapshot } from '../chess/analysisSource.js';
 
 // `Skill Level` alone produces tiers that don't match their labels — at
 // `Skill 3 / depth 4`, "Beginner" already plays around 1400 Elo, so a
@@ -798,8 +798,9 @@ async function endBotGame(ws: WebSocket, session: BotSession, result: '1-0' | '0
   void session.analysisQueue.seal().then(() => session.analysisEngine?.quit()).catch(() => {});
   setImmediate(async () => {
     try {
-      const source = loadAnalysisGameSource(db, gameId);
-      if (!source || source.pgn !== pgn) return;
+      const snapshot = loadAnalysisSnapshot(db, gameId, userId);
+      const source=snapshot?.game;
+      if (!source || snapshot?.analysis || source.source_revision!==0 || source.analysis_epoch!==0 || source.pgn !== pgn) return;
       const analysis = await analyzePgn(pgn, 14);
       // The full row — key moments and phase split included — so the written
       // Game Review has what it needs without a second analysis.
@@ -1293,13 +1294,18 @@ async function endPvpGame(session: PvpSession, result: '1-0' | '0-1' | '1/2-1/2'
   // Background analyze for both rows
   setImmediate(async () => {
     try {
-      // Look up the games row (any color) to get rating + opponent context for the
-      // performance-rating estimator. The rating-before columns were stamped by
-      // applyRatedUpdate above (or remain null for unrated games).
-      const ids = db.prepare(`SELECT id, user_color, opponent_rating_before, user_rd_before FROM games WHERE source='pvp' AND id IN (?,?)`).all(session.whiteGameId,session.blackGameId) as { id: number; user_color: 'white' | 'black' | null; opponent_rating_before: number | null; user_rd_before: number | null }[];
-      const eligible = ids
-        .map((r) => ({ row: r, source: loadAnalysisGameSource(db, r.id) }))
-        .filter((item): item is { row: typeof ids[number]; source: NonNullable<ReturnType<typeof loadAnalysisGameSource>> } => !!item.source && item.source.pgn === pgn);
+      // Bind the deferred job to the exact committed receipt and original
+      // owners, rather than reading whichever game a reused session now has.
+      const eligible=[
+        {id:receipt.whiteId,owner:session.white.user_id,revision:receipt.whiteRevision},
+        {id:receipt.blackId,owner:session.black.user_id,revision:receipt.blackRevision},
+      ].flatMap(r=>{
+        const snapshot=loadAnalysisSnapshot(db,r.id,r.owner);
+        if(!snapshot||snapshot.analysis||snapshot.game.pgn!==pgn||snapshot.game.source_revision!==r.revision
+          ||snapshot.game.analysis_epoch!==0)return [];
+        return [{row:{id:r.id,...snapshot.game},source:snapshot.game}];
+      });
+      const savedIds = new Set<number>();
       if (eligible.length > 0) {
         const primary = eligible[0]!.row;
         // Analyze the shared PGN once instead of running Stockfish twice.
@@ -1307,17 +1313,18 @@ async function endPvpGame(session: PvpSession, result: '1-0' | '0-1' | '1/2-1/2'
           score: primary.user_color ? scoreFor(result, primary.user_color) : null,
           userColor: primary.user_color,
           opponentRating: primary.opponent_rating_before,
-          opponentRd: primary.user_rd_before,
+          opponentRd: null,
         });
         for (const { row: r, source } of eligible) {
-          saveAnalysis(r.id, analysis, source);
+          if (saveAnalysis(r.id, analysis, source)) savedIds.add(r.id);
         }
       }
-      kickAutoReview();
-      // Notify the still-connected sockets that analysis is ready
+      if (savedIds.size) kickAutoReview();
+      // Notify only for rows whose fenced write actually succeeded.
       for (const color of ['white', 'black'] as const) {
         const player = color === 'white' ? session.white : session.black;
-        if (player.ws) send(player.ws, 'analysis_ready', {});
+        const id = color==='white' ? receipt.whiteId : receipt.blackId;
+        if (player.ws && savedIds.has(id) && (color==='white'?session.whiteGameId:session.blackGameId)===id) send(player.ws, 'analysis_ready', {game_id:id});
       }
     } catch (err) {
       console.error('[pvp-auto-analyze]', err);

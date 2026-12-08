@@ -80,6 +80,19 @@ describe('exact compact personal evidence cache',()=>{
       expect(spy).toHaveBeenCalledTimes(1);
     } finally {spy.mockRestore();saveFixtureAnalysis(db,1);}
   });
+  it('rejects an impossible epoch across fresh and warm summary admission',async()=>{
+    saveFixtureAnalysis(db,1);
+    const row=read(),cache=new PersonalSummaryCache(4);
+    const oldEpoch=row.current_analysis_epoch;
+    expect(cache.get(row,db)?.accuracy).toBe(100);
+    try{
+      writer.prepare('UPDATE games SET analysis_epoch=0 WHERE id=1').run();
+      const broken=read();
+      expect(cache.get(broken,db)).toBeNull();
+      expect(new PersonalSummaryCache(1).get(broken,db)).toBeNull();
+      expect(await insights()).toMatchObject({games_analyzed:0});
+    }finally{writer.prepare('UPDATE games SET analysis_epoch=? WHERE id=1').run(oldEpoch);}
+  });
   it('fences analysis commits across an owner transfer and ownership ABA',()=>{
     const snapshot=loadAnalysisGameSource(db,1)!;
     const result=fixtureAnalysis(snapshot.pgn);

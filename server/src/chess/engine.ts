@@ -95,8 +95,9 @@ export function parseChessApiResponse(body: unknown, fen: string): EngineMultiEv
   // terminalEval (which returns no best move). Fractional mate lengths are
   // likewise invalid; neither can be promoted into a winning score.
   const mate = rawMate !== null && Number.isSafeInteger(rawMate) && rawMate !== 0 && Math.abs(rawMate) <= 999 ? rawMate * sign : null;
+  if(rawMate!==null&&mate===null)throw new Error('chessapi: no score (invalid mate)');
   const rawCp = j.centipawns == null ? null : Number(j.centipawns);
-  const cp = mate === null && rawCp !== null && Number.isFinite(rawCp) ? rawCp * sign : null;
+  const cp = mate === null && rawCp !== null && Number.isSafeInteger(rawCp) && Math.abs(rawCp)<=100_000 ? rawCp * sign : null;
   if (cp === null && mate === null) throw new Error('chessapi: no score');
 
   const pv = [move];

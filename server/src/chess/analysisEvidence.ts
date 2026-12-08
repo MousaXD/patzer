@@ -83,9 +83,9 @@ export function validEngineProvenance(value: unknown, result: AnalysisResult): v
   if (value == null) return true;
   const exactKeys = (o: Record<string, unknown>, keys: string[]) =>
     Object.keys(o).length === keys.length && keys.every(k => Object.hasOwn(o, k));
-  if (!record(value) || (value.version !== 1 && value.version !== 2 && value.version !== 3) || value.score_perspective !== 'white'
-    || (value.version !== 1 && (value.evidence_score_perspective !== 'side_to_move' || value.position_mode !== (value.version===3?'uci_history':'fen_only') || !result.moves.length))
-    || (value.version===3 && (value.configured_backend!=='local'||value.actual_backend!=='local'))
+  if (!record(value) || (value.version !== 1 && value.version !== 2 && value.version !== 3 && value.version !== 4) || value.score_perspective !== 'white'
+    || (value.version !== 1 && (value.evidence_score_perspective !== 'side_to_move' || value.position_mode !== ((value.version===3||value.version===4)?'uci_history':'fen_only') || !result.moves.length))
+    || ((value.version===3||value.version===4) && (value.configured_backend!=='local'||value.actual_backend!=='local'))
     || !exactKeys(value, ['version', 'configured_backend', 'actual_backend', 'local', 'score_perspective', 'requested_depth', 'requested_multipv', 'positions',
       ...(value.version !== 1 ? ['evidence_score_perspective', 'position_mode'] : [])])
     || (value.configured_backend !== 'local' && value.configured_backend !== 'chessapi')
@@ -128,16 +128,17 @@ export function validEngineProvenance(value: unknown, result: AnalysisResult): v
   const depths: number[] = [];
   for (let i = 0; i < value.positions.length; i++) {
     const p: unknown = value.positions[i];
-    if (!record(p) || !exactKeys(p, ['depth', 'candidate_count', 'kind', ...(value.version !== 1 ? ['evidence'] : []), ...(value.version===3?['history_sha256']:[])])
+    if (!record(p) || !exactKeys(p, ['depth', 'candidate_count', 'kind', ...(value.version !== 1 ? ['evidence'] : []), ...((value.version===3||value.version===4)?['history_sha256']:[]), ...(value.version===4?['rank_one_nodes']:[])])
       || !Number.isInteger(p.depth) || !range(p.depth, 0, 255)
       || !Number.isInteger(p.candidate_count) || !range(p.candidate_count, 0, 3)) return false;
-    if(value.version===3 && p.history_sha256!==(p.kind==='search'
+    if((value.version===3||value.version===4) && p.history_sha256!==(p.kind==='search'
       ?searchHistoryDigest(result.moves[0]!.fen_before,result.moves.slice(0,i).map(m=>m.uci)):null)) return false;
-    if (value.version !== 1 && !validArchivedSearch(p, result.moves, i, value.version===3)) return false;
+    if(value.version===4&&(p.kind==='search'?!Number.isSafeInteger(p.rank_one_nodes)||(p.rank_one_nodes as number)<=0:p.rank_one_nodes!==null))return false;
+    if (value.version !== 1 && !validArchivedSearch(p, result.moves, i, (value.version===3||value.version===4),value.version===4)) return false;
     if (p.depth > 0) depths.push(p.depth);
     if (p.kind === 'search') continue;
     if (p.depth !== 0 || p.candidate_count !== 0) return false;
-    if (p.kind === 'claimed_draw') {
+    if (p.kind === 'claimed_draw'||p.kind==='automatic_draw') {
       if (i === 0 || i !== result.moves.length || p.candidate_count !== 0
         || result.moves[i - 1]?.eval_after_cp !== 0) return false;
     } else if (p.kind === 'terminal') {
@@ -178,7 +179,7 @@ export function validEngineProvenance(value: unknown, result: AnalysisResult): v
 
 /** v2 ties raw root scores and actual legal alternatives to the exact
  * timeline. This proves internal consistency, not engine authenticity. */
-function validArchivedSearch(position: Record<string, unknown>, moves: AnalyzedMove[], index: number, strictRanks:boolean): boolean {
+function validArchivedSearch(position: Record<string, unknown>, moves: AnalyzedMove[], index: number, strictRanks:boolean, strictScore:boolean): boolean {
   const e = position.evidence;
   const final = index === moves.length;
   const move = final ? moves[index-1]! : moves[index]!;
@@ -193,7 +194,8 @@ function validArchivedSearch(position: Record<string, unknown>, moves: AnalyzedM
   const raw = {cp: e.cp as number|null, mate: e.mate as number|null};
   const terminal = board.isCheckmate() || board.isStalemate() || board.isInsufficientMaterial();
   const searched = position.kind === 'search';
-  if (!validBoardScore(raw, board, position.kind === 'claimed_draw')
+  const historicalRaw=(x:{cp:number|null;mate:number|null})=>x.mate===null?typeof x.cp==='number'&&Number.isFinite(x.cp):x.cp===null&&Number.isSafeInteger(x.mate)&&x.mate!==0;
+  if (!(strictScore||terminal||!searched?validBoardScore(raw, board, position.kind === 'claimed_draw'||position.kind==='automatic_draw'):historicalRaw(raw))
     || (searched && terminal) || (position.kind === 'terminal' && !terminal)
     || (!searched && (e.best !== null || e.pv.length || e.candidates.length))) return false;
   const white = normalizeEval(raw.cp, raw.mate, board.turn());
@@ -213,7 +215,7 @@ function validArchivedSearch(position: Record<string, unknown>, moves: AnalyzedM
     if (!Array.isArray(tuple) || tuple.length !== 3) return false;
     const [uci,cp,mate] = tuple;
     if (typeof uci !== 'string' || !legal.has(uci) || roots.has(uci)
-      || !validRawScore({cp,mate})) return false;
+      || !(strictScore?validRawScore({cp,mate}):historicalRaw({cp,mate}))) return false;
     if (!roots.size && (uci !== e.best || cp !== raw.cp || mate !== raw.mate)) return false;
     const candidateScore=normalizeEval(cp,mate,'w');
     if(strictRanks&&candidateScore>previous)return false;
@@ -394,10 +396,10 @@ export function validateAnalysisPayload(value: unknown, scoringVersion: number):
       const previous = moves[i - 1];
       if (previous && previous.eval_after_cp !== null && m.eval_before_cp !== null
         && !approximately(previous.eval_after_cp, m.eval_before_cp)) return null;
-      if (currentModel && (!record(value.engine_provenance) || (value.engine_provenance.version !== 2 && value.engine_provenance.version !== 3)) && !validScoredMove(m, legalCount)) return null;
+      if (currentModel && (!record(value.engine_provenance) || (value.engine_provenance.version !== 2 && value.engine_provenance.version !== 3 && value.engine_provenance.version !== 4)) && !validScoredMove(m, legalCount)) return null;
     }
     const seen = new Set<number>();
-    if (!value.key_moments.every((moment) => validMoment(moment, moves, seen, !(record(value.engine_provenance)&&value.engine_provenance.version===3)))) return null;
+    if (!value.key_moments.every((moment) => validMoment(moment, moves, seen, !(record(value.engine_provenance)&&(value.engine_provenance.version===3||value.engine_provenance.version===4))))) return null;
     const analysis = value as unknown as AnalysisResult;
     if (!validEngineProvenance(analysis.engine_provenance, analysis)) return null;
     if (currentModel && moves.every((m) => m.eval_before_cp !== null && m.eval_after_cp !== null)) {

@@ -48,7 +48,7 @@ const fields = [
 
 export type PersonalEvidenceInput=UserAnalysisRow;
 export function evidenceDigest(row: PersonalEvidenceInput): string | null {
-  const hash=createHash('sha256').update('patzer-exact-evidence-v4\0');
+  const hash=createHash('sha256').update('patzer-exact-evidence-v5\0');
   let chars=0;
   for (const field of fields) {
     const value=row[field];
@@ -131,11 +131,12 @@ function deriveValidated(row:PersonalEvidenceInput,analysis:AnalysisResult):Pers
 // database-only edit cannot bless arbitrary evidence or a forged summary:
 // the signature uses the installation's separately stored session secret,
 // domain-separated from session/grant signatures. Rotation causes cold misses.
-export const PERSONAL_SUMMARY_DOMAIN='patzer-personal-evidence-v4';
+export const PERSONAL_SUMMARY_DOMAIN='patzer-personal-evidence-v5';
 const registered=new WeakMap<Database.Database,{secret:string}>();
 const signedReaders=new WeakMap<Database.Database,Database.Statement>();
 export function registerPersonalSummaryDatabase(db:Database.Database,secret:string) {
   if(typeof secret==='string'&&secret.length>=16) registered.set(db,{secret});
+  else registered.delete(db);
 }
 const signature=(secret:string,digest:string,json:string)=>createHmac('sha256',secret)
   .update(JSON.stringify([PERSONAL_SUMMARY_DOMAIN,SCORING_VERSION,digest,json])).digest('hex');

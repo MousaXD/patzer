@@ -5,8 +5,8 @@ export interface RawScore { cp: number | null; mate: number | null }
 /** UCI score is an exclusive choice, not a missing/dual/ambiguous number. */
 export function validRawScore(e: RawScore, allowMateZero = false): boolean {
   return e.mate === null
-    ? typeof e.cp === 'number' && Number.isFinite(e.cp)
-    : e.cp === null && Number.isSafeInteger(e.mate) && (allowMateZero || e.mate !== 0);
+    ? typeof e.cp === 'number' && Number.isSafeInteger(e.cp) && Math.abs(e.cp)<=100_000
+    : e.cp === null && Number.isSafeInteger(e.mate) && Math.abs(e.mate)<=999 && (allowMateZero || e.mate !== 0);
 }
 
 /** Terminal facts come from the position, not from the engine's assertion.

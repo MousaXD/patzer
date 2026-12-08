@@ -118,15 +118,17 @@ export interface ArchivedSearchEvidence {
 export interface EngineSearchCoverage {
   depth: number;
   candidate_count: number;
-  kind: 'search' | 'terminal' | 'claimed_draw';
+  kind: 'search' | 'terminal' | 'claimed_draw' | 'automatic_draw';
   /** Required for v2; absent in historical v1. */
   evidence?: ArchivedSearchEvidence;
   /** v3: exact observed local prefix for searches; null for rule-derived roots. */
   history_sha256?: string | null;
+  /** v4: nodes reported with the selected exact rank-one iteration, not total CPU work. */
+  rank_one_nodes?: number|null;
 }
 
 export interface EngineProvenance {
-  version: 1 | 2 | 3;
+  version: 1 | 2 | 3 | 4;
   /** Required on v2: the nested raw scores use STM, not White POV. */
   evidence_score_perspective?: 'side_to_move';
   position_mode?: 'fen_only' | 'uci_history';

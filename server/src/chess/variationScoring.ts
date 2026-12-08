@@ -100,7 +100,7 @@ export async function scoreVariationMove(
   let before: Chess;
   try { before = new Chess(request.fen_before); }
   catch { throw new VariationScoringError('invalid_fen'); }
-  if (before.isCheckmate()||before.isStalemate()||before.isInsufficientMaterial()) throw new VariationScoringError('terminal_position');
+  if (before.isCheckmate()||before.isStalemate()||before.isInsufficientMaterial()||Number(before.fen().split(' ')[4])>=150) throw new VariationScoringError('terminal_position');
   if (!UCI.test(request.move_uci)) throw new VariationScoringError('invalid_move');
 
   const sideToMove = before.turn() === 'w' ? 'white' : 'black';
@@ -125,7 +125,7 @@ export async function scoreVariationMove(
   }
   const fenBefore = before.fen();
   const fenAfter = after.fen();
-  const terminal = after.isCheckmate() ? 'checkmate' : (after.isStalemate()||after.isInsufficientMaterial()) ? 'draw' : null;
+  const terminal = after.isCheckmate() ? 'checkmate' : (after.isStalemate()||after.isInsufficientMaterial()||Number(after.fen().split(' ')[4])>=150) ? 'draw' : null;
   const draw_claim_available=terminal===null&&after.isDrawByFiftyMoves();
 
   const engine = makeEngine();

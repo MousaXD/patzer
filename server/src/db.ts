@@ -1,3 +1,4 @@
+import { installAutoAnalysisJobs } from './chess/autoAnalysisJobs.js';
 import Database from 'better-sqlite3';
 import { config } from './config.js';
 import { widenGamesSourceCheck } from './dbMigrations.js';
@@ -128,7 +129,9 @@ function ensureColumn(table: string, col: string, def: string) {
   const cols = db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
   if (!cols.some((c) => c.name === col)) {
     db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${def}`);
+    return true;
   }
+  return false;
 }
 ensureColumn('mcp_read_grants', 'scope', "TEXT NOT NULL DEFAULT 'cached_game_reads' CHECK(scope IN ('cached_game_reads','local_analysis'))");
 ensureColumn('analyses', 'estimated_elo_white', 'INTEGER');
@@ -198,12 +201,20 @@ ensureColumn('analyses', 'prose_audience', `TEXT`);
 // Production application of this additive schema requires the owner's separate
 // migration approval; only disposable DBs are used on the agent branch.
 ensureColumn('games', 'source_revision', `INTEGER NOT NULL DEFAULT 0`);
-ensureColumn('games', 'analysis_epoch', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('analyses', 'source_hash', `TEXT`);
 ensureColumn('analyses', 'source_revision', `INTEGER`);
 // Every successful analysis write advances its own generation, even when a
 // forced rerun produces identical moves and scores. AI prose must bind to it.
 ensureColumn('analyses', 'analysis_generation', `INTEGER NOT NULL DEFAULT 0`);
+// Epoch introduction is one atomic schema/data step. Older valid generation
+// receipts seed the initial epoch; never silently repair a later impossible
+// epoch on every startup or invent historical search evidence.
+db.transaction(()=>{
+  if(ensureColumn('games','analysis_epoch','INTEGER NOT NULL DEFAULT 0')){
+    db.exec(`UPDATE games SET analysis_epoch=COALESCE((SELECT analysis_generation FROM analyses
+      WHERE game_id=games.id AND typeof(analysis_generation)='integer' AND analysis_generation>0),0)`);
+  }
+}).immediate();
 // Engine/search identity is independent of PGN source identity. Do not
 // backfill an engine descriptor for historical scores.
 ensureColumn('analyses', 'engine_provenance_json', `TEXT`);
@@ -243,6 +254,7 @@ db.exec(`
 `);
 
 installAnalysisEpochTriggers(db);
+installAutoAnalysisJobs(db);
 db.exec(`CREATE TABLE IF NOT EXISTS analysis_personal_summaries (
   game_id INTEGER PRIMARY KEY REFERENCES analyses(game_id) ON DELETE CASCADE,
   evidence_digest TEXT NOT NULL,

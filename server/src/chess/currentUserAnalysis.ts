@@ -25,7 +25,9 @@ export interface UserAnalysisRow extends StoredAnalysisRow, Omit<AnalysisGameSou
 }
 
 export function admitUserAnalysis(row: UserAnalysisRow) {
-  return admitStoredAnalysis({ ...row, source_revision: row.current_source_revision }, row);
+  if(!Number.isSafeInteger(row.game_id)||row.game_id<1||!Number.isSafeInteger(row.evidence_owner_id)||row.evidence_owner_id<1)
+    return {status:'invalid',reason:'analysis_malformed'} as const;
+  return admitStoredAnalysis({ ...row, source_revision: row.current_source_revision, analysis_epoch:row.current_analysis_epoch }, row);
 }
 
 /** Only call for admitted moves, whose FENs have been checked against replay. */
@@ -62,6 +64,7 @@ export const CURRENT_USER_EVIDENCE_SQL = `
   a.scoring_version = ${SCORING_VERSION}
   AND length(a.source_hash) = 64 AND a.source_hash NOT GLOB '*[^0-9a-f]*'
   AND a.source_revision = g.source_revision AND a.analysis_generation > 0
+  AND typeof(g.analysis_epoch)='integer' AND g.analysis_epoch>=a.analysis_generation
   AND length(CAST(g.pgn AS BLOB)) <= 256000
   AND COALESCE(length(CAST(g.start_fen AS BLOB)), 0) <= 128
   AND length(CAST(a.moves_json AS BLOB)) <= ${MAX_ANALYSIS_JSON}

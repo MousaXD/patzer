@@ -112,6 +112,7 @@ describe('isolated ad-hoc position engine score contract', () => {
     let known = true;
     let shallow = false;
     let partial = false;
+    let observedLimit=true;
     let searches = 0;
     mocks.createAnalysisEngine.mockImplementation((): AnalysisEngine => ({
       kind: mocks.backend, start: async () => {}, quit: async () => {},
@@ -123,6 +124,7 @@ describe('isolated ad-hoc position engine score contract', () => {
         const alternatives = board.moves({ verbose: true })
           .map(m => m.from + m.to + (m.promotion ?? '')).filter(m => m !== uci);
         return { cp: 20, mate: null, bestMoveUci: uci, pv: [uci], depth: shallow ? 7 : 8,
+          ...(observedLimit?{rank_one_nodes:1234,search_limit:{kind:'depth' as const,value:_depth}}:{}),
           candidates: [uci, ...alternatives].slice(0, partial ? 1 : n)
             .map((move, i) => ({ cp: 20 - i, mate: null, pv: [move], multipv: i + 1 })),
           ...(known ? { local_identity: { uci_name: 'Fake Stockfish', binary_sha256: actualDigest,
@@ -194,5 +196,12 @@ describe('isolated ad-hoc position engine score contract', () => {
     partial = false;
     await request(); await request();
     expect(searches).toBe(20 * count);
+    mocks.digest='1'.repeat(64);actualDigest=mocks.digest;
+    observedLimit=false;
+    await request();await request();
+    expect(searches).toBe(22*count); // missing search telemetry remains displayable but not reusable
+    observedLimit=true;
+    await request();await request();
+    expect(searches).toBe(23*count);
   });
 });

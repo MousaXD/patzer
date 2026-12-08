@@ -69,6 +69,25 @@ try {
     console.log(run(['scripts/rehearse-review-migration.mjs', `--source=${file}`]));
     console.log(`PASS: ${legacy ? 'legacy constraint rebuild + provenance upgrade' : 'fresh schema'} rehearsal`);
   }
+  const epochUpgrade=join(scratch,'epoch-upgrade.db');
+  seed(epochUpgrade);
+  let epochDb=new Database(epochUpgrade);
+  epochDb.exec('DROP TRIGGER trg_analysis_epoch_insert; DROP TRIGGER trg_analysis_epoch_update; DROP TRIGGER trg_analysis_epoch_delete; ALTER TABLE games DROP COLUMN analysis_epoch');
+  epochDb.prepare('UPDATE analyses SET analysis_generation=7 WHERE game_id=1').run();
+  const preEpoch=epochDb.prepare('SELECT * FROM analyses ORDER BY game_id').all();
+  epochDb.close();
+  const boot=()=>run(['--input-type=module','-e',"const {db}=await import('./server/dist/db.js');db.close();"],{DB_PATH:epochUpgrade});
+  boot();
+  epochDb=new Database(epochUpgrade);
+  assert.equal(epochDb.prepare('SELECT analysis_epoch FROM games WHERE id=1').get().analysis_epoch,7);
+  assert.deepEqual(epochDb.prepare('SELECT * FROM analyses ORDER BY game_id').all(),preEpoch);
+  epochDb.prepare('UPDATE games SET analysis_epoch=1 WHERE id=1').run();epochDb.close();
+  boot();
+  epochDb=new Database(epochUpgrade);
+  assert.equal(epochDb.prepare('SELECT analysis_epoch FROM games WHERE id=1').get().analysis_epoch,1,'startup must not silently authorize a corrupt epoch');
+  assert.deepEqual(epochDb.prepare('SELECT * FROM analyses ORDER BY game_id').all(),preEpoch);
+  epochDb.close();
+  console.log('PASS: legacy positive generation initializes epoch once; later corrupt epoch and historical evidence are not rewritten');
   const malformed = join(scratch, 'malformed.db');
   seed(malformed);
   let db = new Database(malformed);

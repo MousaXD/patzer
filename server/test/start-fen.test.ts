@@ -54,6 +54,10 @@ describe('games from a position', () => {
     expect(startFenOf(loaded, '1. e4 c6 *')).toBeUndefined();
   });
 
+  it('does not replay a legacy bare custom FEN from the ordinary starting board',()=>{
+    const pgn='[FEN "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR b KQkq - 0 42"]\n\n42... e5 *';
+    expect(lookupOpeningFromPgn(pgn)).toBeNull();
+  });
   it('has no opening even when it starts from the normal start position', () => {
     // chess.js drops SetUp/FEN for the default FEN, so this is the PGN the
     // Lab's untouched board saves.

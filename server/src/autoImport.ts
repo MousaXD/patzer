@@ -6,9 +6,9 @@
 
 import { db } from './db.js';
 import { importChessComGames } from './chess/chesscomImport.js';
-import { analyzePgn, saveAnalysis } from './routes/analyze.js';
+import { analyzePgnFull } from './routes/analyze.js';
 import { kickAutoReview } from './autoReview.js';
-import { loadAnalysisGameSource } from './chess/analysisSource.js';
+import { claimAutoAnalysis,renewAutoAnalysis,completeAutoAnalysis,failAutoAnalysis } from './chess/autoAnalysisJobs.js';
 
 // Poll interval in minutes; 0 disables the timer (a one-off sync still runs on
 // boot so a restart always catches up).
@@ -66,25 +66,24 @@ async function importAll(): Promise<void> {
 }
 
 async function analyzePending(): Promise<void> {
-  const rows = db.prepare(`
-    SELECT g.id, g.pgn
-    FROM games g
-    LEFT JOIN analyses a ON a.game_id = g.id
-    WHERE g.source = 'chesscom' AND a.game_id IS NULL
-    ORDER BY g.id DESC
-    LIMIT ?
-  `).all(MAX_ANALYZE_PER_RUN) as { id: number; pgn: string }[];
-
-  for (const row of rows) {
-    try {
-      const source = loadAnalysisGameSource(db, row.id);
-      if (!source || source.pgn !== row.pgn) throw new Error('analysis_source_changed');
-      const analysis = await analyzePgn(source.pgn, 14);
-      if (!saveAnalysis(row.id, analysis, source))
-        throw new Error('analysis_source_changed');
-      console.log(`[chesscom-sync] analyzed game ${row.id}`);
-    } catch (err) {
-      console.warn(`[chesscom-sync] analyze game ${row.id}:`, err instanceof Error ? err.message : err);
-    }
+  for(let i=0;i<MAX_ANALYZE_PER_RUN;i++){
+    const job=claimAutoAnalysis(db);
+    if(!job)break;
+    const abort=new AbortController();
+    const heartbeat=setInterval(()=>{
+      try{if(!renewAutoAnalysis(db,job))abort.abort();}
+      catch{abort.abort();}
+    },5000);
+    heartbeat.unref();
+    try{
+      const analysis=await analyzePgnFull(job.source.pgn,14,{
+        score:null,userColor:job.source.user_color,opponentRating:job.source.opponent_rating_before,opponentRd:null,
+      },abort.signal);
+      if(abort.signal.aborted||!completeAutoAnalysis(db,job,analysis))throw Error('analysis_source_changed');
+      console.log(`[chesscom-sync] analyzed game ${job.id}`);
+    }catch(err){
+      failAutoAnalysis(db,job);
+      console.warn(`[chesscom-sync] analyze game ${job.id}:`,err instanceof Error?err.message:err);
+    }finally{clearInterval(heartbeat);}
   }
 }
