@@ -289,3 +289,36 @@ describe('weekly Plan uses real play and training progress', () => {
     }]);
   });
 });
+
+describe('owner-scoped plan regeneration receipts', () => {
+  it('rolls back closure and seeds on receipt failure, deduplicates retries, and preserves later plans', async () => {
+    const userId = 13;
+    db.prepare("INSERT INTO users(id,username,password_hash,role) VALUES(13,'receipt-player','x','user')").run();
+    db.prepare("INSERT INTO profiles(user_id,display_name) VALUES(13,'Receipt Player')").run();
+    const post = (operation_id: string, owner_id = userId) => plan.request('/regenerate', {
+      method:'POST', headers:{Cookie:cookie(userId),'Content-Type':'application/json'}, body:JSON.stringify({operation_id,owner_id}),
+    });
+    const first = '00000000-0000-4000-8000-000000000001';
+    const second = '00000000-0000-4000-8000-000000000002';
+    const old = await goals(userId);
+    db.exec("CREATE TRIGGER fail_regeneration_receipt BEFORE INSERT ON plan_regeneration_receipts WHEN NEW.user_id=13 BEGIN SELECT RAISE(ABORT,'injected receipt failure'); END");
+    try {
+      expect((await post(first)).status).toBe(500);
+      expect((await goals(userId)).goals).toEqual(old.goals);
+    } finally { db.exec('DROP TRIGGER fail_regeneration_receipt'); }
+    expect((await post(first, 12)).status).toBe(409);
+    const replies = await Promise.all([post(first),post(first)]);
+    expect(replies.map(r=>r.status)).toEqual([200,200]);
+    const [a,b] = await Promise.all(replies.map(r=>r.json())) as {regeneration:{goal_ids:number[]}}[];
+    expect(a.regeneration).toEqual(b.regeneration);
+    const count = (db.prepare('SELECT COUNT(*) n FROM goals WHERE user_id=13').get() as {n:number}).n;
+    expect(count).toBe(old.goals.length+a.regeneration.goal_ids.length);
+    expect(db.prepare("SELECT COUNT(DISTINCT created_at || ':' || completes_at) n FROM goals WHERE user_id=13 AND status='active'").get()).toEqual({n:1});
+    expect((await post(second)).status).toBe(200);
+    const later = await goals(userId);
+    const replay = await post(first);
+    expect(replay.status).toBe(200);
+    expect(await replay.json()).toMatchObject({regeneration:a.regeneration,goals:later.goals});
+    expect((await goals(userId)).goals).toEqual(later.goals);
+  });
+});

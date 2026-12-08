@@ -2,7 +2,8 @@
 // The backend curates 3-5 goals each week (puzzles to solve, openings to
 // rep, etc.). The user can regenerate to refresh the active set.
 
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
+import { operationId } from '../lib/operationId';
 import { Link } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { goalText } from '../lib/goalText';
@@ -42,6 +43,10 @@ const CTA_HREF: Record<GoalKind, { href: string; label: string }> = {
 };
 
 export default function Plan() {
+  const {user}=useAuth();
+  return <PlanSession key={user?.id ?? 'guest'} />;
+}
+function PlanSession() {
   const { t } = useTranslation();
   const { user } = useAuth();
   const qc = useQueryClient();
@@ -50,13 +55,34 @@ export default function Plan() {
   const { data, isLoading, isError, refetch } = useQuery({
     queryKey: ['plan', user?.id],
     enabled: user?.id != null,
-    queryFn: () => api.get<{ goals: PlanGoal[] }>('/api/plan'),
+    queryFn: () => api.get<{ goals: PlanGoal[] }>(`/api/plan?owner_id=${user?.id}`),
   });
 
-  const regen = useMutation({
-    mutationFn: () => api.post<{ goals: PlanGoal[] }>('/api/plan/regenerate'),
-    onSuccess: () => { void qc.invalidateQueries({ queryKey: ['plan', user?.id] }); },
+  type Command={owner_id:number;operation_id:string};
+  const pendingCommand=useRef<Command|null>(null);
+  const inFlight=useRef(false);
+  const regen=useMutation({
+    mutationFn: async (command:Command) => {
+      if (useAuth.getState().user?.id!==command.owner_id) throw new Error('account_changed');
+      const response=await api.post<{goals:PlanGoal[];regeneration?:{operation_id:string;goal_ids:number[]}}>('/api/plan/regenerate',command);
+      if (response.regeneration?.operation_id!==command.operation_id || !Array.isArray(response.regeneration.goal_ids)) {
+        throw new Error('missing_acknowledgement');
+      }
+      return response;
+    },
+    onSuccess: (_response,command) => {
+      if (pendingCommand.current?.operation_id===command.operation_id) pendingCommand.current=null;
+      if (useAuth.getState().user?.id===command.owner_id) void qc.invalidateQueries({queryKey:['plan',command.owner_id]});
+    },
+    onSettled:()=>{inFlight.current=false;},
   });
+  function regenerate() {
+    const owner=user?.id;
+    if (owner===undefined || useAuth.getState().user?.id!==owner || inFlight.current) return;
+    pendingCommand.current ??= {owner_id:owner,operation_id:operationId()};
+    inFlight.current=true;
+    regen.mutate(pendingCommand.current);
+  }
 
   const groups = useMemo(() => {
     const goals = data?.goals ?? [];
@@ -93,7 +119,7 @@ export default function Plan() {
           </p>
         </div>
         <button
-          onClick={() => regen.mutate()}
+          onClick={regenerate}
           disabled={regen.isPending}
           className="btn-secondary text-sm"
         >
@@ -106,8 +132,8 @@ export default function Plan() {
 
       {regen.isError && (
         <div role="alert" className="card flex flex-wrap items-center justify-between gap-3 p-3 text-sm">
-          <span>{t('plan.regenerateFailed', { defaultValue: 'The plan could not be regenerated. Your existing goals are unchanged.' })}</span>
-          <button type="button" onClick={() => regen.reset()} className="btn-secondary text-xs">{t('common.dismiss', { defaultValue: 'Dismiss' })}</button>
+          <span>{t('plan.regenerateUnconfirmed', { defaultValue: 'The change was not confirmed. Retry the same request without creating another plan.' })}</span>
+          <button type="button" onClick={regenerate} className="btn-secondary text-xs">{t('common.retry', { defaultValue: 'Retry' })}</button>
         </div>
       )}
 
@@ -120,7 +146,7 @@ export default function Plan() {
           <p className="max-w-md text-sm text-chesscom-500">
             {t('plan.emptyDesc', { defaultValue: 'Your plan refreshes weekly with focused targets drawn from what you actually need to improve.' })}
           </p>
-          <button onClick={() => regen.mutate()} disabled={regen.isPending} className="btn-primary mt-2 text-sm">
+          <button onClick={regenerate} disabled={regen.isPending} className="btn-primary mt-2 text-sm">
             <Sparkles className="h-4 w-4" />
             {t('plan.generate', { defaultValue: 'Generate plan' })}
           </button>

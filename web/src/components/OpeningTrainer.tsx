@@ -10,6 +10,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { ArrowRight, Check, Eye, GitBranch, GraduationCap, Lightbulb, Repeat, RotateCcw, Target, Trash2, Trophy, X, Zap } from 'lucide-react';
 import ChessBoard from './ChessBoard';
 import { api } from '../api';
+import { operationId } from '../lib/operationId';
 import { useAuth } from '../state/auth';
 import { soundForMove, inferMoveFlagsFromSan } from '../lib/sounds';
 import {
@@ -36,14 +37,6 @@ export const trainerQueryKey = (owner: number | undefined, today = localDay()) =
 export const fetchTrainer = (owner?: number, today = localDay()) => api.get<TrainerInfo>(
   `/api/openings/trainer?today=${today}${owner === undefined ? '' : '&owner_id=' + owner}`);
 
-function operationId(): string {
-  // getRandomValues also works on self-hosted HTTP LAN installations.
-  const bytes = crypto.getRandomValues(new Uint8Array(16));
-  bytes[6] = (bytes[6]! & 15) | 64;
-  bytes[8] = (bytes[8]! & 63) | 128;
-  const h = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
-  return [h.slice(0,8),h.slice(8,12),h.slice(12,16),h.slice(16,20),h.slice(20)].join('-');
-}
 function useSaveGuard(unsaved: boolean, owner: number | undefined) {
   const { t } = useTranslation();
   const blocker = useBlocker(({currentLocation,nextLocation}) =>

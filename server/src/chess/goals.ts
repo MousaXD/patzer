@@ -39,10 +39,10 @@ export function computeProgress(db: Database.Database, userId: number, row: Goal
       const r = db.prepare(`
         SELECT
           (SELECT COUNT(*) FROM puzzle_attempts
-            WHERE user_id = ? AND solved = 1 AND created_at >= ? AND created_at < ?)
+            WHERE user_id = ? AND solved = 1 AND datetime(created_at) >= datetime(?) AND datetime(created_at) < datetime(?))
           +
           (SELECT COUNT(*) FROM tactics_attempts
-            WHERE user_id = ? AND solved = 1 AND created_at >= ? AND created_at < ?) AS c
+            WHERE user_id = ? AND solved = 1 AND datetime(created_at) >= datetime(?) AND datetime(created_at) < datetime(?)) AS c
       `).get(userId, row.created_at, row.completes_at,
         userId, row.created_at, row.completes_at) as { c: number };
       return r.c;
@@ -64,7 +64,7 @@ export function computeProgress(db: Database.Database, userId: number, row: Goal
       const r = db.prepare(`
         SELECT COUNT(*) AS c FROM analyses a
         JOIN games g ON g.id = a.game_id
-        WHERE g.user_id = ? AND a.created_at >= ? AND a.created_at < ?
+        WHERE g.user_id = ? AND datetime(a.created_at) >= datetime(?) AND datetime(a.created_at) < datetime(?)
           AND (${CURRENT_ANALYSIS_SQL})
       `).get(userId, row.created_at, row.completes_at, SCORING_VERSION) as { c: number };
       return r.c;
@@ -75,7 +75,7 @@ export function computeProgress(db: Database.Database, userId: number, row: Goal
       const r = db.prepare(`
         SELECT COUNT(*) AS c FROM analyses a
         JOIN games g ON g.id = a.game_id
-        WHERE g.user_id = ? AND a.created_at >= ? AND a.created_at < ?
+        WHERE g.user_id = ? AND datetime(a.created_at) >= datetime(?) AND datetime(a.created_at) < datetime(?)
           AND (${CURRENT_ANALYSIS_SQL})
           AND ((g.user_color='white' AND a.accuracy_white >= ?)
             OR (g.user_color='black' AND a.accuracy_black >= ?))
@@ -91,7 +91,7 @@ export function computeProgress(db: Database.Database, userId: number, row: Goal
         SELECT result FROM games
         WHERE user_id = ? AND end_time IS NOT NULL
           AND datetime(end_time) >= datetime(?) AND datetime(end_time) < datetime(?)
-          AND result IS NOT NULL
+          AND result IN ('win','loss','draw')
         ORDER BY datetime(end_time) ASC, id ASC
       `).all(userId, row.created_at, row.completes_at) as ResRow[];
       let streak = 0;

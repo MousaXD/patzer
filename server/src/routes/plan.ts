@@ -5,6 +5,7 @@
 // with a fresh week.
 
 import { Hono } from 'hono';
+import { z } from 'zod';
 import { db } from '../db.js';
 import { requireAuth } from '../auth/middleware.js';
 import { SCORING_VERSION } from '../chess/classifier.js';
@@ -81,7 +82,7 @@ function pickSeedGoals(userId: number): SeedSpec[] {
                / NULLIF(COUNT(*), 0) ) AS score
       FROM games g
       WHERE g.user_id = ? AND g.eco IS NOT NULL AND g.user_color IS NOT NULL
-        AND g.result IS NOT NULL
+        AND g.result IN ('win','loss','draw')
       GROUP BY g.eco, g.user_color
       HAVING played >= 3
       ORDER BY score ASC, played DESC
@@ -132,15 +133,14 @@ function pickSeedGoals(userId: number): SeedSpec[] {
   return seeds.slice(0, 4);
 }
 
-function insertSeeds(userId: number, seeds: SeedSpec[]): void {
+function insertSeeds(userId: number, seeds: SeedSpec[]): number[] {
   // 7-day window. Use SQLite's datetime so it matches the comparison column.
+  const window = db.prepare("SELECT datetime('now') AS start, datetime('now','+7 days') AS deadline").get() as {start:string;deadline:string};
   const stmt = db.prepare(`
-    INSERT INTO goals (user_id, kind, title, description, target, metadata, status, completes_at)
-    VALUES (?, ?, ?, ?, ?, ?, 'active', datetime('now', '+7 days'))
+    INSERT INTO goals (user_id, kind, title, description, target, metadata, status, created_at, completes_at)
+    VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?)
   `);
-  for (const s of seeds) {
-    stmt.run(userId, s.kind, s.title, s.description, s.target, s.metadata ? JSON.stringify(s.metadata) : null);
-  }
+  return seeds.map(s => Number(stmt.run(userId, s.kind, s.title, s.description, s.target, s.metadata ? JSON.stringify(s.metadata) : null, window.start, window.deadline).lastInsertRowid));
 }
 
 function listAndScore(userId: number): GoalOut[] {
@@ -192,12 +192,14 @@ function listAndScore(userId: number): GoalOut[] {
 
 router.get('/', (c) => {
   const me = c.get('user');
+  const owner = c.req.query('owner_id');
+  if (owner !== undefined && owner !== String(me.id)) return c.json({error:'account_changed'},409);
   const goals = db.transaction(() => {
     reconcileGoals(db, me.id);
     // A completed goal still within its week prevents duplicate auto-seeding.
     const current = db.prepare(`SELECT COUNT(*) AS c FROM goals
       WHERE user_id = ? AND (
-        status = 'active' OR (status = 'completed' AND completes_at > datetime('now'))
+        status = 'active' OR (status = 'completed' AND datetime(completes_at) > datetime('now'))
       )`).get(me.id) as { c: number };
     if (current.c === 0) insertSeeds(me.id, pickSeedGoals(me.id));
     return listAndScore(me.id);
@@ -205,15 +207,40 @@ router.get('/', (c) => {
   return c.json({ goals });
 });
 
-router.post('/regenerate', (c) => {
+const regenerationSchema = z.object({owner_id:z.number().int().positive(),operation_id:z.string().uuid()}).strict();
+
+router.post('/regenerate', async (c) => {
   const me = c.get('user');
-  // Reconcile earned work first, and commit the replacement plan together.
-  const goals = db.transaction(() => {
-    reconcileGoals(db, me.id, true);
-    insertSeeds(me.id, pickSeedGoals(me.id));
-    return listAndScore(me.id);
+  const raw=await c.req.text();
+  let command: z.infer<typeof regenerationSchema>|null=null;
+  if (raw.trim()) {
+    if (raw.length>4096) return c.json({error:'invalid_input'},400);
+    let value:unknown;
+    try { value=JSON.parse(raw); } catch { return c.json({error:'invalid_input'},400); }
+    const parsed=regenerationSchema.safeParse(value);
+    if (!parsed.success) return c.json({error:'invalid_input'},400);
+    command=parsed.data;
+    if (command.owner_id!==me.id) return c.json({error:'account_changed'},409);
+  }
+  // Receipt and replacement plan commit under one write lock. A retry
+  // returns the original seeded IDs plus today's goal view, without changing
+  // windows or expiring a more recent plan. Legacy clients may omit a body.
+  const result=db.transaction(()=>{
+    let goalIds:number[]|undefined;
+    if (command) {
+      const existing=db.prepare('SELECT goal_ids_json FROM plan_regeneration_receipts WHERE user_id=? AND operation_id=?')
+        .get(me.id,command.operation_id) as {goal_ids_json:string}|undefined;
+      if (existing) goalIds=JSON.parse(existing.goal_ids_json) as number[];
+    }
+    if (!goalIds) {
+      reconcileGoals(db,me.id,true);
+      goalIds=insertSeeds(me.id,pickSeedGoals(me.id));
+      if (command) db.prepare('INSERT INTO plan_regeneration_receipts(user_id,operation_id,goal_ids_json) VALUES(?,?,?)')
+        .run(me.id,command.operation_id,JSON.stringify(goalIds));
+    }
+    return {goals:listAndScore(me.id),...(command?{regeneration:{operation_id:command.operation_id,goal_ids:goalIds}}:{})};
   }).immediate();
-  return c.json({ goals });
+  return c.json(result);
 });
 
 export default router;

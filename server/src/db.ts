@@ -368,6 +368,13 @@ db.exec(`CREATE TABLE IF NOT EXISTS goals (
   completed_at TEXT
 )`);
 db.exec(`CREATE INDEX IF NOT EXISTS idx_goals_user_status ON goals(user_id, status)`);
+db.exec(`CREATE TABLE IF NOT EXISTS plan_regeneration_receipts (
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  operation_id TEXT NOT NULL,
+  goal_ids_json TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY(user_id, operation_id)
+)`);
 
 // v7.0.0 — Achievement unlocks (one row per user × achievement). Progress is
 // computed live; this table is just the unlock latch + timestamp.
