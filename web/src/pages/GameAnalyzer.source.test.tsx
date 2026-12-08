@@ -1,0 +1,173 @@
+// @vitest-environment happy-dom
+import { useLayoutEffect } from 'react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { createMemoryRouter, RouterProvider } from 'react-router-dom';
+import { Chess } from 'chess.js';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { useAuth, type User } from '../state/auth';
+
+const harness = vi.hoisted(() => ({
+  get: vi.fn(), patch: vi.fn(), postAnalysis: vi.fn(),
+  commits: [] as { fen: string | null; cp: number | null; summary: string | null; arrows: string | null; coach: string | null }[],
+}));
+vi.mock('../api', () => ({ api: { get: harness.get, patch: harness.patch } }));
+vi.mock('../components/review/reviewAnalysisRequest', () => ({ postReviewAnalysis: harness.postAnalysis }));
+vi.mock('react-i18next', () => ({
+  useTranslation: () => ({
+    t: (key: string, options?: { defaultValue?: string }) => options?.defaultValue ?? key,
+    i18n: { language: 'en' },
+  }),
+}));
+vi.mock('../lib/sounds', () => ({ soundForMove: vi.fn(), inferMoveFlagsFromSan: vi.fn() }));
+vi.mock('../components/ChessBoard', () => ({
+  default: ({ fen, arrows }: { fen: string; arrows: unknown[] }) =>
+    <div data-testid="board" data-fen={fen} data-arrows={JSON.stringify(arrows)} />,
+}));
+vi.mock('../components/EvalBar', () => ({
+  default: ({ cp }: { cp: number | null }) => {
+    useLayoutEffect(() => {
+      harness.commits.push({
+        fen: document.querySelector('[data-testid=board]')?.getAttribute('data-fen') ?? null,
+        arrows: document.querySelector('[data-testid=board]')?.getAttribute('data-arrows') ?? null,
+        cp,
+        summary: document.querySelector('[data-testid=report]')?.textContent ?? null,
+        coach: document.querySelector('[data-testid=coach]')?.textContent ?? null,
+      });
+    });
+    return <output data-testid="score">{cp ?? 'unknown'}</output>;
+  },
+}));
+vi.mock('../components/GameReportCard', () => ({
+  default: ({ accuracyW }: { accuracyW: number }) => <output data-testid="report">{accuracyW}</output>,
+}));
+vi.mock('../components/MoveExplanation', () => ({
+  default: ({ coachRequest }: { coachRequest?: () => unknown }) =>
+    <output data-testid="coach">{JSON.stringify(coachRequest?.())}</output>,
+}));
+vi.mock('../components/ThreatPanel', () => ({ default: () => null }));
+vi.mock('../components/ExplorerPanel', () => ({ default: () => null }));
+vi.mock('../components/EvalGraph', () => ({ default: () => null }));
+vi.mock('../components/CapturedPieces', () => ({ default: () => null }));
+
+import GameAnalyzer from './GameAnalyzer';
+
+const id = 7;
+const start = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 ';
+function detail(fullmove: number, revision: number, generation: number, cp: number, owner = 1) {
+  const chess = new Chess(start + fullmove);
+  const before = chess.fen();
+  const first = chess.move('e4');
+  const after = chess.fen();
+  const second = chess.move('e5');
+  const moves = [
+    { ply: 1, san: first.san, uci: 'e2e4', fen_before: before, fen_after: after,
+      eval_before_cp: 0, eval_after_cp: cp, classification: 'brilliant',
+      best_move_uci: 'e2e4', best_move_san: 'e4', best_pv: ['e4'], centipawn_loss: 0 },
+    { ply: 2, san: second.san, uci: 'e7e5', fen_before: after, fen_after: chess.fen(),
+      eval_before_cp: cp, eval_after_cp: cp, classification: 'best',
+      best_move_uci: 'e7e5', best_move_san: 'e5', best_pv: ['e5'], centipawn_loss: 0 },
+  ];
+  return {
+    game: { id, user_id: owner, pgn: chess.pgn(), white: 'White ' + owner, black: 'Black ' + owner,
+      result: '*', user_color: 'white', source_revision: revision, notes: 'original notes' },
+    analysis: { source_revision: revision, analysis_generation: generation, source_hash: 'a'.repeat(64),
+      scoring_version: 10, depth: 16, accuracy_white: cp, accuracy_black: 90, estimated_elo_white: null,
+      estimated_elo_black: null, performance_white: null, performance_black: null,
+      opening_eco: null, opening_name: null, moves_json: JSON.stringify(moves),
+      key_moments_json: '[]', phase_split_json: null },
+    analysis_stale: false,
+  };
+}
+function account(owner: number) {
+  useAuth.getState().setUser({ id: owner, profile: { board_theme: 'green' } } as User);
+}
+function mount(initial: ReturnType<typeof detail>) {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+  client.setQueryData(['game', id, 1], initial);
+  const router = createMemoryRouter([{ path: '/review/:id', element: <GameAnalyzer /> }], {
+    initialEntries: [`/review/${id}?ply=1`],
+  });
+  render(<QueryClientProvider client={client}><RouterProvider router={router} /></QueryClientProvider>);
+  return client;
+}
+
+beforeEach(() => {
+  account(1);
+  harness.commits.length = 0;
+  harness.get.mockImplementation((url: string) => url.endsWith('/review')
+    ? Promise.resolve({ review: null }) : Promise.resolve({ configured: false }));
+});
+afterEach(() => { cleanup(); useAuth.getState().setUser(null); vi.clearAllMocks(); });
+
+describe('render-bound saved review evidence', () => {
+  it('does not accept a delayed engine-line response after the same position gets new source evidence', async () => {
+    const pending: { fen: string; settle: (response: unknown) => void }[] = [];
+    harness.postAnalysis.mockImplementation((_url: string, payload: { fen: string }) =>
+      new Promise(resolve => pending.push({ fen: payload.fen, settle: resolve })));
+    const client = mount(detail(1, 0, 1, 83));
+    fireEvent.click(await screen.findByRole('button', { name: 'Engine lines' }));
+    await waitFor(() => expect(pending.length).toBe(1));
+    act(() => { client.setQueryData(['game', id, 1], detail(1, 0, 2, 91)); });
+    await waitFor(() => expect(pending.length).toBe(2));
+    expect(pending[1]?.fen).toBe(pending[0]?.fen);
+    const result = (fen: string) => ({
+      fen, depth: 18, lines: [{ uci: 'c7c5', san: 'c5', pv_san: ['c5'], cp: 42, mate: null, multipv: 1 }],
+    });
+    await act(async () => pending[0]!.settle(result(pending[0]!.fen)));
+    expect(document.querySelector('[data-review-engine-line]')).toBeNull();
+    expect(screen.getByTestId('board').getAttribute('data-arrows')).not.toContain('c5');
+    await act(async () => pending[1]!.settle(result(pending[1]!.fen)));
+    await waitFor(() => expect(document.querySelector('[data-review-engine-line]')).not.toBeNull());
+    expect(screen.getByTestId('board').getAttribute('data-arrows')).toContain('c5');
+  });
+
+  it('never commits an old score, report, arrow or coach context on a changed source with identical UCI', async () => {
+    const a = detail(1, 0, 1, 83);
+    const b = detail(12, 1, 2, 91);
+    const client = mount(a);
+    expect((await screen.findByTestId('score')).textContent).toBe('83');
+    expect(screen.getByTestId('report').textContent).toBe('83');
+    expect(screen.getByTestId('coach').textContent).toContain('e4');
+    fireEvent.click(screen.getByRole('button', { name: 'Notes' }));
+    const notes = screen.getByPlaceholderText('Your private notes on this game…');
+    fireEvent.change(notes, { target: { value: 'my unsaved draft' } });
+    harness.commits.length = 0;
+    // Same relative ply and SAN/UCI, different source revision and board.
+    act(() => { client.setQueryData(['game', id, 1], { ...b, analysis: null }); });
+    await waitFor(() => expect(screen.getByTestId('score').textContent).toBe('unknown'));
+    expect(harness.commits.length).toBeGreaterThan(0);
+    expect(harness.commits.every(c => c.cp === null && c.summary === null && c.coach === null && c.arrows === '[]')).toBe(true);
+    expect((screen.getByPlaceholderText('Your private notes on this game…') as HTMLTextAreaElement).value).toBe('my unsaved draft');
+    // A new source-bound generation can now be rendered immediately.
+    act(() => { client.setQueryData(['game', id, 1], b); });
+    await waitFor(() => expect(screen.getByTestId('score').textContent).toBe('91'));
+    expect(screen.getByTestId('report').textContent).toBe('91');
+    expect(screen.getByTestId('coach').textContent).toContain('0 12');
+    harness.commits.length = 0;
+    act(() => { client.setQueryData(['game', id, 1], detail(12, 1, 3, 97)); });
+    await waitFor(() => expect(screen.getByTestId('score').textContent).toBe('97'));
+    expect(harness.commits.every(c => c.cp === 97 && c.summary === '97')).toBe(true);
+    expect((notes as HTMLTextAreaElement).value).toBe('my unsaved draft');
+    expect(harness.postAnalysis).not.toHaveBeenCalled();
+  });
+
+  it('scopes detail and notes to the account even when the game ID stays the same', async () => {
+    const client = mount(detail(1, 0, 1, 83));
+    expect((await screen.findByTestId('score')).textContent).toBe('83');
+    fireEvent.click(screen.getByRole('button', { name: 'Notes' }));
+    fireEvent.change(screen.getByPlaceholderText('Your private notes on this game…'), { target: { value: 'account 1 secret' } });
+    let settle!: (value: unknown) => void;
+    harness.get.mockImplementation((url: string) => url === `/api/games/${id}`
+      ? new Promise(resolve => { settle = resolve; })
+      : Promise.resolve({ review: null, configured: false }));
+    act(() => account(2));
+    await waitFor(() => expect(settle).toBeTypeOf('function'));
+    expect(screen.queryByTestId('score')).toBeNull();
+    expect(screen.queryByDisplayValue('account 1 secret')).toBeNull();
+    await act(async () => settle(detail(12, 0, 1, 91, 2)));
+    await waitFor(() => expect(screen.getByTestId('score').textContent).toBe('91'));
+    expect(client.getQueryData(['game', id, 1])).toEqual(detail(1, 0, 1, 83));
+    expect(harness.patch).not.toHaveBeenCalled();
+  });
+});

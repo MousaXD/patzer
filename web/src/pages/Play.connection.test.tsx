@@ -24,19 +24,19 @@ const lobbyHarness = vi.hoisted(() => ({
   forgetChallenge: vi.fn(), recordSentChallenge: vi.fn(),
   online: new Set<number>(), users: [] as unknown[], incoming: [] as unknown[], outgoing: [] as unknown[],
 }));
-const authHarness = vi.hoisted(() => ({ id: 1 }));
+const authHarness = vi.hoisted(() => ({ id: 1, coach: false }));
 const liveHarness = vi.hoisted(() => ({ getLive: vi.fn(), del: vi.fn(), post: vi.fn() }));
 
 vi.mock('../state/auth', () => ({
   useAuth: () => ({ user: {
-    id: authHarness.id, profile: { display_name: 'Tester', board_theme: 'green', audience: 'beginner', blunder_warning: 0, coach_behavior: 'silent' },
+    id: authHarness.id, profile: { display_name: 'Tester', board_theme: 'green', audience: 'beginner', blunder_warning: 0, coach_behavior: authHarness.coach ? 'always_on_pedagogical' : 'silent' },
   } }),
 }));
 vi.mock('../state/lobby', () => ({ useLobby: (selector?: (state: typeof lobbyHarness) => unknown) =>
   selector ? selector(lobbyHarness) : { ...lobbyHarness },
 }));
 vi.mock('../api', () => ({ api: {
-  get: (url: string) => url === '/api/games/live' ? liveHarness.getLive() : Promise.resolve({ configured: false }),
+  get: (url: string) => url === '/api/games/live' ? liveHarness.getLive() : Promise.resolve({ configured: authHarness.coach }),
   del: liveHarness.del,
   post: liveHarness.post,
 } }));
@@ -70,6 +70,9 @@ vi.mock('../components/ChessBoard', () => ({
   ),
 }));
 vi.mock('../components/CapturedPieces', () => ({ default: () => null }));
+vi.mock('../components/CoachPanel', () => ({
+  default: ({ request }: { request: () => unknown }) => <output data-testid="coach-request">{JSON.stringify(request())}</output>,
+}));
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({ t: (key: string, options?: { defaultValue?: string }) => options?.defaultValue ?? key }),
 }));
@@ -129,9 +132,38 @@ beforeEach(() => {
   liveHarness.del.mockReset().mockResolvedValue({ ok: true });
   liveHarness.post.mockReset();
 });
-afterEach(() => { cleanup(); socketHarness.current = null; authHarness.id = 1; });
+afterEach(() => { cleanup(); socketHarness.current = null; authHarness.id = 1; authHarness.coach = false; });
 
 describe('Play authoritative game readiness', () => {
+  it('uses the actual earlier Black move FEN for delayed coach classifications and numbers live history from FEN', async () => {
+    authHarness.coach = true;
+    render(<MemoryRouter initialEntries={['/play']}><Play /></MemoryRouter>);
+    await waitFor(() => expect((screen.getByRole('button', { name: 'play.start' }) as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(screen.getByRole('button', { name: 'play.start' }));
+    const ws = socketHarness.current!;
+    const start = START.replace('w KQkq - 0 1', 'b KQkq - 0 12');
+    const chess = new Chess(start);
+    act(() => {
+      ws.accept();
+      ws.receive({ ...snapshot, fen: start, start_fen: start, your_color: 'black' });
+      for (const san of ['e5', 'e4', 'Nf6']) {
+        const m = chess.move(san);
+        ws.receive({ type: 'move_made', fen: chess.fen(), san: m.san, uci: m.from + m.to });
+      }
+      ws.receive({ type: 'move_classified', ply: 1, uci: 'e7e5', classification: 'good', cp_loss: 17, best_san: 'e5', by: 'user' });
+    });
+    const payload = JSON.parse((await screen.findByTestId('coach-request')).textContent!);
+    expect(payload).toMatchObject({ url: '/api/coach/explain', body: {
+      fen: start, player: 'Black', played_san: 'e5', cp_loss: 17, history: [], user_perspective: true,
+    } });
+    const first = document.querySelector('[data-ply="1"]')!;
+    expect(first.previousElementSibling?.textContent).toBe('');
+    expect(first.previousElementSibling?.previousElementSibling?.textContent).toBe('12.');
+    act(() => ws.receive({ type: 'move_classified', ply: 2, uci: 'e2e4', classification: 'good', cp_loss: 7, by: 'user' }));
+    // A contradictory ownership assertion may never yield personalized facts.
+    expect(screen.queryByTestId('coach-request')).toBeNull();
+  });
+
   it('ignores malformed live move and takeback updates without corrupting a synced game', async () => {
     render(<MemoryRouter initialEntries={['/play']}><Play /></MemoryRouter>);
     await waitFor(() => expect((screen.getByRole('button', { name: 'play.start' }) as HTMLButtonElement).disabled).toBe(false));

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildMovePairs, moveListStart, moveNumberForPly, moveSideForPly, pairIndexForPly } from './moveHistoryModel';
+import { buildMovePairs, moveListStart, moveNumberForPly, moveSideForPly, movePrefixFromFen, pairIndexForPly } from './moveHistoryModel';
 
 const moves = [{ ply: 1, san: 'Nf6' }, { ply: 2, san: 'd4' }, { ply: 3, san: 'g6' }];
 
@@ -38,4 +38,11 @@ describe('Review FEN-aware move numbering', () => {
     expect(moveListStart('bad input')).toEqual({ startsBlack: false, fullmove: 1 });
     expect(buildMovePairs([], 'bad input')).toEqual([]);
   });
+});
+
+it('derives absolute move labels from validated pre-move FENs', () => {
+  expect(movePrefixFromFen('8/8/8/8/8/8/8/K6k b - - 0 12')).toBe('12…');
+  expect(movePrefixFromFen('8/8/8/8/8/8/8/K6k w - - 0 13')).toBe('13.');
+  expect(movePrefixFromFen('invalid')).toBeNull();
+  expect(movePrefixFromFen(undefined)).toBeNull();
 });

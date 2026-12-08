@@ -118,11 +118,11 @@ export default function CommandPalette({ open, onClose }: Props) {
     );
     // Recent games as actions
     for (const g of (gamesData?.games ?? []).slice(0, 12)) {
-      const opp = g.user_color === 'white' ? g.black : g.white;
+      const opp = g.user_color === 'white' ? g.black : g.user_color === 'black' ? g.white : null;
       const ResultIcon = g.result === 'win' ? Trophy : g.result === 'loss' ? Frown : Equal;
       base.push({
         id: `game-${g.id}`,
-        label: `vs ${opp}`,
+        label: opp ? `vs ${opp}` : `${g.white} vs ${g.black}`,
         hint: `${g.time_control ?? ''} · ${new Date(g.end_time).toLocaleDateString()} · ${g.result}`,
         icon: ResultIcon,
         group: 'game',

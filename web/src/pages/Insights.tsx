@@ -12,6 +12,7 @@ import { api } from '../api';
 import { useAuth } from '../state/auth';
 import type { Classification } from '../types';
 import ClassificationIcon from '../components/ClassificationIcon';
+import { movePrefixFromFen } from '../components/review/moveHistoryModel';
 import { buildActivityGrid } from '../lib/insightsActivity';
 import { condenseRatingHistory, ratingHistorySeries } from '../lib/ratingHistory';
 
@@ -47,7 +48,7 @@ interface InsightsV2 {
   accuracy_trend: { t: string; acc: number; result: string | null }[];
   move_quality?: {
     counts: Record<string, number>;
-    brilliant: { game_id: number; ply: number; san: string; end_time: string | null; opponent: string }[];
+    brilliant: { game_id: number; ply: number; san: string; fen_before?: string; end_time: string | null; opponent: string }[];
   };
 }
 
@@ -238,12 +239,6 @@ const QUALITY_ROWS: { key: Classification; bar: string }[] = [
   { key: 'forced', bar: 'bg-move-forced' },
 ];
 
-/** "12." for White's move, "12…" for Black's. */
-function moveNumber(ply: number): string {
-  const n = Math.ceil(ply / 2);
-  return ply % 2 === 1 ? `${n}.` : `${n}…`;
-}
-
 function MoveQualityCard({ data }: { data: NonNullable<InsightsV2['move_quality']> }) {
   const { t, i18n } = useTranslation();
   const total = QUALITY_ROWS.reduce((sum, r) => sum + (data.counts[r.key] ?? 0), 0);
@@ -285,7 +280,7 @@ function MoveQualityCard({ data }: { data: NonNullable<InsightsV2['move_quality'
                     to={`/review/${b.game_id}?ply=${b.ply}`}
                     className="group flex items-center gap-2 rounded-md px-2 py-1.5 text-xs hover:bg-chesscom-100 dark:hover:bg-chesscom-700/40"
                   >
-                    <span className="font-mono font-semibold text-move-brilliant">{moveNumber(b.ply)}{b.san}!!</span>
+                    <span className="font-mono font-semibold text-move-brilliant">{movePrefixFromFen(b.fen_before) ?? `#${b.ply} · `}{b.san}!!</span>
                     <span className="truncate text-chesscom-600 dark:text-chesscom-300">{t('insights.vsOpponent', { name: b.opponent })}</span>
                     <span className="ml-auto shrink-0 text-chesscom-400">{date(b.end_time)}</span>
                     <ChevronRight className="h-3.5 w-3.5 shrink-0 text-chesscom-400 transition-transform group-hover:translate-x-0.5" />

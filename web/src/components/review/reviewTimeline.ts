@@ -21,7 +21,8 @@ export function buildSavedReviewTimeline(
   for (let ply = 1; ply < positions.length; ply++) {
     const position = positions[ply]!;
     const match = analyzed[ply - 1];
-    const scored = match?.ply === ply && match.uci === position.uci;
+    const scored = match?.ply === ply && match.uci === position.uci
+      && match.fen_before === positions[ply - 1]?.fen && match.fen_after === position.fen;
     moves.push({
       ply,
       san: position.san ?? '',

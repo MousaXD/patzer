@@ -18,6 +18,7 @@ import { ReconnectingSocket, type SocketLike } from '../lib/reconnectingSocket';
 import { soundForMove, inferMoveFlagsFromSan, playSound } from '../lib/sounds';
 import type { Difficulty, Classification } from '../types';
 import { parseFromPosition } from '../lib/fromPosition';
+import { buildMovePairs, moveActorFromFen } from '../components/review/moveHistoryModel';
 
 const DIFFICULTIES: Difficulty[] = ['kid','beginner','easy','medium','hard','master','stockfish'];
 const TIME_CONTROLS = ['untimed','bullet','blitz','rapid','classical'] as const;
@@ -250,7 +251,7 @@ export default function Play() {
   const [gameOverDismissed, setGameOverDismissed] = useState(false);
   const [resignConfirm, setResignConfirm] = useState(false);
   const resignTriggerRef = useRef<HTMLButtonElement | null>(null);
-  const [lastClassifiedMove, setLastClassifiedMove] = useState<{ ply: number; san: string; uci: string; classification: Classification; cp_loss: number; best_san: string | null; fen_before: string } | null>(null);
+  const [classifiedEvent, setLastClassifiedMove] = useState<{ ply: number; uci: string; classification: Classification; cp_loss: number; best_san: string | null } | null>(null);
   const [boardArrows, setBoardArrows] = useState<{ orig: string; dest: string; brush: string }[]>([]);
   // Queued premoves, in the order they'll be played. chessground has its own
   // premove but it holds exactly one, so the queue is ours: the board shows the
@@ -272,7 +273,6 @@ export default function Play() {
   const soundedRef = useRef<string | null>(null);
 
   const tickRef = useRef<number | null>(null);
-  const fenBeforeMoveRef = useRef<string>(fen);
 
   // Connection state. `connected` drives the UI; `connectedRef` is read from
   // the clock tick, which outlives the render it was created in.
@@ -699,6 +699,7 @@ export default function Play() {
         if (msg.your_color) userColorRef.current = msg.your_color;
         // Rebuild the position list from the SAN history (PvP reconnect can land mid-game).
         loadHistory(msg.history, startFen, msg.start_fen);
+        setLastClassifiedMove(null);
         setDrawOffer(mine(msg.draw_offer ?? undefined));
         setTakeback(mine(msg.takeback_request ?? undefined));
         if (!alreadyOver) playSound('game_start');
@@ -793,25 +794,14 @@ export default function Play() {
         break;
       }
       case 'move_classified': {
-        if (msg.ply !== undefined && msg.classification) {
-          setMoves((m) => m.map((x) => x.ply === msg.ply ? { ...x, classification: msg.classification } : x));
-          // For coach: only set lastClassifiedMove if THIS was the user's move (in bot mode, by:'user')
-          if (msg.by === 'user') {
-            setMoves((m) => {
-              const target = m[msg.ply! - 1];
-              if (target) {
-                setLastClassifiedMove({
-                  ply: msg.ply!,
-                  san: target.san,
-                  uci: target.uci,
-                  classification: msg.classification!,
-                  cp_loss: msg.cp_loss ?? 0,
-                  best_san: msg.best_san ?? null,
-                  fen_before: fenBeforeMoveRef.current,
-                });
-              }
-              return m;
-            });
+        if (Number.isSafeInteger(msg.ply) && msg.ply! > 0 && msg.uci && msg.classification) {
+          setMoves((m) => m.map((x) => x.ply === msg.ply && x.uci === msg.uci ? { ...x, classification: msg.classification } : x));
+          // The response may arrive after the user played again. Preserve
+          // its own move ID, then resolve its actor and board from replay.
+          if (msg.by === 'user' && typeof msg.cp_loss === 'number' && Number.isFinite(msg.cp_loss)) {
+            const classified = { ply: msg.ply!, uci: msg.uci, classification: msg.classification,
+              cp_loss: msg.cp_loss, best_san: msg.best_san ?? null };
+            setLastClassifiedMove(previous => previous && previous.ply > classified.ply ? previous : classified);
           }
         }
         break;
@@ -943,7 +933,6 @@ export default function Play() {
       return;
     }
     const enableWarning = !!user?.profile.blunder_warning;
-    fenBeforeMoveRef.current = fen;
     if (enableWarning) {
       // Shown, but not sounded: the warning may still take it back.
       playLocally(fen, uci, false);
@@ -1324,15 +1313,20 @@ export default function Play() {
   // ---- PLAYING / OVER ----
   const showAlwaysCoach = user?.profile.coach_behavior === 'always_on_pedagogical' && coachConfigured;
   const lastMoveOnBoard = moves.length > 0 ? moves[moves.length - 1] : null;
-  const lastMoveDestSquare = lastMoveOnBoard?.uci?.slice(2, 4);
 
   // Coach context: explain user's last classified move if available, else give a hint
   const moveSans = moves.map((m) => m.san);
+  const classifiedMove = classifiedEvent ? moves[classifiedEvent.ply - 1] : undefined;
+  const classifiedBefore = classifiedEvent ? positions[classifiedEvent.ply - 1]?.fen : undefined;
+  const classifiedActor = moveActorFromFen(classifiedBefore);
+  const lastClassifiedMove = classifiedEvent && classifiedMove?.uci === classifiedEvent.uci
+    && classifiedActor === userColor && classifiedBefore
+    ? { ...classifiedEvent, san: classifiedMove.san, fen_before: classifiedBefore } : null;
   const coachReq = lastClassifiedMove ? () => ({
     url: '/api/coach/explain',
     body: {
       fen: lastClassifiedMove.fen_before,
-      player: ((lastClassifiedMove.ply % 2) === 1 ? 'White' : 'Black'),
+      player: classifiedActor === 'white' ? 'White' : 'Black',
       played_san: lastClassifiedMove.san,
       best_san: lastClassifiedMove.best_san,
       classification: lastClassifiedMove.classification,
@@ -1450,7 +1444,7 @@ export default function Play() {
               )}
               {/* Classification badge for the last classified user move (bot mode only).
                   Hidden while browsing past positions. */}
-              {!isBrowsing && lastClassifiedMove && lastMoveDestSquare === lastClassifiedMove.uci.slice(2, 4) && (
+              {!isBrowsing && lastClassifiedMove && lastMoveOnBoard?.ply === lastClassifiedMove.ply && lastMoveOnBoard.uci === lastClassifiedMove.uci && (
                 <ClassificationBadge classification={lastClassifiedMove.classification} square={lastClassifiedMove.uci.slice(2, 4)} orientation={orientation} />
               )}
               {/* Subtle "browsing past position" overlay tag */}
@@ -1538,7 +1532,7 @@ export default function Play() {
 
           <div className="card hidden max-h-72 overflow-auto p-4 lg:block">
             <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-chesscom-500">{t('review.moves')}</h3>
-            <MovesList moves={moves} />
+            <MovesList moves={moves} startFen={positions[0]?.fen} />
           </div>
 
           {/* Compact pill in side panel after the user dismisses the modal — lets
@@ -1671,7 +1665,7 @@ export default function Play() {
               </div>
 
               <div className="max-h-[calc(70vh-4rem)] overflow-y-auto px-4 pb-4">
-                <MovesList moves={moves} />
+                <MovesList moves={moves} startFen={positions[0]?.fen} />
               </div>
             </motion.div>
           </>
@@ -2162,9 +2156,8 @@ function ClockBar({ timeMs, active, label, timed, waiting }: { timeMs: number; a
   );
 }
 
-function MovesList({ moves }: { moves: Move[] }) {
-  const rows: { num: number; w?: Move; b?: Move }[] = [];
-  for (let i = 0; i < moves.length; i += 2) rows.push({ num: i / 2 + 1, w: moves[i], b: moves[i + 1] });
+function MovesList({ moves, startFen }: { moves: Move[]; startFen?: string }) {
+  const rows = buildMovePairs(moves, startFen);
   if (rows.length === 0) return <div className="text-sm text-chesscom-400">—</div>;
   return (
     <div className="grid grid-cols-[auto,1fr,1fr] gap-x-3 gap-y-1 text-sm">
@@ -2172,8 +2165,8 @@ function MovesList({ moves }: { moves: Move[] }) {
           what is really on the board rather than scrape SAN out of the DOM. */}
       {rows.flatMap((r) => [
         <span key={`n${r.num}`} className="text-chesscom-400">{r.num}.</span>,
-        <span key={`w${r.num}`} data-ply={r.w?.ply}>{r.w?.san ?? ''}{r.w?.classification && <ClsGlyph c={r.w.classification} />}</span>,
-        <span key={`b${r.num}`} data-ply={r.b?.ply}>{r.b?.san ?? ''}{r.b?.classification && <ClsGlyph c={r.b.classification} />}</span>,
+        <span key={`w${r.num}`} data-ply={r.white?.ply}>{r.white?.san ?? ''}{r.white?.classification && <ClsGlyph c={r.white.classification} />}</span>,
+        <span key={`b${r.num}`} data-ply={r.black?.ply}>{r.black?.san ?? ''}{r.black?.classification && <ClsGlyph c={r.black.classification} />}</span>,
       ])}
     </div>
   );

@@ -16,6 +16,7 @@ import ExplorerPanel from '../components/ExplorerPanel';
 import { api } from '../api';
 import { useAuth } from '../state/auth';
 import { parseFromPosition, playFromPosition, playFromUrl } from '../lib/fromPosition';
+import { movePrefixFromFen } from '../components/review/moveHistoryModel';
 
 interface AnalyzeLine {
   uci: string;
@@ -330,8 +331,8 @@ export default function Lab() {
                 </button>
                 {history.map((h, i) => {
                   const ply = i + 1;
-                  const moveNum = Math.ceil(ply / 2);
-                  const label = ply % 2 === 1 ? `${moveNum}. ${h.san}` : `${moveNum}… ${h.san}`;
+                  const prefix = movePrefixFromFen(i === 0 ? startFenRef.current : history[i - 1]?.fen);
+                  const label = prefix ? `${prefix} ${h.san}` : h.san;
                   const isActive = historyIndex === ply;
                   return (
                     <button

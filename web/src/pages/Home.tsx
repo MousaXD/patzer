@@ -610,9 +610,9 @@ function RecentGames({ games, loading, error, retry }: { games: GameRow[]; loadi
                       with it on 320px phones hides the one detail that lets
                       people distinguish their games: the opponent. */}
                   <div data-home-recent-name className="flex min-w-0 flex-wrap items-start gap-x-[4px] sm:hidden">
-                    <span className="shrink-0 text-ui-mutedText">{t('players.vs')}</span>
-                    <span data-home-recent-opponent className="line-clamp-2 min-w-[120px] flex-1 break-words font-semibold text-ui-foreground">
-                      {g.user_color === 'white' ? g.black : g.white}
+                    {g.user_color && <span className="shrink-0 text-ui-mutedText">{t('players.vs')}</span>}
+                    <span data-home-recent-opponent={g.user_color ? '' : undefined} className="line-clamp-2 min-w-[120px] flex-1 break-words font-semibold text-ui-foreground">
+                      {g.user_color === 'white' ? g.black : g.user_color === 'black' ? g.white : `${g.white} ${t('players.vs')} ${g.black}`}
                     </span>
                   </div>
                   <div data-home-recent-desktop-matchup className="hidden min-w-0 items-center gap-1.5 sm:flex">
@@ -653,7 +653,7 @@ function RecentGames({ games, loading, error, retry }: { games: GameRow[]; loadi
                     </span>
                   )}
                 </div>
-                {g.analyzed && (
+                {g.analyzed && g.user_color && (
                   <div data-home-mobile-accuracy className="mt-[4px] flex min-w-0 flex-wrap gap-x-[8px] gap-y-[2px] text-xs text-ui-mutedText sm:hidden">
                     <span className="min-w-0 max-w-full break-words">
                       {t('players.you', { defaultValue: 'You' })}: {' '}

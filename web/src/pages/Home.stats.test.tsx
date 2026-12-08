@@ -347,6 +347,30 @@ describe('Home statistics failure', () => {
     expect(desktopScore?.querySelector('.mx-1.text-ui-mutedText')?.textContent).toBe('/');
   });
 
+  it('shows both participants without assigning personal accuracy when ownership is unknown', async () => {
+    mocks.get.mockImplementation((url: string) => {
+      if (url === '/api/stats/me') return Promise.resolve({ total: 1, wins: 0, losses: 0, draws: 0, avg_accuracy: null, streak: null });
+      if (url.startsWith('/api/games')) return Promise.resolve({ games: [{
+        id: 107, white: 'UnknownWhite', black: 'UnknownBlack', user_color: null,
+        end_time: '2026-11-12T12:00:00Z', result: null, time_control: '600', analyzed: true,
+        accuracy_white: 83.7, accuracy_black: 91.2,
+      }] });
+      if (url === '/api/plan') return Promise.resolve({ goals: [] });
+      if (url === '/api/achievements') return Promise.resolve({ achievements: [] });
+      if (url.startsWith('/api/tactics/daily')) return Promise.resolve({ puzzle: null, done: null, streak: 0 });
+      return Promise.resolve({});
+    });
+    mount();
+    const link = await screen.findByRole('link', { name: /UnknownWhite.*UnknownBlack/ });
+    const names = link.querySelector('[data-home-recent-name]')?.textContent;
+    expect(names).toContain('UnknownWhite');
+    expect(names).toContain('UnknownBlack');
+    expect(link.querySelector('[data-home-recent-opponent]')).toBeNull();
+    expect(link.querySelector('[data-home-recent-desktop-opponent]')).toBeNull();
+    expect(link.querySelector('[data-home-accuracy-self]')).toBeNull();
+    expect(link.querySelector('[data-home-accuracy-opponent]')).toBeNull();
+  });
+
   it('shows a retryable error instead of the no-games tagline after a failed stats request', async () => {
     let offline = true;
     mocks.get.mockImplementation((url: string) => {
