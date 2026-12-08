@@ -16,7 +16,8 @@ Environment: Linux x86_64, Node v22.23.2, npm 11.18.0, SQLite 3.49.2 (in-memory 
 | Independent UCI baseline | PASS | 9 searches, 0 failures, depth 8, 3 trials/position, Threads 1, Hash 16MiB, MultiPV 3 |
 | npm run test:e2e; test:resume; test:oidc | PASS | Each exit 0 against isolated scratch DB; all protocol, resume and SSO checks passed |
 | node scripts/test-review-migration.mjs | PASS | Verified legacy source constraint rebuild, online backup/restore, idempotence and malformed/interrupted migration rollback (expected negative controls) |
-| Browser, Docker, Node 20 and real cloud | OPEN | Not yet run; no claimed pass |
+| Existing Chrome PvP UI and resume UI | PASS | npm run test:ui; npm run test:resume-ui; isolated DBs, scratch Playwright 1.56.1, installed Chrome; screenshots retained outside repo |
+| Docker, Node 20, full review/accessibility and real cloud | OPEN | Not yet run; no claimed pass |
 
 Measured read budget (ms): library p50 8.348, p95 9.865, max 12.335; Insights p50 48.591, p95 56.836, max 61.431. Aggregate-only fixture, not realistic full-ply load. Independent UCI 3 positions/3 trials, no score spread per position, mean elapsed rounded 2/0/2ms; shallow tiny corpus, not a classification quality certificate. Real-engine tests enabled, not a sealed independent holdout. No observed baseline application test failures in core typecheck/test/build; install audit warnings and bundle warning retained as existing risks. Local raw logs under /tmp/patzer-marathon-20261208.N8vBHo; UCI report ignored under qa/review-excellence/results/uci-reference.json.
 

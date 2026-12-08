@@ -14,7 +14,8 @@
 | Read budget | PASS; 60 samples each, aggregate-only | Same workload and realistic full-move benchmark; exact result oracle |
 | Independent UCI smoke | PASS 9/9 searches | Repeat pinned binary and extend positions, fault injection and independent holdout |
 | No-LLM end-to-end | OPEN | Setup/auth → import → review → training → insights/plan → reconnect without inference |
-| Browser and UI a11y/responsive | OPEN | Real browser and keyboard, mobile/desktop/zoom, measured contrast, no hidden regressions |
+| Existing Chrome PvP UI and resume UI | PASS | Both E2E scripts passed using separate scratch Playwright and Chrome |
+| Full browser UI a11y/responsive | OPEN | Real browser and keyboard, mobile/desktop/zoom, measured contrast, no hidden regressions |
 | Docker image build/boot; Node 20 CI-equivalent | OPEN | Release phase; no image publish or service deployment |
 | Actual cloud transport | BLOCKED pending owner-authorized supported transport proof | Local mock ≠ verified ChatGPT cloud; no insecure fallback |
 | Independent final certification | OPEN | Four cross-reviewers where possible; failed items remediate |
