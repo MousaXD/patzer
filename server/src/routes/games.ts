@@ -12,7 +12,8 @@ import { importPgnArchive, MAX_PGN_ARCHIVE_BYTES, PgnImportError } from '../ches
 import { getHistoryStatus, startHistoryImport } from '../chess/historyImportJobs.js';
 import { SCORING_VERSION } from '../chess/classifier.js';
 import { admitStoredAnalysis, loadAnalysisSnapshot } from '../chess/analysisSource.js';
-import { admitUserAnalysis, hasMeasuredAccuracy, USER_ANALYSIS_COLUMNS, CURRENT_USER_EVIDENCE_SQL, type UserAnalysisRow } from '../chess/currentUserAnalysis.js';
+import { USER_ANALYSIS_COLUMNS, CURRENT_USER_EVIDENCE_SQL, type UserAnalysisRow } from '../chess/currentUserAnalysis.js';
+import { personalAnalysisSummary } from '../chess/personalAnalysisSummary.js';
 import { Chess } from 'chess.js';
 import { clearLiveBotGame, loadLiveBotGame, resumableSummary } from '../chess/liveBotGames.js';
 
@@ -137,15 +138,15 @@ router.get('/', (c) => db.transaction(() => {
   const visible = rows.slice(0, query.limit).map(row=>{
     const candidate=row.analyzed;
     const evidence=candidate ? evidenceRow.get(row.id,user.id) as UserAnalysisRow|undefined : undefined;
-    const admitted=evidence ? admitUserAnalysis(evidence) : null;
-    const analysis=admitted?.status==='valid' ? admitted.analysis : null;
-    const complete=!!analysis && analysis.moves.every(m=>m.eval_before_cp!==null&&m.eval_after_cp!==null);
-    const white=complete&&hasMeasuredAccuracy(analysis!.moves,'white');
-    const black=complete&&hasMeasuredAccuracy(analysis!.moves,'black');
+    // This compact projection comes from the exact admitted joined row.
+    // Its signed digest covers both players' metrics and all raw evidence.
+    // An unsigned, changed or invalid signature falls back to full admission.
+    const summary=evidence ? personalAnalysisSummary(evidence,db) : null;
+    const complete=summary?.completeScores===true;
     return {...row,analysis_candidate:candidate,analyzed:complete?1:0,
-      analysis_status:analysis ? (complete?'valid':'partial') : candidate?'invalid_or_stale':'unavailable',
-      accuracy_white:white?analysis!.accuracy_white:null, accuracy_black:black?analysis!.accuracy_black:null,
-      performance_white:white?analysis!.performance_white:null, performance_black:black?analysis!.performance_black:null};
+      analysis_status:summary ? (complete?'valid':'partial') : candidate?'invalid_or_stale':'unavailable',
+      accuracy_white:summary?.library.accuracy_white??null, accuracy_black:summary?.library.accuracy_black??null,
+      performance_white:summary?.library.performance_white??null, performance_black:summary?.library.performance_black??null};
   });
   const hasMore = rows.length > query.limit;
   const last = visible.at(-1);

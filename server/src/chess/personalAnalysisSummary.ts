@@ -19,6 +19,11 @@ type Taxonomy = ReturnType<typeof emptyTaxonomy>;
 export interface PersonalSummary {
   readonly accuracy: number | null;
   readonly completeScores: boolean;
+  /** Exact admitted bilateral projection; no personal identity inference. */
+  readonly library: Readonly<{
+    accuracy_white: number|null; accuracy_black: number|null;
+    performance_white: number|null; performance_black: number|null;
+  }>;
   readonly nonempty: boolean;
   readonly phaseAccuracy: Readonly<Partial<Record<GamePhase, number>>>;
   readonly phaseQuality: Readonly<Record<GamePhase,Readonly<Record<Classification,number>>>>;
@@ -68,6 +73,15 @@ function derive(row: UserAnalysisRow): PersonalSummary | null {
 function deriveValidated(row:PersonalEvidenceInput,analysis:AnalysisResult):PersonalSummary {
   const {moves,phase_split:split}=analysis;
   const accuracy=measuredUserAccuracy(row,analysis);
+  const completeScores=moves.every(m=>m.eval_before_cp!==null&&m.eval_after_cp!==null);
+  const white=completeScores&&hasMeasuredAccuracy(moves,'white');
+  const black=completeScores&&hasMeasuredAccuracy(moves,'black');
+  const library=Object.freeze({
+    accuracy_white:white?analysis.accuracy_white:null,
+    accuracy_black:black?analysis.accuracy_black:null,
+    performance_white:white?analysis.performance_white:null,
+    performance_black:black?analysis.performance_black:null,
+  });
   const phaseAccuracy: Partial<Record<GamePhase,number>>={};
   const phaseQuality={opening:emptyQuality(),middlegame:emptyQuality(),endgame:emptyQuality()};
   const quality=emptyQuality(),taxonomy=emptyTaxonomy();
@@ -105,7 +119,7 @@ function deriveValidated(row:PersonalEvidenceInput,analysis:AnalysisResult):Pers
   }
   for(const phase of PHASES) Object.freeze(phaseQuality[phase]);
   return Object.freeze({
-    accuracy, completeScores:moves.every(m=>m.eval_before_cp!==null&&m.eval_after_cp!==null),
+    accuracy, completeScores, library,
     nonempty:moves.length>0,phaseAccuracy:Object.freeze(phaseAccuracy),
     phaseQuality:Object.freeze(phaseQuality),quality:Object.freeze(quality),
     taxonomy:Object.freeze(taxonomy),legacyHung,hasPuzzle,brilliant:Object.freeze(brilliant),
@@ -116,7 +130,7 @@ function deriveValidated(row:PersonalEvidenceInput,analysis:AnalysisResult):Pers
 // database-only edit cannot bless arbitrary evidence or a forged summary:
 // the signature uses the installation's separately stored session secret,
 // domain-separated from session/grant signatures. Rotation causes cold misses.
-export const PERSONAL_SUMMARY_DOMAIN='patzer-personal-evidence-v2';
+export const PERSONAL_SUMMARY_DOMAIN='patzer-personal-evidence-v3';
 const registered=new WeakMap<Database.Database,string>();
 export function registerPersonalSummaryDatabase(db:Database.Database,secret:string) {
   if(typeof secret==='string'&&secret.length>=16) registered.set(db,secret);
@@ -124,6 +138,7 @@ export function registerPersonalSummaryDatabase(db:Database.Database,secret:stri
 const signature=(secret:string,digest:string,json:string)=>createHmac('sha256',secret)
   .update(JSON.stringify([PERSONAL_SUMMARY_DOMAIN,SCORING_VERSION,digest,json])).digest('hex');
 function freezeSummary(value:PersonalSummary):PersonalSummary {
+  Object.freeze(value.library);
   for(const entry of value.brilliant) Object.freeze(entry);
   for(const phase of PHASES) Object.freeze(value.phaseQuality[phase]);
   Object.freeze(value.brilliant);Object.freeze(value.phaseQuality);Object.freeze(value.phaseAccuracy);

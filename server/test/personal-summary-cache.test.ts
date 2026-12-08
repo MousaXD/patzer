@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
+import { createHmac } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -126,6 +127,36 @@ describe('exact compact personal evidence cache',()=>{
       spy.mockRestore();
       registerPersonalSummaryDatabase(db,(await import('../src/config.js')).config.sessionSecret);
     }
+  });
+  it('projects both sides on the actual library route from signed admission, with corruption and legacy-domain fallback',async()=>{
+    const library=(await import('../src/routes/games.js')).default;
+    db.prepare("INSERT INTO games(id,user_id,source,pgn,user_color,result,end_time) VALUES(3,1,'imported','1. e4 e5 *',NULL,'unknown','2026-12-01')").run();
+    saveFixtureAnalysis(db,3,{book:[1]});
+    const row=read(3);
+    const saved=db.prepare('SELECT * FROM analysis_personal_summaries WHERE game_id=3').get() as {summary_json:string;signature:string;evidence_digest:string};
+    const admission=await import('../src/chess/currentUserAnalysis.js');
+    const spy=vi.spyOn(admission,'admitUserAnalysis');
+    const page=async()=>{
+      const response=await library.request('/?limit=1',{headers:{Cookie:cookie}});
+      expect(response.status).toBe(200);
+      const body=await response.json();
+      return body.games[0];
+    };
+    try {
+      expect(await page()).toMatchObject({id:3,analyzed:1,accuracy_white:null,accuracy_black:100,performance_white:null});
+      expect(spy).not.toHaveBeenCalled();
+      writer.prepare("UPDATE analyses SET moves_json='[]' WHERE game_id=3").run();
+      expect(await page()).toMatchObject({id:3,analyzed:0,analysis_candidate:1,accuracy_white:null,accuracy_black:null});
+      expect(spy).toHaveBeenCalledTimes(1);
+      writer.prepare('UPDATE analyses SET moves_json=? WHERE game_id=3').run(row.moves_json);
+      const oldJson=JSON.stringify({...JSON.parse(saved.summary_json),library:undefined});
+      const secret=(await import('../src/config.js')).config.sessionSecret;
+      const oldSignature=createHmac('sha256',secret).update(JSON.stringify(['patzer-personal-evidence-v2',SCORING_VERSION,saved.evidence_digest,oldJson])).digest('hex');
+      writer.prepare('UPDATE analysis_personal_summaries SET summary_json=?,signature=? WHERE game_id=3').run(oldJson,oldSignature);
+      spy.mockClear();
+      expect(await page()).toMatchObject({id:3,analyzed:1,accuracy_white:null,accuracy_black:100});
+      expect(spy).toHaveBeenCalledTimes(1);
+    } finally {spy.mockRestore();db.prepare('DELETE FROM games WHERE id=3').run();}
   });
   it('revalidates cross-connection payload changes and refreshes non-evidence metadata',async()=>{
     expect(await insights()).toMatchObject({games_analyzed:1,time_class_stats:{rapid:{accuracy_games:1,avg_accuracy:100}}});
