@@ -116,3 +116,14 @@ describe('WebSocket session revocation', () => {
     good.ws.close();
   });
 });
+
+describe('MCP authorization cannot upgrade a browser socket', () => {
+  it.each(['/ws/play','/ws/lobby'])('rejects a mixed cookie and bearer at %s', async path => {
+    const ws = new WebSocket('ws://127.0.0.1:' + port + path, {
+      headers: { Cookie:cookie, Authorization:'Bearer synthetic-grant' }
+    });
+    sockets.push(ws);
+    const failure = await once(ws,'error');
+    expect(String(failure[0])).toContain('403');
+  });
+});

@@ -420,6 +420,11 @@ db.exec(`CREATE TABLE IF NOT EXISTS live_bot_games (
   last_move_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 )`);
+// Nullable for pre-existing snapshots; adopt an identity on explicit resume.
+ensureColumn('live_bot_games', 'game_uid', 'TEXT');
+ensureColumn('live_bot_games', 'controller_token', 'TEXT');
+ensureColumn('live_bot_games', 'state_revision', 'INTEGER NOT NULL DEFAULT 0');
+
 // An abandoned game is worth keeping for a while — you may well come back to it
 // tomorrow — but not forever. A fortnight is long enough to be generous and
 // short enough that the table stays small.

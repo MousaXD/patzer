@@ -66,6 +66,7 @@ const botUrl = `ws://127.0.0.1:${PORT}/ws/play`;
 
 async function main() {
   await import('../../src/index.js');
+  const {db} = await import('../../src/db.js');
   await sleep(800);
 
   console.log('setup');
@@ -83,6 +84,14 @@ async function main() {
   await A.wait('hello');
   A.send('new_game', { difficulty: 'kid', color: 'white', time_control: 'rapid' });
   await A.wait('game_started');
+  db.exec(`CREATE TRIGGER reject_bot_move BEFORE UPDATE ON live_bot_games
+    BEGIN SELECT RAISE(ABORT,'injected bot move failure'); END`);
+  try {
+    A.send('move', { uci:'e2e4' });
+    await A.wait('error');
+    check(!A.msgs.some(m=>m.type==='move_made'), 'failed snapshot never acknowledges the move');
+    check((await api('/api/games/live',undefined,alice)).json.bot?.ply===0,'failed move leaves durable position unchanged');
+  } finally { db.exec('DROP TRIGGER reject_bot_move'); }
   A.send('move', { uci: 'e2e4' });
   await A.wait('move_made');            // ours
   const botReply = await A.wait('move_made'); // the engine's
@@ -130,6 +139,15 @@ async function main() {
   check(live2.json.bot?.ply === 6, `and keeps saving (ply ${live2.json.bot?.ply})`);
 
   console.log('bot game: resigning clears it');
+  db.exec(`CREATE TRIGGER reject_bot_final_delete BEFORE DELETE ON live_bot_games
+    BEGIN SELECT RAISE(ABORT,'injected finalization failure'); END`);
+  try {
+    B.send('resign');
+    await B.wait('error');
+    check(!B.msgs.some(m=>m.type==='game_over'), 'failed finalization does not announce game over');
+    check((await api('/api/games/live',undefined,alice)).json.bot?.ply===6,'failed finalization preserves six plies');
+    check((db.prepare("SELECT COUNT(*) AS n FROM games WHERE source='played'").get() as {n:number}).n===0,'receipt insert rolled back');
+  } finally { db.exec('DROP TRIGGER reject_bot_final_delete'); }
   B.send('resign');
   const over = await B.wait('game_over');
   // The game is saved before it is announced, so the id rides on game_over:
@@ -153,7 +171,25 @@ async function main() {
   const del = await api('/api/games/live/bot', undefined, alice, 'DELETE');
   check(del.status === 200, 'discard returns ok');
   check((await api('/api/games/live', undefined, alice)).json.bot === null, 'and the game is gone');
+  C.send('resign');
+  await C.wait('error');
+  check((db.prepare("SELECT COUNT(*) AS n FROM games WHERE source='played'").get() as {n:number}).n===1,'discarded controller cannot create a receipt');
   C.kill();
+
+  console.log('bot game: terminal snapshot recovery');
+  const {persistLiveBotGame} = await import('../../src/chess/liveBotGames.js');
+  const mate = new Chess();
+  for (const san of ['f3','e5','g4','Qh4#']) mate.move(san);
+  persistLiveBotGame({user_id:(db.prepare("SELECT id FROM users WHERE username='alice'").get() as {id:number}).id,difficulty:'kid',user_color:'white',tcKey:'untimed',
+    pgn:mate.pgn(),whiteTimeMs:0,blackTimeMs:0,lastMoveAt:Date.now()});
+  check((await api('/api/games/live',undefined,alice)).json.bot?.finalization_pending===true,'terminal snapshot is recoverable');
+  const D = new Client(botUrl,alice);
+  await D.open(); await D.wait('hello');
+  D.send('resume'); await D.wait('game_started');
+  const recovered=await D.wait('game_over');
+  check(recovered.result==='0-1' && !!recovered.game_id,'terminal game receives one saved result');
+  check((await api('/api/games/live',undefined,alice)).json.bot===null,'terminal snapshot cleared after receipt commit');
+  D.kill();
 
   console.log('pvp: a friend game outlives both sockets');
   const bobCreate = await api('/api/admin/users', { username: 'bob', password: 'bobpassword12', display_name: 'Bob', role: 'user' }, alice);

@@ -43,6 +43,11 @@ export function attachLobbyWebSocket(server: Server) {
 
   server.on('upgrade', (req, socket, head) => {
     if (!req.url?.startsWith('/ws/lobby')) return;
+    if (req.headers.authorization !== undefined) {
+      socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+      socket.destroy();
+      return;
+    }
     if (!isAllowedWsOrigin(req)) {
       socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
       socket.destroy();

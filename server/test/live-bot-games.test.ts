@@ -79,10 +79,10 @@ describe('live bot games survive the socket that created them', () => {
     expect(live.resumableSummary(live.loadLiveBotGame(USER))!.ply).toBe(4);
   });
 
-  it('refuses to offer a finished game — a resumed position must be playable', () => {
+  it('offers a terminal snapshot for finalization recovery', () => {
     // Fool's mate: stored, but there is nothing left to play.
     live.persistLiveBotGame(snapshotAfter(['f3', 'e5', 'g4', 'Qh4#']));
-    expect(live.resumableSummary(live.loadLiveBotGame(USER))).toBeNull();
+    expect(live.resumableSummary(live.loadLiveBotGame(USER))).toMatchObject({ ply: 4, finalization_pending: true });
   });
 
   it('refuses to offer a game whose PGN no longer loads', () => {
@@ -106,5 +106,52 @@ describe('live bot games survive the socket that created them', () => {
     const replay = new Chess();
     replay.loadPgn(row.pgn, { strict: false });
     expect(replay.history()).toEqual(['e4', 'e5']);
+  });
+});
+
+describe('durable bot controller and atomic receipt', () => {
+  function insertReceipt(externalId: string): number {
+    return Number(db.prepare(`INSERT INTO games (user_id,source,external_id,pgn)
+      VALUES (?, 'played', ?, '1. e4 *')`).run(USER, externalId).lastInsertRowid);
+  }
+
+  it('fences stale controllers, stale revisions and discarded snapshots', () => {
+    const first = live.persistLiveBotGame(snapshotAfter(['e4']));
+    const observed = live.loadLiveBotGame(USER)!;
+    const second = live.persistLiveBotGame(snapshotAfter(['e4']), observed, true);
+    expect(second.game_uid).toBe(first.game_uid);
+    expect(second.controller_token).not.toBe(first.controller_token);
+    expect(() => live.updateLiveBotGame(snapshotAfter(['d4']), first)).toThrow('bot_state_changed');
+    expect(() => live.persistLiveBotGame(snapshotAfter(['d4']), observed)).toThrow('bot_state_changed');
+    expect(() => live.finalizeLiveBotGame(USER, first, insertReceipt)).toThrow('bot_state_changed');
+    const third = live.updateLiveBotGame(snapshotAfter(['e4','e5']), second);
+    expect(() => live.updateLiveBotGame(snapshotAfter(['e4','c5']), second)).toThrow('bot_state_changed');
+    live.clearLiveBotGame(USER);
+    expect(() => live.updateLiveBotGame(snapshotAfter(['e4','e5','Nf3']), third)).toThrow('bot_state_changed');
+    expect(live.loadLiveBotGame(USER)).toBeNull();
+  });
+
+  it('keeps the old snapshot on failed writes and rolls back failed finalization', () => {
+    const lease = live.persistLiveBotGame(snapshotAfter(['e4']));
+    const old = live.loadLiveBotGame(USER);
+    db.exec(`CREATE TRIGGER bot_reject_update BEFORE UPDATE ON live_bot_games
+      BEGIN SELECT RAISE(ABORT,'simulated update failure'); END`);
+    try {
+      expect(() => live.updateLiveBotGame(snapshotAfter(['e4','e5']), lease)).toThrow();
+      expect(live.loadLiveBotGame(USER)).toEqual(old);
+    } finally { db.exec('DROP TRIGGER bot_reject_update'); }
+    db.exec(`CREATE TRIGGER bot_reject_delete BEFORE DELETE ON live_bot_games
+      BEGIN SELECT RAISE(ABORT,'simulated delete failure'); END`);
+    try {
+      expect(() => live.finalizeLiveBotGame(USER, lease, insertReceipt)).toThrow();
+      expect(live.loadLiveBotGame(USER)).toEqual(old);
+      expect(db.prepare('SELECT id FROM games WHERE external_id=?').get(lease.game_uid)).toBeUndefined();
+    } finally { db.exec('DROP TRIGGER bot_reject_delete'); }
+    expect(() => live.finalizeLiveBotGame(USER, lease, () => { throw new Error('insert failure'); })).toThrow('insert failure');
+    expect(live.loadLiveBotGame(USER)).toEqual(old);
+    const id = live.finalizeLiveBotGame(USER, lease, insertReceipt);
+    expect(live.loadLiveBotGame(USER)).toBeNull();
+    expect(() => live.finalizeLiveBotGame(USER, lease, insertReceipt)).toThrow('bot_state_changed');
+    expect(db.prepare('SELECT id FROM games WHERE external_id=?').all(lease.game_uid)).toEqual([{id}]);
   });
 });
