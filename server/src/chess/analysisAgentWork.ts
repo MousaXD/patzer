@@ -77,3 +77,77 @@ export function stopEngineOnAbort(
   else signal.addEventListener('abort', stop, { once: true });
   return () => signal.removeEventListener('abort', stop);
 }
+
+/**
+ * FIFO admission for an exclusive live analysis engine. Count the running
+ * request as well as queued requests; excess work is rejected rather than
+ * retaining a closure for every obsolete board position. A seal permits
+ * already-admitted work to drain but prevents any new work during cleanup.
+ */
+export class BoundedAnalysisQueue {
+  private tail: Promise<void> = Promise.resolve();
+  private pending = 0;
+  private sealed = false;
+  private cancelled = false;
+
+  constructor(readonly limit = 3) {
+    if (!Number.isSafeInteger(limit) || limit < 1) throw new RangeError('invalid analysis queue bound');
+  }
+
+  tryRun<T>(work: () => Promise<T>): Promise<T> | null {
+    if (this.sealed || this.pending >= this.limit) return null;
+    this.pending++;
+    const next = this.tail.then(() => {
+      if (this.cancelled) throw new Error('engine_terminated');
+      return work();
+    });
+    this.tail = next.then(
+      () => { this.pending--; },
+      () => { this.pending--; },
+    );
+    return next;
+  }
+
+  seal(): Promise<void> {
+    this.sealed = true;
+    return this.tail;
+  }
+
+  cancel(): Promise<void> {
+    this.cancelled = true;
+    return this.seal();
+  }
+
+  get isCancelled(): boolean { return this.cancelled; }
+  get inUse(): number { return this.pending; }
+}
+
+/**
+ * Used only by independent live-position requests, never by a full-game
+ * scoring session (which must fail rather than mix engine generations).
+ * Publish the starting child to the holder before awaiting so disconnect
+ * cleanup can stop it during the handshake. A failed request is not replayed.
+ */
+export async function ensureLiveAnalysisEngine<E extends {
+  isReady(): boolean; start(): Promise<void>; quit(): Promise<void>;
+}>(holder: { analysisEngine: E | null }, create: () => E, configure: (engine: E) => Promise<void>,
+  current: () => boolean = () => true): Promise<E> {
+  if (!current()) throw new Error('engine_terminated');
+  const previous = holder.analysisEngine;
+  if (previous?.isReady()) return previous;
+  if (previous) await previous.quit();
+  if (!current()) throw new Error('engine_terminated');
+  const engine = create();
+  holder.analysisEngine = engine;
+  try {
+    await engine.start();
+    await configure(engine);
+    if (!engine.isReady() || !current()) throw new Error('engine_not_ready');
+    return engine;
+  } catch (error) {
+    await engine.quit();
+    // On failure to prove exit keep the reference for future cleanup.
+    if (holder.analysisEngine === engine) holder.analysisEngine = null;
+    throw error;
+  }
+}

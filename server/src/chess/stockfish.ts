@@ -1,4 +1,4 @@
-import { acquireEngineProcess } from './engineProcessBudget.js';
+import { acquireEngineProcess, type EngineProcessLease } from './engineProcessBudget.js';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -93,6 +93,9 @@ export class StockfishEngine {
   readonly kind = 'local' as const;
   private proc: ChildProcessWithoutNullStreams | null = null;
   private closing: Promise<void> | null = null;
+  private terminating = false;
+  private exited: Promise<void> | null = null;
+  private lease: EngineProcessLease | null = null;
   private buffer = '';
   private waiters: ((line: string) => void)[] = [];
   // Reject callbacks for in-flight evaluate()/bestMove() promises. quit() walks
@@ -134,6 +137,8 @@ export class StockfishEngine {
     const threads = /^info string Using (\d+) threads?$/.exec(line);
     if (threads) {
       const count = Number(threads[1]);
+      if (this.lease && count > this.lease.allocation.threads)
+        throw new Error('engine_unreserved_threads');
       const previous = this.observations.threads_reported;
       if (!Number.isSafeInteger(count) || count < 1 || count > 1024
         || (previous !== null && count !== previous)) this.conflictingThreads = true;
@@ -212,6 +217,7 @@ export class StockfishEngine {
   }
 
   async start(): Promise<void> {
+    this.assertIdle();
     if (this.proc || this.closing) throw new Error('stockfish: already started');
     this.uciName = null;
     this.reportedNetworks.clear();
@@ -220,33 +226,45 @@ export class StockfishEngine {
     this.optionsSent = { threads: null, hash_mb: null, skill_level: null };
     this.observations = this.emptyObservations();
     this.selectedNetworks = { eval_file: null, eval_file_small: null };
+    const lease = acquireEngineProcess(this.priority);
+    if (!lease) throw new Error('engine_busy');
     this.binaryStamp = fileStamp(this.path);
     this.binarySha256 = digestFile(this.path);
-    const release = acquireEngineProcess(this.priority);
-    if (!release) throw new Error('engine_busy');
     let proc: ChildProcessWithoutNullStreams;
     try { proc = spawn(this.path, [], { stdio: ['pipe', 'pipe', 'pipe'] }); }
-    catch (error) { release(); throw error; }
-    proc.once('exit', release);
-    proc.once('close', release);
-    proc.once('error', () => { if (!proc.pid) release(); });
+    catch (error) { lease.release(); throw error; }
     this.proc = proc;
+    this.terminating = false;
+    this.lease = lease;
+    this.controlActive = true;
+    // One exit proof for both accounting and quit(). A successful kill()
+    // merely dispatched a signal and is not evidence of process termination.
+    this.exited = new Promise<void>((resolveExit) => {
+      const gone = () => {
+        lease.release();
+        if (this.proc === proc) {
+          this.proc = null;
+          this.lease = null;
+          this.failWaiters(new Error('engine_terminated'));
+        }
+        resolveExit();
+      };
+      proc.once('exit', gone);
+      proc.once('close', gone);
+      proc.once('error', () => { if (!proc.pid) gone(); });
+    });
     proc.stdout.setEncoding('utf8');
     proc.stdout.on('data', (chunk: string) => {
-      if (this.proc === proc) this.onData(chunk);
+      if (this.proc === proc && !this.terminating) this.onData(chunk);
     });
     proc.stderr.resume(); // Never block an engine that writes diagnostics.
-    proc.stdin.on('error', (err) => {
-      if (this.proc === proc) this.failWaiters(new Error(`stockfish: ${err.message}`));
-    });
-    proc.on('error', (err) => {
-      if (this.proc === proc) this.failWaiters(new Error(`stockfish: ${err.message}`));
-    });
-    proc.on('exit', () => {
-      if (this.proc !== proc) return; // An old child must not reject a restarted engine.
-      this.proc = null;
-      this.failWaiters(new Error('engine_terminated'));
-    });
+    const transportError = (err: Error) => {
+      if (this.proc !== proc) return;
+      this.failWaiters(new Error(`stockfish: ${err.message}`));
+      void this.quit().catch(() => undefined);
+    };
+    proc.stdin.on('error', transportError);
+    proc.on('error', transportError);
     try {
       await this.sendAndWait('uci', (line) => {
         this.observeHandshake(line);
@@ -258,6 +276,13 @@ export class StockfishEngine {
         return line === 'uciok';
       }, StockfishEngine.HANDSHAKE_TIMEOUT_MS);
       this.checkFiles();
+      // Stockfish's standard defaults are reserved before spawn. A custom
+      // binary advertising a larger default cannot enter service under a
+      // smaller reservation. Missing advertisements remain unverified.
+      const defaults = this.observations.spin_options;
+      if ((defaults.threads?.default ?? 1) > lease.allocation.threads
+        || (defaults.hash_mb?.default ?? 16) > lease.allocation.hashMb)
+        throw new Error('engine_unreserved_defaults');
       // Optional operator selection, not a new default. Both absent is the
       // ordinary engine behavior. Invalid explicit configuration fails loudly.
       const paths = explicitNetworkPaths();
@@ -274,10 +299,13 @@ export class StockfishEngine {
         await this.send(`setoption name ${option} value ${path}`);
         this.selectedNetworks[key] = { path, stamp, digest };
       }
+      if (this.proc !== proc || this.closing) throw new Error('engine_terminated');
       this.ready = true;
     } catch (error) {
       await this.quit();
       throw error;
+    } finally {
+      this.controlActive = false;
     }
   }
 
@@ -303,14 +331,14 @@ export class StockfishEngine {
     // short UCI lines can exceed this size without being malformed.
     if (this.buffer.length > 65_536) {
       this.failWaiters(new Error('stockfish: oversized output line'));
-      void this.quit();
+      void this.quit().catch(() => undefined);
     }
   }
 
   private send(cmd: string): Promise<void> {
     return new Promise((resolveSend, rejectSend) => {
       const proc = this.proc;
-      if (!proc || !proc.stdin.writable) return rejectSend(new Error('engine not started'));
+      if (!proc || this.terminating || !proc.stdin.writable) return rejectSend(new Error('engine not started'));
       proc.stdin.write(cmd + '\n', (err) => (err ? rejectSend(err) : resolveSend()));
     });
   }
@@ -354,8 +382,8 @@ export class StockfishEngine {
     const response = this.waitFor(predicate, timeoutMs);
     void response.catch(() => undefined); // handled if the write itself fails
     try {
-      await this.send(cmd);
-      return await response;
+      const [, line] = await Promise.all([this.send(cmd), response]);
+      return line;
     } catch (error) {
       // A failed write makes the session unreliable. Remove the registered
       // waiter immediately rather than leaving it behind for ten seconds.
@@ -383,8 +411,11 @@ export class StockfishEngine {
       const handler = (line: string) => {
         if (settled) return;
         if (line.startsWith('bestmove')) {
-          const move = line.split(' ')[1];
-          finish(undefined, move === '(none)' ? null : (move ?? null));
+          const move = /^bestmove\s+(\S+)(?:\s+ponder\s+\S+)?\s*$/.exec(line)?.[1];
+          if (!move || (move !== '(none)' && move !== '0000' && !UCI_MOVE_RE.test(move))) {
+            finish(new Error('engine_invalid_bestmove'));
+            void this.quit().catch(() => undefined);
+          } else finish(undefined, move === '(none)' || move === '0000' ? null : move);
           return;
         }
         try {
@@ -392,12 +423,12 @@ export class StockfishEngine {
           this.waiters.push(handler);
         } catch (error) {
           finish(error instanceof Error ? error : new Error(String(error)));
-          void this.quit();
+          void this.quit().catch(() => undefined);
         }
       };
       const timer = setTimeout(() => {
         finish(new Error('engine_timeout'));
-        void this.quit();
+        void this.quit().catch(() => undefined);
       }, StockfishEngine.SEARCH_TIMEOUT_MS);
       this.deathHandlers.add(onDeath);
       this.waiters.push(handler);
@@ -408,8 +439,8 @@ export class StockfishEngine {
     const result = this.awaitBestmove(onInfo);
     void result.catch(() => undefined);
     try {
-      await this.send(cmd);
-      return await result;
+      const [, move] = await Promise.all([this.send(cmd), result]);
+      return move;
     } catch (error) {
       await this.quit();
       throw error;
@@ -445,13 +476,41 @@ export class StockfishEngine {
   private async sendOption(name: string, value: string | number): Promise<void> {
     assertNoNewline(name, 'option name');
     assertNoNewline(String(value), 'option value');
-    await this.send(`setoption name ${name} value ${value}`);
+    // Stockfish option names are case-insensitive. Normalize resource options
+    // before admission so alternate casing/spacing cannot bypass accounting.
+    const normalized = name.trim().replace(/\s+/g, ' ');
+    if (!normalized || /(?:^| )value(?: |$)/i.test(normalized) || /[\0]/.test(normalized))
+      throw new Error('engine_invalid_option');
+    const canonical = { threads: 'Threads', hash: 'Hash', 'skill level': 'Skill Level', multipv: 'MultiPV' } as Record<string, string>;
+    const lower = normalized.toLowerCase();
+    name = Object.hasOwn(canonical, lower) ? canonical[lower]! : normalized;
     const key = name === 'Threads' ? 'threads' : name === 'Hash' ? 'hash_mb'
       : name === 'Skill Level' ? 'skill_level' : null;
-    if (key) {
-      const n = Number(value);
-      this.optionsSent[key] = Number.isSafeInteger(n) ? n : null;
-    } else if (name !== 'MultiPV') this.observations.other_options_sent = true;
+    const n = Number(value);
+    if (key === 'threads' || key === 'hash_mb') {
+      const lease = this.lease;
+      if (!lease) throw new Error('engine_not_ready');
+      const advertised = this.observations.spin_options[key];
+      const min = Math.max(1, advertised?.min ?? 1);
+      const max = Math.min(key === 'threads' ? 16 : 4096, advertised?.max ?? Infinity);
+      if (!/^\d+$/.test(String(value)) || !Number.isSafeInteger(n) || n < min || n > max)
+        throw new Error('engine_invalid_option');
+      const next = { ...lease.allocation, [key === 'threads' ? 'threads' : 'hashMb']: n };
+      if (!lease.reserve(next)) throw new Error('engine_busy');
+      try {
+        await this.sendAndWait(`setoption name ${name} value ${n}\nisready`, line => line === 'readyok');
+        // Retain the old high-water reservation until this acknowledgement.
+        lease.confirm(next);
+      } catch (error) {
+        await this.quit(); // a partly applied option is no longer trustworthy
+        throw error;
+      }
+    } else {
+      try { await this.send(`setoption name ${name} value ${value}`); }
+      catch (error) { await this.quit(); throw error; }
+    }
+    if (key) this.optionsSent[key] = Number.isSafeInteger(n) ? n : null;
+    else if (name !== 'MultiPV') this.observations.other_options_sent = true;
   }
 
   async setOption(name: string, value: string | number): Promise<void> {
@@ -460,8 +519,9 @@ export class StockfishEngine {
 
   async newGame(): Promise<void> {
     return this.withControl(async () => {
-      await this.send('ucinewgame');
-      await this.sendAndWait('isready', (l) => l === 'readyok');
+      try {
+        await this.sendAndWait('ucinewgame\nisready', (l) => l === 'readyok');
+      } catch (error) { await this.quit(); throw error; }
     });
   }
 
@@ -473,15 +533,19 @@ export class StockfishEngine {
 
   async evaluate(fen: string, depth: number): Promise<EngineEval> {
     assertNoNewline(fen, 'fen');
+    if (!Number.isSafeInteger(depth) || depth < 1 || depth > 256) throw new Error('engine_invalid_depth');
     return this.withSearch(async () => {
+      const root = new Chess(fen);
+      const terminal = root.isCheckmate() ? 'mate' : root.isStalemate() ? 'draw' : null;
       await this.send(`position fen ${fen}`);
 
       let lastInfo: { cp: number | null; mate: number | null; pv: string[]; depth: number; seldepth: number } = {
         cp: null, mate: null, pv: [], depth: 0, seldepth: 0,
       };
       const bestMove = await this.runSearch(`go depth ${depth}`, (line) => {
-        const parsed = parseInfoLine(line);
-        if (parsed
+        this.observeSearch(line);
+        const parsed = parseInfoLine(line, terminal);
+        if (parsed && parsed.multipv === 1
             && (parsed.cp !== null || parsed.mate !== null)
             && !parsed.bound
             && (parsed.depth > lastInfo.depth
@@ -494,10 +558,12 @@ export class StockfishEngine {
       // by the engine. Otherwise the cached score is from a different (or
       // illegal) PV and can misclassify a played move in live analysis.
       if ((lastInfo.cp !== null || lastInfo.mate !== null)
-          && new Chess(fen).moves().length > 0
+          && !terminal
           && legalPv[0] !== bestMove) {
         throw new Error('engine_inconsistent_pv');
       }
+      if (terminal ? bestMove !== null : bestMove === null || legalPvPrefix(fen, [bestMove])[0] !== bestMove)
+        throw new Error('engine_illegal_bestmove');
       return {
         cp: lastInfo.cp, mate: lastInfo.mate, bestMoveUci: bestMove,
         pv: legalPv[0] === bestMove ? legalPv : [], depth: lastInfo.depth,
@@ -511,7 +577,11 @@ export class StockfishEngine {
   // for rank 2 doesn't overwrite a shallower line for rank 1.
   async evaluateMulti(fen: string, depth: number, n: number): Promise<EngineMultiEval> {
     assertNoNewline(fen, 'fen');
+    if (!Number.isSafeInteger(depth) || depth < 1 || depth > 256 || !Number.isSafeInteger(n))
+      throw new Error('engine_invalid_depth');
     return this.withSearch(async () => {
+      const root = new Chess(fen);
+      const terminal = root.isCheckmate() ? 'mate' : root.isStalemate() ? 'draw' : null;
       const numLines = Math.max(1, Math.min(8, n));
       this.checkFiles();
       this.observations.threads_reported = null;
@@ -530,7 +600,7 @@ export class StockfishEngine {
         const perRank = new Map<number, { cp: number | null; mate: number | null; pv: string[]; depth: number; seldepth: number }>();
         const bestMove = await this.runSearch(`go depth ${depth}`, (line) => {
           this.observeSearch(line);
-          const parsed = parseInfoLine(line);
+          const parsed = parseInfoLine(line, terminal);
           if (!parsed || (parsed.cp === null && parsed.mate === null) || parsed.bound) return;
           const rank = parsed.multipv;
           if (rank < 1 || rank > numLines) return;
@@ -550,10 +620,12 @@ export class StockfishEngine {
         // closed protects the entire game's accuracy from a stale root score.
         // Terminal checkmates/stalemates legitimately have no legal bestmove.
         if (top && (top.cp !== null || top.mate !== null)
-            && new Chess(fen).moves().length > 0
+            && !terminal
             && topPv[0] !== bestMove) {
           throw new Error('engine_inconsistent_pv');
         }
+        if (terminal ? bestMove !== null : bestMove === null || legalPvPrefix(fen, [bestMove])[0] !== bestMove)
+          throw new Error('engine_illegal_bestmove');
         const candidates: PvCandidate[] = [];
         if (bestMove !== null && topPv[0] === bestMove) {
           const seenMoves = new Set<string>();
@@ -592,16 +664,19 @@ export class StockfishEngine {
 
   async bestMove(fen: string, opts: { depth?: number; movetimeMs?: number; skill?: number }): Promise<string | null> {
     assertNoNewline(fen, 'fen');
+    const limit = opts.movetimeMs ?? opts.depth ?? 12;
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > (opts.movetimeMs === undefined ? 256 : StockfishEngine.SEARCH_TIMEOUT_MS))
+      throw new Error('engine_invalid_search_limit');
     return this.withSearch(async () => {
       if (opts.skill !== undefined) await this.sendOption('Skill Level', opts.skill);
       await this.send(`position fen ${fen}`);
       const best = await this.runSearch(
         opts.movetimeMs !== undefined ? `go movetime ${opts.movetimeMs}` : `go depth ${opts.depth ?? 12}`,
-        () => undefined,
+        (line) => this.observeSearch(line),
       );
       // Bot moves and live hints bypass scored PV validation. Do not allow an
       // engine protocol error to escape that boundary as a playable move.
-      if (best !== null && legalPvPrefix(fen, [best])[0] !== best) {
+      if (best === null ? new Chess(fen).moves().length > 0 : legalPvPrefix(fen, [best])[0] !== best) {
         throw new Error('engine_illegal_bestmove');
       }
       return best;
@@ -617,30 +692,31 @@ export class StockfishEngine {
       this.failWaiters(new Error('engine_terminated'));
       return;
     }
-    this.proc = null;
+    this.terminating = true;
     this.failWaiters(new Error('engine_terminated'));
+    const exited = this.exited!;
     try { proc.stdin.write('stop\nquit\n'); } catch { /* ignore */ }
-
-    const exited = new Promise<void>((resolveExit) => {
-      if (proc.exitCode !== null || proc.signalCode !== null) return resolveExit();
-      proc.once('exit', () => resolveExit());
-    });
     let killer: ReturnType<typeof setTimeout> | undefined;
+    let deadline: ReturnType<typeof setTimeout> | undefined;
     const closing = (async () => {
       try {
         await Promise.race([
           exited,
-          new Promise<void>((resolveKill) => {
+          new Promise<never>((_resolve, reject) => {
             killer = setTimeout(() => {
               if (proc.exitCode === null && proc.signalCode === null) {
-                try { proc.kill('SIGKILL'); } catch { /* ignore */ }
+                try { proc.kill('SIGKILL'); } catch { /* still wait for exit proof */ }
               }
-              resolveKill();
+              // Never report a successful shutdown or release capacity on
+              // a signal alone. If the OS cannot reap it, quarantine this
+              // child and reject the caller within a bounded deadline.
+              deadline = setTimeout(() => reject(new Error('engine_exit_timeout')), 2_000);
             }, 500);
           }),
         ]);
       } finally {
         if (killer) clearTimeout(killer);
+        if (deadline) clearTimeout(deadline);
         this.buffer = '';
       }
     })();
@@ -651,10 +727,10 @@ export class StockfishEngine {
   isReady(): boolean { return this.ready; }
 }
 
-function parseInfoLine(line: string): { cp: number | null; mate: number | null; pv: string[]; depth: number; seldepth: number; bound: boolean; multipv: number } | null {
+function parseInfoLine(line: string, terminal: 'mate' | 'draw' | null): { cp: number | null; mate: number | null; pv: string[]; depth: number; seldepth: number; bound: boolean; multipv: number } | null {
   // `info string` is human-readable chatter — never carries a score we care about.
   if (line.startsWith('info string')) return null;
-  const tokens = line.split(' ');
+  const tokens = line.trim().split(/\s+/);
   let cp: number | null = null;
   let mate: number | null = null;
   let depth = 0;
@@ -662,28 +738,41 @@ function parseInfoLine(line: string): { cp: number | null; mate: number | null; 
   let pv: string[] = [];
   let bound = false;
   let multipv = 1;
+  const seen = new Set<string>();
+  const integer = (token: string | undefined) => token && /^-?\d+$/.test(token) ? Number(token) : NaN;
   for (let i = 0; i < tokens.length; i++) {
-    const t = tokens[i];
-    if (t === 'depth') depth = Number(tokens[++i]);
-    else if (t === 'seldepth') seldepth = Number(tokens[++i]);
-    else if (t === 'multipv') multipv = Number(tokens[++i]);
+    const t = tokens[i]!;
+    if (['depth', 'seldepth', 'multipv', 'score'].includes(t)) {
+      if (seen.has(t)) return null;
+      seen.add(t);
+    }
+    if (t === 'depth') depth = integer(tokens[++i]);
+    else if (t === 'seldepth') seldepth = integer(tokens[++i]);
+    else if (t === 'multipv') multipv = integer(tokens[++i]);
     else if (t === 'score') {
       const kind = tokens[++i];
-      const val = Number(tokens[++i]);
+      const raw = tokens[++i];
+      if (!raw || !/^-?\d+$/.test(raw)) return null;
+      const val = Number(raw);
       if (kind === 'cp') cp = val;
       else if (kind === 'mate') mate = val;
+      else return null;
       // Stockfish appends `lowerbound` / `upperbound` after the value when the
       // score is fail-soft. Those snapshots aren't reliable evals.
       const next = tokens[i + 1];
       if (next === 'lowerbound' || next === 'upperbound') { bound = true; i++; }
-    } else if (t === 'pv') {
+    } else if (t === 'cp' || t === 'mate') return null;
+    else if (t === 'pv') {
       pv = tokens.slice(i + 1);
       break;
     }
   }
-  if (!Number.isInteger(depth) || depth < 0 || !Number.isFinite(seldepth)
+  if (!seen.has('depth') || !Number.isSafeInteger(depth) || depth < 0 || depth > 256
+      || !Number.isSafeInteger(seldepth) || seldepth < 0 || seldepth > 512
       || !Number.isInteger(multipv) || multipv < 1 || multipv > 8
-      || (cp !== null && !Number.isFinite(cp))
-      || (mate !== null && !Number.isFinite(mate))) return null;
+      || (cp !== null && (!Number.isSafeInteger(cp) || Math.abs(cp) > 100_000))
+      || (mate !== null && (!Number.isSafeInteger(mate) || Math.abs(mate) > 999 || (mate === 0 && terminal !== 'mate')))
+      || (terminal === 'mate' && mate !== 0)
+      || (terminal === 'draw' && cp !== 0)) return null;
   return { cp, mate, pv, depth, seldepth, bound, multipv };
 }

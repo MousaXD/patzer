@@ -1,15 +1,103 @@
-// Shared by every local Stockfish subprocess, including hosted fallback,
-// background analysis, coaching, practice and live play. A slot is owned
-// until the actual child exits; cancellation alone never releases capacity.
-let active = 0;
-export function acquireEngineProcess(priority: 'analysis' | 'play'): (() => void) | null {
-  const configured = Number(process.env.STOCKFISH_MAX_PROCESSES ?? 6);
-  const limit = Number.isSafeInteger(configured) && configured >= 2 && configured <= 32 ? configured : 6;
-  // Reserve one slot for a live bot at normal analysis saturation.
-  if (active >= (priority === 'play' ? limit : limit - 1)) return null;
-  active++;
+// Process-local reservations for every native Stockfish child, including
+// hosted fallback, background analysis, coaching, practice and live play.
+// These account for configured UCI search Threads and transposition Hash,
+// not total OS threads/RSS (NNUE and engine overhead are additional).
+export type EnginePriority = 'analysis' | 'play';
+type Resources = { processes: number; threads: number; hashMb: number };
+type Allocation = Omit<Resources, 'processes'>;
+
+const DEFAULT_ALLOCATION: Allocation = { threads: 1, hashMb: 16 };
+const PLAY_RESERVE: Resources = { processes: 1, threads: 1, hashMb: 32 };
+const active: Resources = { processes: 0, threads: 0, hashMb: 0 };
+let rejected = 0;
+
+function limit(name: string, fallback: number, min: number, max: number): number {
+  const raw = process.env[name];
+  if (raw === undefined) return fallback;
+  const value = Number(raw);
+  // Invalid operator configuration must not silently expand the budget.
+  if (!/^\d+$/.test(raw) || !Number.isSafeInteger(value) || value < min || value > max)
+    throw new Error('engine_invalid_budget');
+  return value;
+}
+
+function limits(): Resources {
+  return {
+    processes: limit('STOCKFISH_MAX_PROCESSES', 6, 2, 32),
+    threads: limit('STOCKFISH_MAX_THREADS', 8, 2, 512),
+    hashMb: limit('STOCKFISH_MAX_HASH_MB', 768, 48, 131072),
+  };
+}
+
+function fits(priority: EnginePriority, delta: Resources): boolean {
+  const cap = limits();
+  // Reserve capacity for a bot even if analysis uses a few very large children.
+  // Already-admitted play children count against the total too.
+  return (Object.keys(active) as (keyof Resources)[]).every(key =>
+    delta[key] === 0 || active[key] + delta[key] <= cap[key] - (priority === 'analysis' ? PLAY_RESERVE[key] : 0));
+}
+
+export function engineProcessBudgetSnapshot() {
+  return { active: { ...active }, limits: limits(), rejected };
+}
+
+export interface EngineProcessLease {
+  readonly allocation: Readonly<Allocation>;
+  /** Reserve the high-water mark BEFORE writing an option. Decreases become
+   * available only after the engine acknowledges the new configuration. */
+  reserve(next: Allocation): boolean;
+  confirm(next: Allocation): void;
+  release(): void;
+}
+
+export function acquireEngineProcess(priority: EnginePriority): EngineProcessLease | null {
+  // The standard native Stockfish defaults are 1 thread and 16 MiB Hash.
+  // Reserve before spawn; live play also reserves its expected 32 MiB
+  // up-front so two concurrent play starts cannot race for the same Hash.
+  const initial = priority === 'play' ? { threads: 1, hashMb: PLAY_RESERVE.hashMb } : DEFAULT_ALLOCATION;
+  if (!fits(priority, { processes: 1, ...initial })) {
+    rejected++;
+    return null;
+  }
+  let allocation = { ...initial };
+  active.processes++;
+  active.threads += allocation.threads;
+  active.hashMb += allocation.hashMb;
   let released = false;
-  return () => {
-    if (!released) { released = true; active--; }
+  const valid = (next: Allocation) => Number.isSafeInteger(next.threads) && next.threads >= 1 && next.threads <= 16
+    && Number.isSafeInteger(next.hashMb) && next.hashMb >= 1 && next.hashMb <= 4096;
+  const update = (next: Allocation) => {
+    active.threads += next.threads - allocation.threads;
+    active.hashMb += next.hashMb - allocation.hashMb;
+    allocation = { ...next };
+  };
+  return {
+    get allocation() { return { ...allocation }; },
+    reserve(next) {
+      if (released) return false;
+      if (!valid(next)) throw new Error('engine_invalid_option');
+      const high = { threads: Math.max(allocation.threads, next.threads), hashMb: Math.max(allocation.hashMb, next.hashMb) };
+      const delta = { processes: 0, threads: high.threads - allocation.threads, hashMb: high.hashMb - allocation.hashMb };
+      // No growth is always safe, even when live play is using its reserve.
+      if ((delta.threads || delta.hashMb) && !fits(priority, delta)) {
+        rejected++;
+        return false;
+      }
+      update(high);
+      return true;
+    },
+    confirm(next) {
+      if (released) return;
+      if (!valid(next) || next.threads > allocation.threads || next.hashMb > allocation.hashMb)
+        throw new Error('engine_unreserved_resources');
+      update(next);
+    },
+    release() {
+      if (released) return;
+      released = true;
+      active.processes--;
+      active.threads -= allocation.threads;
+      active.hashMb -= allocation.hashMb;
+    },
   };
 }

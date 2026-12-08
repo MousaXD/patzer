@@ -9,6 +9,7 @@ import { persistLiveBotGame, loadLiveBotGame, updateLiveBotGame, finalizeLiveBot
 import { lookupUser, SESSION_COOKIE_NAME } from '../auth/sessions.js';
 import { isAllowedWsOrigin, parseCookies } from './cookies.js';
 import { StockfishEngine } from '../chess/stockfish.js';
+import { BoundedAnalysisQueue, ensureLiveAnalysisEngine } from '../chess/analysisAgentWork.js';
 import { db } from '../db.js';
 import { analyzePgn, analyzePgnFull, saveAnalysis } from '../routes/analyze.js';
 import { kickAutoReview } from '../autoReview.js';
@@ -76,7 +77,7 @@ interface BotSession {
   chess: Chess;
   engine: StockfishEngine;            // plays the bot moves at chosen skill
   analysisEngine: StockfishEngine | null; // lazy, used for hints + classification + blunder preview at full strength
-  analysisQueue: Promise<void>;       // serializes evaluations on the analysis engine
+  analysisQueue: BoundedAnalysisQueue;       // serializes evaluations on the analysis engine
   difficulty: Difficulty;
   userColor: 'white' | 'black';
   /** The preset key ('blitz', 'untimed', ...) — persisted so a resumed game
@@ -113,7 +114,7 @@ interface PvpSession {
   rated: boolean;
   saved: boolean;
   analysisEngine: StockfishEngine | null;
-  analysisQueue: Promise<void>;
+  analysisQueue: BoundedAnalysisQueue;
   // Pending offers, by the colour that made them. Cleared on any move (a draw
   // offer or takeback request only stands until the position changes).
   drawOffer: 'white' | 'black' | null;
@@ -137,10 +138,10 @@ setInterval(() => {
     const bothGone = !s.white.ws && !s.black.ws;
     const idleFor = now - s.lastMoveAt;
     if (bothGone && idleFor > PVP_IDLE_TTL_MS) {
-      if (s.analysisEngine) s.analysisEngine.quit().catch(() => { /* ignore */ });
+      stopLiveAnalysis(s);
       pvpSessions.delete(key);
     } else if (idleFor > PVP_LONG_TTL_MS) {
-      if (s.analysisEngine) s.analysisEngine.quit().catch(() => { /* ignore */ });
+      stopLiveAnalysis(s);
       pvpSessions.delete(key);
     }
   }
@@ -160,30 +161,36 @@ function send(ws: WebSocket, type: string, data: Record<string, unknown> = {}) {
   if (socketAuthorized(ws)) ws.send(JSON.stringify({ type, ...data }));
 }
 
-async function ensureAnalysisEngine(holder: { analysisEngine: StockfishEngine | null }): Promise<StockfishEngine> {
-  if (holder.analysisEngine) return holder.analysisEngine;
-  const e = new StockfishEngine();
-  try {
-    await e.start();
+type LiveAnalysisHolder = { analysisEngine: StockfishEngine | null; analysisQueue: BoundedAnalysisQueue };
+
+async function ensureAnalysisEngine(holder: LiveAnalysisHolder, current: () => boolean): Promise<StockfishEngine> {
+  return ensureLiveAnalysisEngine(holder, () => new StockfishEngine(), async e => {
     await e.setOption('Skill Level', 20);
     await e.setOption('Threads', '1');
     await e.setOption('Hash', '32');
-    holder.analysisEngine = e;
-    return e;
-  } catch (error) { await e.quit(); throw error; }
+  }, () => !holder.analysisQueue.isCancelled && current());
 }
 
-// Serialize work on the analysis engine. Two concurrent evaluate() calls would
-// interleave UCI commands and corrupt the engine's state.
-function runOnAnalysisEngine<T>(holder: { analysisQueue: Promise<void> }, fn: () => Promise<T>): Promise<T> {
-  let release!: () => void;
-  const next = new Promise<void>((res) => { release = res; });
-  const prev = holder.analysisQueue;
-  holder.analysisQueue = next;
-  return prev.then(async () => {
-    try { return await fn(); }
-    finally { release(); }
-  });
+function stopLiveAnalysis(holder: LiveAnalysisHolder): void {
+  void holder.analysisQueue.cancel();
+  void holder.analysisEngine?.quit().catch(() => {});
+}
+
+// FIFO per session, bounded including the running request. Retire idle
+// analysis children after a burst; a quiet live session must not hoard the
+// shared capacity indefinitely. The next job awaits actual exit before spawn.
+function runOnAnalysisEngine(holder: LiveAnalysisHolder, fn: () => Promise<void>,
+  onRejected: (error: string) => void = () => {}): Promise<void> {
+  const work = holder.analysisQueue.tryRun(fn);
+  if (!work) {
+    onRejected('engine_busy');
+    return Promise.resolve();
+  }
+  return work.catch(error => onRejected(error instanceof Error ? error.message : String(error)))
+    .finally(() => {
+      if (holder.analysisQueue.inUse === 0)
+        void holder.analysisEngine?.quit().catch(() => {});
+    });
 }
 
 // Quick-classify a played move: eval position before (best move + score),
@@ -394,7 +401,7 @@ async function handleBotConnection(ws: WebSocket, user: AuthedUser) {
         const gen = ++sessionGen;
         if (session) {
           session.engine.quit().catch(() => { /* ignore */ });
-          if (session.analysisEngine) session.analysisEngine.quit().catch(() => { /* ignore */ });
+          stopLiveAnalysis(session);
           session = null;
         }
 
@@ -417,7 +424,7 @@ async function handleBotConnection(ws: WebSocket, user: AuthedUser) {
 
         session = {
           kind: 'bot', user, lease: null,
-          chess: fromPosition ?? new Chess(), engine, analysisEngine: null, analysisQueue: Promise.resolve(),
+          chess: fromPosition ?? new Chess(), engine, analysisEngine: null, analysisQueue: new BoundedAnalysisQueue(),
           difficulty, userColor,
           tcKey,
           timeControl: tc,
@@ -462,7 +469,7 @@ async function handleBotConnection(ws: WebSocket, user: AuthedUser) {
         const gen = ++sessionGen;
         if (session) {
           session.engine.quit().catch(() => { /* ignore */ });
-          if (session.analysisEngine) session.analysisEngine.quit().catch(() => { /* ignore */ });
+          stopLiveAnalysis(session);
           session = null;
         }
 
@@ -494,7 +501,7 @@ async function handleBotConnection(ws: WebSocket, user: AuthedUser) {
         // Bot games are unrated, so there is nothing to protect.
         session = {
           kind: 'bot', user, lease: null,
-          chess, engine, analysisEngine: null, analysisQueue: Promise.resolve(),
+          chess, engine, analysisEngine: null, analysisQueue: new BoundedAnalysisQueue(),
           difficulty, userColor: row.user_color,
           tcKey,
           timeControl: tc,
@@ -571,7 +578,7 @@ async function handleBotConnection(ws: WebSocket, user: AuthedUser) {
         void runOnAnalysisEngine(active, async () => {
           if (session !== active || !socketAuthorized(ws)) return;
           try {
-            const a = await ensureAnalysisEngine(active);
+            const a = await ensureAnalysisEngine(active, () => session === active && socketAuthorized(ws));
             if (session !== active || !socketAuthorized(ws)) return;
             const result = await quickClassify({
               engine: a, fenBefore, fenAfter: fenAfterUserMove,
@@ -631,19 +638,25 @@ async function handleBotConnection(ws: WebSocket, user: AuthedUser) {
         const active = session;
         await runOnAnalysisEngine(active, async () => {
           if (session !== active || !socketAuthorized(ws)) return;
+          if (active.saved || active.chess.fen() !== fenBefore) {
+            send(ws, 'preview_result', { ok: false, message: 'position_changed' }); return;
+          }
           try {
-            const a = await ensureAnalysisEngine(active);
+            const a = await ensureAnalysisEngine(active, () => session === active && socketAuthorized(ws));
             if (session !== active || !socketAuthorized(ws)) return;
             const result = await quickClassify({
               engine: a, fenBefore, fenAfter,
               moveUci: uci, depth: 10,
             });
             if (session !== active || !socketAuthorized(ws)) return;
+            if (active.saved || active.chess.fen() !== fenBefore) {
+              send(ws, 'preview_result', { ok: false, message: 'position_changed' }); return;
+            }
             send(ws, 'preview_result', { ok: true, uci, ...result });
           } catch (err) {
             send(ws, 'preview_result', { ok: false, message: (err as Error).message });
           }
-        });
+        }, message => send(ws, 'preview_result', { ok: false, message }));
       } else if (type === 'resign' && session) {
         await endBotGame(ws, session, session.userColor === 'white' ? '0-1' : '1-0', 'resignation');
       } else if (type === 'request_hint' && session) {
@@ -653,16 +666,22 @@ async function handleBotConnection(ws: WebSocket, user: AuthedUser) {
         const active = session;
         await runOnAnalysisEngine(active, async () => {
           if (session !== active || !socketAuthorized(ws)) return;
+          if (active.saved || active.chess.fen() !== fen) {
+            send(ws, 'hint', { best_uci: null, error: 'position_changed' }); return;
+          }
           try {
-            const a = await ensureAnalysisEngine(active);
+            const a = await ensureAnalysisEngine(active, () => session === active && socketAuthorized(ws));
             if (session !== active || !socketAuthorized(ws)) return;
             const ev = await a.evaluate(fen, 12);
             if (session !== active || !socketAuthorized(ws)) return;
+            if (active.saved || active.chess.fen() !== fen) {
+              send(ws, 'hint', { best_uci: null, error: 'position_changed' }); return;
+            }
             send(ws, 'hint', { best_uci: ev.bestMoveUci, eval_cp: ev.cp });
           } catch (err) {
             send(ws, 'hint', { best_uci: null, error: (err as Error).message });
           }
-        });
+        }, error => send(ws, 'hint', { best_uci: null, error }));
       }
     } catch (err) {
       send(ws, 'error', { message: err instanceof Error ? err.message : String(err) });
@@ -674,7 +693,7 @@ async function handleBotConnection(ws: WebSocket, user: AuthedUser) {
     sessionGen++;
     if (session) {
       session.engine.quit().catch(() => { /* ignore */ });
-      if (session.analysisEngine) session.analysisEngine.quit().catch(() => { /* ignore */ });
+      stopLiveAnalysis(session);
     }
   });
 }
@@ -776,9 +795,7 @@ async function endBotGame(ws: WebSocket, session: BotSession, result: '1-0' | '0
   session.engine.quit().catch(() => { /* ignore */ });
   // Through the analysis queue: the last move's classification may still be
   // running on this engine ("engine not started" in the log otherwise).
-  void runOnAnalysisEngine(session, async () => {
-    await session.analysisEngine?.quit().catch(() => { /* ignore */ });
-  });
+  void session.analysisQueue.seal().then(() => session.analysisEngine?.quit()).catch(() => {});
   setImmediate(async () => {
     try {
       const source = loadAnalysisGameSource(db, gameId);
@@ -876,7 +893,7 @@ async function handlePvpConnection(ws: WebSocket, user: AuthedUser, gameId: numb
   if (session && (session.persistedPgn !== row.pgn || session.persistedWhiteRevision !== whiteRevision ||
     session.persistedBlackRevision !== blackRevision)) {
     for (const player of [session.white, session.black]) player.ws?.close(4000,'session_replaced');
-    void session.analysisEngine?.quit().catch(() => {});
+    stopLiveAnalysis(session);
     pvpSessions.delete(whiteGameId);
     session = undefined;
   }
@@ -933,7 +950,7 @@ async function handlePvpConnection(ws: WebSocket, user: AuthedUser, gameId: numb
       rated: !!row.rated,
       saved: Boolean(row.result && row.result !== 'unknown'),
       analysisEngine: null,
-      analysisQueue: Promise.resolve(),
+      analysisQueue: new BoundedAnalysisQueue(),
       drawOffer: null,
       takebackRequest: null,
     };
@@ -1050,18 +1067,25 @@ async function handlePvpConnection(ws: WebSocket, user: AuthedUser, gameId: numb
         if (!m) { send(ws, 'preview_result', { ok: false, message: 'illegal' }); return; }
         const fenAfter = probe.fen();
         await runOnAnalysisEngine(session, async () => {
-          if (!socketAuthorized(ws)) return;
+          if (me.ws !== ws || !socketAuthorized(ws)) return;
+          if (session!.saved || session!.chess.fen() !== fenBefore) {
+            send(ws, 'preview_result', { ok: false, message: 'position_changed' }); return;
+          }
           try {
-            const a = await ensureAnalysisEngine(session!);
+            const a = await ensureAnalysisEngine(session!, () => me.ws === ws && !session!.saved && socketAuthorized(ws));
             const result = await quickClassify({
               engine: a, fenBefore, fenAfter,
               moveUci: uci, depth: 10,
             });
+            if (me.ws !== ws || !socketAuthorized(ws)) return;
+            if (session!.saved || session!.chess.fen() !== fenBefore) {
+              send(ws, 'preview_result', { ok: false, message: 'position_changed' }); return;
+            }
             send(ws, 'preview_result', { ok: true, uci, ...result });
           } catch (err) {
             send(ws, 'preview_result', { ok: false, message: (err as Error).message });
           }
-        });
+        }, message => { if (me.ws === ws) send(ws, 'preview_result', { ok: false, message }); });
       } else if (type === 'resign') {
         if (session.saved) return;
         await endPvpGame(session, myColor === 'white' ? '0-1' : '1-0', 'resignation');
@@ -1150,15 +1174,22 @@ async function handlePvpConnection(ws: WebSocket, user: AuthedUser, gameId: numb
         if (!isMyTurn) { send(ws, 'hint', { best_uci: null, error: 'not_your_turn' }); return; }
         const fen = session.chess.fen();
         await runOnAnalysisEngine(session, async () => {
-          if (!socketAuthorized(ws)) return;
+          if (me.ws !== ws || !socketAuthorized(ws)) return;
+          if (session!.saved || session!.chess.fen() !== fen) {
+            send(ws, 'hint', { best_uci: null, error: 'position_changed' }); return;
+          }
           try {
-            const a = await ensureAnalysisEngine(session!);
+            const a = await ensureAnalysisEngine(session!, () => me.ws === ws && !session!.saved && socketAuthorized(ws));
             const ev = await a.evaluate(fen, 12);
+            if (me.ws !== ws || !socketAuthorized(ws)) return;
+            if (session!.saved || session!.chess.fen() !== fen) {
+              send(ws, 'hint', { best_uci: null, error: 'position_changed' }); return;
+            }
             send(ws, 'hint', { best_uci: ev.bestMoveUci, eval_cp: ev.cp });
           } catch (err) {
             send(ws, 'hint', { best_uci: null, error: (err as Error).message });
           }
-        });
+        }, error => { if (me.ws === ws) send(ws, 'hint', { best_uci: null, error }); });
       }
     } catch (err) {
       send(ws, 'error', { message: err instanceof Error ? err.message : String(err) });
@@ -1170,6 +1201,7 @@ async function handlePvpConnection(ws: WebSocket, user: AuthedUser, gameId: numb
     // Closing an obsolete tab does not mean the player went offline.
     if (me.ws !== ws) return;
     me.ws = null;
+    if (!opp.ws) void session.analysisEngine?.quit().catch(() => {});
     if (opp.ws) send(opp.ws, 'opponent_status', { online: false });
     // If neither side connected and game not saved, keep session for reconnect (ephemeral)
     // GC: drop after a while if both gone — left simple for v1.
@@ -1253,7 +1285,7 @@ async function endPvpGame(session: PvpSession, result: '1-0' | '0-1' | '1/2-1/2'
       send(player.ws,'game_saved',{game_id:id});
     }
   }
-  if (session.analysisEngine) session.analysisEngine.quit().catch(() => { /* ignore */ });
+  stopLiveAnalysis(session);
   // Retain the saved in-memory session for the existing rematch protocol.
   // Its normal idle TTL will clean it up.
   if (!receipt.newlyCommitted) return;

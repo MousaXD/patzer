@@ -94,7 +94,7 @@ export function parseChessApiResponse(body: unknown, fen: string): EngineMultiEv
   // A zero-distance mate can only be a terminal checkmate, already handled by
   // terminalEval (which returns no best move). Fractional mate lengths are
   // likewise invalid; neither can be promoted into a winning score.
-  const mate = rawMate !== null && Number.isSafeInteger(rawMate) && rawMate !== 0 ? rawMate * sign : null;
+  const mate = rawMate !== null && Number.isSafeInteger(rawMate) && rawMate !== 0 && Math.abs(rawMate) <= 999 ? rawMate * sign : null;
   const rawCp = j.centipawns == null ? null : Number(j.centipawns);
   const cp = mate === null && rawCp !== null && Number.isFinite(rawCp) ? rawCp * sign : null;
   if (cp === null && mate === null) throw new Error('chessapi: no score');
@@ -159,6 +159,8 @@ export class ChessApiEngine implements AnalysisEngine {
   // provider outage (or a legal en-passant that the API cannot represent)
   // must fail the review rather than silently switch halfway through.
   private fallback: StockfishEngine | null = null;
+  private startingFallback: StockfishEngine | null = null;
+  private closing: Promise<void> | null = null;
   private options: [string, string | number][] = [];
   private remoteUsed = false;
   private searchActive = false;
@@ -185,8 +187,8 @@ export class ChessApiEngine implements AnalysisEngine {
     if (this.searchActive) throw new Error('engine_busy');
     if (this.closed) throw new Error('engine_not_ready');
     // Remembered for the fallback engine; meaningless to the API.
-    this.options.push([name, value]);
     if (this.fallback) await this.fallback.setOption(name, value);
+    this.options.push([name, value]);
   }
 
   async newGame(): Promise<void> {
@@ -240,12 +242,16 @@ export class ChessApiEngine implements AnalysisEngine {
   }
 
   async quit(): Promise<void> {
+    if (this.closing) return this.closing;
     this.closed = true;
     for (const controller of this.requests) controller.abort();
     this.requests.clear();
-    const f = this.fallback;
-    this.fallback = null;
-    if (f) await f.quit();
+    // A fallback can be blocked in the initial UCI handshake before it is
+    // ready to publish. Cancel and reap that child too, not just the published
+    // engine. Do not release the closing promise on a signal alone.
+    const f = this.fallback ?? this.startingFallback;
+    this.closing = f ? f.quit() : Promise.resolve();
+    return this.closing;
   }
 
   private async query(fen: string, depth: number, n = 1): Promise<EngineMultiEval> {
@@ -277,7 +283,9 @@ export class ChessApiEngine implements AnalysisEngine {
   private async startFallback(): Promise<void> {
     // Throws "Stockfish binary not found" when there is no local engine at
     // all — the analysis then fails loudly instead of silently half-finishing.
+    if (this.closed) throw new Error('engine_terminated');
     const e = new StockfishEngine();
+    this.startingFallback = e;
     try {
       await e.start();
       for (const [k, v] of this.options) await e.setOption(k, v);
@@ -287,6 +295,8 @@ export class ChessApiEngine implements AnalysisEngine {
     } catch (error) {
       await e.quit();
       throw error;
+    } finally {
+      if (this.startingFallback === e) this.startingFallback = null;
     }
   }
 }
