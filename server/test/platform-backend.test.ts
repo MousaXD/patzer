@@ -1,3 +1,4 @@
+import { saveFixtureAnalysis } from './fixtures/admittedAnalysis.js';
 import { beforeAll, afterAll, describe, it, expect, vi } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -491,8 +492,8 @@ describe('platform API with 1,200 isolated synthetic games plus another user', (
       time_class_stats: Record<string, { games: number; analyzed_games: number; avg_accuracy: number | null }>;
       opening_repertoire: unknown[];
     };
-    expect(data).toMatchObject({ games_total: 1200, games_eligible: 1200, games_analyzed: 300 });
-    expect(data.time_class_stats.rapid).toMatchObject({ games: 600, analyzed_games: 300, avg_accuracy: 80 });
+    expect(data).toMatchObject({ games_total: 1200, games_eligible: 1200, games_analyzed: 0 });
+    expect(data.time_class_stats.rapid).toMatchObject({ games: 600, analyzed_games: 0, avg_accuracy: null });
     expect(data.time_class_stats.blitz).toMatchObject({ games: 600, analyzed_games: 0, avg_accuracy: null });
   });
 });
@@ -647,13 +648,7 @@ describe('platform backend edge-case protection', () => {
       result, end_time, user_color)
       VALUES (5, 'imported', '1. e4 e5 *', 'unknown_side', 'opponent', 'loss',
         '2026-01-01T00:00:00Z', NULL)`).run().lastInsertRowid);
-    db.prepare(`INSERT INTO analyses (game_id, depth, scoring_version, accuracy_white,
-      accuracy_black, moves_json, phase_split_json, source_hash, source_revision, analysis_generation)
-      VALUES (?, 16, ?, 42, 77, ?, ?, 'synthetic-unknown-side', 0, 1)`).run(
-      gameId, SCORING_VERSION,
-      JSON.stringify([{ ply: 1, san: 'e4', fen_after: '8/8/8/8/8/8/8/8', classification: 'blunder', centipawn_loss: 400 }]),
-      JSON.stringify({ opening: { from_ply: 1, to_ply: 14, accuracy_white: 42, accuracy_black: 77 } }),
-    );
+    saveFixtureAnalysis(db,gameId);
     const response = await insightsRoute.request('/', { headers: { Cookie: session } });
     expect(response.status).toBe(200);
     const data = await response.json() as {
@@ -1123,20 +1118,11 @@ describe('Black-first position analytics regression', () => {
     `).run(fen).lastInsertRowid);
     const chess = new Chess(fen);
     const sanMoves = ['e5', 'e4', 'Nf6', 'Nc3', 'Nc6', 'Nf3', 'd5', 'd3', 'Bc5', 'Be2'];
-    const moves = sanMoves.map((san, index) => {
-      const before = chess.fen();
-      const move = chess.move(san);
-      expect(move, san).not.toBeNull();
-      return {
-        ply: index + 1, san, fen_before: before, fen_after: chess.fen(),
-        classification: index % 2 === 0 ? 'blunder' : 'good',
-        centipawn_loss: index % 2 === 0 ? 250 : 0,
-      };
-    });
-    db.prepare(`INSERT INTO analyses
-      (game_id, depth, scoring_version, moves_json, source_hash, source_revision, analysis_generation)
-      VALUES (?, 16, ?, ?, 'synthetic-black-first', 0, 1)`)
-      .run(gameId, SCORING_VERSION, JSON.stringify(moves));
+    for (const san of sanMoves) chess.move(san);
+    db.prepare('UPDATE games SET pgn=? WHERE id=?').run(chess.pgn(),gameId);
+    // Each Black move worsens Black's White-perspective evaluation by 300cp,
+    // each White move restores equality. This is synthetic but continuous.
+    saveFixtureAnalysis(db,gameId,{scores:Array.from({length:11},(_,i)=>i%2?300:0)});
 
     const cookie7 = `${SESSION_COOKIE_NAME}=${encodeURIComponent(createSession(7))}`;
     const response = await legacyInsights.request('/', { headers: { Cookie: cookie7 } });

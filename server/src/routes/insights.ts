@@ -4,33 +4,23 @@
 import { Hono } from 'hono';
 import { db } from '../db.js';
 import { requireAuth } from '../auth/middleware.js';
-import { readAnalysisMoves, readPhaseSplit } from './analysisData.js';
-import { SCORING_VERSION } from '../chess/classifier.js';
+import { admitUserAnalysis, measuredUserAccuracy, hasMeasuredAccuracy, USER_ANALYSIS_COLUMNS, CURRENT_USER_EVIDENCE_SQL, type UserAnalysisRow } from '../chess/currentUserAnalysis.js';
+import { moveActor } from '../chess/moveActor.js';
 import type { Classification, GamePhase, PhaseSplit } from '../types.js';
 
 const router = new Hono();
 router.use('*', requireAuth);
-
-interface AnalysisRow {
-  game_id: number;
-  user_color: 'white' | 'black' | null;
-  start_fen: string | null;
-  moves_json: string;
-  phase_split_json: string | null;
-}
 
 interface PhaseAcc { count: number; pos: number }
 
 router.get('/', (c) => {
   const me = c.get('user');
   const rows = db.prepare(`
-    SELECT a.game_id, g.user_color, g.start_fen, a.moves_json, a.phase_split_json
+    SELECT ${USER_ANALYSIS_COLUMNS}
     FROM analyses a JOIN games g ON g.id = a.game_id
-    WHERE g.user_id = ? AND a.scoring_version >= ?
-      AND a.source_hash IS NOT NULL AND a.source_revision = g.source_revision
-      AND a.analysis_generation > 0
+    WHERE g.user_id = ? AND (${CURRENT_USER_EVIDENCE_SQL})
     ORDER BY g.end_time DESC, g.id DESC
-  `).iterate(me.id, SCORING_VERSION) as IterableIterator<AnalysisRow>;
+  `).iterate(me.id) as IterableIterator<UserAnalysisRow>;
 
   // Aggregate per (phase, classification, user-side only)
   const phaseStats: Record<GamePhase, Record<Classification, number>> = {
@@ -46,37 +36,22 @@ router.get('/', (c) => {
 
   let analyzedCount = 0;
   for (const r of rows) {
+    const admitted=admitUserAnalysis(r);
+    if (admitted.status!=='valid') continue;
     analyzedCount++;
-    const moves = readAnalysisMoves(r.moves_json);
-    const split = readPhaseSplit(r.phase_split_json);
-    // Legacy imported games can have an unknown player side; never
-    // attribute white's move quality or phase accuracy to that user.
+    const {moves,phase_split:split}=admitted.analysis;
     if (r.user_color !== 'white' && r.user_color !== 'black') continue;
     const userColor = r.user_color;
-
-    if (split?.opening) {
-      const acc = userColor === 'white' ? split.opening.accuracy_white : split.opening.accuracy_black;
-      phaseAcc.opening.pos += acc; phaseAcc.opening.count++;
+    if (measuredUserAccuracy(r,admitted.analysis)!==null) {
+      for (const phase of ['opening','middlegame','endgame'] as const) {
+        const segment=split?.[phase];
+        if (!segment || !hasMeasuredAccuracy(moves.slice(segment.from_ply-1,segment.to_ply),userColor)) continue;
+        const acc=userColor==='white'?segment.accuracy_white:segment.accuracy_black;
+        phaseAcc[phase].pos+=acc;phaseAcc[phase].count++;
+      }
     }
-    if (split?.middlegame) {
-      const acc = userColor === 'white' ? split.middlegame.accuracy_white : split.middlegame.accuracy_black;
-      phaseAcc.middlegame.pos += acc; phaseAcc.middlegame.count++;
-    }
-    if (split?.endgame) {
-      const acc = userColor === 'white' ? split.endgame.accuracy_white : split.endgame.accuracy_black;
-      phaseAcc.endgame.pos += acc; phaseAcc.endgame.count++;
-    }
-
     for (const m of moves) {
-      // An analysis ply is relative to its PGN: a game opened from a custom
-      // FEN may have Black to move first. The position immediately before the
-      // move is the authoritative player side, unlike odd/even ply parity.
-      // For older standard-start caches that omit fen_before, parity remains
-      // valid; for custom starts without a trustworthy side, skip the move.
-      const fenTurn = typeof m.fen_before === 'string' ? m.fen_before.split(' ')[1] : null;
-      const side = fenTurn === 'w' ? 'white' : fenTurn === 'b' ? 'black'
-        : r.start_fen ? null : (m.ply % 2 === 1 ? 'white' : 'black');
-      if (side !== userColor) continue;
+      if (moveActor(m.fen_before)!==userColor || m.eval_before_cp===null || m.eval_after_cp===null) continue;
       const phase = phaseFor(m.ply, split);
       phaseStats[phase][m.classification]++;
       // Hung pieces: cp_loss ≥ 200 (a piece + change worth)
@@ -109,8 +84,8 @@ router.get('/', (c) => {
     const pct = hungPiecesCount / Math.max(1, totalUserMoves);
     weak.push({
       key: 'hung_pieces', count: hungPiecesCount, pct,
-      headline_en: `Hung pieces remain your most expensive habit — ${hungPiecesCount} moves lost ≥2 pawns of material.`,
-      headline_bg: `Висящите фигури са скъпият ти навик — в ${hungPiecesCount} хода загуби ≥2 пешки материал.`,
+      headline_en: `${hungPiecesCount} of your moves lost at least 200 centipawns of engine evaluation.`,
+      headline_bg: `${hungPiecesCount} твои хода загубиха поне 200 сантипешки от оценката на двигателя.`,
     });
   }
   // Back-rank
@@ -128,8 +103,8 @@ router.get('/', (c) => {
     if (openingTotal >= 8 && openingBlunders / Math.max(1, openingTotal) >= 0.10) {
       weak.push({
         key: 'opening_pitfalls', count: openingBlunders, pct: openingBlunders / openingTotal,
-        headline_en: `Your openings leak — ${openingBlunders} mistakes/blunders before move 15.`,
-        headline_bg: `Дебютите ти текат — ${openingBlunders} грешки/блъндъра преди 15-и ход.`,
+        headline_en: `Your openings leak — ${openingBlunders} mistakes/blunders in the opening phase.`,
+        headline_bg: `Дебютите ти текат — ${openingBlunders} грешки/блъндъра в дебютната фаза.`,
       });
     }
   }
@@ -140,6 +115,7 @@ router.get('/', (c) => {
 
   return c.json({
     games_analyzed: analyzedCount,
+    phase_samples: { opening:phaseAcc.opening.count,middlegame:phaseAcc.middlegame.count,endgame:phaseAcc.endgame.count },
     weak_spots: weak.slice(0, 4),
     phase_accuracy: {
       opening: phaseAcc.opening.count ? Math.round((phaseAcc.opening.pos / phaseAcc.opening.count) * 10) / 10 : 0,

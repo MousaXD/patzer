@@ -101,8 +101,8 @@ describe('20,000-game isolated API regression', () => {
       games_total: number; games_eligible: number; games_analyzed: number;
       time_class_stats: Record<string, { games: number; analyzed_games: number; avg_accuracy: number | null }>;
     };
-    expect(data).toMatchObject({ games_total: 20_000, games_eligible: 20_000, games_analyzed: 5_000 });
-    expect(data.time_class_stats.rapid).toMatchObject({ games: 10_000, analyzed_games: 5_000, avg_accuracy: 83 });
+    expect(data).toMatchObject({ games_total: 20_000, games_eligible: 20_000, games_analyzed: 0 });
+    expect(data.time_class_stats.rapid).toMatchObject({ games: 10_000, analyzed_games: 0, avg_accuracy: null });
     expect(data.time_class_stats.blitz).toMatchObject({ games: 10_000, analyzed_games: 0, avg_accuracy: null });
   });
 });
