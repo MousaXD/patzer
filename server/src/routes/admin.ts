@@ -1,4 +1,6 @@
 import { Hono } from 'hono';
+import { getCookie } from 'hono/cookie';
+import { lookupUser, SESSION_COOKIE_NAME } from '../auth/sessions.js';
 import { z } from 'zod';
 import { db, getSetting, setSetting } from '../db.js';
 import { updateCheckEnabled, setUpdateCheckEnabled } from '../updates.js';
@@ -115,38 +117,37 @@ router.patch('/users/:id', async (c) => {
   const parsed = updateUserSchema.safeParse(body);
   if (!parsed.success) return c.json({ error: 'invalid_input' }, 400);
   const d = parsed.data;
-  const target = db.prepare('SELECT id, role FROM users WHERE id = ?').get(id) as { id: number; role: Role } | undefined;
-  if (!target) return c.json({ error: 'not_found' }, 404);
-
-  if (d.password) {
-    const hash = await hashPassword(d.password);
-    db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(hash, id);
-    // Revoke active sessions so compromised cookies cannot outlive a password reset.
-    db.prepare('DELETE FROM sessions WHERE user_id = ?').run(id);
-  }
-  if (d.role) {
-    // Block demoting the only admin — the same guard DELETE has — otherwise a
-    // single misclick on the last admin permanently locks the console.
+  const hash = d.password ? await hashPassword(d.password) : null;
+  const outcome = db.transaction(() => {
+    const current = lookupUser(getCookie(c, SESSION_COOKIE_NAME));
+    if (!current || current.id !== c.get('user').id) return { error: 'unauthorized', status: 401 } as const;
+    if (current.role !== 'admin') return { error: 'forbidden', status: 403 } as const;
+    const target = db.prepare('SELECT id, role FROM users WHERE id = ?').get(id) as { id: number; role: Role } | undefined;
+    if (!target) return { error: 'not_found', status: 404 } as const;
     if (d.role === 'user' && target.role === 'admin') {
-      const adminCount = (db.prepare(`SELECT COUNT(*) c FROM users WHERE role = 'admin'`).get() as { c: number }).c;
-      if (adminCount <= 1) return c.json({ error: 'last_admin' }, 400);
+      const adminCount = (db.prepare("SELECT COUNT(*) c FROM users WHERE role='admin'").get() as {c:number}).c;
+      if (adminCount <= 1) return { error: 'last_admin', status: 400 } as const;
     }
-    db.prepare('UPDATE users SET role = ? WHERE id = ?').run(d.role, id);
-    if (d.role === 'user' && target.role === 'admin') {
-      db.prepare('DELETE FROM sessions WHERE user_id = ?').run(id);
+    if (hash !== null) db.prepare('UPDATE users SET password_hash=? WHERE id=?').run(hash,id);
+    if (d.role) db.prepare('UPDATE users SET role=? WHERE id=?').run(d.role,id);
+    if (hash !== null || (d.role === 'user' && target.role === 'admin')) {
+      db.prepare('DELETE FROM sessions WHERE user_id=?').run(id);
     }
-  }
-
-  const profileFields: string[] = [];
-  const profileValues: (string | number)[] = [];
-  for (const k of ['display_name', 'avatar_emoji', 'language', 'audience', 'coach_behavior'] as const) {
-    if (d[k] !== undefined) { profileFields.push(`${k} = ?`); profileValues.push(d[k] as string); }
-  }
-  if (d.tts_enabled !== undefined) { profileFields.push('tts_enabled = ?'); profileValues.push(d.tts_enabled ? 1 : 0); }
-  if (profileFields.length) {
-    profileValues.push(id);
-    db.prepare(`UPDATE profiles SET ${profileFields.join(', ')} WHERE user_id = ?`).run(...profileValues);
-  }
+    const profileFields: string[] = [];
+    const profileValues: (string | number)[] = [];
+    for (const k of ['display_name', 'avatar_emoji', 'language', 'audience', 'coach_behavior'] as const) {
+      if (d[k] !== undefined) { profileFields.push(`${k} = ?`); profileValues.push(d[k] as string); }
+    }
+    if (d.tts_enabled !== undefined) { profileFields.push('tts_enabled = ?'); profileValues.push(d.tts_enabled ? 1 : 0); }
+    if (profileFields.length) {
+      profileValues.push(id);
+      if (db.prepare(`UPDATE profiles SET ${profileFields.join(', ')} WHERE user_id = ?`).run(...profileValues).changes !== 1) {
+        throw new Error('admin_profile_missing');
+      }
+    }
+    return { ok: true } as const;
+  }).immediate();
+  if ('error' in outcome) return c.json({ error: outcome.error }, outcome.status);
   return c.json({ ok: true });
 });
 

@@ -5,7 +5,7 @@ import { z } from 'zod';
 import { db, getSetting, userCount } from '../db.js';
 import { config } from '../config.js';
 import { hashPassword, verifyPassword } from '../auth/passwords.js';
-import { issueToken, consumeToken } from '../auth/tokens.js';
+import { issueToken, consumeToken, tokenIsUsable } from '../auth/tokens.js';
 import {
   signupMode,
   findInvite,
@@ -154,31 +154,29 @@ router.post('/login', async (c) => {
     return c.json({ error: 'invalid_credentials' }, 401);
   }
 
-  // Gate unverified accounts only when an admin has turned verification on AND
-  // a working mailer exists — otherwise enforcing it would strand users with no
-  // way to ever verify. Accounts with no email have nothing to verify and pass.
-  if (
-    getSetting('require_email_verification') === '1' &&
-    isMailerConfigured() &&
-    row.email &&
-    !row.email_verified
-  ) {
-    console.warn(`[auth] login_blocked ip=${ip} user=${username} reason=email_unverified`);
-    return c.json({ error: 'email_unverified' }, 403);
-  }
-
-  // Rotate: any cookie they were carrying gets replaced; the old token (if it
-  // was a valid session) is destroyed so a stolen pre-login cookie can't ride
-  // the freshly-authenticated identity.
+  // Password verification yielded to the event loop. Re-read the exact
+  // credential and current authority under the same lock as session issuance.
   const existing = getCookie(c, SESSION_COOKIE_NAME);
-  if (existing) destroySession(existing);
-
-  const cookie = createSession(row.id);
-  setCookie(c, SESSION_COOKIE_NAME, cookie, sessionCookieOpts());
-
-  console.log(`[auth] login_ok ip=${ip} user=${username} role=${row.role}`);
-  const profile = db.prepare('SELECT * FROM profiles WHERE user_id = ?').get(row.id) as Profile;
-  return c.json({ user: { id: row.id, username: row.username, role: row.role, profile } });
+  const outcome = db.transaction(() => {
+    const current = db.prepare('SELECT id,username,password_hash,role,email,email_verified FROM users WHERE id=?')
+      .get(row.id) as typeof row | undefined;
+    if (!current || current.username !== row.username || current.password_hash !== row.password_hash) {
+      return { error: 'invalid_credentials', status: 401 } as const;
+    }
+    if (getSetting('require_email_verification') === '1' && isMailerConfigured()
+      && current.email && !current.email_verified) {
+      return { error: 'email_unverified', status: 403 } as const;
+    }
+    const profile = db.prepare('SELECT * FROM profiles WHERE user_id=?').get(current.id) as Profile | undefined;
+    if (!profile) return { error: 'invalid_credentials', status: 401 } as const;
+    if (existing) destroySession(existing);
+    const cookie = createSession(current.id);
+    return { cookie, user: { id: current.id, username: current.username, role: current.role, profile } };
+  }).immediate();
+  if ('error' in outcome) return c.json({ error: outcome.error }, outcome.status);
+  setCookie(c, SESSION_COOKIE_NAME, outcome.cookie, sessionCookieOpts());
+  console.log(`[auth] login_ok ip=${ip} user=${username} role=${outcome.user.role}`);
+  return c.json({ user: outcome.user });
 });
 
 router.post('/logout', async (c) => {
@@ -459,19 +457,17 @@ router.post('/reset', async (c) => {
   const parsed = resetSchema.safeParse(body);
   if (!parsed.success) return c.json({ error: 'invalid_input', details: parsed.error.flatten() }, 400);
 
-  const userId = consumeToken(parsed.data.token, 'reset');
-  if (userId === null) return c.json({ error: 'invalid_or_expired' }, 400);
-
+  if (!tokenIsUsable(parsed.data.token, 'reset')) return c.json({ error: 'invalid_or_expired' }, 400);
   const hash = await hashPassword(parsed.data.password);
-  db.transaction(() => {
-    db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(hash, userId);
-    // Reaching a reset link proves control of the inbox — clear the unverified
-    // flag too so a "forgot password" also completes verification.
-    db.prepare('UPDATE users SET email_verified = 1 WHERE id = ?').run(userId);
-    // Nuke every existing session: if the reset was triggered because the
-    // account was compromised, this is what actually evicts the attacker.
-    db.prepare('DELETE FROM sessions WHERE user_id = ?').run(userId);
-  })();
+  const userId = db.transaction(() => {
+    const id = consumeToken(parsed.data.token, 'reset');
+    if (id === null) return null;
+    const updated = db.prepare('UPDATE users SET password_hash=?, email_verified=1 WHERE id=?').run(hash, id);
+    if (updated.changes !== 1) throw new Error('reset_user_missing');
+    db.prepare('DELETE FROM sessions WHERE user_id=?').run(id);
+    return id;
+  }).immediate();
+  if (userId === null) return c.json({ error: 'invalid_or_expired' }, 400);
   console.log(`[auth] reset_completed user_id=${userId}`);
   return c.json({ ok: true });
 });
@@ -482,9 +478,15 @@ router.post('/verify', async (c) => {
     ? (body as { token: string }).token
     : '';
   if (!token) return c.json({ error: 'invalid_or_expired' }, 400);
-  const userId = consumeToken(token, 'verify');
+  const userId = db.transaction(() => {
+    const id = consumeToken(token, 'verify');
+    if (id === null) return null;
+    if (db.prepare('UPDATE users SET email_verified=1 WHERE id=?').run(id).changes !== 1) {
+      throw new Error('verify_user_missing');
+    }
+    return id;
+  }).immediate();
   if (userId === null) return c.json({ error: 'invalid_or_expired' }, 400);
-  db.prepare('UPDATE users SET email_verified = 1 WHERE id = ?').run(userId);
   console.log(`[auth] email_verified user_id=${userId}`);
   return c.json({ ok: true });
 });
