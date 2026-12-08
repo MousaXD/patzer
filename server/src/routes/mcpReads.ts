@@ -5,7 +5,7 @@ import { admitStoredAnalysis } from '../chess/analysisSource.js';
 import type { StoredAnalysisRow } from '../chess/analysisSource.js';
 import type { AnalysisGameSource } from '../chess/analysisSource.js';
 import { completedReplay as replay, loadBoundedGame } from '../mcp/completedGame.js';
-import { MAX_ANALYSIS_JSON } from '../chess/analysisEvidence.js';
+import { MAX_ANALYSIS_JSON, MAX_ENGINE_PROVENANCE_JSON } from '../chess/analysisEvidence.js';
 
 const router = new Hono();
 router.use('*', requireAuth);
@@ -48,14 +48,15 @@ function project(id: number, owner: number) {
       estimated_elo_white, estimated_elo_black, performance_white, performance_black,
       opening_eco, opening_name,
       moves_json, key_moments_json, phase_split_json, source_hash, source_revision,
-      analysis_generation, scoring_version FROM analyses WHERE game_id = ?
+      analysis_generation, scoring_version, engine_provenance_json FROM analyses WHERE game_id = ?
       AND length(CAST(moves_json AS BLOB)) <= ?
       AND COALESCE(length(CAST(key_moments_json AS BLOB)),0) <= ?
       AND COALESCE(length(CAST(phase_split_json AS BLOB)),0) <= ?
       AND COALESCE(length(CAST(opening_eco AS BLOB)),0) <= 32
       AND COALESCE(length(CAST(opening_name AS BLOB)),0) <= 256
-      AND COALESCE(length(CAST(source_hash AS BLOB)),0) <= 64`)
-      .get(id, MAX_ANALYSIS_JSON, MAX_ANALYSIS_JSON, MAX_ANALYSIS_JSON) as StoredAnalysisRow | undefined;
+      AND COALESCE(length(CAST(source_hash AS BLOB)),0) <= 64
+      AND COALESCE(length(CAST(engine_provenance_json AS BLOB)),0) <= ?`)
+      .get(id, MAX_ANALYSIS_JSON, MAX_ANALYSIS_JSON, MAX_ANALYSIS_JSON, MAX_ENGINE_PROVENANCE_JSON) as StoredAnalysisRow | undefined;
     const oversized = !analysis && !!db.prepare('SELECT 1 FROM analyses WHERE game_id=?').get(id);
     return { game, analysis, oversized };
   })();
@@ -65,6 +66,25 @@ function project(id: number, owner: number) {
   const evidence = snapshot.oversized ? { status: 'invalid' as const, reason: 'analysis_malformed' as const }
     : admitStoredAnalysis(snapshot.game, snapshot.analysis);
   const analysis = evidence.status === 'valid' ? evidence.analysis : null;
+  const provenance = analysis?.engine_provenance;
+  // Summarize validated coverage rather than returning the entire timeline.
+  // A current source is not a claim that an unknown historical build is known.
+  const searched = provenance?.positions.filter(p => p.kind === 'search') ?? [];
+  const engine = provenance ? {
+    version: provenance.version,
+    configured_backend: provenance.configured_backend,
+    actual_backend: provenance.actual_backend,
+    local: provenance.local,
+    score_perspective: provenance.score_perspective,
+    requested_depth: provenance.requested_depth,
+    requested_multipv: provenance.requested_multipv,
+    coverage: {
+      positions: provenance.positions.length,
+      searched: searched.length,
+      min_search_depth: searched.length ? Math.min(...searched.map(p => p.depth)) : null,
+      reached_requested_depth: searched.filter(p => p.depth >= provenance.requested_depth).length,
+    },
+  } : null;
   const moments = analysis?.key_moments.slice(0, 10).flatMap(moment => {
     const move = analysis.moves[moment.ply - 1];
     if (!move) return [];
@@ -80,7 +100,7 @@ function project(id: number, owner: number) {
     game, evidence_status: evidence.status === 'valid' ? 'current' : evidence.status,
     evidence_reason: 'reason' in evidence ? evidence.reason : null,
     analysis: evidence.status === 'valid' ? { ...evidence.stamp, depth: evidence.analysis.depth,
-      engine_provenance: null, evaluated_plies: evidence.analysis.moves.length, key_moments: moments } : null };
+      engine_provenance: engine, evaluated_plies: evidence.analysis.moves.length, key_moments: moments } : null };
 }
 
 router.get('/games/:id', (c) => {

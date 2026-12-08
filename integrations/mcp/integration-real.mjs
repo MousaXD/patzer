@@ -54,7 +54,12 @@ try {
   assert.equal(typeof analysis.accuracy_white,'number');
   console.log('PASS: actual game analysis and move classifications');
   const cached=await rpc(mcp,'tools/call',{name:'get_game_review',arguments:{game_id:id}});
-  assert.equal(JSON.parse(cached.result.content[0].text).review,null);
+  const cachedBody=JSON.parse(cached.result.content[0].text);
+  assert.equal(cachedBody.review,null);
+  assert.equal(cachedBody.evidence_status,'current');
+  assert.equal(cachedBody.analysis.engine_provenance.actual_backend,'local');
+  assert.match(cachedBody.analysis.engine_provenance.local.binary_sha256,/^[a-f0-9]{64}$/);
+  assert.equal(cachedBody.analysis.engine_provenance.coverage.positions,7);
   const prose=await rpc(mcp,'tools/call',{name:'generate_game_review',arguments:{game_id:id}});
   assert.equal(prose.result.isError,true);
   assert.match(prose.result.content[0].text,/legacy_mcp_review_generation_unavailable/);

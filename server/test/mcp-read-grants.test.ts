@@ -234,6 +234,20 @@ describe('local revocable MCP read grant', () => {
           analysis: { engine_provenance: null, evaluated_plies: 2 },
         });
       }
+      const descriptor = { version: 1, configured_backend: 'local', actual_backend: 'local',
+        local: { uci_name: 'Stockfish test', binary_sha256: 'a'.repeat(64), options_sent: { threads: 1, hash_mb: 16, skill_level: 20 } },
+        score_perspective: 'white', requested_depth: 8, requested_multipv: 3,
+        positions: Array.from({length:3}, () => ({depth:8,candidate_count:3,kind:'search'})) };
+      db.prepare('UPDATE analyses SET engine_provenance_json=? WHERE game_id=31').run(JSON.stringify(descriptor));
+      const observed = await (await req('/api/mcp-read/games/31', 'GET', headers)).json();
+      expect(observed).toMatchObject({evidence_status:'current',analysis:{engine_provenance:{
+        actual_backend:'local', local:descriptor.local, coverage:{positions:3,searched:3,min_search_depth:8,reached_requested_depth:3},
+      }}});
+      db.prepare("UPDATE analyses SET engine_provenance_json='null' WHERE game_id=31").run();
+      expect(await (await req('/api/mcp-read/games/31', 'GET', headers)).json()).toMatchObject({evidence_status:'invalid',analysis:null});
+      db.prepare('UPDATE analyses SET engine_provenance_json=? WHERE game_id=31').run(' '.repeat(256001));
+      expect(await (await req('/api/mcp-read/games/31', 'GET', headers)).json()).toMatchObject({evidence_status:'invalid',analysis:null});
+      db.prepare('UPDATE analyses SET engine_provenance_json=NULL WHERE game_id=31').run();
       db.prepare("UPDATE analyses SET moves_json='null' WHERE game_id=31").run();
       expect(await (await req('/api/mcp-read/games/31', 'GET', headers)).json())
         .toMatchObject({ evidence_status: 'invalid', analysis: null });
