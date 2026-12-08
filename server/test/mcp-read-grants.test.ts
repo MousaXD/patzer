@@ -110,15 +110,17 @@ describe('exclusive local analysis grant', () => {
       expect(allowed.status).toBe(200);
       expect(await allowed.json()).toMatchObject({ owner: 1, body: { game_id: 11 } });
       const fen = new Chess().fen();
-      expect((await post('/api/analyze/position', { fen })).status).toBe(200);
+      expect((await post('/api/analyze/position', { fen })).status).toBe(400);
+      expect((await post('/api/analyze/position', { fen, purpose: 'live' })).status).toBe(400);
+      expect((await post('/api/analyze/position', { fen, purpose: 'study' })).status).toBe(200);
       expect(effects).toBe(start + 2);
       db.prepare("INSERT INTO games(id,user_id,source,pgn,result,user_color,rated) VALUES(51,1,'pvp','1. e4 *',NULL,'white',1)").run();
-      expect((await post('/api/analyze/position', { fen })).status).toBe(403);
+      expect((await post('/api/analyze/position', { fen, purpose: 'study' })).status).toBe(403);
       expect((await post('/api/analyze', { game_id: 11 })).status).toBe(403);
       db.prepare('UPDATE games SET rated=0 WHERE id=51').run();
       expect((await post('/api/analyze', { game_id: 51 })).status).toBe(404);
       process.env.ENGINE_BACKEND = 'chessapi';
-      expect((await post('/api/analyze/position', { fen })).status).toBe(403);
+      expect((await post('/api/analyze/position', { fen, purpose: 'study' })).status).toBe(403);
       process.env.ENGINE_BACKEND = 'local';
       expect((await req('/api/mcp-grants/' + grant.id, 'DELETE', { Cookie: otherCookie })).status).toBe(404);
       expect((await req('/api/mcp-grants/' + grant.id, 'DELETE', { Cookie: ownerCookie })).status).toBe(200);
@@ -348,7 +350,8 @@ describe('legacy MCP server boundary', () => {
       expect((await req('/api/auth/logout', 'POST', headers, {})).status).toBe(403);
       expect((await req('/api/games/11/review', 'POST', headers, {})).status).toBe(403);
       expect(effects).toBe(before);
-      expect((await game(11)).status).toBe(200);
+      expect((await req('/api/analyze', 'POST', headers, { game_id: 11, force: true })).status).toBe(400);
+      expect((await req('/api/analyze', 'POST', headers, { game_id: 11, force: true, confirm_force: true })).status).toBe(200);
       expect(effects).toBe(before + 1);
       // Browser requests remain ordinary cookie requests, without the marker.
       delete process.env.PATZER_LOCAL_MCP_LEGACY;
@@ -368,13 +371,15 @@ describe('legacy MCP server boundary', () => {
     const before = effects;
     db.prepare("INSERT INTO games(id,user_id,source,pgn,result,user_color,rated) VALUES(41,1,'pvp','1. e4 *',NULL,'white',1)").run();
     try {
-      expect((await req('/api/analyze/position', 'POST', headers, {})).status).toBe(403);
+      expect((await req('/api/analyze/position', 'POST', headers, { fen: new Chess().fen(), purpose: 'post_game' })).status).toBe(403);
       expect((await req('/api/analyze', 'POST', headers, { game_id: 11 })).status).toBe(403);
       db.prepare('UPDATE games SET rated=0 WHERE id=41').run();
       expect((await req('/api/analyze', 'POST', headers, { game_id: 41 })).status).toBe(404);
       expect((await req('/api/mcp-read/games/41', 'GET', { Cookie: ownerCookie })).status).toBe(404);
       expect(effects).toBe(before);
-      expect((await req('/api/analyze/position', 'POST', headers, {})).status).toBe(200);
+      expect((await req('/api/analyze/position', 'POST', headers, { fen: new Chess().fen() })).status).toBe(400);
+      expect((await req('/api/analyze/position', 'POST', headers, { fen: new Chess().fen(), purpose: 'live' })).status).toBe(400);
+      expect((await req('/api/analyze/position', 'POST', headers, { fen: new Chess().fen(), purpose: 'post_game' })).status).toBe(200);
       expect(effects).toBe(before + 1);
     } finally {
       db.prepare('DELETE FROM games WHERE id=41').run();

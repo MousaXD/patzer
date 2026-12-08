@@ -67,8 +67,8 @@ let revoked = false;
 const defs = [
   { name: 'list_games', description: 'List a bounded recent window of your completed saved games. Read only; invalid records may be omitted.', inputSchema: { type: 'object', properties: { limit: { type: 'integer', minimum: 1, maximum: 100, description: 'Maximum recent candidates to scan' } }, additionalProperties: false } },
   { name: 'get_game', description: 'Retrieve bounded replay and current validated evidence for a completed saved game. No notes or PGN comments.', inputSchema: { type: 'object', properties: { game_id: { type: 'integer', minimum: 1 } }, required: ['game_id'], additionalProperties: false } },
-  { name: 'analyze_game', description: 'Run or retrieve Stockfish analysis for a saved game. Can use significant CPU.', inputSchema: { type: 'object', properties: { game_id: { type: 'integer', minimum: 1 }, depth: { type: 'integer', minimum: 8, maximum: 22, default: 16 }, force: { type: 'boolean', default: false } }, required: ['game_id'], additionalProperties: false } },
-  { name: 'analyze_position', description: 'Analyze a FEN position with Stockfish and return up to five principal variations.', inputSchema: { type: 'object', properties: { fen: { type: 'string', minLength: 10, maxLength: 180 }, depth: { type: 'integer', minimum: 8, maximum: 22, default: 16 }, lines: { type: 'integer', minimum: 1, maximum: 5, default: 3 } }, required: ['fen'], additionalProperties: false } },
+  { name: 'analyze_game', description: 'Run or retrieve Stockfish analysis for a saved game. Can use significant CPU. Legacy forced refresh requires separate explicit confirmation.', inputSchema: { type: 'object', properties: { game_id: { type: 'integer', minimum: 1 }, depth: { type: 'integer', minimum: 8, maximum: 22, default: 16 }, force: { type: 'boolean', default: false }, confirm_force: { type: 'boolean', description: 'Explicit confirmation of a legacy forced refresh; not available to scoped grants' } }, required: ['game_id'], additionalProperties: false } },
+  { name: 'analyze_position', description: 'Analyze a FEN for independent study or post-game review only; never during competitive play. Declare purpose explicitly.', inputSchema: { type: 'object', properties: { fen: { type: 'string', minLength: 10, maxLength: 128 }, purpose: { type: 'string', enum: ['study','post_game'] }, depth: { type: 'integer', minimum: 8, maximum: 22, default: 16 }, lines: { type: 'integer', minimum: 1, maximum: 5, default: 3 } }, required: ['fen','purpose'], additionalProperties: false } },
   { name: 'get_game_review', description: 'Get validated review evidence for a completed saved game; cached prose is not exposed or generated.', inputSchema: { type: 'object', properties: { game_id: { type: 'integer', minimum: 1 } }, required: ['game_id'], additionalProperties: false } },
   { name: 'generate_game_review', description: 'Generate the AI coach game review (requires a configured LLM and completed Stockfish analysis); writes a review cache.', inputSchema: { type: 'object', properties: { game_id: { type: 'integer', minimum: 1 } }, required: ['game_id'], additionalProperties: false } },
   { name: 'import_chesscom_games', description: 'Import up to 200 public Chess.com games by username into your Patzer account.', inputSchema: { type: 'object', properties: { username: { type: 'string', pattern: '^[A-Za-z0-9_-]{2,40}$' }, limit: { type: 'integer', minimum: 1, maximum: 200, default: 20 } }, required: ['username'], additionalProperties: false } },
@@ -77,7 +77,7 @@ const defs = [
 // Advertise correct read/write semantics in MCP tool discovery.
 for (const d of defs) {
   const readOnly = ['list_games','get_game','get_game_review','analyze_position'].includes(d.name);
-  d.annotations = { readOnlyHint: readOnly, destructiveHint: false, openWorldHint: d.name.startsWith('import_'), idempotentHint: !d.name.startsWith('import_') && d.name !== 'generate_game_review' };
+  d.annotations = { readOnlyHint: readOnly, destructiveHint: false, openWorldHint: d.name.startsWith('import_'), idempotentHint: !d.name.startsWith('import_') && !['generate_game_review','analyze_game'].includes(d.name) };
 }
 const byName = new Map(defs.map(d => [d.name, d]));
 const cachedReads = new Set(['list_games', 'get_game', 'get_game_review']);
@@ -99,8 +99,8 @@ function checkArgs(n, a) {
   const keys = Object.keys(def.inputSchema.properties);
   for (const k of Object.keys(a)) if (!keys.includes(k)) fail(`Unexpected argument: ${k}`);
   if (['get_game','get_game_review','generate_game_review','analyze_game'].includes(n)) gameId(a);
-  if (n === 'analyze_game') { integer(a.depth,'depth',8,22,16); if(a.force !== undefined && typeof a.force !== 'boolean') fail('force must be boolean'); }
-  if (n === 'analyze_position') { if (typeof a.fen !== 'string' || a.fen.length < 10 || a.fen.length > 180) fail('Invalid FEN'); integer(a.depth,'depth',8,22,16); integer(a.lines,'lines',1,5,3); }
+  if (n === 'analyze_game') { integer(a.depth,'depth',8,22,16); if(a.force !== undefined && typeof a.force !== 'boolean') fail('force must be boolean'); if(a.confirm_force !== undefined && typeof a.confirm_force !== 'boolean') fail('confirm_force must be boolean'); if(!grantMode && a.force === true && a.confirm_force !== true) fail('Explicit confirm_force=true required for forced refresh'); }
+  if (n === 'analyze_position') { if (typeof a.fen !== 'string' || a.fen.length < 10 || a.fen.length > 128) fail('Invalid FEN'); if(!['study','post_game'].includes(a.purpose)) fail('Declare purpose: study or post_game'); integer(a.depth,'depth',8,22,16); integer(a.lines,'lines',1,5,3); }
   if (n.startsWith('import_')) { name(a.username,n==='import_chesscom_games'?40:30); integer(a.limit,'limit',1,200,20); }
   if (n==='list_games') {if(a.limit!==undefined) integer(a.limit,'limit',1,100); }
 }
@@ -175,8 +175,8 @@ async function callTool(n,a) {
     case 'get_game': return request(`/api/mcp-read/games/${gameId(a)}`);
     case 'get_game_review': return request(`/api/mcp-read/games/${gameId(a)}/review`);
     case 'generate_game_review': return request(`/api/games/${gameId(a)}/review`,'POST',{});
-    case 'analyze_game': return request('/api/analyze','POST',{game_id:gameId(a),depth:a.depth??16,force:a.force??false});
-    case 'analyze_position': return request('/api/analyze/position','POST',{fen:a.fen,depth:a.depth??16,lines:a.lines??3});
+    case 'analyze_game': return request('/api/analyze','POST',{game_id:gameId(a),depth:a.depth??16,force:a.force??false,...(!grantMode&&a.confirm_force!==undefined?{confirm_force:a.confirm_force}:{})});
+    case 'analyze_position': return request('/api/analyze/position','POST',{fen:a.fen,purpose:a.purpose,depth:a.depth??16,lines:a.lines??3});
     case 'import_chesscom_games': return request('/api/games/import/chesscom','POST',{username:a.username,limit:a.limit??20});
     case 'import_lichess_games': return request('/api/games/import/lichess','POST',{username:a.username,limit:a.limit??20});
   }

@@ -34,6 +34,10 @@ While signed into the local Patzer site, explicitly issue a grant using the same
 
 Grant authentication checks the immutable owner and the original session at the REST boundary. The default `cached_game_reads` scope permits only GET minimized game list, numeric game detail, numeric review evidence and a minimal identity check. Raw browser game routes are no longer allowed for grants. A read grant is never accepted for mutations, new analysis, imports, admin operations or WebSocket authentication, regardless of the legacy opt-in flag. Stored final results are not independent proof of external match completion; use it for local study and completed-game review only. It is not a credential for shared/cloud MCP connections.
 
+### Declared study context and refresh confirmation
+
+Every MCP `analyze_position` call (scoped or marked legacy) must explicitly supply `purpose: "study"` or `purpose: "post_game"`. Missing or other values are rejected by the bridge before contacting Patzer and independently by the server. This declaration is not proof of fair play; never request assistance in an ongoing competitive game. Known unfinished rated Patzer PvP still blocks compute. Ordinary browser analysis is unaffected. Legacy `analyze_game` with `force: true` additionally requires `confirm_force: true` after explicit user confirmation; do not infer confirmation from the force flag. Scoped grants cannot force refresh.
+
 ### Optional exclusive local analysis grant (direct stdio)
 
 For local study, the owner may explicitly issue a separate `local_analysis` grant. In addition to the read-grant server prerequisites, start Patzer with `PATZER_LOCAL_MCP_COMPUTE=true ENGINE_BACKEND=local`. Issue using the same authenticated browser-session procedure, with JSON `{"scope":"local_analysis","expires_in":3600}`, and configure the private grant file and owner as above. Set `PATZER_MCP_GRANT_SCOPE=local_analysis` in the stdio bridge. The default remains `cached_game_reads`; an unexpected identity scope fails closed.

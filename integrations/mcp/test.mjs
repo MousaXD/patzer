@@ -94,6 +94,13 @@ try {
     assert.equal(JSON.parse(analyzed.content[0].text).analysis.accuracy_white,90);
     assert.equal(JSON.parse(review.content[0].text).review.summary,'Good game');
   });
+  await test('legacy missing purpose and unconfirmed refresh make zero upstream calls',async()=>{
+    const before=calls.length;
+    const fen='rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
+    const results=await run([tool('analyze_position',{fen}),tool('analyze_position',{fen,purpose:'live'}),tool('analyze_game',{game_id:42,force:true})],{PATZER_ALLOW_LEGACY_TOOLS:'true'});
+    assert.ok(results.every(r=>r.isError));
+    assert.equal(calls.length,before);
+  });
   await test('login owner mismatch cannot access any game or retry login',async()=>{
     loginUser={id:8,username:'test'};
     const before=calls.length;
@@ -138,12 +145,14 @@ try {
     grantScope='local_analysis';
     const before=calls.length;
     try {
-      const [list,read,write,force,result]=await run([
+      const [list,read,write,force,missing,invalid,result]=await run([
         {method:'tools/list'},game,tool('generate_game_review',{game_id:42}),
-        tool('analyze_game',{game_id:42,force:true}),tool('analyze_game',{game_id:42}),
+        tool('analyze_game',{game_id:42,force:true,confirm_force:true}),
+        tool('analyze_position',{fen:'8/8/8/8/8/8/4k3/6K1 w - - 0 1'}),
+        tool('analyze_position',{fen:'8/8/8/8/8/8/4k3/6K1 w - - 0 1',purpose:'live'}),tool('analyze_game',{game_id:42}),
       ],{...grantEnv,PATZER_MCP_GRANT_SCOPE:'local_analysis'});
       assert.deepEqual(list.tools.map(t=>t.name),['analyze_game','analyze_position']);
-      assert.ok([read,write,force].every(r=>r.isError));
+      assert.ok([read,write,force,missing,invalid].every(r=>r.isError));
       assert.equal(JSON.parse(result.content[0].text).analysis.accuracy_white,90);
       assert.deepEqual(calls.slice(before),['/api/mcp-grants/identity','/api/analyze']);
     } finally {grantScope='cached_game_reads';}

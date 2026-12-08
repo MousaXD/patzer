@@ -118,7 +118,7 @@ try {
   assert.equal(identity.status,200);
   assert.deepEqual(await identity.json(),{user:{id:1,username},scope:'local_analysis'});
   const fen='rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
-  const positionBody={fen,depth:8,lines:1};
+  const positionBody={fen,depth:8,lines:1,purpose:'study'};
   const post=(path,token,body,cookieHeader)=>apiCall(path,{method:'POST',token,body,cookieHeader});
   assert.equal((await post('/api/analyze/position',read.grant,positionBody,cookie)).status,403);
   assert.equal((await post('/api/analyze/position','invalid',positionBody,cookie)).status,403);
@@ -171,6 +171,8 @@ try {
   console.log('PASS: real stdio owner and scope mismatch, no fallback or second upstream request');
   // Run real local computation with no browser cookie, before legacy calls
   // can populate the analysis cache.
+  assert.equal((await post('/api/analyze/position',compute.grant,{fen,depth:8})).status,400);
+  assert.equal((await post('/api/analyze/position',compute.grant,{...positionBody,purpose:'live'})).status,400);
   const pos=await post('/api/analyze/position',compute.grant,positionBody);
   assert.equal(pos.status,200,'scoped position analysis');
   const posBody=await pos.json();
@@ -194,9 +196,11 @@ try {
     const mark=requests().length;
     denied(await tool(call,'get_game',{game_id:stdioGame}),/unavailable/);
     denied(await tool(call,'generate_game_review',{game_id:stdioGame}),/unavailable/);
-    denied(await tool(call,'analyze_game',{game_id:stdioGame,force:true}),/Forced refresh/);
+    denied(await tool(call,'analyze_game',{game_id:stdioGame,force:true,confirm_force:true}),/Forced refresh/);
+    denied(await tool(call,'analyze_position',{fen}),/Declare purpose/);
+    denied(await tool(call,'analyze_position',{fen,purpose:'live'}),/Declare purpose/);
     assert.equal(requests().length,mark);
-    const position=resultData(await tool(call,'analyze_position',{fen:fen.replace(' w ',' b '),depth:8,lines:1}));
+    const position=resultData(await tool(call,'analyze_position',{fen:fen.replace(' w ',' b '),depth:8,lines:1,purpose:'post_game'}));
     assert.equal(position.engine_provenance.actual_backend,'local');
     assert.equal(position.engine_provenance.local.binary_sha256,binaryHash);
     const game=resultData(await tool(call,'analyze_game',{game_id:stdioGame,depth:8}));
@@ -244,7 +248,7 @@ try {
   const game=await rpc(mcp,'tools/call',{name:'get_game',arguments:{game_id:id}});
   assert.deepEqual(JSON.parse(game.result.content[0].text).game.moves.slice(0,2),['e2e4','e7e5']);
   console.log('PASS: retrieve real stored PGN');
-  const position=await rpc(mcp,'tools/call',{name:'analyze_position',arguments:{fen:'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1',depth:8}});
+  const position=await rpc(mcp,'tools/call',{name:'analyze_position',arguments:{fen:'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1',depth:8,purpose:'study'}});
   assert.equal(position.result.isError,undefined,JSON.stringify(position.result));
   console.log('PASS: real Stockfish FEN evaluation');
   const result=await rpc(mcp,'tools/call',{name:'analyze_game',arguments:{game_id:id,depth:8}});

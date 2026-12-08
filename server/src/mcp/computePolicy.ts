@@ -10,8 +10,9 @@ const gameSchema = z.object({
   depth: z.number().int().min(8).max(22).optional(),
   force: z.literal(false).optional(),
 }).strict();
-const positionSchema = z.object({
+export const mcpPositionSchema = z.object({
   fen: z.string().min(10).max(128),
+  purpose: z.enum(['study','post_game']),
   depth: z.number().int().min(8).max(22).optional(),
   lines: z.number().int().min(1).max(5).optional(),
 }).strict();
@@ -30,7 +31,7 @@ export async function admitGrantCompute(c: Context, owner: number): Promise<Resp
     const game = loadBoundedGame(parsed.data.game_id, owner);
     if (!game || !completedReplay(game)) return c.json({ error: 'not_found' }, 404);
   } else if (c.req.path === '/api/analyze/position') {
-    const parsed = positionSchema.safeParse(body);
+    const parsed = mcpPositionSchema.safeParse(body);
     if (!parsed.success) return c.json({ error: 'invalid_input' }, 400);
     try { new Chess(parsed.data.fen); } catch { return c.json({ error: 'invalid_fen' }, 400); }
   } else return deny('forbidden');
