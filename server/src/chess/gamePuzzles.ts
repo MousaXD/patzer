@@ -15,6 +15,7 @@
 
 import { Chess } from 'chess.js';
 import type { AnalyzedMove } from '../types.js';
+import { moveActor } from './moveActor.js';
 
 /** At most this many of your own moves in one puzzle. */
 export const MAX_OWN_MOVES = 3;
@@ -22,7 +23,7 @@ export const MAX_OWN_MOVES = 3;
 /** Is this move of the user's a puzzle? Their blunders, misses and mistakes
  *  with a different best move to find. */
 export function isPuzzleMove(m: AnalyzedMove, userColor: 'white' | 'black'): boolean {
-  const side = m.ply % 2 === 1 ? 'white' : 'black';
+  const side = moveActor(m.fen_before);
   if (side !== userColor) return false;
   if (m.classification !== 'blunder' && m.classification !== 'miss' && m.classification !== 'mistake') return false;
   return !!m.best_move_uci && !!m.best_move_san && m.best_move_uci !== m.uci;

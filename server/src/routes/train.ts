@@ -74,6 +74,7 @@ function safePuzzleLine(m: AnalyzedMove): ReturnType<typeof puzzleLine> | null {
 }
 
 function toPuzzle(r: PuzzleCandidate, m: AnalyzedMove, review: boolean) {
+  if (!isPuzzleMove(m, r.user_color)) return null;
   const line = safePuzzleLine(m);
   if (!line) return null;
   return {
@@ -82,7 +83,7 @@ function toPuzzle(r: PuzzleCandidate, m: AnalyzedMove, review: boolean) {
     source_revision: r.source_revision,
     analysis_generation: r.analysis_generation,
     fen: m.fen_before,
-    side_to_move: m.ply % 2 === 1 ? 'white' : 'black',
+    side_to_move: r.user_color,
     played_san: m.san,
     played_uci: m.uci,
     best_san: m.best_move_san,
@@ -131,7 +132,6 @@ const CURRENT_ATTEMPT_SQL = `g.user_color IN ('white', 'black') AND (${CURRENT_A
       AND json_extract(m.value, '$.classification') IN ('blunder', 'miss', 'mistake')
       AND json_extract(m.value, '$.best_move_san') IS NOT NULL
       AND json_extract(m.value, '$.best_move_uci') <> json_extract(m.value, '$.uci')
-      AND CASE WHEN p.ply % 2 = 1 THEN 'white' ELSE 'black' END = g.user_color
   )`;
 
 type CurrentAttemptCandidate = AttemptRow & {

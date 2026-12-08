@@ -9,6 +9,7 @@
 
 import type { AnalyzedMove, Classification } from '../types.js';
 import { cpToWinPct } from './classifier.js';
+import { moveActor } from './moveActor.js';
 
 const CLASS_WEIGHT: Partial<Record<Classification, number>> = {
   brilliant: 9,
@@ -38,7 +39,8 @@ export function extractKeyMoments(moves: AnalyzedMove[], max = 5): KeyMoment[] {
   for (const m of moves) {
     const weight = CLASS_WEIGHT[m.classification];
     if (!weight) continue;
-    const side: 'white' | 'black' = m.ply % 2 === 1 ? 'white' : 'black';
+    const side = moveActor(m.fen_before);
+    if (!side) continue;
     const wpBeforeWhite = cpToWinPct(m.eval_before_cp ?? 0);
     const wpAfterWhite = cpToWinPct(m.eval_after_cp ?? 0);
     const wpBefore = side === 'white' ? wpBeforeWhite : 100 - wpBeforeWhite;

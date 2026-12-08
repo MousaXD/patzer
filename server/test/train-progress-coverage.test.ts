@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Chess } from 'chess.js';
 
 // A throwaway database: never inspect or mutate production game history.
 const temp = mkdtempSync(join(tmpdir(), 'patzer-train-progress-'));
@@ -85,5 +86,36 @@ describe('personal training progress and analysis coverage', () => {
     // game 3 is current but contains no eligible mistake; game 4 is another user.
     const next = await get('/next?today=2026-11-12');
     expect(next).toMatchObject({ puzzle: null, due: 0, awaiting_analysis: 2 });
+  });
+
+  it('serves and counts Black-first puzzles only for their actual player', async () => {
+    const board = new Chess('rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR b KQkq - 0 42');
+    const fen = board.fen();
+    const played = board.move('e5');
+    const blackMove = { ...sample, fen_before: fen, fen_after: board.fen(),
+      san: played.san, uci: played.lan, best_move_uci: 'd7d5', best_move_san: 'd5', best_pv: ['d5'] };
+    const { SCORING_VERSION } = await import('../src/chess/classifier.js');
+    for (const [id, color] of [[5, 'black'], [6, 'white']] as const) {
+      db.prepare(`INSERT INTO games
+        (id,user_id,source,pgn,white,black,result,end_time,user_color)
+        VALUES (?,1,'chesscom',?,'White','Black','loss','2026-11-13',?)`)
+        .run(id, `[SetUp "1"]\n[FEN "${fen}"]\n\n42... e5`, color);
+      db.prepare(`INSERT INTO analyses
+        (game_id,depth,moves_json,scoring_version,source_hash,source_revision,analysis_generation)
+        VALUES (?,14,?,?,'black-first',0,1)`).run(id, JSON.stringify([blackMove]), SCORING_VERSION);
+      db.prepare(`INSERT INTO puzzle_attempts
+        (user_id,game_id,ply,fen,solution_uci,solved,due_on,last_day)
+        VALUES (1,?,1,?,'d7d5',0,'2026-11-12','2026-11-11')`).run(id, fen);
+    }
+    expect(await get('/next?today=2026-11-13&game_id=5')).toMatchObject({
+      puzzle: { game_id: 5, ply: 1, side_to_move: 'black', line: ['d7d5'] }, due: 1,
+    });
+    expect(await get('/next?today=2026-11-13&game_id=6')).toMatchObject({ puzzle: null, due: 1 });
+    expect(await get('/next?today=2026-11-13')).toMatchObject({
+      puzzle: { game_id: 5, review: true, side_to_move: 'black' }, due: 1,
+    });
+    expect(await get('/stats?today=2026-11-13')).toMatchObject({
+      total: 3, current_total: 1, outdated_attempts: 2, due: 1,
+    });
   });
 });

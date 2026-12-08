@@ -263,6 +263,10 @@ describe('analysis-agent PGN lifecycle', () => {
     const result = await analyzePgnFull(pgn, 16, perf);
     expect(result.moves).toHaveLength(5);
     expect(result.moves.every((m) => m.classification !== 'book' && m.classification !== 'forced')).toBe(true);
+    expect(result.key_moments.length).toBeGreaterThan(0);
+    for (const moment of result.key_moments) {
+      expect(moment.side).toBe(moment.fen_before.split(' ')[1] === 'b' ? 'black' : 'white');
+    }
 
     const acplFor = (turn: 'w' | 'b') => {
       const losses = result.moves.filter((m) => m.fen_before.split(' ')[1] === turn)
