@@ -64,3 +64,42 @@ Refreshed 30/300-game diagnostics on application 253e292, serial after operation
 | 300 / 12,000 | 100 / 39,38 | 5462 / 32,29 | 11 / 8,6 | 11 / 9,7 | 126704 | 3700 / 19542 | 5106 |
 
 Backfilled restart first Insights 36/102 ms respectively; tampered 79/159 ms, corrupted 67/152 ms. Raw logs /tmp/patzer-phase1h.TOxHOO/bench30.log and bench300.log. No 10k workload or independent rating-history/aggregate oracle certificate.
+
+## Phase 1i — independent neutral full-ply oracle and genuinely library-first cold diagnostics
+
+Application c38a0a67bcce81d015e811fa35a5a607419ff154, with 30-game repeat after browser-test-only 02fe3d05bb1da9adad63312422f0785b174e2294 (same application and diagnostic content). Node 22.23.2, local synthetic database, pinned legal trajectories, 40-ply maximum, deterministic seed, shortened before terminal, alternating owner color plus unknown owners, explicit book and forced-choice coverage, three rating updates per owner game and separate second owner. Scores are neutral synthetic fixture values, not actual engine accuracy measurements. Independently count legal choices by replay actor and expected eligible/book/forced/excellent counts, validate aggregate totals/coverage, bilateral displayed accuracy, bounded rating counts/endpoints/extrema, 40-row page membership/order and isolated second owner. Oracle uses chess.js legal replay, not the production summary reducer. Not an independently curated real-game or all-classifier/nonneutral-score oracle.
+
+Reproduce with `env -i PATH="$PATH" HOME="$HOME" UPDATE_CHECK=0 CHESSCOM_SYNC_MINUTES=0 node --import tsx scripts/marathon-insights-evidence-budget.mjs 30 40` (then 300 and 1000 separately). Each case uses a fresh Node child and makes three requests to each route in the named order. Cold means a fresh application process, not a flushed filesystem cache. The signed/unsigned cases run on the same fixture population; explicit materialization cost is separate. Times include response read; scheduled-turn delay is an event-loop blocking indicator using a scheduled timer, not sustained-load p95. RSS is child maxRSS in KiB. Response bytes are actual serialized JSON lengths. No simultaneous expensive validation workloads. Raw logs /tmp/patzer-phase1i.x7fXNc.
+
+| Games / plies | Case | Insights first / next two ms | Library first / next two ms | Insights / library scheduled-turn delay ms (all three) | Child maxRSS KiB | Insights / library bytes |
+|---|---|---|---|---|---:|---|
+| 30 / 1,200 | Signed, Insights-first | 40/9/7 | 9/7/5 | 40/10/10 / 12/7/5 | 118184 | 6149 / 14564 |
+| 30 / 1,200 | Unsigned, Insights-first | 1091/7/7 | 9/5/5 | 1091/7/7 / 10/5/5 | 123892 | 6149 / 14564 |
+| 30 / 1,200 | Signed, library-first | 15/12/5 | 482/6/5 | 16/12/5 / 482/6/5 | 114340 | 6149 / 14564 |
+| 30 / 1,200 | Unsigned, library-first | 8/6/5 | 895/5/4 | 9/6/5 / 895/7/4 | 126776 | 6149 / 14564 |
+| 30 / 1,200 | Backfilled, Insights-first | 31/7/6 | 9/4/5 | 32/7/6 / 10/7/5 | 116828 | 6149 / 14564 |
+| 30 / 1,200 | Forged summary, library-first | 7/5/5 | 100/8/3 | 8/5/5 / 100/8/4 | 120032 | 6149 / 14564 |
+| 30 / 1,200 | Exact-byte ABA, library-first | 9/6/6 | 116/9/4 | 10/6/6 / 116/9/4 | 115688 | 6149 / 14564 |
+| 30 / 1,200 | Corrupt payload, library-first | 10/5/5 | 58/5/4 | 11/5/5 / 58/6/6 | 118676 | 6091 / 14577 |
+| 300 / 12,000 | Signed, Insights-first | 79/34/29 | 7/6/4 | 79/34/29 / 8/6/4 | 121288 | 17211 / 19527 |
+| 300 / 12,000 | Unsigned, Insights-first | 4811/28/27 | 9/6/5 | 4811/28/27 / 9/6/5 | 156952 | 17211 / 19527 |
+| 300 / 12,000 | Signed, library-first | 59/31/32 | 44/11/5 | 60/31/33 / 44/11/5 | 131668 | 17211 / 19527 |
+| 300 / 12,000 | Unsigned, library-first | 4003/24/24 | 836/4/4 | 4004/25/24 / 836/4/4 | 145212 | 17211 / 19527 |
+| 300 / 12,000 | Backfilled, Insights-first | 71/30/24 | 8/5/5 | 71/30/25 / 8/6/5 | 122996 | 17211 / 19527 |
+| 300 / 12,000 | Forged summary, library-first | 70/29/30 | 133/12/5 | 73/29/31 / 133/12/5 | 129228 | 17211 / 19527 |
+| 300 / 12,000 | Exact-byte ABA, library-first | 53/32/32 | 110/5/5 | 54/32/32 / 110/6/6 | 132788 | 17211 / 19527 |
+| 300 / 12,000 | Corrupt payload, library-first | 47/30/26 | 55/4/5 | 48/30/26 / 55/6/6 | 125000 | 17211 / 19540 |
+| 1000 / 39,889 | Signed, Insights-first | 175/89/79 | 8/5/5 | 175/89/79 / 11/5/5 | 143296 | 17221 / 19530 |
+| 1000 / 39,889 | Unsigned, Insights-first | 15359/89/86 | 8/5/6 | 15360/89/86 / 8/5/6 | 162592 | 17221 / 19530 |
+| 1000 / 39,889 | Signed, library-first | 160/94/90 | 36/9/6 | 161/94/90 / 36/10/7 | 145868 | 17221 / 19530 |
+| 1000 / 39,889 | Unsigned, library-first | 15319/88/83 | 718/13/6 | 15320/88/83 / 718/14/6 | 166380 | 17221 / 19530 |
+| 1000 / 39,889 | Backfilled, Insights-first | 193/92/92 | 9/6/4 | 194/92/92 / 12/6/4 | 141140 | 17221 / 19530 |
+| 1000 / 39,889 | Forged summary, library-first | 134/81/80 | 79/7/5 | 136/81/80 / 79/7/5 | 149988 | 17221 / 19530 |
+| 1000 / 39,889 | Exact-byte ABA, library-first | 148/96/93 | 99/7/5 | 150/96/93 / 99/7/5 | 151156 | 17221 / 19530 |
+| 1000 / 39,889 | Corrupt payload, library-first | 156/90/83 | 71/9/5 | 157/90/83 / 71/9/5 | 139172 | 17219 / 19543 |
+
+Explicit bounded 100-row materialization batches: 30 games 572 ms, 300 games 4,775 ms, 1000 games 20,288 ms. All 24 child cases passed the independent oracle and owner isolation; all three workloads passed corruption controls. The forged signature/content must replay, exact-byte ABA cannot trust an older epoch, and malformed exact payload is excluded. The initial pre-freeze 30-game smoke also passed; library-first signed cold was 30 ms vs 650 ms unsigned, compared with 482/895 ms in the final repeat. Retain both observations: significant small-sample latency variation is present; do not discard an outlier or claim SLA.
+
+Earlier phase 1h 30/300 signed cold Insights 36/100 ms and unsigned 565/5462 ms, library-after-Insights 10/11 ms; earlier 1k signed cold Insights 243 ms and unsigned 19634 ms, library-after-Insights 15 ms. These older requests were not independently library-first and did not include the new rating population/oracle. The new larger Insights response includes bounded rating points and exact counts. Comparisons within each new signed/unsigned case are informative, but cross-revision timing and byte comparisons are not controlled speedup claims. Rating data still requires owner-filtered history scanning; bounded chart/response does not imply constant-time lifetime aggregation.
+
+10,000-game gate deliberately not executed: disk 96% used (19–20 GiB available), ~2 GiB available memory and ~7 GiB swap in use during validation. Avoid extrapolating these 30/300/1000 results to 10k. Remaining gates: independent diverse/nonneutral real-history aggregate oracle, sustained latency/resource percentiles, 10k-scale under safe resources, durable fair scheduling across processes, comprehensive accessibility and release certification.

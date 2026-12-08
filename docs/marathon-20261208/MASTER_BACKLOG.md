@@ -26,7 +26,7 @@ Baseline `f94e34df86d0700e1376b85d8a35aff76a5e73b9`; audit integration `cbdfd5f`
 | PZ-020 | P2 | C | 2 | Engine lifecycle | SF-04 SF-06 | 019 | IN PROGRESS | Timeout invalidates and reaps child; safe next-request lazy restart; fake late-ready/crash and ordered queue. |
 | PZ-021 | P2 | C | 2 | UCI parser | SF-07 | 003 | IMPLEMENTED | Reject fractional/nonterminal zero mate and malformed outputs; accept actual terminal evidence; legal PV regressions. |
 | PZ-022 | P3 | S | 2 | Engine cleanup | SF-08 | 019 020 | IMPLEMENTED | Prove PID exit before release after forced kill; bounded non-cooperative subprocess test. |
-| PZ-023 | P2 | C/S | 2 | Search history | R05 | 005 | OPEN | Compare FEN vs history-aware UCI and claimable vs actual terminal draws; bounded history, no unnecessary external disclosure. |
+| PZ-023 | P2 | C/S | 2 | Search history | R05 | 005 | IN PROGRESS | Compare FEN vs history-aware UCI and claimable vs actual terminal draws; bounded history, no unnecessary external disclosure. |
 | PZ-024 | P2 | C/S | 2 | Classification | R06 | 005 019 | IN PROGRESS | Paired same-root/child budget and book/custom-FEN fixtures; classify only supported evidence, no unvalidated thresholds; independent holdout before empirical claims. |
 | PZ-025 | P2 | C | 2 | Accuracy | R04 | 004 | IN PROGRESS | Expose counts/availability per color/phase; actual 0 distinct from no eligible; test all-book and forced asymmetric cases. |
 | PZ-026 | P2 | S | 3 | Review source | R07 | 004 005 | IN PROGRESS | Synchronously gate UI by exact source+generation and before/after FEN; same-game refetch A/B, late responses, notes unaffected. |
@@ -91,3 +91,15 @@ Counts: 15 IMPLEMENTED, 7 IN PROGRESS, 41 OPEN, 0 VERIFIED (63 total). Status ch
 - PZ-026/030/055 remain IN PROGRESS: epoch-aware source/UI, unmeasured/unknown handling, signed bilateral library summaries with exact corruption controls and 1k full-ply diagnostics. No exact lifetime admitted filter membership, independent aggregate oracle, 10k-scale or comprehensive browser/accessibility proof.
 
 Counts: 17 IMPLEMENTED, 10 IN PROGRESS, 36 OPEN, 0 VERIFIED (63 total). No phase acceptance or remote operations authorized.
+
+
+## Phase 1i local continuation
+
+- PZ-001/004/005 remain IN PROGRESS: exact Black-first study start and new archive actor rejection, original browser session and evidence-epoch cancellation/receipt checks, v3 actual UCI history and candidate verification. Independent all-consumer/historical review, full runtime identity and long-trajectory proof remain outstanding.
+- PZ-019/020 remain IN PROGRESS: single owner admission across HTTP browser/MCP routes, observed cancellation/transaction authority; not a global fair scheduler or durable recovery certificate.
+- PZ-023 moves OPEN → IN PROGRESS: actual bounded local UCI prefixes and fresh-process raw-UCI history-vs-FEN comparison, matched root/child budget and claimable-draw distinction. Hosted position-only/unknown and pre-custom-start history remain explicit limits. Broader automatic draw semantics, independent review and long/mixed trajectory checks remain.
+- PZ-024/025 remain IN PROGRESS: stronger ranked evidence, matched MultiPV and no fabricated missing-score swing; no threshold or independently curated classification-quality claim.
+- PZ-055 remains IN PROGRESS: epoch/domain-bound compact evidence, independently cold library-first and lifetime oracle protocol, bounded rating chart retaining counts/endpoints/extrema. Production distributions, sustained concurrent percentiles, 10k-scale and full independent aggregate verification remain outstanding.
+- PZ-015 remains IMPLEMENTED: scoped import authorization and legacy distinction unchanged; not externally certified. No status promoted to VERIFIED.
+
+Total: 63 findings — 17 IMPLEMENTED, 11 IN PROGRESS, 35 OPEN, 0 VERIFIED. Original acceptance text retained.
