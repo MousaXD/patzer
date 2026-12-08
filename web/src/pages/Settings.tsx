@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useBlocker } from 'react-router-dom';
 import { LANGUAGES, type Language } from '../lib/languages';
@@ -24,15 +24,27 @@ export default function Settings() {
   const [form, setForm] = useState<Profile | null>(null);
   const [voices, setVoices] = useState<SpeechSynthesisVoice[]>([]);
   const [saved, setSaved] = useState(false);
-  const [dirty, setDirty] = useState(false);
+  const [dirty, setDirtyState] = useState(false);
+  // React Router installs its blocker in a passive effect. Keep one stable
+  // predicate and update the authoritative dirty bit at the edit/save boundary,
+  // not after the next render's effect, so Saved cannot leave a stale blocker.
+  const dirtyRef = useRef(false);
+  const setDirty = useCallback((value: boolean) => {
+    dirtyRef.current = value;
+    setDirtyState(value);
+  }, []);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [audioTheme, setTheme] = useState<AudioTheme>(() => getAudioTheme());
   const [volume, setVolume] = useState(() => getAudioVolume());
   const [audioWarning, setAudioWarning] = useState(false);
-  const blocker = useBlocker(({ currentLocation, nextLocation }) =>
-    dirty && (currentLocation.pathname !== nextLocation.pathname ||
-      currentLocation.search !== nextLocation.search || currentLocation.hash !== nextLocation.hash));
+  const shouldBlock = useCallback<Exclude<Parameters<typeof useBlocker>[0], boolean>>(
+    ({ currentLocation, nextLocation }) =>
+      dirtyRef.current && (currentLocation.pathname !== nextLocation.pathname ||
+        currentLocation.search !== nextLocation.search || currentLocation.hash !== nextLocation.hash),
+    [],
+  );
+  const blocker = useBlocker(shouldBlock);
 
   useEffect(() => {
     if (blocker.state !== 'blocked') return;

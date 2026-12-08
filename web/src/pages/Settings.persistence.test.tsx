@@ -76,7 +76,8 @@ function mountSettings(initialEntries = ['/settings']) {
     { path: '/settings', element: <><Link to="/review">Review destination</Link><Settings /></> },
     { path: '/review', element: <div>Review destination page</div> },
   ], { initialEntries });
-  return { router, ...render(<RouterProvider router={router} />) };
+  const getBlocker = vi.spyOn(router, 'getBlocker');
+  return { router, getBlocker, ...render(<RouterProvider router={router} />) };
 }
 
 beforeEach(() => {
@@ -261,6 +262,28 @@ describe('Settings persistence', () => {
     expect(screen.queryByRole('alertdialog')).toBeNull();
     expect(nameInput().value).toBe('Unsubmitted draft');
     expect(router.state.location.pathname).toBe('/settings');
+  });
+
+  it('updates the already-registered navigation guard at the save acknowledgement boundary', async () => {
+    mocks.patch.mockResolvedValueOnce({ profile: { ...initialProfile, display_name: 'Saved player' } });
+    const { router, getBlocker } = mountSettings();
+    fireEvent.change(nameInput(), { target: { value: 'Saved player' } });
+    const guard = getBlocker.mock.calls.at(-1)?.[1];
+    expect(guard).toBeDefined();
+    const navigation = {
+      currentLocation: router.state.location,
+      nextLocation: { ...router.state.location, pathname: '/review' },
+      historyAction: router.state.historyAction,
+    };
+    expect(guard!(navigation)).toBe(true);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await screen.findByText('Saved');
+    // The router may still hold the prior predicate before effects execute.
+    expect(guard!(navigation)).toBe(false);
+
+    fireEvent.change(nameInput(), { target: { value: 'New draft' } });
+    expect(guard!(navigation)).toBe(true);
   });
 
   it('navigates immediately after a successful save without a discard prompt', async () => {
