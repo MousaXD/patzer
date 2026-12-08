@@ -280,6 +280,13 @@ router.post('/position', async (c) => {
 
   const work = admission.run(async () => {
     guard.assert();
+    // A 150-halfmove FEN proves an automatic draw without any engine
+    // request or invented observation. Checkmate takes precedence.
+    if(Number(probe.fen().split(' ')[4])>=150&&!probe.isCheckmate()){
+      return {fen,depth:0,cp:0,mate:null,score_perspective:'side_to_move',
+        engine_provenance:adHocProvenance(backend,'side_to_move',depth,[{requested_multipv:lines,evaluation:null,terminal:true}]),
+        lines:[]} satisfies PositionResult;
+    }
     const engine = createAnalysisEngine(backend);
     const signal = guard.signal;
     const onAbort = () => { void engine.quit().catch(() => undefined); };

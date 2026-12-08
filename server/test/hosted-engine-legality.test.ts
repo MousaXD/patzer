@@ -99,6 +99,19 @@ describe('hosted engine chess legality', () => {
     await engine.quit();
   });
 
+  it('does not send automatic 75-move draws over the wire; preserves checkmate and earlier claims',async()=>{
+    let calls=0;
+    const engine=new ChessApiEngine(async()=>{calls++;return {ok:true,status:200,json:async()=>({move:'a1a2',centipawns:30,depth:8})};});
+    try{
+      const fen='4k2r/8/8/8/8/8/8/R3K3 w - - 150 80';
+      expect(await engine.evaluateMulti(fen,8,1)).toMatchObject({cp:0,mate:null,depth:0,bestMoveUci:null});
+      expect(await engine.evaluateMulti('rnb1kbnr/pppp1ppp/8/4p3/6Pq/5P2/PPPPP2P/RNBQKBNR w KQkq - 150 80',8,1)).toMatchObject({cp:null,mate:0,depth:0});
+      expect(calls).toBe(0);
+      expect(await engine.evaluateMulti(fen.replace('150','149'),8,1)).toMatchObject({cp:30,depth:8,bestMoveUci:'a1a2'});
+      expect(calls).toBe(1);
+    }finally{await engine.quit();}
+  });
+
   it('recognizes an available en-passant capture for either side, not merely a target field', () => {
     const white = '4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1';
     const black = '4k3/8/8/8/3Pp3/8/8/4K3 b - d3 0 1';

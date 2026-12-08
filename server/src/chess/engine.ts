@@ -131,7 +131,7 @@ function terminalEval(fen: string): EngineMultiEval | null {
   // A dead material draw (e.g. K vs K or K+B vs K) still has legal moves.
   // It cannot turn into a win, so never replace that known result with a
   // non-zero or otherwise inconsistent score from the hosted provider.
-  if (pos.isInsufficientMaterial()) {
+  if (!pos.isCheckmate() && (pos.isInsufficientMaterial() || Number(pos.fen().split(' ')[4])>=150)) {
     return { cp: 0, mate: null, bestMoveUci: null, pv: [], depth: 0,
       candidates: [{ cp: 0, mate: null, pv: [], multipv: 1 }] };
   }

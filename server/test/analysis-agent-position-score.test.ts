@@ -37,6 +37,28 @@ const factualMate: EngineMultiEval = {
 };
 
 describe('isolated ad-hoc position engine score contract', () => {
+  it('returns a rule-derived 75-move draw for either backend without inventing search evidence',async()=>{
+    mocks.createAnalysisEngine.mockReset();
+    const fen='4k2r/8/8/8/8/8/8/R3K3 w - - 150 80';
+    try{
+      for(const backend of ['local','chessapi'] as const){
+        mocks.backend=backend;
+        const response=await router.request('/position',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({fen,depth:8,lines:3})});
+        expect(response.status).toBe(200);
+        expect(await response.json()).toMatchObject({fen,cp:0,mate:null,depth:0,lines:[],engine_provenance:{actual_backend:'unknown',searches:[{kind:'terminal',depth:null,candidate_count:0,rank_one_nodes:null,search_limit:null}]}});
+      }
+      expect(mocks.createAnalysisEngine).not.toHaveBeenCalled();
+      mocks.backend='local';
+      const request=(f:string)=>router.request('/position',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({fen:f,depth:8,lines:3})});
+      mocks.createAnalysisEngine.mockReturnValue({kind:'local',start:async()=>{},setOption:async()=>{},quit:async()=>{},evaluateMulti:async()=>factualMate});
+      expect(await (await request(CHECKMATE.replace(' - 1 3',' - 150 80'))).json()).toMatchObject({cp:null,mate:0});
+      expect(mocks.createAnalysisEngine).toHaveBeenCalledTimes(1);
+      mocks.createAnalysisEngine.mockReturnValue({kind:'local',start:async()=>{},setOption:async()=>{},quit:async()=>{},evaluateMulti:async()=>({cp:30,mate:null,depth:8,bestMoveUci:'a1a2',pv:['a1a2'],candidates:[{cp:30,mate:null,pv:['a1a2'],multipv:1}]})});
+      expect(await (await request(fen.replace('150','149'))).json()).toMatchObject({cp:30,depth:8,lines:[{uci:'a1a2'}]});
+      expect(mocks.createAnalysisEngine).toHaveBeenCalledTimes(2);
+    }finally{mocks.backend='local';}
+  });
+
   it('rejects missing score on checkmate and does not cache it as a valid terminal result', async () => {
     mocks.createAnalysisEngine.mockReset();
     let score = failed;
