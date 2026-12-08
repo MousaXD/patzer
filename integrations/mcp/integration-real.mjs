@@ -5,6 +5,8 @@ import { tmpdir } from 'node:os';
 import { resolve, join } from 'node:path';
 import net from 'node:net';
 import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { createInterface } from 'node:readline';
 import { createRequire } from 'node:module';
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
@@ -31,6 +33,54 @@ async function port(){const s=net.createServer();await new Promise(r=>s.listen(0
 async function wait(url){let last;for(let i=0;i<80;i++){try{const r=await fetch(url,{signal:AbortSignal.timeout(1000)});if(r.ok)return;}catch(e){last=e;}await sleep(100);}throw Error(`No response from ${url}: ${last}`);}
 function launch(cmd,args,opts){const p=spawn(cmd,args,{...opts,stdio:['ignore','pipe','pipe']});p._err='';p.stderr.on('data',d=>p._err+=(String(d)).slice(0,2500));processes.push(p);return p;}
 async function rpc(mcp,method,params={}){const r=await fetch(mcp,{method:'POST',headers:{authorization:'Bearer '+key,'content-type':'application/json','accept':'application/json,text/event-stream'},body:JSON.stringify({jsonrpc:'2.0',id:1,method,params}),signal:AbortSignal.timeout(120000)}); assert.equal(r.status,200,`MCP status ${r.status}`);return r.json();}
+// Keep a single subprocess alive across requests, including revocation.
+// Never print credentials or raw RPC output on failure.
+async function withStdio(env, run) {
+  const child=spawn(process.execPath,[fileURLToPath(new URL('./stdio.mjs',import.meta.url))],{env,stdio:['pipe','pipe','pipe']});
+  processes.push(child);
+  child.stderr.resume();
+  const closed=once(child,'close');
+  const lines=createInterface({input:child.stdout,crlfDelay:Infinity});
+  const iterator=lines[Symbol.asyncIterator]();
+  let id=0;
+  async function call(method,params={}) {
+    const requestId=++id;
+    child.stdin.write(JSON.stringify({jsonrpc:'2.0',id:requestId,method,params})+'\n');
+    let timeout;
+    try {
+      const next=await Promise.race([iterator.next(),new Promise((_,reject)=>{
+        timeout=setTimeout(()=>reject(Error('stdio RPC timeout')),120000);
+      })]);
+      assert.equal(next.done,false,'stdio exited before reply');
+      const response=JSON.parse(next.value);
+      assert.equal(response.jsonrpc,'2.0');
+      assert.equal(response.id,requestId);
+      assert.ok(response.result,'expected RPC result');
+      return response.result;
+    } finally {clearTimeout(timeout);}
+  }
+  try {
+    const init=await call('initialize',{protocolVersion:'2025-03-26',capabilities:{},clientInfo:{name:'scratch-audit',version:'1'}});
+    assert.equal(init.serverInfo.name,'patzer-mcp');
+    await run(call);
+    child.stdin.end();
+    const [code]=await closed;
+    assert.equal(code,0,'stdio child exit');
+  } finally {
+    lines.close();
+    if(child.exitCode===null && child.signalCode===null) child.kill('SIGTERM');
+    await closed;
+  }
+}
+const tool=(call,name,args={})=>call('tools/call',{name,arguments:args});
+function resultData(result) {
+  assert.equal(result.isError,undefined,'expected successful tool result');
+  return JSON.parse(result.content[0].text);
+}
+function denied(result,pattern) {
+  assert.equal(result.isError,true,'expected denied tool');
+  assert.match(result.content[0].text,pattern);
+}
 try {
   const appPort=await port(),mcpPort=await port();
   // Preload a fetch guard in the server process. Only literal loopback HTTP
@@ -75,6 +125,50 @@ try {
   assert.equal((await post('/api/games/'+id+'/review',compute.grant,{},cookie)).status,403);
   assert.equal((await apiCall('/api/mcp-read/games',{token:compute.grant,cookieHeader:cookie})).status,401);
   assert.equal((await apiCall('/api/mcp-read/games',{token:read.grant})).status,200);
+  // Audit every actual grant bridge fetch (without storing secrets). The
+  // preload refuses password login, cookies, redirects and non-local URLs.
+  const stdioGuard=join(tmp,'stdio-guard.mjs');
+  const requestLog=join(tmp,'stdio-requests.log');
+  writeFileSync(requestLog,'',{mode:0o600});
+  writeFileSync(stdioGuard,`import {appendFileSync} from 'node:fs'; const original=globalThis.fetch; globalThis.fetch=(input,opts)=>{const url=new URL(typeof input==='string'||input instanceof URL?input:input.url); const headers=new Headers(opts?.headers); const method=opts?.method||'GET'; appendFileSync(process.env.AUDIT_REQUEST_LOG,JSON.stringify({method,path:url.pathname})+'\\n'); if(url.origin!==process.env.PATZER_URL||url.pathname==='/api/auth/login'||headers.has('cookie')||!headers.get('authorization')?.startsWith('Bearer patzer_mcp_')||opts?.redirect!=='error') throw Error('unexpected grant transport request'); return original(input,opts);};`);
+  const requests=()=>readFileSync(requestLog,'utf8').trim().split('\n').filter(Boolean).map(line=>JSON.parse(line));
+  const grantEnv=(g,scope,overrides={})=>{
+    const file=join(tmp,'grant-'+g.id);
+    writeFileSync(file,g.grant,{mode:0o600});
+    return {...cleanEnv,NODE_OPTIONS:'--import='+stdioGuard,AUDIT_REQUEST_LOG:requestLog,
+      PATZER_URL:api,PATZER_USERNAME:username,PATZER_OWNER_ID:'1',
+      PATZER_MCP_GRANT_FILE:file,PATZER_MCP_GRANT_SCOPE:scope,
+      PATZER_PASSWORD_FILE:join(tmp,'nonexistent-password'),PATZER_ALLOW_LEGACY_TOOLS:'true',...overrides};
+  };
+  const readEnv=grantEnv(read,'cached_game_reads');
+  const computeEnv=grantEnv(compute,'local_analysis');
+  await withStdio(readEnv,async call=>{
+    assert.deepEqual((await call('tools/list')).tools.map(t=>t.name),['list_games','get_game','get_game_review']);
+    const before=requests().length;
+    denied(await tool(call,'analyze_game',{game_id:id}),/unavailable/);
+    denied(await tool(call,'import_chesscom_games',{username:'test'}),/unavailable/);
+    assert.equal(requests().length,before);
+    assert.equal(resultData(await tool(call,'list_games',{limit:10})).games[0].id,id);
+    assert.deepEqual(resultData(await tool(call,'get_game',{game_id:id})).game.moves.slice(0,2),['e2e4','e7e5']);
+    assert.equal(resultData(await tool(call,'get_game_review',{game_id:id})).evidence_status,'missing');
+    const revoked=await apiCall('/api/mcp-grants/'+read.id,{method:'DELETE',cookieHeader:cookie});
+    assert.equal(revoked.status,200);
+    const mark=requests().length;
+    denied(await tool(call,'get_game',{game_id:id}),/session expired/);
+    denied(await tool(call,'get_game',{game_id:id}),/connection invalidated/);
+    assert.deepEqual(requests().slice(mark),[{method:'GET',path:'/api/mcp-grants/identity'}]);
+  });
+  console.log('PASS: real read-grant stdio discovery, cached reads, zero-call denials and persistent revocation');
+  for(const [overrides,pattern] of [[{PATZER_OWNER_ID:'2'},/identity mismatch/],[{PATZER_MCP_GRANT_SCOPE:'cached_game_reads'},/scope mismatch/]]) {
+    await withStdio({...computeEnv,...overrides},async call=>{
+      const name=overrides.PATZER_MCP_GRANT_SCOPE?'get_game':'analyze_game';
+      const mark=requests().length;
+      denied(await tool(call,name,{game_id:id}),pattern);
+      denied(await tool(call,name,{game_id:id}),/connection invalidated/);
+      assert.deepEqual(requests().slice(mark),[{method:'GET',path:'/api/mcp-grants/identity'}]);
+    });
+  }
+  console.log('PASS: real stdio owner and scope mismatch, no fallback or second upstream request');
   // Run real local computation with no browser cookie, before legacy calls
   // can populate the analysis cache.
   const pos=await post('/api/analyze/position',compute.grant,positionBody);
@@ -90,18 +184,56 @@ try {
   assert.equal(fullBody.analysis.engine_provenance.actual_backend,'local');
   assert.equal(fullBody.analysis.engine_provenance.local.binary_sha256,binaryHash);
   console.log('PASS: real scoped position and game computation, pinned binary, exact grant scope');
+  // Separate game ensures the stdio computation is not a cache hit from
+  // the direct HTTP test above.
+  const stdioDb=new Database(dbPath);
+  const stdioGame=Number(stdioDb.prepare("INSERT INTO games(user_id,source,pgn,result,user_color) VALUES(1,'imported',?,'win','white')").run(pgn).lastInsertRowid);
+  stdioDb.close();
+  await withStdio(computeEnv,async call=>{
+    assert.deepEqual((await call('tools/list')).tools.map(t=>t.name),['analyze_game','analyze_position']);
+    const mark=requests().length;
+    denied(await tool(call,'get_game',{game_id:stdioGame}),/unavailable/);
+    denied(await tool(call,'generate_game_review',{game_id:stdioGame}),/unavailable/);
+    denied(await tool(call,'analyze_game',{game_id:stdioGame,force:true}),/Forced refresh/);
+    assert.equal(requests().length,mark);
+    const position=resultData(await tool(call,'analyze_position',{fen:fen.replace(' w ',' b '),depth:8,lines:1}));
+    assert.equal(position.engine_provenance.actual_backend,'local');
+    assert.equal(position.engine_provenance.local.binary_sha256,binaryHash);
+    const game=resultData(await tool(call,'analyze_game',{game_id:stdioGame,depth:8}));
+    assert.equal(game.cached,false);
+    assert.equal(game.analysis.engine_provenance.local.binary_sha256,binaryHash);
+    const activeDb=new Database(dbPath);
+    const activeId=Number(activeDb.prepare("INSERT INTO games(user_id,source,pgn,result,user_color,rated) VALUES(1,'pvp','1. e4 *',NULL,'white',1)").run().lastInsertRowid);
+    try {
+      denied(await tool(call,'analyze_position',positionBody),/HTTP 403/);
+      denied(await tool(call,'analyze_game',{game_id:stdioGame,depth:8}),/HTTP 403/);
+    } finally {
+      activeDb.prepare('DELETE FROM games WHERE id=?').run(activeId);
+      activeDb.prepare('DELETE FROM games WHERE id=?').run(stdioGame);
+      activeDb.close();
+    }
+    // Revoke the grant while the same child is running.
+    const revoke=await apiCall('/api/mcp-grants/'+compute.id,{method:'DELETE',cookieHeader:cookie});
+    assert.equal(revoke.status,200);
+    const after=requests().length;
+    denied(await tool(call,'analyze_position',positionBody),/session expired/);
+    denied(await tool(call,'analyze_position',positionBody),/connection invalidated/);
+    assert.deepEqual(requests().slice(after),[{method:'GET',path:'/api/mcp-grants/identity'}]);
+  });
+  console.log('PASS: real compute-grant stdio, fresh pinned Stockfish, rated-game denial and persistent revocation');
+  const httpCompute=await issue({scope:'local_analysis'});
   const liveDb=new Database(dbPath);
   const liveId=Number(liveDb.prepare("INSERT INTO games(user_id,source,pgn,result,user_color,rated) VALUES(1,'pvp','1. e4 *',NULL,'white',1)").run().lastInsertRowid);
-  assert.equal((await post('/api/analyze/position',compute.grant,positionBody)).status,403);
-  assert.equal((await post('/api/analyze',compute.grant,{game_id:id,depth:8})).status,403);
+  assert.equal((await post('/api/analyze/position',httpCompute.grant,positionBody)).status,403);
+  assert.equal((await post('/api/analyze',httpCompute.grant,{game_id:id,depth:8})).status,403);
   liveDb.prepare('UPDATE games SET rated=0 WHERE id=?').run(liveId);
-  assert.equal((await post('/api/analyze',compute.grant,{game_id:liveId,depth:8})).status,404);
+  assert.equal((await post('/api/analyze',httpCompute.grant,{game_id:liveId,depth:8})).status,404);
   liveDb.prepare('DELETE FROM games WHERE id=?').run(liveId);
   liveDb.close();
-  const revoke=await apiCall('/api/mcp-grants/'+compute.id,{method:'DELETE',cookieHeader:cookie});
+  const revoke=await apiCall('/api/mcp-grants/'+httpCompute.id,{method:'DELETE',cookieHeader:cookie});
   assert.equal(revoke.status,200);
-  assert.equal((await post('/api/analyze/position',compute.grant,positionBody,cookie)).status,403);
-  assert.equal((await apiCall('/api/mcp-grants/identity',{token:compute.grant,cookieHeader:cookie})).status,401);
+  assert.equal((await post('/api/analyze/position',httpCompute.grant,positionBody,cookie)).status,403);
+  assert.equal((await apiCall('/api/mcp-grants/identity',{token:httpCompute.grant,cookieHeader:cookie})).status,401);
   console.log('PASS: active rated-game denial, unfinished game denial, revocation and no cookie fallback');
   const bridge=launch(process.execPath,[resolve(fileURLToPath(new URL('./server.mjs',import.meta.url)))],{env:{...cleanEnv,MCP_API_KEY:key,PATZER_USERNAME:username,PATZER_PASSWORD_FILE:passwordFile,PATZER_PASSWORD:'',PATZER_URL:api,PATZER_OWNER_ID:'1',PATZER_ALLOW_LEGACY_TOOLS:'true',MCP_PORT:String(mcpPort)}});
   const mcp=`http://127.0.0.1:${mcpPort}/mcp`;
