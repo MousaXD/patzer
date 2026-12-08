@@ -51,8 +51,8 @@ try {
     if (legacy) {
       const db = new Database(file);
       db.pragma('foreign_keys=OFF');
-      db.exec('DROP TRIGGER trg_games_source_revision; DROP TRIGGER trg_games_owner_revision; DROP TRIGGER trg_analysis_epoch_insert; DROP TRIGGER trg_analysis_epoch_update; DROP TRIGGER trg_analysis_epoch_delete');
-      for (const [table, column] of [['games', 'analysis_epoch'], ['games', 'source_revision'], ['analyses', 'source_hash'],
+      db.exec('DROP TRIGGER trg_games_source_revision; DROP TRIGGER trg_games_owner_revision; DROP TRIGGER trg_analysis_epoch_insert; DROP TRIGGER trg_analysis_epoch_update; DROP TRIGGER trg_analysis_epoch_delete; DROP TRIGGER trg_profiles_mcp_import_delete; DROP TRIGGER trg_profiles_mcp_import_link_revision; DROP TABLE analysis_personal_summaries; DROP TABLE mcp_import_grants');
+      for (const [table, column] of [['profiles', 'mcp_import_link_revision'], ['games', 'analysis_epoch'], ['games', 'source_revision'], ['analyses', 'source_hash'],
         ['analyses', 'source_revision'], ['analyses', 'analysis_generation']]) db.exec(`ALTER TABLE ${table} DROP COLUMN ${column}`);
       const sql = db.prepare("SELECT sql FROM sqlite_master WHERE name='games'").get().sql;
       const indexes = db.prepare("SELECT sql FROM sqlite_master WHERE type='index' AND tbl_name='games' AND sql IS NOT NULL").all();
@@ -85,10 +85,12 @@ try {
   db = new Database(interrupted);
   db.exec(`CREATE TRIGGER synthetic_interrupt BEFORE UPDATE ON analyses
     WHEN OLD.game_id=4 BEGIN SELECT RAISE(ABORT,'synthetic interrupted migration'); END;`);
-  const original = db.prepare('SELECT * FROM analyses ORDER BY game_id').all(); db.close();
+  const original = db.prepare('SELECT * FROM analyses ORDER BY game_id').all();
+  const originalGames = db.prepare('SELECT * FROM games ORDER BY id').all(); db.close();
   assert.throws(() => run(['scripts/recalculate-accuracy.mjs', `--db=${interrupted}`, '--apply']));
   db = new Database(interrupted);
   assert.deepEqual(db.prepare('SELECT * FROM analyses ORDER BY game_id').all(), original);
+  assert.deepEqual(db.prepare('SELECT * FROM games ORDER BY id').all(), originalGames, 'Epoch writes must roll back too');
   db.exec('DROP TRIGGER synthetic_interrupt'); db.close();
   console.log(run(['scripts/recalculate-accuracy.mjs', `--db=${interrupted}`, '--apply']));
   console.log('PASS: mid-transaction interruption rolls back all rows and a clean retry succeeds');
