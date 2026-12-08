@@ -3,8 +3,9 @@ import { z } from 'zod';
 import { Chess } from 'chess.js';
 import { db } from '../db.js';
 import { requireAuth } from '../auth/middleware.js';
-import { mcpComputeGuard } from '../mcp/computeGuard.js';
+import { mcpComputeGuard, mcpComputeStatus } from '../mcp/computeGuard.js';
 import { createAnalysisEngine, engineBackend } from '../chess/engine.js';
+import { validBoardScore, validRawScore } from '../chess/engineScore.js';
 import { configuredLocalFingerprint, type EngineMultiEval } from '../chess/stockfish.js';
 import { sameLocalIdentity, reusableLocalIdentity } from '../chess/localEngineIdentity.js';
 import { AD_HOC_OPTIONS, adHocProvenance, reusableAdHoc, type AdHocProvenance } from '../chess/adHocProvenance.js';
@@ -49,6 +50,8 @@ const engineSlots = new AnalysisAdmission(2);
 interface PositionResult {
   fen: string;
   depth: number;
+  cp: number | null;
+  mate: number | null;
   score_perspective: 'side_to_move';
   engine_provenance: AdHocProvenance;
   lines: Array<{ uci: string; san: string; pv_san: string[]; cp: number | null; mate: number | null; multipv: number }>;
@@ -72,7 +75,7 @@ function reusableGameProvenance(p: EngineProvenance | null | undefined, depth: n
   if (!p || engineBackend() !== 'local' || p.configured_backend !== 'local'
     || p.actual_backend !== 'local' || !p.local?.uci_name || !p.local.binary_sha256
     || p.requested_depth < depth
-    || !p.positions.every(position => position.kind !== 'search' || position.depth >= depth)) return false;
+    || !p.positions.every(position => position.kind !== 'search' || (position.depth >= depth && position.candidate_count > 0))) return false;
   return reusableLocalIdentity(p.local, configuredLocalFingerprint(), gameOptions(), 3);
 }
 
@@ -112,7 +115,7 @@ router.post('/', async (c) => {
   const { game, analysis: existing } = snapshot;
   const guard = mcpComputeGuard(c, user.id, { id: game_id, revision: game.source_revision });
   const denied = guard.check();
-  if (denied) return c.json({ error: denied }, 403);
+  if (denied) return c.json({ error: denied }, mcpComputeStatus(denied));
 
   if (inflight.has(user.id)) return c.json({ error: 'already_analyzing' }, 429);
 
@@ -120,7 +123,7 @@ router.post('/', async (c) => {
     const admitted = admitStoredAnalysis(game, existing);
     if (admitted.status === 'valid' && reusableGameProvenance(admitted.analysis.engine_provenance, depth)) {
       const issue = guard.check();
-      if (issue) return c.json({ error: issue }, 403);
+      if (issue) return c.json({ error: issue }, mcpComputeStatus(issue));
       return c.json({ analysis: { ...admitted.analysis, ...admitted.stamp,
         score_perspective: 'white', engine_provenance: admitted.analysis.engine_provenance ?? null,
         legacy_key_moment_actor_corrected: admitted.legacyActorCorrected }, cached: true });
@@ -159,11 +162,11 @@ router.post('/', async (c) => {
   try {
     const result = await work;
     const issue = guard.check();
-    if (issue) return c.json({ error: issue }, 403);
+    if (issue) return c.json({ error: issue }, mcpComputeStatus(issue));
     return c.json({ analysis: result, cached: false });
   } catch (error) {
     const issue = guard.check();
-    if (issue) return c.json({ error: issue }, 403);
+    if (issue) return c.json({ error: issue }, mcpComputeStatus(issue));
     const code = error instanceof Error ? error.message : '';
     if (code === 'pgn_too_large') return c.json({ error: code }, 413);
     if (code === 'invalid_pgn') return c.json({ error: code }, 400);
@@ -201,14 +204,14 @@ router.post('/position', async (c) => {
 
   const guard = mcpComputeGuard(c, user.id);
   const denied = guard.check();
-  if (denied) return c.json({ error: denied }, 403);
+  if (denied) return c.json({ error: denied }, mcpComputeStatus(denied));
   const backend = engineBackend();
   const digest = backend === 'local' ? configuredLocalFingerprint() : null;
   const cacheKey = digest ? JSON.stringify([digest, AD_HOC_OPTIONS, SCORING_VERSION, user.id, depth, lines, fen]) : null;
   const cached = cacheKey ? positionCache.get(cacheKey) : undefined;
   if (cached) {
     const issue = guard.check();
-    return issue ? c.json({ error: issue }, 403) : c.json(cached);
+    return issue ? c.json({ error: issue }, mcpComputeStatus(issue)) : c.json(cached);
   }
   if (positionInflight.has(user.id)) return c.json({ error: 'already_analyzing' }, 429);
   const release = engineSlots.tryAcquire();
@@ -229,11 +232,13 @@ router.post('/position', async (c) => {
       const result = await engine.evaluateMulti(fen, depth, lines);
       // Terminal checkmates/stalemates must carry mate 0 / cp 0, not a blank
       // score that the client could mistake for an evaluated 0.00 position.
-      if (!validPositionScore(result)) throw new Error('engine_invalid_score');
+      if (!validPositionScore(result, probe)) throw new Error('engine_invalid_score');
       // Build the response: convert UCI → SAN by replaying the PV against a
       // fresh Chess for each candidate. Cap PV at 8 plies — beyond that the
       // engine's projection is noisy and the payload bloats.
-      const linesOut = result.candidates.map((cand) => {
+      const terminal = probe.isCheckmate() || probe.isStalemate() || probe.isInsufficientMaterial();
+      const ranked = terminal ? [] : rankedLegalCandidates(result, probe, lines);
+      const linesOut = ranked.map((cand) => {
         const first = cand.pv[0] ?? '';
         let uci = first;
         let san: string | null = null;
@@ -259,9 +264,10 @@ router.post('/position', async (c) => {
       return {
         fen,
         depth: result.depth,
+        cp: result.cp, mate: result.mate,
         score_perspective: 'side_to_move',
         engine_provenance: adHocProvenance(engine.kind, 'side_to_move', depth, [
-          { requested_multipv: lines, evaluation: result },
+          { requested_multipv: lines, evaluation: { ...result, candidates: ranked }, terminal },
         ]),
         lines: linesOut,
       } satisfies PositionResult;
@@ -275,13 +281,13 @@ router.post('/position', async (c) => {
   try {
     const result = await work;
     const issue = guard.check();
-    if (issue) return c.json({ error: issue }, 403);
+    if (issue) return c.json({ error: issue }, mcpComputeStatus(issue));
     if (cacheKey && !guard.signal.aborted && reusableAdHoc(result.engine_provenance, digest))
       positionCache.set(cacheKey, result);
     return c.json(result);
   } catch {
     const issue = guard.check();
-    if (issue) return c.json({ error: issue }, 403);
+    if (issue) return c.json({ error: issue }, mcpComputeStatus(issue));
     // Never send local binary paths or process diagnostics to the browser.
     return c.json({ error: 'engine_error' }, 503);
   } finally {
@@ -407,7 +413,7 @@ export async function analyzePgnFull(
     const terminal = evaluation.depth === 0 &&
       (replay.isCheckmate() || replay.isStalemate() || replay.isInsufficientMaterial());
     const kind = claimedDraw ? 'claimed_draw' : terminal ? 'terminal' : 'search';
-    positions.push({ depth: evaluation.depth, candidate_count: evaluation.candidates.length, kind });
+    positions.push({ depth: evaluation.depth, candidate_count: kind === 'search' ? rankedLegalCandidates(evaluation, replay, 3).length : 0, kind });
     if (evaluation.local_identity) {
       if (localIdentity && !sameLocalIdentity(localIdentity, evaluation.local_identity)) unobservedSearch = true;
       localIdentity = evaluation.local_identity;
@@ -420,7 +426,7 @@ export async function analyzePgnFull(
   // isGameOver() also includes claimable repetition/50-move positions; it
   // does not authorize inventing 0cp when an engine returns no evaluation.
   // True terminals must supply a factual cp 0 or mate 0 as well.
-  if (!validPositionScore(prevEval)) throw new Error('engine_invalid_score');
+  if (!validPositionScore(prevEval, replay)) throw new Error('engine_invalid_score');
   recordCoverage(prevEval);
   // Depth each search actually reached. The local engine always reaches the
   // requested depth; a time-capped remote one (chess-api.com) stops short.
@@ -474,10 +480,9 @@ export async function analyzePgnFull(
 
     const legalMoveCount = new Chess(fenBefore).moves().length;
 
-    const candidatePlayerCps: number[] = prevEval.candidates.map((cand) => {
-      if (cand.mate !== null) return cand.mate > 0 ? 10000 - cand.mate * 10 : -10000 - cand.mate * 10;
-      return cand.cp ?? 0;
-    });
+    const candidatePlayerCps = rankedLegalCandidates(prevEval, replay, 3).map(cand =>
+      normalizeEval(cand.cp, cand.mate, 'w'));
+
 
     replay.move({ from: move.from, to: move.to, promotion: move.promotion });
     const fenAfter = replay.fen();
@@ -493,7 +498,7 @@ export async function analyzePgnFull(
     const nextEval = claimedDraw
       ? { cp: 0, mate: null, bestMoveUci: null, pv: [], depth: 0, candidates: [] }
       : await engine.evaluateMulti(fenAfter, depth, 3);
-    if (!validPositionScore(nextEval)) throw new Error('engine_invalid_score');
+    if (!validPositionScore(nextEval, replay, claimedDraw)) throw new Error('engine_invalid_score');
     recordCoverage(nextEval, claimedDraw);
     reachedDepths.push(nextEval.depth);
     const nextWhiteCp = normalizeEval(nextEval.cp, nextEval.mate, replay.turn());
@@ -687,10 +692,28 @@ export async function analyzePgnFull(
   }
 }
 
-function validPositionScore(e: { cp: number | null; mate: number | null; depth: number }): boolean {
-  return Number.isInteger(e.depth) && e.depth >= 0
-    && ((e.mate !== null && Number.isFinite(e.mate))
-      || (e.cp !== null && Number.isFinite(e.cp)));
+function validPositionScore(e: { cp: number | null; mate: number | null; depth: number }, board: Chess, claimedDraw = false): boolean {
+  return Number.isInteger(e.depth) && e.depth >= 0 && e.depth <= 255
+    && validBoardScore(e, board, claimedDraw);
+}
+
+// Optional PV corruption cannot manufacture a ranked alternative or a
+// candidate gap. Keep the proven root score, but retain only a contiguous
+// legal prefix of distinct ranks agreeing with rank one's reported score.
+function rankedLegalCandidates(e: EngineMultiEval, board: Chess, limit: number) {
+  const ranked: EngineMultiEval['candidates'] = [];
+  const seen = new Set<string>();
+  const legal = new Set(board.moves({verbose:true}).map(m=>m.lan));
+  for (let rank=1;rank<=limit;rank++) {
+    const candidates=e.candidates.filter(c=>c.multipv===rank);
+    if(candidates.length!==1) break;
+    const candidate=candidates[0]!;
+    const uci=candidate.pv[0];
+    if(!uci || !legal.has(uci) || seen.has(uci) || !validRawScore(candidate)) break;
+    if(rank===1 && (uci!==e.bestMoveUci || candidate.cp!==e.cp || candidate.mate!==e.mate)) break;
+    seen.add(uci);ranked.push(candidate);
+  }
+  return ranked;
 }
 
 function medianDepth(depths: number[]): number {

@@ -79,7 +79,7 @@ function deferredEngine() {
   create.mockReturnValue(engine);
   return { searching, finish, quit };
 }
-const position = { fen: new Chess().fen(), depth: 8, lines: 1 };
+const position = { fen: new Chess().fen(), purpose: 'study', depth: 8, lines: 1 };
 describe('MCP engine request lifecycle', () => {
   it('cancels an in-flight position search when the grant is revoked', async () => {
     const g = issue();
@@ -114,6 +114,38 @@ describe('MCP engine request lifecycle', () => {
     const r = await response;
     expect(r.status).toBe(403);
     expect(await r.json()).toEqual({ error: 'mcp_compute_revoked' });
+  });
+  it('rejects concurrent game and position computation by one grant owner', async () => {
+    const g = issue();
+    const job = deferredEngine();
+    const response = request('/api/analyze/position', position, g.grant);
+    await job.searching;
+    const other = await request('/api/analyze', {game_id:11,depth:8},g.grant);
+    expect(other.status).toBe(429);
+    expect(await other.json()).toEqual({error:'mcp_compute_busy'});
+    expect(create).toHaveBeenCalledTimes(1);
+    job.finish(score);
+    expect((await response).status).toBe(200);
+    const next=deferredEngine();
+    const again=request('/api/analyze/position',position,g.grant);
+    await next.searching;
+    next.finish(score);
+    expect((await again).status).toBe(200);
+  });
+  it('cancels the whole MCP position job at its bounded deadline',async()=>{
+    const g=issue();
+    const {MCP_POSITION_BUDGET_MS}=await import('../src/mcp/computeGuard.js');
+    vi.useFakeTimers({toFake:['performance','setInterval','clearInterval']});
+    try {
+      const job=deferredEngine();
+      const response=request('/api/analyze/position',position,g.grant);
+      await job.searching;
+      await vi.advanceTimersByTimeAsync(MCP_POSITION_BUDGET_MS+200);
+      const r=await response;
+      expect(r.status).toBe(504);
+      expect(await r.json()).toEqual({error:'mcp_compute_timeout'});
+      expect(job.quit).toHaveBeenCalled();
+    } finally {vi.useRealTimers();}
   });
   it('allows an authorized job and releases its slot on completion', async () => {
     const g = issue();

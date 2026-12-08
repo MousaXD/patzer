@@ -109,13 +109,19 @@ describe('variation scoring', () => {
   it('treats checkmate as terminal without asking the engine to search an impossible continuation', async () => {
     const pos = new Chess();
     for (const san of ['f3', 'e5', 'g4']) pos.move(san);
-    const fake = stubEngine([evaluation(999, 'd8h4', { mate: 1 })]);
+    const fake = stubEngine([evaluation(null, 'd8h4', { mate: 1 })]);
     const result = await scoreVariationMove({ fen_before: pos.fen(), move_uci: 'd8h4', depth: 16 }, () => fake.engine);
     expect(result.terminal).toBe('checkmate');
     expect(result.classification).toBe('best');
     expect(result.eval_after_cp).toBe(-10000); // White loses; Black delivers mate.
     expect(result.depth_after).toBeNull();
     expect(fake.evaluateMulti).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([{cp:999,mate:1},{cp:null,mate:0},{cp:null,mate:1.5}])('rejects invalid variation root %j',async ({cp,mate})=>{
+    const fake=stubEngine([evaluation(cp,'e2e4',{mate})]);
+    await expect(scoreVariationMove({fen_before:START,move_uci:'e2e4',depth:16},()=>fake.engine)).rejects.toMatchObject({code:'engine_error'});
+    expect(fake.quit).toHaveBeenCalledOnce();
   });
 
   it('rejects invalid positions/moves before ever starting the engine', async () => {

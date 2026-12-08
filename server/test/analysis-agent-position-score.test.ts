@@ -74,6 +74,33 @@ describe('isolated ad-hoc position engine score contract', () => {
     expect(quit).toHaveBeenCalledTimes(3);
   });
 
+  it('rejects contradictory terminal scores and filters invalid rank gaps on a nonterminal position',async()=>{
+    mocks.createAnalysisEngine.mockReset();
+    let score:EngineMultiEval={...factualMate,cp:0,mate:null};
+    mocks.createAnalysisEngine.mockImplementation(()=>({
+      kind:'local',start:async()=>{},setOption:async()=>{},newGame:async()=>{},quit:async()=>{},
+      evaluateMulti:async()=>score,
+    }));
+    const request=(fen:string)=>router.request('/position',{method:'POST',headers:{'content-type':'application/json'},
+      body:JSON.stringify({fen,depth:8,lines:3})});
+    expect((await request(CHECKMATE)).status).toBe(503);
+    score={...factualMate};
+    expect(await (await request(CHECKMATE)).json()).toMatchObject({
+      cp:null,mate:0,engine_provenance:{searches:[{kind:'terminal',candidate_count:0}]},
+    });
+    const fen=new Chess().fen();
+    expect((await request(fen)).status).toBe(503); // mate zero is not a nonterminal score
+    score={cp:20,mate:null,depth:8,bestMoveUci:'e2e4',pv:['e2e4'],candidates:[
+      {cp:20,mate:null,pv:['e2e4'],multipv:1},
+      {cp:null,mate:null,pv:['d2d4'],multipv:2},
+      {cp:10,mate:null,pv:['g1f3'],multipv:3},
+    ]};
+    const ok=await request(fen);
+    expect(ok.status).toBe(200);
+    expect(await ok.json()).toMatchObject({cp:20,mate:null,lines:[{uci:'e2e4'}],
+      engine_provenance:{searches:[{kind:'search',candidate_count:1}]}});
+  });
+
   it.each(['/position', '/variation-move'])('binds %s to observed local binary and options; unknown or hosted results cannot poison the cache', async path => {
     mocks.createAnalysisEngine.mockReset();
     mocks.digest = 'a'.repeat(64);

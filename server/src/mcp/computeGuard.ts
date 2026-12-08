@@ -6,7 +6,13 @@ import { directLocalMcpRequest, readGrantUser } from './grants.js';
 import { completedReplay, loadBoundedGame } from './completedGame.js';
 
 type GameSnapshot = { id: number; revision: number };
-type Denial = 'mcp_compute_revoked' | 'mcp_active_rated_game' | 'mcp_game_changed';
+type Denial = 'mcp_compute_revoked' | 'mcp_active_rated_game' | 'mcp_game_changed' | 'mcp_compute_timeout' | 'mcp_compute_busy';
+const activeOwners = new Set<number>();
+export const MCP_POSITION_BUDGET_MS = 30_000;
+export const MCP_GAME_BUDGET_MS = 120_000;
+export function mcpComputeStatus(issue: Denial): 403 | 429 | 504 {
+  return issue === 'mcp_compute_busy' ? 429 : issue === 'mcp_compute_timeout' ? 504 : 403;
+}
 
 export function hasActiveRatedGame(owner: number): boolean {
   return !!db.prepare(`SELECT 1 FROM games WHERE user_id=? AND source='pvp'
@@ -25,14 +31,17 @@ export function mcpComputeGuard(c: Context, owner: number, game?: GameSnapshot) 
   const controller = new AbortController();
   let denial: Denial | null = null;
   let timer: ReturnType<typeof setInterval> | undefined;
+  let acquired = false;
+  let deadline: number | undefined;
   const stop = () => { if (timer !== undefined) clearInterval(timer); timer = undefined; };
   function check(): Denial | null {
     if (!protectedRequest || denial) return denial;
     try {
-      if (scoped) {
+      if (deadline !== undefined && performance.now() >= deadline) denial = 'mcp_compute_timeout';
+      if (!denial && scoped) {
         const grant = readGrantUser(c);
         if (grant?.scope !== 'local_analysis' || grant.user.id !== owner) denial = 'mcp_compute_revoked';
-      } else {
+      } else if (!denial) {
         const cookie = getCookie(c, SESSION_COOKIE_NAME);
         if (process.env.PATZER_LOCAL_MCP_LEGACY !== 'true' || process.env.ENGINE_BACKEND !== 'local'
           || !directLocalMcpRequest(c) || !cookie || !sessionBelongsTo(cookie, owner))
@@ -61,12 +70,27 @@ export function mcpComputeGuard(c: Context, owner: number, game?: GameSnapshot) 
     signal: protectedRequest ? AbortSignal.any([controller.signal, c.req.raw.signal]) : c.req.raw.signal,
     check,
     start() {
-      if (protectedRequest && !check() && timer === undefined) {
-        timer = setInterval(check, 200);
-        timer.unref();
+      if (!protectedRequest || check() || acquired) return;
+      // The ordinary HTTP routes already share a global fail-fast two-slot
+      // budget. Also prevent one MCP owner occupying both slots across the
+      // distinct game and position endpoints. No queue; lease is held until
+      // the owning engine work/teardown has settled, not merely until abort.
+      if (activeOwners.has(owner)) {
+        denial = 'mcp_compute_busy';
+        controller.abort();
+        return;
       }
+      activeOwners.add(owner);
+      acquired = true;
+      deadline = performance.now() + (game ? MCP_GAME_BUDGET_MS : MCP_POSITION_BUDGET_MS);
+      timer = setInterval(check, 200);
+      timer.unref();
     },
-    close: stop,
+    close() {
+      stop();
+      if (acquired) activeOwners.delete(owner);
+      acquired = false;
+    },
     assert() { const issue = check(); if (issue) throw new Error(issue); },
   };
 }

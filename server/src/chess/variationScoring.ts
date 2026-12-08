@@ -1,3 +1,4 @@
+import { validBoardScore, validRawScore } from './engineScore.js';
 import { Chess } from 'chess.js';
 import {
   classifyByWpDrop, cpLossForPly, cpToWinPct, mateToCp,
@@ -57,14 +58,6 @@ export class VariationScoringError extends Error {
 }
 
 const UCI = /^[a-h][1-8][a-h][1-8][qrbn]?$/;
-
-function validScore(e: EngineMultiEval): boolean {
-  // normalizeEval prefers mate when present. Reject non-finite mate values
-  // instead of accidentally propagating NaN through its score conversion.
-  return e.mate !== null
-    ? Number.isFinite(e.mate)
-    : (e.cp !== null && Number.isFinite(e.cp));
-}
 
 /** Convert a PV to SAN only while each move remains legal. */
 function sanPv(fen: string, pv: readonly string[], limit: number): string[] {
@@ -139,7 +132,7 @@ export async function scoreVariationMove(
     await engine.setOption('Hash', String(AD_HOC_OPTIONS.hash_mb));
     await engine.newGame();
     const pre = await engine.evaluateMulti(fenBefore, request.depth, 3);
-    if (!validScore(pre) || !pre.bestMoveUci || !UCI.test(pre.bestMoveUci)) {
+    if (!validBoardScore(pre, before) || !pre.bestMoveUci || !UCI.test(pre.bestMoveUci)) {
       throw new VariationScoringError('engine_error');
     }
 
@@ -150,7 +143,7 @@ export async function scoreVariationMove(
       ? { cp: terminal === 'draw' ? 0 : null, mate: terminal === 'checkmate' ? 0 : null,
           bestMoveUci: null, pv: [], depth: 0, candidates: [] }
       : await engine.evaluateMulti(fenAfter, request.depth, 1);
-    if (!validScore(post)) throw new VariationScoringError('engine_error');
+    if (!validBoardScore(post, after, terminal === 'draw')) throw new VariationScoringError('engine_error');
 
     const whiteBefore = normalizeEval(pre.cp, pre.mate, before.turn());
     const whiteAfter = normalizeEval(post.cp, post.mate, after.turn());
@@ -167,8 +160,7 @@ export async function scoreVariationMove(
     // of whether it is White or Black to move. A mate always dominates cp.
     const candidates = [...pre.candidates]
       .sort((a, b) => a.multipv - b.multipv)
-      .filter((cand) => (cand.mate !== null && Number.isFinite(cand.mate))
-        || (cand.cp !== null && Number.isFinite(cand.cp)));
+      .filter((cand) => validRawScore(cand));
     // No fabricated #1-versus-#2 gap if the engine omitted a PV rank.
     const first = candidates.find((cand) => cand.multipv === 1);
     const second = candidates.find((cand) => cand.multipv === 2);

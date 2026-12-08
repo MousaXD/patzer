@@ -101,6 +101,28 @@ describe('analysis-agent PGN lifecycle', () => {
     expect(fake.quit).toHaveBeenCalledTimes(1);
   });
 
+  it.each([
+    {cp:0,mate:1},{cp:null,mate:0},{cp:null,mate:1.5},{cp:Infinity,mate:null},
+  ])('rejects malformed nonterminal root scores rather than classifying them: %j', async raw => {
+    const fake=fakeEngine();
+    fake.evaluateMulti.mockResolvedValue({...raw,depth:16,pv:[],bestMoveUci:null,candidates:[]});
+    mocks.createAnalysisEngine.mockReturnValue(fake.engine);
+    await expect(analyzePgnFull('1. e4',16,perf)).rejects.toThrow('engine_invalid_score');
+    expect(fake.quit).toHaveBeenCalled();
+  });
+
+  it('reports no candidate evidence when ranked alternatives are illegal or unscored', async()=>{
+    const fake=fakeEngine();
+    fake.evaluateMulti.mockResolvedValue({
+      cp:20,mate:null,depth:16,bestMoveUci:'h9h9',pv:['h9h9'],
+      candidates:[{cp:20,mate:null,pv:['h9h9'],multipv:1},{cp:null,mate:null,pv:['d2d4'],multipv:2}],
+    });
+    mocks.createAnalysisEngine.mockReturnValue(fake.engine);
+    const result=await analyzePgnFull('1. e4',16,perf);
+    expect(result.engine_provenance?.positions.every(p=>p.kind==='search'&&p.candidate_count===0)).toBe(true);
+    expect(result.moves[0]?.best_move_uci).toBeNull();
+  });
+
   it('does not invent a game rating when only opening-book moves are available', async () => {
     const fake = fakeEngine();
     mocks.createAnalysisEngine.mockReturnValue(fake.engine);

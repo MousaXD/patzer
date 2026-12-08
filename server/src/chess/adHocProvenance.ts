@@ -18,7 +18,7 @@ export interface AdHocProvenance {
 
 export function adHocProvenance(
   backend: EngineBackend, perspective: AdHocProvenance['score_perspective'],
-  depth: number, results: { requested_multipv: number; evaluation: EngineMultiEval | null }[],
+  depth: number, results: { requested_multipv: number; evaluation: EngineMultiEval | null; terminal?: boolean }[],
 ): AdHocProvenance {
   // A null evaluation means a rule-derived terminal, not an unobserved
   // engine. Every actual search must report a matching local session.
@@ -33,7 +33,7 @@ export function adHocProvenance(
       requested_multipv: r.requested_multipv,
       depth: r.evaluation?.depth ?? null,
       candidate_count: r.evaluation?.candidates.length ?? 0,
-      kind: r.evaluation ? 'search' : 'terminal',
+      kind: r.evaluation && !r.terminal ? 'search' : 'terminal',
     })),
   };
 }
@@ -43,5 +43,5 @@ export function adHocProvenance(
 export function reusableAdHoc(p: AdHocProvenance, fingerprint: LocalFingerprint | null): boolean {
   return p.configured_backend === 'local' && p.actual_backend === 'local'
     && reusableLocalIdentity(p.local, fingerprint, AD_HOC_OPTIONS, Math.max(...p.searches.map(s => s.requested_multipv)))
-    && p.searches.every(s => s.kind === 'terminal' || (s.depth !== null && s.depth >= p.requested_depth));
+    && p.searches.every(s => s.kind === 'terminal' || (s.depth !== null && s.depth >= p.requested_depth && s.candidate_count > 0));
 }
