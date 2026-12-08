@@ -91,3 +91,32 @@ Exact tested application commit `0b67d9e7f0fc3d1d423adab925af5c7a11ab05cf`: diff
 - Fresh/legacy schema, verified online backup/restore, idempotent reopening, positive legacy generation initializes epoch only when absent, corrupt later epoch and historical evidence not rewritten, malformed backfill refused without partial changes, injected interruption rollback/retry PASS. Isolated PvP 20/20, resume/fault 32/32, local OIDC 23/23, installed Chrome PvP 35/35 and extended resume/Black-first study UI 22/22 PASS on exact application build. No comprehensive a11y/device coverage.
 - Logs /tmp/patzer-phase1j.z6vqHm. No Node20/native ABI, isolated Docker old-volume/recovery or authorized cloud gate; no dependency/CI changes, external provider credentials, production data or deployment.
 - Nonneutral independent synthetic oracle at 30/1200, 300/12000, 1000/39889: all 27 child cases (nine at each size) numerical/replay oracle and second-owner isolation PASS; rotated signing key, forged content/signature, exact-byte epoch ABA and malformed payload controls PASS. See BASELINE.md for cold/warm, scheduled-turn delay, RSS, bytes and separately timed materialization. 10k deferred under resource pressure; no diverse real-engine-score corpus, sustained p95 or independent classification acceptance. All fourteen final serial gates exited 0, no remaining validation jobs. Original acceptance rows preserved, no finding independently VERIFIED, phase certification withheld.
+
+
+## Phase 1k — exact final application validation
+
+`1d895ab3a4808dbbbf37b7f715d9d8ab20038e5a`, Node22, pinned local Stockfish SHA256 4c22bce76bb3b08b20d761e5c268b802df2d52bdbbd98494d558e880bd6beceb, env -i with synthetic sessions, unique scratch DBs, disabled update/Chess.com sync; all heavyweight gates serial, original timeout policy. 17/17 final serial gates exited zero; all listed gates completed successfully. Initial resume-ui could not bind 127.0.0.1:8895 (EADDRINUSE; existing tunnel-client listener); original log retained as resume-ui-port-conflict.log and unchanged runner retried with PATZER_RESUME_UI_PORT=18895, after all benchmarks, no service stopped. Retry exit recorded separately in resume-ui-retry.tsv.
+
+| Gate | Outcome | Details |
+|---|---|---|
+| typecheck | PASS | See typecheck.log |
+| full | PASS | Test Files  175 passed (175); Tests  1735 passed (1735); Duration  251.09s (transform 9.23s, setup 0ms, collect 34.33s, tests 148.17s, environment 17.26s, prepare 16.12s) |
+| build | PASS | See build.log |
+| shared-budget | PASS | See shared-budget.log |
+| shared-http | PASS | 14 checkpoints: cross-process browser/MCP same-owner exclusion; same-owner native reservation excluded while real HTTP runs; different owners; actual native global weighted use with play headroom; FIFO non-overtaking across actual browser/MCP routes; browser session and MCP grant revocation while computing; actual PID disappearance; MCP revocation while queued; actual HTTP disconnect cancels queued ticket before expiry; bounded five-second HTTP waiting; real successful browser and MCP scores after cleanup; abort-aware shared ticket cancellation (direct API); SQLite contention and deferred release recovery; pending cleanup survives transaction rollback; actual separate databases with identical numeric owner IDs; actual abandoned HTTP ticket recovery after process restart |
+| holdout | PASS | 60 exact root/child comparisons, 10 scenarios, 3 history/FEN rank-one differences |
+| mcp-mock | PASS | # tests 19; # pass 19; # fail 0 |
+| mcp-real | PASS | 11 PASS checkpoints |
+| migration | PASS | See migration.log |
+| pvp | PASS | 20 ok lines, 0 FAIL lines |
+| resume | PASS | 32 ok lines, 0 FAIL lines |
+| oidc | PASS | 23 ok lines, 0 FAIL lines |
+| pvp-ui | PASS | 35 ok lines, 0 FAIL lines |
+| resume-ui | PASS | 22 ok lines, 0 FAIL lines |
+| bench30 | PASS | See bench30.log |
+| bench300 | PASS | See bench300.log |
+| bench1000 | PASS | See bench1000.log |
+
+Initial 40229e7 full run 1715/1730 (15 failures across 2 Training files), typecheck/build/native passed; not represented as successful full gate. Exact-byte Buffer equality fix and same-decoding mutation regression. Earlier live-child premature release, legacy link ABA and source-kind ABA reproduced before fixes; first HTTP harness setup failure retained. Targeted 41/41 and 21/21, recovery 109/109 in seven files plus failed syntax-only prefix fixture, corrected prefix 2/2. Counts overlap. See PROGRESS and /tmp/patzer-phase1k.sIB10Y. Native stale identity fixtures explicitly synthetic. Actual HTTP loopback uses independent Node processes and real pinned Stockfish, synthetic cookies/grants, no external provider. HTTP FIFO applies to opted-in routes, not universal scheduling. No real native orphan-crash certificate.
+
+Original 63 backlog acceptance rows and all eight independent audit files are byte-for-byte unchanged. Status remains 17 IMPLEMENTED / 13 IN PROGRESS / 33 OPEN / 0 independently VERIFIED. Phase 1 is not certified. No universal owner-aware broker across all entrypoints, cross-host broker, RSS enforcement, independently curated classifier labels, all-consumer actor/source proof, diverse real-score aggregate acceptance, 10k workload, Node20/native ABI, isolated Docker old-volume restore, authorized cloud or comprehensive accessibility/release certification. Host ~13 GiB RAM, substantial swap, disk 96–97% used; 10k deliberately deferred. Unknown pre-attachment reservations remain charged; stopped-system operator recovery only. Existing deleted identities before upgrade cannot be reconstructed. No external competitive activity detection claim.

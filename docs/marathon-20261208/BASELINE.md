@@ -143,3 +143,50 @@ Each of nine cases makes three Insights and library requests per fresh process i
 Explicit bounded 100-row materialization: 30 games 683 ms, 300 games 7,355 ms, 1000 games 20,435 ms. All 27 child cases pass independent numerical/replay oracle and owner isolation; all three workloads pass corruption controls. Rotation forces re-admission under new secret; forged summaries, exact-byte ABA and raw corruption remain untrusted. Raw logs /tmp/patzer-phase1j.z6vqHm. The initial 30-game smoke measured 33/660 ms signed/unsigned cold Insights, 29/752 ms signed/unsigned independently cold library, versus final 42/910 and 59/1139 ms; retain observed variation. No sustained-load SLA.
 
 10,000-game case deliberately not run: disk 96% used (~19 GiB available), available memory briefly below 1 GiB and substantial swap during integrated gates. No extrapolation. Remaining independent real-history/engine-score aggregates, broad held-out label-quality, sustained percentiles and full lifetime acceptance gates remain unmet.
+
+
+## Phase 1k exact-byte and bounded replay diagnostics
+Exact application `1d895ab3a4808dbbbf37b7f715d9d8ab20038e5a`; same nonneutral legal synthetic generator, max 40 plies, independent fresh child for each first-request order, numerical/replay oracle and owner isolation, rotated key/forged summary/ABA/corruption controls, 100-row materialization. Serial commands: `env -i PATH="$PATH" HOME="$HOME" UPDATE_CHECK=0 CHESSCOM_SYNC_MINUTES=0 node --import tsx scripts/marathon-insights-evidence-budget.mjs N 40 --nonneutral` (N=30,300,1000; final runner additionally sets pinned-engine env, scratch DB and synthetic session). No external provider. Compare previous Phase 1j observations, not a controlled speedup or sustained SLA. Synthetic nonneutral scores are not actual engine-label truth.
+| Games / plies | Cold signed/unsigned Insights ms | Cold signed/unsigned library ms | Materialization ms | Oracle + owner |
+|---|---:|---:|---:|---:|
+| 30 / 1,200 | 40/716 | 38/779 | 558 | 9/9 |
+| 300 / 12,000 | 207/5190 | 66/1071 | 12969 | 9/9 |
+| 1000 / 39,889 | 262/11301 | 40/1142 | 15779 | 9/9 |
+
+| Games / plies | Case | Insights ms cold/warm/warm | Library ms cold/warm/warm | Scheduled-turn delay Insights / library ms | Peak RSS KiB | Response bytes Insights / library |
+|---|---|---|---|---|---:|---|
+| 30 / 1,200 | Signed, Insights-first | 40/8/7 | 10/6/6 | 40/11/7 / 13/6/6 | 126700 | 6197 / 14565 |
+| 30 / 1,200 | Unsigned, Insights-first | 716/20/11 | 13/9/7 | 716/20/11 / 13/9/7 | 125684 | 6197 / 14565 |
+| 30 / 1,200 | Rotated key, library-first | 9/9/8 | 567/7/8 | 9/9/8 / 567/7/8 | 131784 | 6197 / 14565 |
+| 30 / 1,200 | Signed, library-first | 10/6/7 | 38/6/6 | 12/9/7 / 38/6/6 | 117832 | 6197 / 14565 |
+| 30 / 1,200 | Unsigned, library-first | 12/9/6 | 779/7/6 | 12/9/6 / 779/7/6 | 128956 | 6197 / 14565 |
+| 30 / 1,200 | Backfilled, Insights-first | 37/9/8 | 10/7/8 | 37/12/8 / 15/7/8 | 120332 | 6197 / 14565 |
+| 30 / 1,200 | Forged summary, library-first | 12/8/8 | 102/13/6 | 19/8/9 / 102/13/6 | 121180 | 6197 / 14565 |
+| 30 / 1,200 | Exact-byte ABA, library-first | 8/6/7 | 86/12/5 | 9/7/8 / 86/12/6 | 126292 | 6197 / 14565 |
+| 30 / 1,200 | Corrupt payload, library-first | 10/9/9 | 81/11/8 | 11/9/9 / 81/12/8 | 121016 | 6138 / 14577 |
+
+30-game corruption control: PASS.
+| 300 / 12,000 | Signed, Insights-first | 207/67/67 | 25/10/10 | 207/67/68 / 26/10/10 | 130344 | 17295 / 19531 |
+| 300 / 12,000 | Unsigned, Insights-first | 5190/50/55 | 12/9/8 | 5190/51/55 / 13/9/8 | 151324 | 17295 / 19531 |
+| 300 / 12,000 | Rotated key, library-first | 5719/50/56 | 1292/9/8 | 5720/50/57 / 1292/9/8 | 151960 | 17295 / 19531 |
+| 300 / 12,000 | Signed, library-first | 161/87/75 | 66/12/16 | 161/87/75 / 66/12/16 | 126800 | 17295 / 19531 |
+| 300 / 12,000 | Unsigned, library-first | 5600/67/39 | 1071/756/7 | 5601/67/39 / 1071/757/7 | 146056 | 17295 / 19531 |
+| 300 / 12,000 | Backfilled, Insights-first | 100/40/33 | 11/5/4 | 100/40/33 / 11/5/4 | 130168 | 17295 / 19531 |
+| 300 / 12,000 | Forged summary, library-first | 97/67/46 | 112/10/13 | 97/67/46 / 112/11/13 | 128912 | 17295 / 19531 |
+| 300 / 12,000 | Exact-byte ABA, library-first | 76/48/41 | 106/8/6 | 76/48/42 / 106/9/6 | 127280 | 17295 / 19531 |
+| 300 / 12,000 | Corrupt payload, library-first | 90/43/42 | 88/10/6 | 90/43/42 / 89/11/6 | 127804 | 17295 / 19544 |
+
+300-game corruption control: PASS.
+| 1000 / 39,889 | Signed, Insights-first | 262/153/126 | 15/7/6 | 262/153/126 / 15/8/6 | 148596 | 17303 / 19527 |
+| 1000 / 39,889 | Unsigned, Insights-first | 11301/145/145 | 11/8/8 | 11301/146/146 / 12/9/8 | 156388 | 17303 / 19527 |
+| 1000 / 39,889 | Rotated key, library-first | 10984/110/114 | 644/6/6 | 10985/110/114 / 644/6/6 | 155796 | 17303 / 19527 |
+| 1000 / 39,889 | Signed, library-first | 200/121/124 | 40/8/8 | 200/121/124 / 40/8/8 | 144804 | 17303 / 19527 |
+| 1000 / 39,889 | Unsigned, library-first | 14855/150/129 | 1142/9/7 | 14856/150/129 / 1142/10/8 | 157992 | 17303 / 19527 |
+| 1000 / 39,889 | Backfilled, Insights-first | 242/125/122 | 11/6/5 | 242/125/122 / 11/6/5 | 144060 | 17303 / 19527 |
+| 1000 / 39,889 | Forged summary, library-first | 218/147/125 | 99/9/8 | 218/147/125 / 99/9/8 | 145440 | 17303 / 19527 |
+| 1000 / 39,889 | Exact-byte ABA, library-first | 174/105/120 | 84/6/6 | 175/105/121 / 84/7/6 | 144368 | 17303 / 19527 |
+| 1000 / 39,889 | Corrupt payload, library-first | 240/139/154 | 72/9/9 | 240/139/154 / 72/12/10 | 145560 | 17303 / 19541 |
+
+1000-game corruption control: PASS.
+
+Raw logs /tmp/patzer-phase1k.sIB10Y/bench30.log, bench300.log, bench1000.log. Previous 30/300/1000 cold signed/unsigned Insights 42/910, 127/7845, 532/20468 ms and library 59/1139, 60/1057, 36/1225 ms. 10k deferred under host pressure; no extrapolation.

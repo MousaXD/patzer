@@ -211,3 +211,59 @@ Operational gates at 3f087f9: mock MCP 19/19, real local stdio/Hono/pinned Stock
 PZ-055 nonneutral diagnostics on 3f087f9: 30/1200, 300/12000, 1000/39889, nine fresh-process cases at each size, all 27 oracle and owner-isolation checks plus all three corruption controls PASS. Cold signed/unsigned Insights 42/910, 127/7845, 532/20468 ms; independently cold signed/unsigned library-first 59/1139, 60/1057, 36/1225 ms. Rotated-key independently cold library 995/1656/906 ms, correctly forces source re-admission; at 1000 subsequent first Insights 20757 ms. Bounded 100-row materialization 683/7355/20435 ms. All per-case warm, event-loop scheduled-turn delay, child peak RSS and response bytes in BASELINE.md; 30 pre-freeze smoke retained. Not controlled cross-version speedup, real-score corpus or sustained-load SLA. 10k unsafe on host with 96% disk usage, substantial swap and briefly <1 GiB available memory.
 
 All fourteen final serial gates exited 0; full suite 1726/1726, both actual browser journeys and all three workload sizes completed. Initial failures and interrupted initial typecheck sequence recorded above, not erased. Final ledger 17 IMPLEMENTED / 13 IN PROGRESS / 33 OPEN / 0 VERIFIED: PZ-052 and PZ-053 advance from OPEN, all other statuses retained. Original 63 acceptance rows compared excluding status cell only; all unchanged, all eight audit files unchanged. No phase acceptance. Next major work: universal owner-aware durable broker/admission across browser/MCP/manual/automatic/bot/PvP, durable import/link job checkpoints and lifecycle; finish all-consumer actor and source-bound asynchronous proof, complete provenance and independent classifier/real-history evidence. Node20/native ABI, isolated Docker old-volume/restore, authorized cloud, comprehensive accessibility and release/security gates remain unmet. No production or ordinary-checkout changes, remote write, PR, push, deployment or reset. Documentation-only checkpoint follows exact tested application 3f087f9fd67caf4953e55b44ffde26b19db42d79.
+
+
+## Phase 1k — owner-aware shared admission, exact SQLite evidence and replay cost
+
+Reconciled starting checkpoint `7a5e9ef1539759702f58abbe38b6b15b44ed328e`, previous fully tested application `3f087f9fd67caf4953e55b44ffde26b19db42d79` and exactly four legitimate uncommitted files from handoff. Preserved existing work. Dedicated branch only; no resets, dependency/lock/CI changes, ordinary checkout, production DB, external provider requests, paid inference, remote push, PR or deployment.
+
+| Local commit | Scope |
+|---|---|
+| 0503a44fb6aae176b4cfa4e6aada1e204321a2ca | Coordinate owner-aware analysis admission across cooperating processes |
+| 27e6195324c3fe61c314f30721aca7abd492ada3 | Bind summary evidence to SQLite bytes and fence source identity reuse |
+| 40229e7dc291202d9f11f1e875e0fa28716ba116 | Reject coerced engine scores and bind import consent before streaming |
+| 2437b164873a4de6d7798651304d0fd51294c065 | Compare exact SQLite evidence bytes across Training async checks |
+| d5378b1eb6ba00a2b492ca5ff3001f0bf2b7cd4d | Reuse bounded position facts and incremental exact history digests |
+| ed5342b2063bf33eda143e55cbd7d3e4dc8fe568 | Treat 75-move ad hoc draws as rule-derived evidence |
+| 1d895ab3a4808dbbbf37b7f715d9d8ab20038e5a | Extend isolated resource compatibility and raw UCI validation |
+
+Initial live-child release reproduction retained at repro-lease.log. Targeted native gate proved immutable direct-child attachment, actual PID disappearance, local allocation retained after refused release, weighted cap and play reserve; stale-parent/orphan/unknown/PID-reuse controls are synthetic ledger fixtures, not observed engine crashes. Initial real HTTP harness setup failed because observer created insecure ledger; corrected to fileMustExist and schema wait, verified and cleaned only scratch workers, reduced to two concurrent servers. Initial successful 12-checkpoint actual Hono/Stockfish run retained. Pending cleanup survives SQL transaction rollback and busy retry, authorization errors preserved, sync owner setup and variation reauthorization fenced. New path and v1 upgrade cases pass in ledger-compat-target.log.
+
+PZ-004/055: controlled distinct malformed SQLite TEXT X'80'/X'81' decode identically but now digest differently with same epoch; exact typed SQL BLOB bytes bound by v6 signature domain; canonical writer and cold verification remain mandatory. Additive source-kind and ID-incarnation floors reject stale writes; source-kind ABA reproduced saved instead of stale. Stats uses one snapshot. PZ-015: legacy consent stream link ABA reproduced HTTP 200 instead of 403 before fix; linked authority now captured before asynchronous body reading. Both original failing reproductions in repro-source-import.log; targeted corrected 21/21. Hosted numeric invalid coercion, 41/41 focused evidence/parser/MCP/aggregate run.
+
+Initial frozen application `40229e7dc291202d9f11f1e875e0fa28716ba116`: typecheck/build/native budget pass, full regression 1715/1730 (15 failures in Training, two files, 215.45s). New BLOB columns made Object.is compare Buffer identity instead of bytes. Initial sequence stopped after native gate; shared-http-initial.log contains successful harness completion but no recorded gate exit, not counted as an integrated final gate. All raw failure logs retained. Corrected Training exact byte equality with same-decoded-text mutation negative; 109 tests passed across seven files in recovery-target.log, new prefix fixture had a syntax error, corrected 2/2 in prefix-target.log. Position-fact reuse and streaming prefix SHA256 preserve original checks and exact JSON digest, 2049-prefix equivalence including escaping. Rule-derived 150-halfmove ad hoc draw returns zero/no candidate or fabricated engine observation for either configured backend, checkmate precedence and 149-halfmove control; hosted parser tests use mocked responses. No classifier threshold change.
+
+Exact final application `1d895ab3a4808dbbbf37b7f715d9d8ab20038e5a`; pinned Stockfish SHA256 4c22bce76bb3b08b20d761e5c268b802df2d52bdbbd98494d558e880bd6beceb; Node 22.23.2. Final serial validation: 17/17 final serial gates exited zero; all listed gates completed successfully. Initial resume-ui could not bind 127.0.0.1:8895 (EADDRINUSE; existing tunnel-client listener); original log retained as resume-ui-port-conflict.log and unchanged runner retried with PATZER_RESUME_UI_PORT=18895, after all benchmarks, no service stopped. Retry exit recorded separately in resume-ui-retry.tsv.
+
+| Gate | Outcome | Details |
+|---|---|---|
+| typecheck | PASS | See typecheck.log |
+| full | PASS | Test Files  175 passed (175); Tests  1735 passed (1735); Duration  251.09s (transform 9.23s, setup 0ms, collect 34.33s, tests 148.17s, environment 17.26s, prepare 16.12s) |
+| build | PASS | See build.log |
+| shared-budget | PASS | See shared-budget.log |
+| shared-http | PASS | 14 checkpoints: cross-process browser/MCP same-owner exclusion; same-owner native reservation excluded while real HTTP runs; different owners; actual native global weighted use with play headroom; FIFO non-overtaking across actual browser/MCP routes; browser session and MCP grant revocation while computing; actual PID disappearance; MCP revocation while queued; actual HTTP disconnect cancels queued ticket before expiry; bounded five-second HTTP waiting; real successful browser and MCP scores after cleanup; abort-aware shared ticket cancellation (direct API); SQLite contention and deferred release recovery; pending cleanup survives transaction rollback; actual separate databases with identical numeric owner IDs; actual abandoned HTTP ticket recovery after process restart |
+| holdout | PASS | 60 exact root/child comparisons, 10 scenarios, 3 history/FEN rank-one differences |
+| mcp-mock | PASS | # tests 19; # pass 19; # fail 0 |
+| mcp-real | PASS | 11 PASS checkpoints |
+| migration | PASS | See migration.log |
+| pvp | PASS | 20 ok lines, 0 FAIL lines |
+| resume | PASS | 32 ok lines, 0 FAIL lines |
+| oidc | PASS | 23 ok lines, 0 FAIL lines |
+| pvp-ui | PASS | 35 ok lines, 0 FAIL lines |
+| resume-ui | PASS | 22 ok lines, 0 FAIL lines |
+| bench30 | PASS | See bench30.log |
+| bench300 | PASS | See bench300.log |
+| bench1000 | PASS | See bench1000.log |
+
+Nonneutral diagnostic cold signed/unsigned milliseconds (separate first-request processes):
+| Games / plies | Insights | Library | Materialization ms | Oracle + owner |
+|---|---:|---:|---:|---:|
+| 30 / 1,200 | 40/716 | 38/779 | 558 | 9/9 |
+| 300 / 12,000 | 207/5190 | 66/1071 | 12969 | 9/9 |
+| 1000 / 39,889 | 262/11301 | 40/1142 | 15779 | 9/9 |
+
+Raw evidence `/tmp/patzer-phase1k.sIB10Y`: application.sha, gates.tsv, application-initial.sha, gates-initial.tsv, *-initial.log, repro-lease.log, repro-source-import.log, source-import-target.log, focused-evidence.log, shared-budget-v2.log, shared-http-1.log, shared-http-2.log, recovery-target.log, prefix-target.log, ledger-compat-target.log, all final gate logs and screens. No original timeout increase, skipped failing assertion or validator weakening.
+
+Original 63 backlog acceptance rows and all eight independent audit files are byte-for-byte unchanged. Status remains 17 IMPLEMENTED / 13 IN PROGRESS / 33 OPEN / 0 independently VERIFIED. Phase 1 is not certified. No universal owner-aware broker across all entrypoints, cross-host broker, RSS enforcement, independently curated classifier labels, all-consumer actor/source proof, diverse real-score aggregate acceptance, 10k workload, Node20/native ABI, isolated Docker old-volume restore, authorized cloud or comprehensive accessibility/release certification. Host ~13 GiB RAM, substantial swap, disk 96–97% used; 10k deliberately deferred. Unknown pre-attachment reservations remain charged; stopped-system operator recovery only. Existing deleted identities before upgrade cannot be reconstructed. No external competitive activity detection claim. Next largest body: universal durable owner-aware jobs across browser/manual/MCP, automatic imports, bot/PvP, coaching and Training; complete source-bound actor and provenance acceptance and independent real-history classification. Documentation-only checkpoint follows exact final application revision.
+
+Read-only final remote verification: main remains `f94e34df86d0700e1376b85d8a35aff76a5e73b9`; no remote marathon branch. All validation subprocesses completed; no remote write.
