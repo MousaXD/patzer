@@ -4,9 +4,9 @@
 import { Hono } from 'hono';
 import { db } from '../db.js';
 import { requireAuth } from '../auth/middleware.js';
-import { admitUserAnalysis, measuredUserAccuracy, hasMeasuredAccuracy, USER_ANALYSIS_COLUMNS, CURRENT_USER_EVIDENCE_SQL, type UserAnalysisRow } from '../chess/currentUserAnalysis.js';
-import { moveActor } from '../chess/moveActor.js';
-import type { Classification, GamePhase, PhaseSplit } from '../types.js';
+import { USER_ANALYSIS_COLUMNS, CURRENT_USER_EVIDENCE_SQL, type UserAnalysisRow } from '../chess/currentUserAnalysis.js';
+import { personalAnalysisSummary, PHASES, emptyQuality } from '../chess/personalAnalysisSummary.js';
+import type { Classification, GamePhase } from '../types.js';
 
 const router = new Hono();
 router.use('*', requireAuth);
@@ -24,7 +24,7 @@ router.get('/', (c) => {
 
   // Aggregate per (phase, classification, user-side only)
   const phaseStats: Record<GamePhase, Record<Classification, number>> = {
-    opening: emptyClassMap(), middlegame: emptyClassMap(), endgame: emptyClassMap(),
+    opening: emptyQuality(), middlegame: emptyQuality(), endgame: emptyQuality(),
   };
   // Phase accuracy roll-up
   const phaseAcc: Record<GamePhase, PhaseAcc> = {
@@ -36,29 +36,17 @@ router.get('/', (c) => {
 
   let analyzedCount = 0;
   for (const r of rows) {
-    const admitted=admitUserAnalysis(r);
-    if (admitted.status!=='valid') continue;
+    const summary=personalAnalysisSummary(r);
+    if(!summary) continue;
     analyzedCount++;
-    const {moves,phase_split:split}=admitted.analysis;
-    if (r.user_color !== 'white' && r.user_color !== 'black') continue;
-    const userColor = r.user_color;
-    if (measuredUserAccuracy(r,admitted.analysis)!==null) {
-      for (const phase of ['opening','middlegame','endgame'] as const) {
-        const segment=split?.[phase];
-        if (!segment || !hasMeasuredAccuracy(moves.slice(segment.from_ply-1,segment.to_ply),userColor)) continue;
-        const acc=userColor==='white'?segment.accuracy_white:segment.accuracy_black;
-        phaseAcc[phase].pos+=acc;phaseAcc[phase].count++;
-      }
+    for(const phase of PHASES) {
+      const acc=summary.phaseAccuracy[phase];
+      if(acc!==undefined) {phaseAcc[phase].pos+=acc;phaseAcc[phase].count++;}
+      for(const key of Object.keys(phaseStats[phase]) as Classification[])
+        phaseStats[phase][key]+=summary.phaseQuality[phase][key];
     }
-    for (const m of moves) {
-      if (moveActor(m.fen_before)!==userColor || m.eval_before_cp===null || m.eval_after_cp===null) continue;
-      const phase = phaseFor(m.ply, split);
-      phaseStats[phase][m.classification]++;
-      // Hung pieces: cp_loss ≥ 200 (a piece + change worth)
-      if (m.centipawn_loss >= 200) hungPiecesCount++;
-      // Back-rank pattern: blunder where the played FEN has the king on rank 1 (white) or 8 (black) AND no pieces on rank 1/8 except king to break a back-rank weakness signature.
-      if (m.classification === 'blunder' && hasBackRankSignature(m.fen_after, userColor)) backRankCount++;
-    }
+    hungPiecesCount+=summary.legacyHung;
+    backRankCount+=summary.taxonomy.back_rank;
   }
 
   const totalUserMoves = sumClassMap(phaseStats.opening) + sumClassMap(phaseStats.middlegame) + sumClassMap(phaseStats.endgame);
@@ -125,42 +113,8 @@ router.get('/', (c) => {
   });
 });
 
-function emptyClassMap(): Record<Classification, number> {
-  return {
-    brilliant: 0, great: 0, best: 0, excellent: 0, good: 0, book: 0, forced: 0,
-    inaccuracy: 0, mistake: 0, blunder: 0, miss: 0,
-  };
-}
-
 function sumClassMap(m: Record<Classification, number>): number {
   return Object.values(m).reduce((a, b) => a + b, 0);
-}
-
-function phaseFor(ply: number, split: PhaseSplit | null): GamePhase {
-  if (!split) return ply <= 14 ? 'opening' : ply <= 40 ? 'middlegame' : 'endgame';
-  if (split.opening && ply >= split.opening.from_ply && ply <= split.opening.to_ply) return 'opening';
-  if (split.endgame && ply >= split.endgame.from_ply && ply <= split.endgame.to_ply) return 'endgame';
-  return 'middlegame';
-}
-
-function hasBackRankSignature(fen: string, userColor: 'white' | 'black'): boolean {
-  // Cheap heuristic: in `fen`, the user's king is on its back rank AND there
-  // are no friendly pieces on the back rank to defend it (excluding the king).
-  // Doesn't try to be perfect — feeds into "≥3 of these" before surfacing.
-  const board = fen.split(' ')[0] ?? '';
-  const ranks = board.split('/');
-  const backRank = userColor === 'white' ? ranks[7] : ranks[0];
-  if (!backRank) return false;
-  const target = userColor === 'white' ? 'K' : 'k';
-  if (!backRank.includes(target)) return false;
-  let nonKing = 0;
-  for (const ch of backRank) {
-    if (/\d/.test(ch)) continue;
-    if (ch !== target && ((userColor === 'white' && ch === ch.toUpperCase()) || (userColor === 'black' && ch === ch.toLowerCase()))) {
-      nonKing++;
-    }
-  }
-  return nonKing === 0;
 }
 
 export default router;

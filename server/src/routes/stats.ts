@@ -1,7 +1,8 @@
+import { personalAnalysisSummary } from '../chess/personalAnalysisSummary.js';
 import { Hono } from 'hono';
 import { db } from '../db.js';
 import { requireAuth } from '../auth/middleware.js';
-import { admitUserAnalysis, measuredUserAccuracy, USER_ANALYSIS_COLUMNS, CURRENT_USER_EVIDENCE_SQL, type UserAnalysisRow } from '../chess/currentUserAnalysis.js';
+import { USER_ANALYSIS_COLUMNS, CURRENT_USER_EVIDENCE_SQL, type UserAnalysisRow } from '../chess/currentUserAnalysis.js';
 
 const router = new Hono();
 router.use('*', requireAuth);
@@ -28,9 +29,7 @@ router.get('/me', (c) => {
   `).iterate(me.id) as IterableIterator<UserAnalysisRow>;
   let accSum = 0; let accN = 0;
   for (const r of accs) {
-    const admitted=admitUserAnalysis(r);
-    if (admitted.status !== 'valid') continue;
-    const v=measuredUserAccuracy(r,admitted.analysis);
+    const v=personalAnalysisSummary(r)?.accuracy ?? null;
     if (v !== null) { accSum += v; accN++; }
   }
   const avg_accuracy = accN > 0 ? Math.round((accSum / accN) * 10) / 10 : null;

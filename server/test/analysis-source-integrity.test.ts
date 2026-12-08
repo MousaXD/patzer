@@ -161,6 +161,24 @@ describe('Analysis source provenance and atomic persistence', () => {
     f.db.close();
   });
 
+  it.each([
+    '1. e4 a6 2. e5 d5 3. exd6 cxd6 *',
+    '1. e4 e5 2. Nf3 Nc6 3. Bc4 Nf6 4. O-O *',
+    '[SetUp "1"]\n[FEN "4k3/P7/8/8/8/8/8/4K3 w - - 0 1"]\n\n1. a8=Q+ *',
+    '1. e4 {comment} e5 (1... c5) 2. Nf3 *',
+  ])('matches canonical special-move history against an independent replay: %s', (pgn) => {
+    const f=fixture(pgn);
+    try {
+      const moves=makeMoves(pgn);
+      expect(analysisMovesMatchPgn(pgn,moves)).toBe(true);
+      expect(f.save(pgn)).toBe(true);
+      expect(analysisMatchesGame(f.source(),f.get()!)).toBe(true);
+      const changed=structuredClone(moves);
+      changed[0]!.fen_after=changed[0]!.fen_after.replace(/\d+$/, '999');
+      expect(analysisMovesMatchPgn(pgn,changed)).toBe(false);
+    } finally {f.db.close();}
+  });
+
   it('rejects forged engine moves even with a correct current source hash', () => {
     const f = fixture(equalA);
     expect(f.save(equalA)).toBe(true);

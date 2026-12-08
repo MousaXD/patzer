@@ -68,66 +68,65 @@ function provenanceMatchesSource(pgn: string, result: AnalysisResult): boolean {
  * scoring inputs are part of the key. A different seven-ply line cannot match
  * another seven-ply line. Do NOT incorporate the revision into the digest:
  * store it separately, so the ABA safety check cannot be bypassed by a match. */
-export function analysisSourceHash(source: AnalysisGameSource): string | null {
-  try {
-    if (source.pgn.length > 256_000 ||
-        !Number.isSafeInteger(source.source_revision) || source.source_revision < 0) return null;
-    const chess = new Chess();
-    chess.loadPgn(source.pgn, { strict: false });
-    const start = new Chess(startFenOf(chess)).fen();
-    if (source.start_fen !== null && new Chess(source.start_fen).fen() !== start) return null;
-    const line = chess.history({ verbose: true });
-    if (line.length > 2048) return null;
-    const uci = line.map((m) => m.from + m.to + (m.promotion ?? ''));
-    // A draw claim/result marker can change the engine's terminal evaluation
-    // even when no move changes. Preserve it, but ignore unrelated headers.
-    const pgnResult = chess.getHeaders().Result ?? null;
-    return createHash('sha256').update(JSON.stringify([
-      'patzer-analysis-source-v1', start, uci, pgnResult, source.user_color,
-      source.result, source.opponent_rating_before, source.user_rd_before,
-    ])).digest('hex');
-  } catch {
-    return null;
-  }
+// Reuse the single legally loaded trajectory for source identity and exact
+// move matching. chess.js verbose history includes canonical before/after
+// FENs (including counters); no second loadPgn or SAN replay is needed.
+function loadSourceTrajectory(pgn: string) {
+  if (typeof pgn !== 'string' || pgn.length > 256_000) return null;
+  const chess = new Chess();
+  chess.loadPgn(pgn, { strict: false });
+  const history = chess.history({ verbose: true });
+  if (history.length > 2048) return null;
+  return { chess, history, start: new Chess(startFenOf(chess)).fen() };
+}
+type Trajectory = NonNullable<ReturnType<typeof loadSourceTrajectory>>;
+
+function trajectoryHash(source: AnalysisGameSource, trajectory: Trajectory): string | null {
+  if (!Number.isSafeInteger(source.source_revision) || source.source_revision < 0) return null;
+  if (source.start_fen !== null && new Chess(source.start_fen).fen() !== trajectory.start) return null;
+  return createHash('sha256').update(JSON.stringify([
+    'patzer-analysis-source-v1', trajectory.start, trajectory.history.map(m => m.lan),
+    trajectory.chess.getHeaders().Result ?? null, source.user_color,
+    source.result, source.opponent_rating_before, source.user_rd_before,
+  ])).digest('hex');
 }
 
-/** Defend against a corrupt or unrelated moves_json/result even if its stored
- * provenance was accidentally copied. Also supports zero-ply and Black-first
- * PGNs, because the mover comes from FEN rather than ply parity. */
+export function analysisSourceHash(source: AnalysisGameSource): string | null {
+  try {
+    const trajectory = loadSourceTrajectory(source.pgn);
+    return trajectory ? trajectoryHash(source, trajectory) : null;
+  } catch { return null; }
+}
+
+function matchesTrajectory(trajectory: Trajectory, moves: readonly AnalyzedMove[]): boolean {
+  if (!Array.isArray(moves) || trajectory.history.length !== moves.length
+    || (trajectory.history.length > 0 && trajectory.history[0]!.before !== trajectory.start)) return false;
+  return trajectory.history.every((actual, i) => {
+    const move = moves[i];
+    return !!move && move.ply === i + 1 && move.san === actual.san
+      && move.uci === actual.lan && move.fen_before === actual.before && move.fen_after === actual.after;
+  });
+}
+
+/** Exact PGN evidence includes the actor, full FEN and stable ply identity. */
 export function analysisMovesMatchPgn(pgn: string, moves: readonly AnalyzedMove[]): boolean {
   try {
-    const chess = new Chess();
-    chess.loadPgn(pgn, { strict: false });
-    const history = chess.history({ verbose: true });
-    if (!Array.isArray(moves) || history.length !== moves.length) return false;
-    const replay = new Chess(startFenOf(chess));
-    for (let i = 0; i < history.length; i++) {
-      const move = moves[i];
-      const actual = history[i]!;
-      if (!move || move.ply !== i + 1 || move.san !== actual.san ||
-          move.uci !== actual.from + actual.to + (actual.promotion ?? '') ||
-          move.fen_before !== replay.fen()) return false;
-      replay.move(actual.san);
-      if (move.fen_after !== replay.fen()) return false;
-    }
-    return true;
-  } catch {
-    return false;
-  }
+    const trajectory = loadSourceTrajectory(pgn);
+    return !!trajectory && matchesTrajectory(trajectory, moves);
+  } catch { return false; }
 }
 
 export function analysisMatchesGame(
   game: AnalysisGameSource,
   analysis: AnalysisProvenance & { moves_json: string },
 ): boolean {
-  const hash = analysisSourceHash(game);
-  if (!hash || !analysis.source_hash || analysis.source_hash !== hash ||
-      analysis.source_revision !== game.source_revision) return false;
   try {
-    return analysisMovesMatchPgn(game.pgn, JSON.parse(analysis.moves_json) as AnalyzedMove[]);
-  } catch {
-    return false;
-  }
+    const trajectory=loadSourceTrajectory(game.pgn);
+    const hash=trajectory ? trajectoryHash(game,trajectory) : null;
+    return !!trajectory && !!hash && analysis.source_hash===hash
+      && analysis.source_revision===game.source_revision
+      && matchesTrajectory(trajectory,JSON.parse(analysis.moves_json) as AnalyzedMove[]);
+  } catch { return false; }
 }
 
 /** A provenance check by itself cannot attest scores or independent summary
@@ -148,15 +147,22 @@ export function admitStoredAnalysis(
   if (row.scoring_version !== SCORING_VERSION) {
     return { status: 'stale', reason: 'analysis_scoring_stale' };
   }
-  const hash = analysisSourceHash(game);
-  if (!hash || row.source_hash !== hash || row.source_revision !== game.source_revision) {
+  let trajectory: Trajectory | null;
+  let hash: string | null;
+  try {
+    trajectory = loadSourceTrajectory(game.pgn);
+    hash = trajectory ? trajectoryHash(game, trajectory) : null;
+  } catch {
+    return { status: 'stale', reason: 'analysis_source_stale' };
+  }
+  if (!trajectory || !hash || row.source_hash !== hash || row.source_revision !== game.source_revision) {
     return { status: 'stale', reason: 'analysis_source_stale' };
   }
   try {
     const payload = parseAnalysisPayload(row);
     const analysis = validateAnalysisPayload(payload, row.scoring_version);
     if (!analysis) return { status: 'invalid', reason: 'analysis_malformed' };
-    if (!analysisMovesMatchPgn(game.pgn, analysis.moves) || !provenanceMatchesSource(game.pgn, analysis)) {
+    if (!matchesTrajectory(trajectory, analysis.moves) || !provenanceMatchesSource(game.pgn, analysis)) {
       return { status: 'invalid', reason: 'analysis_game_mismatch' };
     }
     return {
@@ -212,10 +218,15 @@ export function persistAnalysisSnapshotIfFresh(
   source: AnalysisGameSource,
   scoringVersion: number,
 ): AnalysisPersistence {
-  const hash = analysisSourceHash(source);
+  let trajectory: Trajectory | null;
+  let hash: string | null;
+  try {
+    trajectory = loadSourceTrajectory(source.pgn);
+    hash = trajectory ? trajectoryHash(source, trajectory) : null;
+  } catch { return { status: 'invalid' }; }
   const validated = validateAnalysisPayload(result, scoringVersion);
   if (!Number.isSafeInteger(scoringVersion) || scoringVersion < 1
-    || !hash || !validated || !analysisMovesMatchPgn(source.pgn, validated.moves)
+    || !trajectory || !hash || !validated || !matchesTrajectory(trajectory, validated.moves)
     || !provenanceMatchesSource(source.pgn, validated)) return { status: 'invalid' };
   return database.transaction(() => {
     const updated = database.prepare(`

@@ -1,7 +1,8 @@
+import { personalAnalysisSummary } from './personalAnalysisSummary.js';
 // Shared goal reconciliation. Accept the initialized database rather than importing
 // db.ts: startup maintenance and HTTP handlers use the same scoring rules.
 import type Database from 'better-sqlite3';
-import { admitUserAnalysis, measuredUserAccuracy, USER_ANALYSIS_COLUMNS, CURRENT_USER_EVIDENCE_SQL, type UserAnalysisRow } from './currentUserAnalysis.js';
+import { USER_ANALYSIS_COLUMNS, CURRENT_USER_EVIDENCE_SQL, type UserAnalysisRow } from './currentUserAnalysis.js';
 
 export type GoalKind = 'puzzles_solve' | 'opening_play' | 'review_games' | 'accuracy' | 'win_streak';
 
@@ -30,11 +31,10 @@ function analyzedProgress(db: Database.Database, userId: number, row: GoalRow, m
   `).iterate(userId, row.created_at, row.completes_at) as IterableIterator<UserAnalysisRow>;
   let count = 0;
   for (const candidate of candidates) {
-    const evidence = admitUserAnalysis(candidate);
-    if (evidence.status !== 'valid' || !evidence.analysis.moves.length ||
-        !evidence.analysis.moves.every(m => m.eval_before_cp !== null && m.eval_after_cp !== null)) continue;
+    const evidence = personalAnalysisSummary(candidate);
+    if (!evidence || !evidence.nonempty || !evidence.completeScores) continue;
     if (minimum !== null) {
-      const accuracy = measuredUserAccuracy(candidate, evidence.analysis);
+      const accuracy = evidence.accuracy;
       if (accuracy === null || accuracy < minimum) continue;
     }
     count++;
@@ -51,8 +51,8 @@ export function measuredAnalysisCount(db: Database.Database, userId: number, lim
   `).iterate(userId) as IterableIterator<UserAnalysisRow>;
   let count=0;
   for (const row of rows) {
-    const evidence=admitUserAnalysis(row);
-    if (evidence.status==='valid' && measuredUserAccuracy(row,evidence.analysis)!==null && ++count>=limit) break;
+    const evidence=personalAnalysisSummary(row);
+    if (evidence && evidence.accuracy!==null && ++count>=limit) break;
   }
   return count;
 }

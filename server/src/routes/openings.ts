@@ -13,8 +13,7 @@ import { z } from 'zod';
 import { Chess } from 'chess.js';
 import { db } from '../db.js';
 import { requireAuth } from '../auth/middleware.js';
-import { SCORING_VERSION } from '../chess/classifier.js';
-import { admitUserAnalysis, hasMeasuredAccuracy, scoredChoice, USER_ANALYSIS_COLUMNS, type UserAnalysisRow } from '../chess/currentUserAnalysis.js';
+import { admitUserAnalysis, hasMeasuredAccuracy, scoredChoice, USER_ANALYSIS_COLUMNS, CURRENT_USER_EVIDENCE_SQL, type UserAnalysisRow } from '../chess/currentUserAnalysis.js';
 import { lookupOpeningByEpd, fenToEpd } from '../chess/openings.js';
 import { masterStats } from '../chess/explorer.js';
 import {
@@ -106,11 +105,9 @@ function* treeGames(userId: number): Generator<{ row: UserAnalysisRow; analysis:
   const rows = db.prepare(`
     SELECT ${USER_ANALYSIS_COLUMNS}
     FROM analyses a JOIN games g ON g.id = a.game_id
-    WHERE g.user_id = ? AND a.scoring_version = ? AND g.start_fen IS NULL
-      AND a.source_hash IS NOT NULL AND a.source_revision = g.source_revision
-      AND a.analysis_generation > 0
+    WHERE g.user_id = ? AND (${CURRENT_USER_EVIDENCE_SQL}) AND g.start_fen IS NULL
     ORDER BY g.end_time DESC, g.id DESC
-  `).iterate(userId, SCORING_VERSION) as IterableIterator<UserAnalysisRow>;
+  `).iterate(userId) as IterableIterator<UserAnalysisRow>;
   for (const row of rows) {
     // A FEN-start PGN may lack the database's start_fen metadata. Exclude
     // setup games, and require the exact standard starting FEN after replay

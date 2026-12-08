@@ -1,3 +1,4 @@
+import { personalAnalysisSummary } from '../chess/personalAnalysisSummary.js';
 // Achievements — a fixed catalog of milestones the user can unlock. Progress
 // is computed live from the DB on every GET; the `achievements_unlocked` row
 // is the latch that records the first unlock moment. Once unlocked, an
@@ -8,7 +9,7 @@
 import { Hono } from 'hono';
 import { db } from '../db.js';
 import { requireAuth } from '../auth/middleware.js';
-import { admitUserAnalysis, measuredUserAccuracy, USER_ANALYSIS_COLUMNS, CURRENT_USER_EVIDENCE_SQL, type UserAnalysisRow } from '../chess/currentUserAnalysis.js';
+import { USER_ANALYSIS_COLUMNS, CURRENT_USER_EVIDENCE_SQL, type UserAnalysisRow } from '../chess/currentUserAnalysis.js';
 import { learnTotals } from '../learnProgress.js';
 
 const router = new Hono();
@@ -72,11 +73,10 @@ function computeStats(userId: number): Stats {
     WHERE g.user_id=? AND (${CURRENT_USER_EVIDENCE_SQL})
   `).iterate(userId) as IterableIterator<UserAnalysisRow>;
   for (const row of candidates) {
-    const evidence=admitUserAnalysis(row);
-    if (evidence.status !== 'valid' || !evidence.analysis.moves.length ||
-        !evidence.analysis.moves.every(m=>m.eval_before_cp!==null && m.eval_after_cp!==null)) continue;
+    const evidence=personalAnalysisSummary(row);
+    if (!evidence || !evidence.nonempty || !evidence.completeScores) continue;
     analyses++;
-    const accuracy=measuredUserAccuracy(row,evidence.analysis);
+    const accuracy=evidence.accuracy;
     if (accuracy!==null && accuracy>=90) bestAccuracyHit=true;
     if (analyses>=10 && bestAccuracyHit) break;
   }

@@ -1,7 +1,6 @@
 import { db } from "../db.js";
 import { createHash } from "node:crypto";
-import { SCORING_VERSION } from "../chess/classifier.js";
-import { admitUserAnalysis, hasMeasuredAccuracy, scoredChoice, USER_ANALYSIS_COLUMNS, type UserAnalysisRow } from "../chess/currentUserAnalysis.js";
+import { admitUserAnalysis, hasMeasuredAccuracy, scoredChoice, USER_ANALYSIS_COLUMNS, CURRENT_USER_EVIDENCE_SQL, type UserAnalysisRow } from "../chess/currentUserAnalysis.js";
 import { fenToEpd } from "../chess/openings.js";
 import type { AnalyzedMove, GamePhase } from "../types.js";
 import { moveMotifs } from "./tactics.js";
@@ -50,13 +49,11 @@ export function playerMemory(userId: number): PlayerMemory {
   const rows = db.prepare(`
     SELECT ${USER_ANALYSIS_COLUMNS}
     FROM analyses a JOIN games g ON g.id = a.game_id
-    WHERE g.user_id = ? AND a.scoring_version = ?
+    WHERE g.user_id = ? AND (${CURRENT_USER_EVIDENCE_SQL})
       AND g.user_color IN ('white', 'black')
-      AND a.source_hash IS NOT NULL AND a.source_revision = g.source_revision
-      AND a.analysis_generation > 0
     ORDER BY g.end_time DESC, g.id DESC
     LIMIT ?
-  `).all(userId, SCORING_VERSION, MEMORY_GAMES) as UserAnalysisRow[];
+  `).all(userId, MEMORY_GAMES) as UserAnalysisRow[];
 
   // A time limit alone can retain a false "you always..." claim after a
   // reanalysis, source edit, deletion or payload corruption. Bind the cache

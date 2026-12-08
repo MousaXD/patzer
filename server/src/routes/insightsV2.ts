@@ -17,11 +17,9 @@
 import { Hono } from 'hono';
 import { db } from '../db.js';
 import { requireAuth } from '../auth/middleware.js';
-import { admitUserAnalysis, measuredUserAccuracy, hasMeasuredAccuracy, USER_ANALYSIS_COLUMNS, CURRENT_USER_EVIDENCE_SQL, type UserAnalysisRow } from '../chess/currentUserAnalysis.js';
-import { isPuzzleMove, puzzleLine } from '../chess/gamePuzzles.js';
+import { USER_ANALYSIS_COLUMNS, CURRENT_USER_EVIDENCE_SQL, type UserAnalysisRow } from '../chess/currentUserAnalysis.js';
+import { personalAnalysisSummary, PHASES, emptyQuality, emptyTaxonomy } from '../chess/personalAnalysisSummary.js';
 import type { Classification, GamePhase, Color } from '../types.js';
-import { phaseFor, hasBackRankSignature } from '../chess/phases.js';
-import { moveActor } from '../chess/moveActor.js';
 
 const router = new Hono();
 router.use('*', requireAuth);
@@ -35,9 +33,6 @@ interface AnalysisRow extends UserAnalysisRow {
   black: string;
 }
 
-const CLASSIFICATIONS: Classification[] = [
-  'brilliant', 'great', 'best', 'excellent', 'good', 'book', 'forced', 'inaccuracy', 'mistake', 'miss', 'blunder',
-];
 /** How many of your brilliant moves the page lists. */
 const BRILLIANT_LIST = 10;
 
@@ -126,15 +121,7 @@ router.get('/', (c) => {
     let personalPuzzlePositions = false;
 
     // Taxonomy buckets — every bucket counts user-side moves only.
-    const tax = {
-      hung_pieces: 0,
-      back_rank: 0,
-      missed_mate: 0,
-      opening_pitfalls: 0,
-      endgame_drift: 0,
-      one_move_blunders: 0,
-      promising_to_losing: 0,
-    };
+    const tax = emptyTaxonomy();
 
     // Opening repertoire counts ALL games with an ECO, including imported
     // Chess.com games that have not been individually analyzed by Stockfish.
@@ -165,18 +152,17 @@ router.get('/', (c) => {
 
     // Move quality — your moves only, per classification; the brilliant ones
     // (newest game first) also as a list to jump back to.
-    const quality = Object.fromEntries(CLASSIFICATIONS.map((k) => [k, 0])) as Record<Classification, number>;
+    const quality = emptyQuality();
     const brilliant: { game_id: number; ply: number; san: string; end_time: string | null; opponent: string }[] = [];
 
     // Accuracy trend — most recent N games (ascending for the chart)
     const accTrend: { t: string; acc: number; result: string | null }[] = [];
 
     for (const r of rows) {
-      const admitted=admitUserAnalysis(r);
-      if (admitted.status !== 'valid') continue;
-      const {moves,phase_split:split}=admitted.analysis;
+      const summary=personalAnalysisSummary(r);
+      if (!summary) continue;
       analyzedCount++;
-      const accuracy=measuredUserAccuracy(r,admitted.analysis);
+      const {accuracy}=summary;
       const timeKey=r.time_class || 'other';
       const tc=r.result!==null ? time_class_stats[timeKey] : undefined;
       if (tc) {
@@ -192,74 +178,18 @@ router.get('/', (c) => {
         if (accuracy!==null) {opening.measured++;opening.sum+=accuracy;}
       }
       if (r.user_color !== 'white' && r.user_color !== 'black') continue;
-      const userColor: Color = r.user_color;
-      // The validator can only verify aggregate scores when every position's
-      // archived evaluations exist. A phase without own scored choices is
-      // unavailable, not a perfect 100% or zero-accuracy phase.
-      if (accuracy!==null) {
-        for (const phase of ['opening','middlegame','endgame'] as const) {
-          const segment=split?.[phase];
-          if (!segment || !hasMeasuredAccuracy(moves.slice(segment.from_ply-1,segment.to_ply),userColor)) continue;
-          const acc=userColor==='white'?segment.accuracy_white:segment.accuracy_black;
-          phaseAcc[phase].sum+=acc;phaseAcc[phase].n++;
-        }
-        if (r.end_time && accTrend.length < 50) accTrend.push({t:r.end_time,acc:accuracy,result:r.result});
+      for (const phase of PHASES) {
+        const acc=summary.phaseAccuracy[phase];
+        if (acc!==undefined) {phaseAcc[phase].sum+=acc;phaseAcc[phase].n++;}
       }
-
-      // Per-move taxonomy
-      let userBlundersThisGame = 0;
-      for (const m of moves) {
-        // A relative ply index is not an actor (e.g. a Black-first PGN
-        // whose start_fen metadata is absent). Invalid/missing FEN is unknown.
-        const side = moveActor(m.fen_before);
-        if (side !== userColor || m.eval_before_cp === null || m.eval_after_cp === null) continue;
-        if (!personalPuzzlePositions && isPuzzleMove(m, userColor) && typeof m.fen_before === 'string') {
-          try {
-            // Validate only until one position is playable. Chess.js may throw
-            // for an old corrupt FEN; that must never break the Insights page.
-            personalPuzzlePositions = puzzleLine(
-              m.fen_before, m.best_move_uci!, Array.isArray(m.best_pv) ? m.best_pv : [],
-            ).uci.length > 0;
-          } catch { /* malformed legacy position is not a playable puzzle */ }
-        }
-        if (m.classification in quality) quality[m.classification]++;
-        if (m.classification === 'brilliant' && brilliant.length < BRILLIANT_LIST) {
-          brilliant.push({ game_id: r.game_id, ply: m.ply, san: m.san, end_time: r.end_time, opponent: userColor === 'white' ? r.black : r.white });
-        }
-        const phase = phaseFor(m.ply, split);
-        if (m.classification === 'blunder' || m.classification === 'mistake') {
-          // Legacy response key `hung_pieces` is a >=200cp engine-evaluation
-          // loss, NOT a verified hanging piece or loss of physical material.
-          // Keep the API key stable; the UI labels the measured event precisely.
-          if (m.centipawn_loss >= 200) tax.hung_pieces++;
-          if (m.classification === 'blunder' && hasBackRankSignature(m.fen_after, userColor)) tax.back_rank++;
-          // Legacy `opening_pitfalls` covers all mistakes in the opening phase,
-          // not only opening traps or a fixed "before move 15" range. `phaseFor`
-          // respects stored phase boundaries and falls back when unavailable.
-          if (phase === 'opening') tax.opening_pitfalls++;
-          if (phase === 'endgame') tax.endgame_drift++;
-          if (m.classification === 'blunder') {
-            userBlundersThisGame++;
-            // "One-move blunder": cp_loss ≥ 300 and prior eval was at most slightly worse.
-            if (m.centipawn_loss >= 300 && (m.eval_before_cp != null) && Math.abs(m.eval_before_cp) < 200) {
-              tax.one_move_blunders++;
-            }
-          }
-        }
-        if (m.classification === 'miss') {
-          // chess.com defines Miss as "you had a winning shot and didn't take it";
-          // surface separately as missed-mate-or-win.
-          tax.missed_mate++;
-        }
-        // Promising → losing flip: prior eval ≥ +150 (from user POV), now ≤ +50.
-        if (m.eval_before_cp != null && m.eval_after_cp != null) {
-          const sign = userColor === 'white' ? 1 : -1;
-          const before = m.eval_before_cp * sign;
-          const after = m.eval_after_cp * sign;
-          if (before >= 150 && after <= 50) tax.promising_to_losing++;
-        }
+      if (accuracy!==null && r.end_time && accTrend.length<50)
+        accTrend.push({t:r.end_time,acc:accuracy,result:r.result});
+      personalPuzzlePositions ||= summary.hasPuzzle;
+      for(const key of Object.keys(quality) as Classification[]) quality[key]+=summary.quality[key];
+      for(const key of Object.keys(tax) as (keyof typeof tax)[]) tax[key]+=summary.taxonomy[key];
+      for(const move of summary.brilliant.slice(0,BRILLIANT_LIST-brilliant.length)) {
+        brilliant.push({game_id:r.game_id,...move,end_time:r.end_time,opponent:r.user_color==='white'?r.black:r.white});
       }
-      void userBlundersThisGame;
     }
 
     for (const [key,tc] of Object.entries(time_class_stats)) {

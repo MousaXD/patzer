@@ -7,7 +7,7 @@ import type { AnalyzedMove, Color } from '../types.js';
  * game's revision is essential: the analysis revision is a separate claim.
  * Omit prose and unrelated game metadata from evidence reads/cache identity. */
 export const USER_ANALYSIS_COLUMNS = `
-  g.id AS game_id, g.pgn, g.start_fen, g.user_color, g.result,
+  g.id AS game_id, g.user_id AS evidence_owner_id, g.pgn, g.start_fen, g.user_color, g.result,
   g.opponent_rating_before, g.user_rd_before,
   g.source_revision AS current_source_revision,
   a.source_revision, a.source_hash, a.analysis_generation, a.scoring_version,
@@ -19,6 +19,7 @@ export const USER_ANALYSIS_COLUMNS = `
 
 export interface UserAnalysisRow extends StoredAnalysisRow, Omit<AnalysisGameSource, 'source_revision'> {
   game_id: number;
+  evidence_owner_id: number;
   current_source_revision: number;
 }
 

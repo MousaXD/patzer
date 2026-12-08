@@ -1,0 +1,136 @@
+// Compact, process-local materialization. Only exact joined evidence that has
+// passed admission may contribute. Never store a trusted bit in the DB or
+// use a matching revision as a substitute for validating the actual bytes.
+import { createHash } from 'node:crypto';
+import { admitUserAnalysis, hasMeasuredAccuracy, measuredUserAccuracy, type UserAnalysisRow } from './currentUserAnalysis.js';
+import { phaseFor, hasBackRankSignature } from './phases.js';
+import { isPuzzleMove, puzzleLine } from './gamePuzzles.js';
+import { CLASSIFICATION_ORDER } from './classifier.js';
+import type { Classification, GamePhase } from '../types.js';
+
+export const PHASES = ['opening', 'middlegame', 'endgame'] as const;
+export const emptyQuality = () => Object.fromEntries(CLASSIFICATION_ORDER.map(k=>[k,0])) as Record<Classification,number>;
+export const emptyTaxonomy = () => ({
+  hung_pieces:0, back_rank:0, missed_mate:0, opening_pitfalls:0,
+  endgame_drift:0, one_move_blunders:0, promising_to_losing:0,
+});
+type Taxonomy = ReturnType<typeof emptyTaxonomy>;
+export interface PersonalSummary {
+  readonly accuracy: number | null;
+  readonly completeScores: boolean;
+  readonly nonempty: boolean;
+  readonly phaseAccuracy: Readonly<Partial<Record<GamePhase, number>>>;
+  readonly phaseQuality: Readonly<Record<GamePhase,Readonly<Record<Classification,number>>>>;
+  readonly quality: Readonly<Record<Classification,number>>;
+  readonly taxonomy: Readonly<Taxonomy>;
+  readonly legacyHung: number;
+  readonly hasPuzzle: boolean;
+  readonly brilliant: readonly Readonly<{ply:number;san:string}>[];
+}
+
+// All inputs consumed by admission, including nullable optional scalars and
+// provenance. Metadata (names, dates, ECO from games) is deliberately not
+// cached; each response uses current owner-filtered SQL for those fields.
+const fields = [
+  'evidence_owner_id','game_id','pgn','start_fen','user_color','result',
+  'opponent_rating_before','user_rd_before','current_source_revision',
+  'source_revision','source_hash','analysis_generation','scoring_version',
+  'depth','accuracy_white','accuracy_black','estimated_elo_white','estimated_elo_black',
+  'performance_white','performance_black','opening_eco','opening_name',
+  'moves_json','key_moments_json','phase_split_json','engine_provenance_json',
+] as const satisfies readonly (keyof UserAnalysisRow)[];
+
+export function evidenceDigest(row: UserAnalysisRow): string | null {
+  const values: (string|number|null|{number:string})[] = [];
+  let chars=0;
+  for (const field of fields) {
+    const value=row[field];
+    if (typeof value==='string') {
+      chars+=value.length;
+      if(chars>13_000_000) return null;
+      values.push(value);
+    } else if(typeof value==='number') {
+      // JSON's NaN/Infinity -> null conversion cannot alias a valid absence.
+      values.push(Number.isFinite(value)&&!Object.is(value,-0)?value:{number:Object.is(value,-0)?'-0':String(value)});
+    } else if(value===null) values.push(null);
+    else return null; // unexpected SQL BLOB, undefined, or object: no memo hit
+  }
+  return createHash('sha256').update(JSON.stringify(values)).digest('hex');
+}
+
+function derive(row: UserAnalysisRow): PersonalSummary | null {
+  const admitted=admitUserAnalysis(row);
+  if(admitted.status!=='valid') return null;
+  const {moves,phase_split:split}=admitted.analysis;
+  const accuracy=measuredUserAccuracy(row,admitted.analysis);
+  const phaseAccuracy: Partial<Record<GamePhase,number>>={};
+  const phaseQuality={opening:emptyQuality(),middlegame:emptyQuality(),endgame:emptyQuality()};
+  const quality=emptyQuality(),taxonomy=emptyTaxonomy();
+  const brilliant:{ply:number;san:string}[]=[];
+  let legacyHung=0,hasPuzzle=false;
+  const color=row.user_color;
+  if(color==='white'||color==='black') {
+    if(accuracy!==null) for(const phase of PHASES) {
+      const segment=split?.[phase];
+      if(segment&&hasMeasuredAccuracy(moves.slice(segment.from_ply-1,segment.to_ply),color))
+        phaseAccuracy[phase]=color==='white'?segment.accuracy_white:segment.accuracy_black;
+    }
+    const actor=color==='white'?'w':'b',sign=color==='white'?1:-1;
+    for(const m of moves) {
+      // Admission already proved the exact canonical FEN and actor.
+      if(m.fen_before.split(' ')[1]!==actor||m.eval_before_cp===null||m.eval_after_cp===null) continue;
+      const phase=phaseFor(m.ply,split);
+      quality[m.classification]++;
+      phaseQuality[phase][m.classification]++;
+      if(m.centipawn_loss>=200) legacyHung++;
+      if(!hasPuzzle && isPuzzleMove(m,color)) {
+        try {hasPuzzle=puzzleLine(m.fen_before,m.best_move_uci!,m.best_pv).uci.length>0;} catch { /* unavailable */ }
+      }
+      if(m.classification==='brilliant'&&brilliant.length<10) brilliant.push(Object.freeze({ply:m.ply,san:m.san}));
+      if(m.classification==='blunder'||m.classification==='mistake') {
+        if(m.centipawn_loss>=200) taxonomy.hung_pieces++;
+        if(m.classification==='blunder'&&hasBackRankSignature(m.fen_after,color)) taxonomy.back_rank++;
+        if(phase==='opening') taxonomy.opening_pitfalls++;
+        if(phase==='endgame') taxonomy.endgame_drift++;
+        if(m.classification==='blunder'&&m.centipawn_loss>=300&&Math.abs(m.eval_before_cp)<200) taxonomy.one_move_blunders++;
+      }
+      if(m.classification==='miss') taxonomy.missed_mate++;
+      if(m.eval_before_cp*sign>=150&&m.eval_after_cp*sign<=50) taxonomy.promising_to_losing++;
+    }
+  }
+  for(const phase of PHASES) Object.freeze(phaseQuality[phase]);
+  return Object.freeze({
+    accuracy, completeScores:moves.every(m=>m.eval_before_cp!==null&&m.eval_after_cp!==null),
+    nonempty:moves.length>0,phaseAccuracy:Object.freeze(phaseAccuracy),
+    phaseQuality:Object.freeze(phaseQuality),quality:Object.freeze(quality),
+    taxonomy:Object.freeze(taxonomy),legacyHung,hasPuzzle,brilliant:Object.freeze(brilliant),
+  });
+}
+
+// Count-bounded because each entry has a fixed number of scalars and at most
+// ten SAN strings (validated max 32 chars). No retained PGN, FEN, PV, user
+// names or full analysis. Cross-account scope is part of the digest/key.
+// Eviction only causes revalidation; a cold start never assumes validity.
+export class PersonalSummaryCache {
+  private entries = new Map<string,{digest:string;value:PersonalSummary|null}>();
+  constructor(private readonly limit=12_000) {
+    if(!Number.isSafeInteger(limit)||limit<1) throw new RangeError('invalid evidence cache limit');
+  }
+  get(row:UserAnalysisRow):PersonalSummary|null {
+    const digest=evidenceDigest(row);
+    if(!digest) return derive(row);
+    const key=JSON.stringify([row.evidence_owner_id,row.game_id]);
+    const existing=this.entries.get(key);
+    if(existing?.digest===digest) {
+      this.entries.delete(key);this.entries.set(key,existing);
+      return existing.value;
+    }
+    const value=derive(row);
+    this.entries.delete(key);this.entries.set(key,{digest,value});
+    if(this.entries.size>this.limit) this.entries.delete(this.entries.keys().next().value!);
+    return value;
+  }
+  get size(){return this.entries.size;}
+}
+const cache=new PersonalSummaryCache();
+export const personalAnalysisSummary=(row:UserAnalysisRow)=>cache.get(row);
