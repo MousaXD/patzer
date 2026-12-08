@@ -103,3 +103,43 @@ Explicit bounded 100-row materialization batches: 30 games 572 ms, 300 games 4,7
 Earlier phase 1h 30/300 signed cold Insights 36/100 ms and unsigned 565/5462 ms, library-after-Insights 10/11 ms; earlier 1k signed cold Insights 243 ms and unsigned 19634 ms, library-after-Insights 15 ms. These older requests were not independently library-first and did not include the new rating population/oracle. The new larger Insights response includes bounded rating points and exact counts. Comparisons within each new signed/unsigned case are informative, but cross-revision timing and byte comparisons are not controlled speedup claims. Rating data still requires owner-filtered history scanning; bounded chart/response does not imply constant-time lifetime aggregation.
 
 10,000-game gate deliberately not executed: disk 96% used (19–20 GiB available), ~2 GiB available memory and ~7 GiB swap in use during validation. Avoid extrapolating these 30/300/1000 results to 10k. Remaining gates: independent diverse/nonneutral real-history aggregate oracle, sustained latency/resource percentiles, 10k-scale under safe resources, durable fair scheduling across processes, comprehensive accessibility and release certification.
+
+## Phase 1j — independently calculated nonneutral synthetic full-ply diagnostic
+
+Application 3f087f9fd67caf4953e55b44ffde26b19db42d79, Node 22.23.2, scratch SQLite, no engine/provider calls in benchmark. Reproduce serially from this checkout with `env -i PATH="$PATH" HOME="$HOME" UPDATE_CHECK=0 CHESSCOM_SYNC_MINUTES=0 node --import tsx scripts/marathon-insights-evidence-budget.mjs 30 40 --nonneutral` (then 300 and 1000 separately). Prior neutral mode retained. Deterministic legal trajectory generator seed 3789532, up to 40 plies ending before terminal; alternating known actors and every seventh unknown, 3 rating rows per game, isolated second owner. Nonneutral synthetic white-relative centipawn array [-540,-320,-140,-65,0,30,90,180,340,610,65,15] indexed by (game*7+ply*5+floor(ply/4)) mod 12, periodic book flag and independently legal alternative candidate; phase splits 1–12, 13–28, 29–n where n>=32. Independent oracle uses Chess replay plus independently expressed logistic win probability, loss/accuracy, weighted/harmonic per-game and per-phase calculation, quality and taxonomy counts, puzzle availability, exact rating extrema/count and bilateral library projection; no imports from app scoring/aggregate/phase/puzzle helpers in oracle. Synthetic scores are not engine truth, and this does not validate real-world label thresholds, mate/sacrifice classification or full nonneutral real-history coverage.
+
+Each of nine cases makes three Insights and library requests per fresh process in indicated order, including independently cold library-first with rotated signing key. Cold is process restart, not dropped OS cache. Timings include reading response, scheduled setImmediate delay is a blocking indicator, not a sustained-load percentile. Child maxRSS KiB, actual JSON bytes. Old v4 summaries become misses under v5; no automatic history rewrite. Signed/unsigned cases use identical corpus at each size; previous neutral results and new nonneutral results are not controlled cross-version speedup measurements. All work serialized after functional/browser gates. Earlier pre-freeze 30 smoke log retained separately.
+
+| Games / plies | Case | Insights first / next two ms | Library first / next two ms | Insights / library scheduled-turn delay ms (all three) | Child maxRSS KiB | Insights / library bytes |
+|---|---|---|---|---|---:|---|
+| 30 / 1,200 | Signed, Insights-first | 42/6/6 | 11/6/5 | 42/7/6 / 12/10/5 | 107572 | 6197 / 14565 |
+| 30 / 1,200 | Unsigned, Insights-first | 910/10/6 | 8/5/6 | 910/10/6 / 9/5/6 | 124540 | 6197 / 14565 |
+| 30 / 1,200 | Rotated key, library-first | 10/7/8 | 995/6/6 | 10/7/9 / 995/6/6 | 123004 | 6197 / 14565 |
+| 30 / 1,200 | Signed, library-first | 13/8/6 | 59/16/5 | 14/8/6 / 59/16/6 | 112836 | 6197 / 14565 |
+| 30 / 1,200 | Unsigned, library-first | 8/5/8 | 1139/5/4 | 8/6/8 / 1139/5/4 | 126020 | 6197 / 14565 |
+| 30 / 1,200 | Backfilled, Insights-first | 39/8/9 | 10/6/7 | 39/9/12 / 11/6/7 | 112676 | 6197 / 14565 |
+| 30 / 1,200 | Forged summary, library-first | 9/6/5 | 115/6/4 | 10/6/5 / 115/9/4 | 117988 | 6197 / 14565 |
+| 30 / 1,200 | Exact-byte ABA, library-first | 9/7/6 | 117/6/5 | 10/7/6 / 117/9/5 | 117872 | 6197 / 14565 |
+| 30 / 1,200 | Corrupt payload, library-first | 11/6/7 | 69/6/5 | 11/7/7 / 69/6/5 | 117320 | 6138 / 14577 |
+| 300 / 12,000 | Signed, Insights-first | 127/42/34 | 12/7/5 | 127/42/35 / 13/8/5 | 120800 | 17295 / 19531 |
+| 300 / 12,000 | Unsigned, Insights-first | 7845/32/36 | 10/5/5 | 7845/32/36 / 10/5/5 | 147608 | 17295 / 19531 |
+| 300 / 12,000 | Rotated key, library-first | 6048/35/30 | 1656/6/6 | 6049/35/30 / 1656/6/7 | 149932 | 17295 / 19531 |
+| 300 / 12,000 | Signed, library-first | 102/48/42 | 60/10/8 | 104/48/43 / 60/13/9 | 127000 | 17295 / 19531 |
+| 300 / 12,000 | Unsigned, library-first | 5385/29/32 | 1057/4/5 | 5386/29/33 / 1058/5/5 | 146628 | 17295 / 19531 |
+| 300 / 12,000 | Backfilled, Insights-first | 89/40/29 | 8/7/5 | 89/41/30 / 9/7/5 | 125436 | 17295 / 19531 |
+| 300 / 12,000 | Forged summary, library-first | 56/33/35 | 108/7/6 | 58/34/36 / 108/7/7 | 122236 | 17295 / 19531 |
+| 300 / 12,000 | Exact-byte ABA, library-first | 56/34/33 | 116/6/5 | 58/34/34 / 116/6/6 | 128904 | 17295 / 19531 |
+| 300 / 12,000 | Corrupt payload, library-first | 62/36/36 | 72/7/5 | 63/36/37 / 73/7/7 | 135292 | 17295 / 19544 |
+| 1000 / 39,889 | Signed, Insights-first | 532/137/107 | 8/8/5 | 532/138/107 / 8/8/5 | 141696 | 17303 / 19527 |
+| 1000 / 39,889 | Unsigned, Insights-first | 20468/112/115 | 12/7/9 | 20469/113/116 / 12/7/9 | 148532 | 17303 / 19527 |
+| 1000 / 39,889 | Rotated key, library-first | 20757/104/120 | 906/7/7 | 20758/104/120 / 906/8/8 | 153212 | 17303 / 19527 |
+| 1000 / 39,889 | Signed, library-first | 168/124/100 | 36/11/9 | 169/125/100 / 36/11/10 | 136508 | 17303 / 19527 |
+| 1000 / 39,889 | Unsigned, library-first | 17794/108/115 | 1225/7/8 | 17794/108/115 / 1225/8/8 | 153192 | 17303 / 19527 |
+| 1000 / 39,889 | Backfilled, Insights-first | 201/102/100 | 8/7/6 | 201/102/100 / 9/8/7 | 143380 | 17303 / 19527 |
+| 1000 / 39,889 | Forged summary, library-first | 167/112/105 | 110/8/7 | 167/112/105 / 111/8/7 | 141272 | 17303 / 19527 |
+| 1000 / 39,889 | Exact-byte ABA, library-first | 166/92/91 | 109/6/6 | 166/92/92 / 109/6/6 | 137424 | 17303 / 19527 |
+| 1000 / 39,889 | Corrupt payload, library-first | 228/110/101 | 89/20/6 | 230/111/101 / 90/21/6 | 143224 | 17303 / 19541 |
+
+Explicit bounded 100-row materialization: 30 games 683 ms, 300 games 7,355 ms, 1000 games 20,435 ms. All 27 child cases pass independent numerical/replay oracle and owner isolation; all three workloads pass corruption controls. Rotation forces re-admission under new secret; forged summaries, exact-byte ABA and raw corruption remain untrusted. Raw logs /tmp/patzer-phase1j.z6vqHm. The initial 30-game smoke measured 33/660 ms signed/unsigned cold Insights, 29/752 ms signed/unsigned independently cold library, versus final 42/910 and 59/1139 ms; retain observed variation. No sustained-load SLA.
+
+10,000-game case deliberately not run: disk 96% used (~19 GiB available), available memory briefly below 1 GiB and substantial swap during integrated gates. No extrapolation. Remaining independent real-history/engine-score aggregates, broad held-out label-quality, sustained percentiles and full lifetime acceptance gates remain unmet.

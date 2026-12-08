@@ -55,8 +55,8 @@ Baseline `f94e34df86d0700e1376b85d8a35aff76a5e73b9`; audit integration `cbdfd5f`
 | PZ-049 | P2 | C/S | 7 | Tabs and tree | U5 | - | OPEN | Shared roving tabs with named panels and URL/back, separate expand/select controls; keyboard tests. |
 | PZ-050 | P2/P3 | C | 7 | Design/settings | U8 | - | OPEN | Accessible coach mode, semantic design tokens/light-dark, retain identity; contrast and responsive tests. |
 | PZ-051 | P2/P3 | C/S | 7 | Training UX | U9 | 037 | OPEN | Honest empty/error/coverage and accessible keyboard board input; touch-size measurements and preserve blind practice. |
-| PZ-052 | P1 | C | 8 | Auto-analysis fairness | PF-01 REL-08 | 019 | OPEN | Bounded retry/backoff and older-game progress with permanently failing recent games, no bogus completion. |
-| PZ-053 | P2 | C | 8 | Durable analysis jobs | REL-08 | 004 019 052 | OPEN | Durable lease/source-bound receipts and restart recovery across sources; no unapproved bulk reanalysis or shallow stale overwrite. |
+| PZ-052 | P1 | C | 8 | Auto-analysis fairness | PF-01 REL-08 | 019 | IN PROGRESS | Bounded retry/backoff and older-game progress with permanently failing recent games, no bogus completion. |
+| PZ-053 | P2 | C | 8 | Durable analysis jobs | REL-08 | 004 019 052 | IN PROGRESS | Durable lease/source-bound receipts and restart recovery across sources; no unapproved bulk reanalysis or shallow stale overwrite. |
 | PZ-054 | P2 | C | 8 | Import jobs | PF-03 PF-07 REL-09 | - | OPEN | Durable bounded queue/progress/month checkpoint and linked revision, fair shared fetch/retry admission, restart/unlink/ABA and dedup. |
 | PZ-055 | P2 | C/S | 8 | Insights scale | F8 PF-04 | 034 | IN PROGRESS | Real-shape history timings/RSS/event loop/bytes; exact lifetime oracle, safe invalidation and bounded rating series. |
 | PZ-056 | P2 | C/S | 8 | Library search | PF-05 | - | OPEN | Measure plans, Unicode literal search/count under load; only index if evidence, no account/semantics drift. |
@@ -103,3 +103,14 @@ Counts: 17 IMPLEMENTED, 10 IN PROGRESS, 36 OPEN, 0 VERIFIED (63 total). No phase
 - PZ-015 remains IMPLEMENTED: scoped import authorization and legacy distinction unchanged; not externally certified. No status promoted to VERIFIED.
 
 Total: 63 findings — 17 IMPLEMENTED, 11 IN PROGRESS, 35 OPEN, 0 VERIFIED. Original acceptance text retained.
+
+## Phase 1j local continuation
+
+- PZ-001/004/005 remain IN PROGRESS: correct bare-custom-FEN opening admission, impossible epoch/generation rejection, legacy epoch initialization without rewriting historical evidence, v5 exact-digest summary reuse, receipt-bound deferred analysis and actual v4 native node observations. All-consumer proof, complete runtime identity and independent verification still unmet.
+- PZ-015 remains IMPLEMENTED, not VERIFIED: bounded actual consent bytes/UTF-8/time and same-snapshot import authority, stricter automatic-draw completion checks. Existing exclusive scope and transactional revocation protection preserved; no external detection or cloud certificate.
+- PZ-019/020 remain IN PROGRESS: optional same-host/boot/PID-namespace SQLite resource reservations proven with separate real engine processes; controlled orphan identity remains charged until absence. Unknown attachment state fails closed. No universal owner-fair or distributed broker.
+- PZ-023/024/025 remain IN PROGRESS: automatic draw history and new search telemetry, eight fixed legal raw-UCI cases, depths 8/12 and 30,000 requested nodes; actual Black missed mate classified. Independent label-quality dataset and full phase/coverage certification remain open.
+- PZ-052/053 move OPEN → IN PROGRESS: durable auto-analysis sweep leases and bounded retry cooldown, oldest eligible and least-recently-served owner ordering, source/epoch/owner/token transaction fence, renewal/expiry and stale completion tests using two independent SQLite connections. Scope is the existing Chess.com background sweep, not universal job routing or sustained production fairness.
+- PZ-055 remains IN PROGRESS: nonneutral independent numerical/replay aggregate oracle, rotation, corruption, exact ABA, bilateral and owner isolation controls. New and prior benchmark workloads are distinct; no sustained-load, 10k or diverse real-engine-score history certification.
+
+Total: 63 findings — 17 IMPLEMENTED, 13 IN PROGRESS, 33 OPEN, 0 VERIFIED. Original acceptance criteria retained; no phase acceptance.
