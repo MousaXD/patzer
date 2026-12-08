@@ -1,0 +1,186 @@
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Hono } from 'hono';
+
+const scratch = mkdtempSync(join(tmpdir(), 'patzer-mcp-grants-'));
+process.env.DB_PATH = join(scratch, 'test.db');
+process.env.HOST = '127.0.0.1';
+process.env.TRUST_PROXY = 'false';
+process.env.PUBLIC_BASE_URL = '';
+process.env.PATZER_LOCAL_MCP_GRANTS = 'true';
+let db: typeof import('../src/db.js')['db'];
+let sessions: typeof import('../src/auth/sessions.js');
+let app: Hono;
+let ownerCookie: string;
+let otherCookie: string;
+let effects = 0;
+const base = 'http://127.0.0.1:8800';
+const local = { incoming: { socket: { remoteAddress: '127.0.0.1', remoteFamily: 'IPv4' } } };
+
+async function req(path: string, method = 'GET', headers: Record<string, string> = {}, body?: unknown, env: unknown = local) {
+  return app.request(base + path, {
+    method,
+    headers: { Host: '127.0.0.1:8800', 'X-Requested-With': 'patzer', ...headers,
+      ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  }, env);
+}
+
+type Grant = { id: number; grant: string; owner_id: number; expires_at: string };
+async function issue(cookie = ownerCookie): Promise<Grant> {
+  const response = await req('/api/mcp-grants', 'POST', { Cookie: cookie }, { expires_in: 3600 });
+  expect(response.status).toBe(201);
+  expect(response.headers.get('cache-control')).toBe('no-store');
+  return await response.json() as Grant;
+}
+const bearer = (grant: Grant) => ({ Authorization: 'Bearer ' + grant.grant });
+
+beforeAll(async () => {
+  ({ db } = await import('../src/db.js'));
+  sessions = await import('../src/auth/sessions.js');
+  const { grantRouteBoundary, requireAdmin } = await import('../src/auth/middleware.js');
+  const grantRoutes = (await import('../src/routes/mcpGrants.js')).default;
+  const games = (await import('../src/routes/games.js')).default;
+  const reviews = (await import('../src/routes/review.js')).default;
+  app = new Hono();
+  app.use('*', grantRouteBoundary);
+  app.route('/api/mcp-grants', grantRoutes);
+  app.route('/api/games', games);
+  app.route('/api/games', reviews);
+  // Negative controls for routes that otherwise bypass requireAuth or use
+  // admin-cookie authentication. Any execution is a test failure.
+  app.post('/api/analyze', (c) => { effects++; return c.json({ ok: true }); });
+  app.post('/api/auth/logout', (c) => { effects++; return c.json({ ok: true }); });
+  app.get('/api/admin/test', requireAdmin, (c) => { effects++; return c.json({ ok: true }); });
+  app.get('/ws/play', (c) => { effects++; return c.json({ ok: true }); });
+
+  db.prepare("INSERT INTO users (id,username,password_hash,role) VALUES (1,'owner','x','admin'),(2,'other','x','user')").run();
+  db.prepare("INSERT INTO profiles (user_id,display_name) VALUES (1,'Owner'),(2,'Other')").run();
+  db.prepare(`INSERT INTO games (id,user_id,source,pgn,white,black,result,user_color)
+    VALUES (11,1,'imported','1. e4 e5 1-0','Owner','Opponent','win','white'),
+           (22,2,'imported','1. d4 d5 1-0','Other','Opponent','win','white')`).run();
+  ownerCookie = sessions.SESSION_COOKIE_NAME + '=' + sessions.createSession(1);
+  otherCookie = sessions.SESSION_COOKIE_NAME + '=' + sessions.createSession(2);
+});
+
+afterAll(() => {
+  db?.close();
+  rmSync(scratch, { recursive: true, force: true });
+});
+
+describe('local revocable MCP read grant', () => {
+  it('issues once to the cookie owner, stores only a hash, and exposes minimal identity', async () => {
+    const grant = await issue();
+    expect(grant.owner_id).toBe(1);
+    expect(grant.grant).toMatch(/^patzer_mcp_[0-9a-f]{64}$/);
+    const row = db.prepare('SELECT token_hash,owner_id FROM mcp_read_grants WHERE id=?').get(grant.id);
+    expect(row).toMatchObject({ owner_id: 1, token_hash: expect.stringMatching(/^[0-9a-f]{64}$/) });
+    expect(JSON.stringify(row)).not.toContain(grant.grant);
+    const identity = await req('/api/mcp-grants/identity', 'GET', bearer(grant));
+    expect(identity.status).toBe(200);
+    expect(await identity.json()).toEqual({ user: { id: 1, username: 'owner' }, scope: 'cached_game_reads' });
+    expect((await req('/api/mcp-grants/identity', 'GET', { Cookie: ownerCookie })).status).toBe(401);
+    expect((await req('/api/mcp-grants', 'POST', { Cookie: ownerCookie }, { owner_id: 2 })).status).toBe(400);
+  });
+
+  it('uses actual game and review routes and cannot cross accounts', async () => {
+    const grant = await issue();
+    const headers = bearer(grant);
+    const list = await req('/api/games?limit=10', 'GET', headers);
+    expect(list.status).toBe(200);
+    const listed = await list.json() as { games: { id: number }[] };
+    expect(listed.games.map(g => g.id)).toEqual([11]);
+    expect((await req('/api/games/11', 'GET', headers)).status).toBe(200);
+    expect((await req('/api/games/11/review', 'GET', headers)).status).toBe(200);
+    expect((await req('/api/games/22', 'GET', headers)).status).toBe(404);
+    expect((await req('/api/games/22/review', 'GET', headers)).status).toBe(404);
+    expect((await req('/api/games/22', 'GET', { ...headers, Cookie: otherCookie })).status).toBe(404);
+    const other = await issue(otherCookie);
+    expect((await req('/api/games/11', 'GET', bearer(other))).status).toBe(404);
+    expect((await req('/api/games/22', 'GET', bearer(other))).status).toBe(200);
+  });
+
+  it('denies mutations, compute, other GET routes and cookie fallback', async () => {
+    const grant = await issue();
+    const headers = { ...bearer(grant), Cookie: ownerCookie };
+    const before = db.prepare('SELECT COUNT(*) AS n FROM games').get();
+    for (const [method, path] of [
+      ['POST', '/api/games'], ['DELETE', '/api/games/11'], ['POST', '/api/games/11/review'],
+      ['POST', '/api/analyze'], ['POST', '/api/analyze/position'], ['POST', '/api/auth/logout'],
+      ['POST', '/api/mcp-grants'], ['DELETE', '/api/mcp-grants/' + grant.id],
+      ['GET', '/api/games/live'], ['GET', '/api/admin/test'], ['GET', '/api/auth/me'],
+      ['GET', '/ws/play'], ['HEAD', '/api/games/11'],
+    ]) {
+      expect((await req(path!, method!, headers)).status, method + ' ' + path).toBe(403);
+    }
+    expect(effects).toBe(0);
+    expect(db.prepare('SELECT COUNT(*) AS n FROM games').get()).toEqual(before);
+    expect((await req('/api/games/11', 'GET', { Cookie: ownerCookie, Authorization: 'Bearer invalid' })).status).toBe(401);
+  });
+
+  it('expires, revokes only for the owner, and dies on originating session logout/reset', async () => {
+    const grant = await issue();
+    expect((await req('/api/mcp-grants/' + grant.id, 'DELETE', { Cookie: otherCookie })).status).toBe(404);
+    expect((await req('/api/games/11', 'GET', bearer(grant))).status).toBe(200);
+    expect((await req('/api/mcp-grants/' + grant.id, 'DELETE', { Cookie: ownerCookie })).status).toBe(200);
+    expect((await req('/api/games/11', 'GET', bearer(grant))).status).toBe(401);
+    const expired = await issue();
+    db.prepare("UPDATE mcp_read_grants SET expires_at=datetime('now','-1 minute') WHERE id=?").run(expired.id);
+    expect((await req('/api/games/11', 'GET', bearer(expired))).status).toBe(401);
+
+    const signed = sessions.createSession(1);
+    const temporary = await issue(sessions.SESSION_COOKIE_NAME + '=' + signed);
+    sessions.destroySession(signed);
+    expect(db.prepare('SELECT id FROM mcp_read_grants WHERE id=?').get(temporary.id)).toBeUndefined();
+    expect((await req('/api/games/11', 'GET', bearer(temporary))).status).toBe(401);
+
+    const reset = await issue();
+    db.prepare('DELETE FROM sessions WHERE user_id=1').run();
+    expect((await req('/api/games/11', 'GET', bearer(reset))).status).toBe(401);
+    ownerCookie = sessions.SESSION_COOKIE_NAME + '=' + sessions.createSession(1);
+  });
+
+  it('fails closed without local socket, behind forwarded headers, or when disabled', async () => {
+    const grant = await issue();
+    for (const [headers, env] of [
+      [{ Host: 'example.test' }, local],
+      [{ 'X-Forwarded-For': '127.0.0.1' }, local],
+      [{}, { incoming: { socket: { remoteAddress: '192.0.2.1' } } }],
+      [{}, {}],
+    ] as const) {
+      expect((await req('/api/games/11', 'GET', { ...bearer(grant), ...headers }, undefined, env)).status).toBe(401);
+    }
+    expect((await req('/api/mcp-grants', 'POST', { Cookie: ownerCookie, Origin: 'http://evil.test' }, {})).status).toBe(403);
+    process.env.PATZER_LOCAL_MCP_GRANTS = 'false';
+    try {
+      expect((await req('/api/games/11', 'GET', bearer(grant))).status).toBe(401);
+      expect((await req('/api/mcp-grants', 'POST', { Cookie: ownerCookie }, {})).status).toBe(403);
+    } finally { process.env.PATZER_LOCAL_MCP_GRANTS = 'true'; }
+  });
+
+  it('does not keep the browser session alive and honors browser idle expiration', async () => {
+    const signed = sessions.createSession(1);
+    const grant = await issue(sessions.SESSION_COOKIE_NAME + '=' + signed);
+    const token = signed.split('.')[0]!;
+    db.prepare("UPDATE sessions SET last_active_at=datetime('now','-2 days') WHERE token=?").run(token);
+    const before = db.prepare('SELECT last_active_at FROM sessions WHERE token=?').get(token);
+    expect((await req('/api/games/11', 'GET', bearer(grant))).status).toBe(200);
+    expect(db.prepare('SELECT last_active_at FROM sessions WHERE token=?').get(token)).toEqual(before);
+    db.prepare("UPDATE sessions SET last_active_at=datetime('now','-8 days') WHERE token=?").run(token);
+    expect((await req('/api/games/11', 'GET', bearer(grant))).status).toBe(401);
+  });
+
+  it('caps grant expiry at the original session and rechecks absolute expiry', async () => {
+    const signed = sessions.createSession(1);
+    const token = signed.split('.')[0]!;
+    const expires = new Date(Date.now() + 120_000).toISOString();
+    db.prepare('UPDATE sessions SET expires_at=? WHERE token=?').run(expires, token);
+    const grant = await issue(sessions.SESSION_COOKIE_NAME + '=' + signed);
+    expect(Date.parse(grant.expires_at)).toBeLessThanOrEqual(Date.parse(expires));
+    expect((await req('/api/games/11', 'GET', bearer(grant))).status).toBe(200);
+    db.prepare("UPDATE sessions SET expires_at=datetime('now','-1 second') WHERE token=?").run(token);
+    expect((await req('/api/games/11', 'GET', bearer(grant))).status).toBe(401);
+  });
+});

@@ -4,17 +4,29 @@ import http from 'node:http';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 const auth='Bearer '+ 'x'.repeat(64);
+const grantScratch=mkdtempSync(join(tmpdir(),'patzer-mcp-mock-grant-'));
+const syntheticGrant='patzer_mcp_'+'a'.repeat(64);
+const grantFile=join(grantScratch,'read-grant');
+writeFileSync(grantFile,syntheticGrant,{mode:0o600});
 let calls=[];
 let loginUser={id:7,username:'test'};
 let sessionUser={id:7,username:'test'};
 let denyGame=false;
 let redirectPath='';
+let grantScope='cached_game_reads';
+let grantExpired=false;
 const mock=http.createServer(async(req,res)=>{
   calls.push(req.url);
   if(req.url===redirectPath) {res.writeHead(307,{location:'/redirect-target'});res.end();return;}
   if(req.url==='/api/auth/login') {res.writeHead(200,{'content-type':'application/json','set-cookie':'patzer_session=testsession; HttpOnly'});res.end(JSON.stringify({user:loginUser}));return;}
-  if(req.headers.cookie !== 'patzer_session=testsession') {res.writeHead(401);res.end('{}');return;}
+  if(req.headers.authorization) {
+    if(req.headers.authorization!=='Bearer '+syntheticGrant || req.headers.cookie || grantExpired) {res.writeHead(401);res.end('{}');return;}
+    if(req.url==='/api/mcp-grants/identity') {res.setHeader('content-type','application/json');res.end(JSON.stringify({user:sessionUser,scope:grantScope}));return;}
+  } else if(req.headers.cookie !== 'patzer_session=testsession') {res.writeHead(401);res.end('{}');return;}
   if(req.url==='/api/auth/me') {res.setHeader('content-type','application/json');res.end(JSON.stringify({user:sessionUser}));return;}
   if(req.url==='/api/games?limit=2') {res.setHeader('content-type','application/json');res.end('{"games":[{"id":42}]}');return;}
   if(req.url==='/api/games/42') {if(denyGame){res.writeHead(401);res.end('{}');return;}res.setHeader('content-type','application/json');res.end('{"id":42,"pgn":"1. e4 e5"}');return;}
@@ -25,6 +37,7 @@ const mock=http.createServer(async(req,res)=>{
 await new Promise(ok=>mock.listen(0,'127.0.0.1',ok));
 const mockPort=mock.address().port;
 const env={...process.env,MCP_HOST:'127.0.0.1',MCP_PORT:'18811',PATZER_URL:`http://127.0.0.1:${mockPort}`,PATZER_USERNAME:'test',PATZER_PASSWORD:'test',PATZER_PASSWORD_FILE:'',PATZER_OWNER_ID:'7',PATZER_ALLOW_LEGACY_TOOLS:'false',MCP_API_KEY:'x'.repeat(64)};
+delete env.PATZER_MCP_GRANT_FILE;
 const bridge=spawn(process.execPath,[fileURLToPath(new URL('./server.mjs',import.meta.url))],{env,stdio:['ignore','ignore','pipe']});
 const url='http://127.0.0.1:18811/mcp';
 async function rpc(method,params={},authorization=auth){return fetch(url,{method:'POST',headers:{authorization,'content-type':'application/json','accept':'application/json,text/event-stream'},body:JSON.stringify({jsonrpc:'2.0',id:1,method,params})});}
@@ -117,4 +130,43 @@ try {
       }finally{redirectPath='';}
     }
   });
-} finally {bridge.kill('SIGTERM');mock.close();await once(bridge,'exit').catch(()=>{});}
+  const grantEnv={PATZER_MCP_GRANT_FILE:grantFile,PATZER_PASSWORD_FILE:join(grantScratch,'missing-password'),PATZER_ALLOW_LEGACY_TOOLS:'true'};
+  await test('stdio grant mode ignores legacy opt-in and never logs in with a password',async()=>{
+    const before=calls.length;
+    const [list,denied,result]=await run([{method:'tools/list'},tool('analyze_game',{game_id:42}),game],grantEnv);
+    assert.deepEqual(list.tools.map(t=>t.name),['list_games','get_game','get_game_review']);
+    assert.equal(denied.isError,true);
+    assert.equal(JSON.parse(result.content[0].text).id,42);
+    assert.deepEqual(calls.slice(before),['/api/mcp-grants/identity','/api/games/42']);
+  });
+  await test('grant mismatch, wrong scope and expiry fail closed without password login',async()=>{
+    for(const scenario of ['owner','scope','expiry']){
+      if(scenario==='owner') sessionUser={id:8,username:'test'};
+      if(scenario==='scope') grantScope='other_scope';
+      if(scenario==='expiry') grantExpired=true;
+      const before=calls.length;
+      try{
+        const results=await run([game,game],grantEnv);
+        assert.ok(results.every(r=>r.isError));
+        assert.deepEqual(calls.slice(before),['/api/mcp-grants/identity']);
+      }finally{
+        sessionUser={id:7,username:'test'};grantScope='cached_game_reads';grantExpired=false;
+      }
+    }
+  });
+  await test('grant configuration rejects HTTP transport and non-loopback API before contacting upstream',async()=>{
+    for(const [entry,overrides] of [
+      ['server.mjs',{}],
+      ['stdio.mjs',{PATZER_URL:'https://example.test',PATZER_ALLOW_REMOTE:'true'}],
+      ['stdio.mjs',{PATZER_MCP_GRANT_FILE:join(grantScratch,'missing-grant')}],
+    ]){
+      const before=calls.length;
+      const child=spawn(process.execPath,[fileURLToPath(new URL('./'+entry,import.meta.url))],{
+        env:{...env,...grantEnv,...overrides},stdio:['ignore','ignore','ignore'],
+      });
+      const [code]=await once(child,'exit');
+      assert.notEqual(code,0);
+      assert.equal(calls.length,before);
+    }
+  });
+} finally {bridge.kill('SIGTERM');mock.close();await once(bridge,'exit').catch(()=>{});rmSync(grantScratch,{recursive:true,force:true});}

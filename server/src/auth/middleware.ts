@@ -3,6 +3,7 @@ import { getCookie } from 'hono/cookie';
 import { lookupUser, SESSION_COOKIE_NAME } from './sessions.js';
 import { userCount } from '../db.js';
 import type { AuthedUser } from '../types.js';
+import { isGrantReadRoute, readGrantUser } from '../mcp/grants.js';
 
 declare module 'hono' {
   interface ContextVariableMap {
@@ -16,6 +17,12 @@ export const requireSetupComplete: MiddlewareHandler = async (c, next) => {
 };
 
 export const requireAuth: MiddlewareHandler = async (c, next) => {
+  if (c.req.header('Authorization') !== undefined) {
+    const user = readGrantUser(c);
+    if (!user) return c.json({ error: 'unauthorized' }, 401);
+    c.set('user', user);
+    return next();
+  }
   const cookie = getCookie(c, SESSION_COOKIE_NAME);
   const user = lookupUser(cookie);
   if (!user) return c.json({ error: 'unauthorized' }, 401);
@@ -24,10 +31,21 @@ export const requireAuth: MiddlewareHandler = async (c, next) => {
 };
 
 export const requireAdmin: MiddlewareHandler = async (c, next) => {
+  if (c.req.header('Authorization') !== undefined) return c.json({ error: 'forbidden' }, 403);
   const cookie = getCookie(c, SESSION_COOKIE_NAME);
   const user = lookupUser(cookie);
   if (!user) return c.json({ error: 'unauthorized' }, 401);
   if (user.role !== 'admin') return c.json({ error: 'forbidden' }, 403);
   c.set('user', user);
+  await next();
+};
+
+/** Apply before route dispatch so a grant cannot reach endpoints that do not
+ * use requireAuth (including auth/setup) or fall back to a browser cookie. */
+export const grantRouteBoundary: MiddlewareHandler = async (c, next) => {
+  if (c.req.header('Authorization') !== undefined) {
+    c.header('Cache-Control', 'no-store');
+    if (!isGrantReadRoute(c.req.method, c.req.path)) return c.json({ error: 'forbidden' }, 403);
+  }
   await next();
 };

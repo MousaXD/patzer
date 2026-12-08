@@ -2,7 +2,8 @@
 /** Shared Patzer MCP tools for the stdio and local HTTP transports; no third-party dependencies. */
 
 // Node 22+ dotenv loader reads the private file without executing its contents as shell commands.
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 const envFile = new URL('./.env', import.meta.url);
 if (existsSync(envFile)) {
   if (typeof process.loadEnvFile === 'function') {
@@ -22,11 +23,13 @@ const expectedId = process.env.PATZER_OWNER_ID;
 if (expectedId !== undefined && (!/^[1-9]\d*$/.test(expectedId) || !Number.isSafeInteger(Number(expectedId)))) {
   throw Error('PATZER_OWNER_ID must be a positive integer');
 }
-const legacyTools = process.env.PATZER_ALLOW_LEGACY_TOOLS === 'true';
-const password = process.env.PATZER_PASSWORD_FILE
+const grantFile = process.env.PATZER_MCP_GRANT_FILE;
+const grantMode = grantFile !== undefined;
+const legacyTools = !grantMode && process.env.PATZER_ALLOW_LEGACY_TOOLS === 'true';
+const password = grantMode ? '' : process.env.PATZER_PASSWORD_FILE
   ? readFileSync(process.env.PATZER_PASSWORD_FILE, 'utf8').replace(/\r?\n$/, '')
   : (process.env.PATZER_PASSWORD || '');
-if (!username || !password) {
+if (!username || (!grantMode && !password)) {
   console.error('Set PATZER_USERNAME and PATZER_PASSWORD locally.');
   process.exit(1);
 }
@@ -35,6 +38,19 @@ if (!['http:', 'https:'].includes(parsedApi.protocol) || parsedApi.username || p
   throw Error('PATZER_URL must be an HTTP(S) URL without credentials');
 }
 const isLoopback = ['127.0.0.1', 'localhost', '[::1]'].includes(parsedApi.hostname);
+let grant = '';
+if (grantMode) {
+  if (!isLoopback || !expectedId || !grantFile
+    || !process.argv[1] || realpathSync(process.argv[1]) !== fileURLToPath(new URL('./stdio.mjs', import.meta.url))) {
+    throw Error('Read grants require direct local stdio, PATZER_USERNAME and PATZER_OWNER_ID');
+  }
+  try {
+    const stat = statSync(grantFile);
+    if (!stat.isFile() || (stat.mode & 0o077) !== 0) throw Error('invalid');
+    grant = readFileSync(grantFile, 'utf8').trim();
+  } catch { throw Error('Read grant file is unavailable or not private'); }
+  if (!/^patzer_mcp_[0-9a-f]{64}$/.test(grant)) throw Error('Invalid read grant format');
+}
 if (!isLoopback && process.env.PATZER_ALLOW_REMOTE !== 'true') {
   throw Error('Refusing to transmit Patzer credentials to a non-loopback host without PATZER_ALLOW_REMOTE=true');
 }
@@ -87,6 +103,7 @@ function checkArgs(n, a) {
 function revoke(message) {
   revoked = true;
   cookie = '';
+  grant = '';
   fail(message);
 }
 function checkActive() {
@@ -118,20 +135,24 @@ async function login() {
 }
 async function request(path, method='GET', data) {
   checkActive();
-  if (!cookie) await login();
+  if (!grantMode && !cookie) await login();
   checkActive();
-  const session = cookie;
+  const authHeaders = grantMode ? { Authorization: 'Bearer ' + grant } : { Cookie: cookie };
   // Check the cookie's actual principal before forwarding any game request.
-  const identity = await fetch(new URL('/api/auth/me', apiBase), {redirect:'error', headers:{Cookie:session,'X-Requested-With':'patzer'}, signal:AbortSignal.timeout(12000)});
+  const identity = await fetch(new URL(grantMode ? '/api/mcp-grants/identity' : '/api/auth/me', apiBase), {redirect:'error', headers:{...authHeaders,'X-Requested-With':'patzer'}, signal:AbortSignal.timeout(12000)});
   if (identity.status === 401) revoke('Patzer session expired; reconnect explicitly');
   if (!identity.ok) fail(`Patzer identity check failed (HTTP ${identity.status})`);
   const account = await identity.json().catch(() => null);
   checkActive();
+  if (grantMode && account?.scope !== 'cached_game_reads') revoke('Patzer read grant scope mismatch; reconnect explicitly');
   verifyOwner(account?.user);
-  const response=await fetch(new URL(path,apiBase),{method,redirect:'error',headers:{'Cookie':session,'X-Requested-With':'patzer',...(data!==undefined?{'Content-Type':'application/json'}:{})},body:data===undefined?undefined:JSON.stringify(data),signal:AbortSignal.timeout(180000)});
+  const response=await fetch(new URL(path,apiBase),{method,redirect:'error',headers:{...authHeaders,'X-Requested-With':'patzer',...(data!==undefined?{'Content-Type':'application/json'}:{})},body:data===undefined?undefined:JSON.stringify(data),signal:AbortSignal.timeout(180000)});
   if(response.status===401) revoke('Patzer session expired; reconnect explicitly');
   checkActive();
-  if(!response.ok) {const body=(await response.text()).slice(0,500); throw Error(`Patzer HTTP ${response.status}: ${body}`);}
+  if(!response.ok) {
+    if (grantMode) throw Error(`Patzer HTTP ${response.status}`);
+    const body=(await response.text()).slice(0,500); throw Error(`Patzer HTTP ${response.status}: ${body}`);
+  }
   if(response.headers.get('content-type')?.includes('text/event-stream')) {
     const raw=await response.text();
     const events=raw.split(/\r?\n\r?\n/).map(segment=>{const event=segment.match(/^event:\s*(.*)$/m)?.[1];const data=segment.match(/^data:\s*(.*)$/m)?.[1];return {event,data};}).filter(e=>e.event);
