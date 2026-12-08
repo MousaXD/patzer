@@ -184,8 +184,8 @@ function runOnAnalysisEngine<T>(holder: { analysisQueue: Promise<void> }, fn: ()
 
 // Quick-classify a played move: eval position before (best move + score),
 // eval position after (next best for opponent), compute cp_loss + classification.
-async function quickClassify(args: {
-  engine: StockfishEngine;
+export async function quickClassify(args: {
+  engine: Pick<StockfishEngine, 'evaluate'>;
   fenBefore: string;
   fenAfter: string;
   moveUci: string;
@@ -198,8 +198,16 @@ async function quickClassify(args: {
   const stmBefore: 'w' | 'b' = (args.fenBefore.split(' ')[1] === 'w' ? 'w' : 'b');
   const stmAfter: 'w' | 'b' = (args.fenAfter.split(' ')[1] === 'w' ? 'w' : 'b');
 
-  const beforeWhite = normalizeEval(evBefore.cp, evBefore.mate, stmBefore);
-  const afterWhite = normalizeEval(evAfter.cp, evAfter.mate, stmAfter);
+  const valid = (e: { cp: number | null; mate: number | null }, fen: string) =>
+    e.mate === null
+      ? e.cp !== null && Number.isFinite(e.cp)
+      : e.cp === null && Number.isSafeInteger(e.mate)
+        && (e.mate !== 0 || new Chess(fen).isCheckmate());
+  if (!valid(evBefore, args.fenBefore) || !valid(evAfter, args.fenAfter)) {
+    throw new Error('engine_invalid_score');
+  }
+  const beforeWhite = normalizeEval(evBefore.cp, evBefore.mate, stmBefore) || 0;
+  const afterWhite = normalizeEval(evAfter.cp, evAfter.mate, stmAfter) || 0;
 
   // Compute from player's POV (the side that just moved)
   const playerColor = stmBefore;
@@ -547,7 +555,7 @@ async function handleBotConnection(ws: WebSocket, user: AuthedUser) {
               try {
                 const answer = await coachExplain({
                   fen: fenBefore,
-                  player: userPly % 2 === 1 ? 'White' : 'Black',
+                  player: fenBefore.split(' ')[1] === 'w' ? 'White' : 'Black',
                   played_san: move.san,
                   best_san: result.best_san,
                   classification: result.classification,
