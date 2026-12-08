@@ -1,0 +1,71 @@
+# Master backlog — independent Patzer marathon
+
+Baseline `f94e34df86d0700e1376b85d8a35aff76a5e73b9`; audit integration `cbdfd5f`. Canonical IDs below consolidate eight audits; aliases preserve source traceability. C = source-confirmed/confirmed narrow probe, S = suspected or runtime impact unmeasured, C/S = mixed. No P0 established by the audits. Every item starts OPEN; implementation and verification require recorded evidence. Dependencies are canonical PZ IDs (digits only). The audit documents contain exact source paths, test fixtures and reproduction steps; acceptance below is a concise gate, not a substitute for their detail.
+
+| ID | Priority | Evidence | Phase | Owner | Audit aliases | Dependencies | Status | Acceptance |
+|---|---|---|---|---|---|---|---|---|
+| PZ-001 | P1 | C | 1 | Chess actor | R01 T01 | - | OPEN | Black-first moments, personal puzzle selection, stats, coach and UI actor use actual FEN/replay; preserve ply IDs; verify both colors and legacy derived data. |
+| PZ-002 | P1 | C | 1 | Score boundary | SF-01 | - | OPEN | Coach adapter converts STM cp/mate to White exactly once; production fake-UCI Black/White and mate controls. |
+| PZ-003 | P1 | C | 1 | Score boundary | SF-02 | - | OPEN | Reject absent/malformed scores at bot and puzzle boundaries; terminal mate zero distinguished, no false draw or accepted alternative. |
+| PZ-004 | P1 | C/S | 1 | Evidence | R03 M03 | 001 | OPEN | Strict evidence shape and source/generation snapshot gate on persist, detail, cache and report; synthetic corruption, ABA and two-connection negatives. |
+| PZ-005 | P1 | C | 1 | Evidence | R02 SF-05 | 004 | OPEN | Actual engine/build/options, per-ply coverage and explicit perspective; cache mismatch and legacy unknown policy; no fabricated origin. |
+| PZ-006 | P1 | C | 1 | Coach evidence | F1 REL-07 | 001 004 | OPEN | Coach memory current verified source, known side, resilient parsing and invalidation; no stale personal claims. |
+| PZ-007 | P1 | C | 1 | Opening evidence | F2 T03 REL-07 | 001 004 | OPEN | Opening accuracy/branches current validated source and exact FEN; unknown color null, malformed JSON tolerated; all-game population tracked in PZ-027. |
+| PZ-008 | P1 | C | 1 | Persistence | REL-01 | - | OPEN | Atomic stable bot finalization; durable acknowledged moves, stale-controller fence, recoverable terminal and exactly-one receipt under injected failure. |
+| PZ-009 | P1 | C | 1 | Persistence | REL-02 | - | OPEN | Atomic challenge pair and finalization+ratings, stable reciprocal IDs, restart and deletion guards; fault/retry tests. |
+| PZ-010 | P1 | C | 1 | Auth/WS | REL-03 | - | OPEN | Revocation, idle/expiry and account identity checked at mutation/private send incl async boundary; two sessions/accounts. |
+| PZ-011 | P1 | C | 1 | Auth/WS | REL-04 | - | OPEN | Validated bounded WS envelope incl null, arrays, oversize and errors; socket survives invalid input; bounded resources. |
+| PZ-012 | P1 | C | 1 | Auth | REL-05 | - | OPEN | Issue/spend recovery token and credential/verification/revocation atomically; prevent login race; admin patch all-or-nothing; injected failure. |
+| PZ-013 | P1 | C | 1 | Plan | T04 REL-06 | - | OPEN | One transactional goal closure before expiry, restart/regenerate/seed idempotency, fixed window and no blind retro-awards. |
+| PZ-014 | P1 | C | 1 | MCP | M01 | 010 012 | OPEN | Immutable single-owner binding and revocable delegation; A/B isolation and mismatch/rotation controls; no password re-login after revocation. |
+| PZ-015 | P1 | C | 1 | MCP | M02 | 014 | OPEN | Read-only default and server-side enforced capabilities; opt-in writes/compute, local-only, completed-game gating; no live competitive assistance. |
+| PZ-016 | P1 | C | 1 | MCP | M03 | 004 014 015 | OPEN | Minimize list/detail (no notes/prose default), bounded projection with explicit evidence status and score perspective; hostile text/corruption tests. |
+| PZ-017 | P1 | C | 1 | Training | T02 | 003 | OPEN | Neutral engine/busy/network/stale alternatives; actual UCI/step persisted; no penalty on unavailable evidence. |
+| PZ-018 | P1 | C | 1 | Opening saves | T05 REL-07 | - | OPEN | Acknowledged and retryable miss/review saves, stable operation IDs and transactional dedup; lost ack, queue full, account switch. |
+| PZ-019 | P1 | C | 2 | Engine broker | SF-03 PF-02 | 003 | OPEN | Global process/thread/hash limits, priority for timed play, bounded queues, cancellation/dedup; all entrypoints instrumented. |
+| PZ-020 | P2 | C | 2 | Engine lifecycle | SF-04 SF-06 | 019 | OPEN | Timeout invalidates and reaps child; safe next-request lazy restart; fake late-ready/crash and ordered queue. |
+| PZ-021 | P2 | C | 2 | UCI parser | SF-07 | 003 | OPEN | Reject fractional/nonterminal zero mate and malformed outputs; accept actual terminal evidence; legal PV regressions. |
+| PZ-022 | P3 | S | 2 | Engine cleanup | SF-08 | 019 020 | OPEN | Prove PID exit before release after forced kill; bounded non-cooperative subprocess test. |
+| PZ-023 | P2 | C/S | 2 | Search history | R05 | 005 | OPEN | Compare FEN vs history-aware UCI and claimable vs actual terminal draws; bounded history, no unnecessary external disclosure. |
+| PZ-024 | P2 | C/S | 2 | Classification | R06 | 005 019 | OPEN | Paired same-root/child budget and book/custom-FEN fixtures; classify only supported evidence, no unvalidated thresholds; independent holdout before empirical claims. |
+| PZ-025 | P2 | C | 2 | Accuracy | R04 | 004 | OPEN | Expose counts/availability per color/phase; actual 0 distinct from no eligible; test all-book and forced asymmetric cases. |
+| PZ-026 | P2 | S | 3 | Review source | R07 | 004 005 | OPEN | Synchronously gate UI by exact source+generation and before/after FEN; same-game refetch A/B, late responses, notes unaffected. |
+| PZ-027 | P2 | C | 4 | Opening population | F2 T03 U6 | 007 | OPEN | All legally replayable standard-start games inform frequencies; validated analysis only for errors/accuracy; explicit exposure/known/measured coverage. |
+| PZ-028 | P2 | C/S | 3 | Notes | R08 | - | OPEN | Note-specific revision/CAS and conflict draft recovery, no analysis invalidation; two-session and retry tests. |
+| PZ-029 | P3 | C | 3 | Review navigation | R09 | 004 026 | OPEN | Verified starting score, graph/keyboard/export bytes, correct flip, responsive and branch source; preserve board-first. |
+| PZ-030 | P1 | C | 3 | Review identity | U1 | 001 004 | OPEN | Nullable player identity end-to-end; neutral board fallback, no personal phase/coach attribution. |
+| PZ-031 | P1 | C | 3 | Deterministic coach | U2 | 002 004 | OPEN | Expose facts-only explanations/report without model, optional model clearly labeled and no automatic external inference. |
+| PZ-032 | P2 | C | 4 | Opening denominators | F3 U6 | 027 | OPEN | Known W/D/L only for score, separate unknown and accuracy sample; null for none; REST/UI parity. |
+| PZ-033 | P2 | C | 4 | Weakness patterns | F4 U7 | 006 004 | OPEN | Distinct affected/eligible games, tagged moves/opportunity counts and bounded verified examples, honest support, actionable practice. |
+| PZ-034 | P2 | C | 4 | Metric coverage | F5 U6 | 025 032 | OPEN | Canonical scope/eligibility dictionary, current valid measured counts and cross-screen labels incl all saved and standard starts. |
+| PZ-035 | P2 | C | 4 | Rating dates | F6 | - | OPEN | Explicit UTC ISO and stable tie-break; test UTC/Dubai/LA DST; label local rated PvP source. |
+| PZ-036 | P3 | C | 4 | Cohorts | F9 | 034 | OPEN | Provider-qualified opponent cohorts, rating origin, ECO provenance, no unsupported clock-pressure claims. |
+| PZ-037 | P2 | C | 5 | Puzzle quality | T06 | 001 003 004 024 | OPEN | Verified exercise type and bounded confidence, deterministic due-first diversity and quality tests; no invented uniqueness. |
+| PZ-038 | P2 | C | 5 | Alternative replay | T07 | 017 037 | OPEN | Distinguish alternative position solved vs verified line completed; actual board and terminal/draw/mate cases, no false completion. |
+| PZ-039 | P2 | C | 5 | Retention/events | T08 T11 | 017 018 | OPEN | Append-only versioned idempotent attempts, validated vs self-reported distinction, monotonic study-day, wider recall; preserve legacy rows. |
+| PZ-040 | P2 | C/S | 5 | Daily assignment | T09 | 039 | OPEN | Stable per-day assignment/receipt with explicit timezone, midnight/travel/DST, separate rated/daily credit and preserve streaks. |
+| PZ-041 | P2 | C | 5 | Learning loop | T10 | 013 033 037 039 | OPEN | Evidence-based objectives with fixed-window distinct events, direct links/filters, no causal improvement claims or loss of historic credit. |
+| PZ-042 | P2 | C/S | 5 | Training account | T11 | 010 039 | OPEN | Account/day-scoped caches and stale mutation guards, lesson receipts; account switch in-flight negative. |
+| PZ-043 | P2 | C | 6 | MCP aggregates | M04 F7 | 014 015 016 034 033 041 | OPEN | Filtered paginated list, bounded REST-derived lifetime/cohort/evidence/training/plan and blind prompts; owner parity and no write/compute on reads. |
+| PZ-044 | P2 | C/S | 6 | MCP transport | M05 U3 | 014 | OPEN | Verified local stdio, runtime key distinguished from inference key, port/readiness/rollback/revocation and fake OS transport tests; cloud invocation only with proof. |
+| PZ-045 | P2 | C/S | 6 | MCP RPC | M06 | 015 | OPEN | Bounded input/output/framing/queue/deadlines, cancellation, structured sanitized errors and no redirects, no duplicate side effects. |
+| PZ-046 | P2 | C | 6 | MCP discovery | M07 | 043 045 | OPEN | Schema-dispatch parity and versioned capability/evidence, safe deterministic coaching workflows, untrusted text and fair play documentation. |
+| PZ-047 | P3 | C | 7 | MCP wizard | M08 U8 | 044 | OPEN | Single flight polling, monotonic status, truthful local vs remote, clipboard fallback/live status, keyboard/responsive. |
+| PZ-048 | P1 | C | 7 | Promotion a11y | U4 | - | OPEN | Focus enters/traps/restores on selection/cancel; both colors/orientation, keyboard/touch; no lost promotion/premove. |
+| PZ-049 | P2 | C/S | 7 | Tabs and tree | U5 | - | OPEN | Shared roving tabs with named panels and URL/back, separate expand/select controls; keyboard tests. |
+| PZ-050 | P2/P3 | C | 7 | Design/settings | U8 | - | OPEN | Accessible coach mode, semantic design tokens/light-dark, retain identity; contrast and responsive tests. |
+| PZ-051 | P2/P3 | C/S | 7 | Training UX | U9 | 037 | OPEN | Honest empty/error/coverage and accessible keyboard board input; touch-size measurements and preserve blind practice. |
+| PZ-052 | P1 | C | 8 | Auto-analysis fairness | PF-01 REL-08 | 019 | OPEN | Bounded retry/backoff and older-game progress with permanently failing recent games, no bogus completion. |
+| PZ-053 | P2 | C | 8 | Durable analysis jobs | REL-08 | 004 019 052 | OPEN | Durable lease/source-bound receipts and restart recovery across sources; no unapproved bulk reanalysis or shallow stale overwrite. |
+| PZ-054 | P2 | C | 8 | Import jobs | PF-03 PF-07 REL-09 | - | OPEN | Durable bounded queue/progress/month checkpoint and linked revision, fair shared fetch/retry admission, restart/unlink/ABA and dedup. |
+| PZ-055 | P2 | C/S | 8 | Insights scale | F8 PF-04 | 034 | OPEN | Real-shape history timings/RSS/event loop/bytes; exact lifetime oracle, safe invalidation and bounded rating series. |
+| PZ-056 | P2 | C/S | 8 | Library search | PF-05 | - | OPEN | Measure plans, Unicode literal search/count under load; only index if evidence, no account/semantics drift. |
+| PZ-057 | P2 | C/S | 8 | Library rendering | PF-06 | - | OPEN | Profile 40/400/2000 cards, window or cap mounted pages preserving focus/scroll/filter/cursor. |
+| PZ-058 | P3 | C | 8 | Static/explorer | PF-08 | 005 | OPEN | Measured safe immutable static cache and same-key explorer coalescing, abort/negative cache. |
+| PZ-059 | P2/P3 | C/S | 8 | Training scale | T12 | 037 039 | OPEN | Realistic 100/1k/10k library and attempts, bounded candidate traversal without false exhausted state; cache source/version. |
+| PZ-060 | P2 | C/S | 9 | Migration and backup | REL-10 | 008 009 012 039 054 | OPEN | Versioned additive migration/readiness, triggers/indexes/FK identity, online backup+restore with session revocation policy and interruption. |
+| PZ-061 | P2 | C | 9 | Release engineering | REL-11 | 060 | OPEN | Exact-head release gates, reproducible native ABI and Stockfish, Docker isolated boot/old-volume and graceful bounded drain; no publish. |
+| PZ-062 | P3 | S | 9 | Operational privacy | REL-12 | 010 014 | OPEN | Verify log masking and proxy/origin/cookie/OIDC boundaries with synthetic fixtures; no actual secrets. |
+| PZ-063 | P1 | C | 10 | Independent certification | cross-cutting | 001-062 | OPEN | Independent reviewers verify all accepted gates, no-LLM journey, real-engine benchmarks, migration/recovery, MCP, accessibility and performance; no release claims without proof. |
+
+Cross-cutting: preserve existing optional integrations and data; never introduce paid inference, public unauthenticated MCP, upstream sync, destructive migrations or automatic deployment. Historical audit observations are not current runtime proofs.

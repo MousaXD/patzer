@@ -1,0 +1,22 @@
+# Regression matrix
+
+| Gate | Baseline | Phase acceptance |
+|---|---|---|
+| git diff --check; inspect files, no unrelated changes | PASS | All batches |
+| Locked npm ci, native SQLite, Node 22 | PASS | Build changes; Node 20 separately |
+| npm run typecheck | PASS | Integrated phases |
+| npm test | PASS 1497/1497; 153 files | Integrated phases, real-engine env set |
+| npm run build | PASS; existing large chunk warning | Integrated phases |
+| Stockfish handshake and real legal PV suite | PASS (enabled in full suite) | Score/engine/review phases; new Black-first/mate/unscored controls |
+| MCP mock RPC | PASS 7/7 | Scope, privacy, no upstream effects when denied, bounded protocol and real disposable two-account endpoint tests |
+| PvP protocol, resume, OIDC | PASS | Durable state, no revocation races, no malformed input crash; baseline results to append |
+| Existing migration rehearsal/backup | PASS | Preserve IDs/rows/triggers/indexes/FKs and restore; baseline results to append |
+| Read budget | PASS; 60 samples each, aggregate-only | Same workload and realistic full-move benchmark; exact result oracle |
+| Independent UCI smoke | PASS 9/9 searches | Repeat pinned binary and extend positions, fault injection and independent holdout |
+| No-LLM end-to-end | OPEN | Setup/auth → import → review → training → insights/plan → reconnect without inference |
+| Browser and UI a11y/responsive | OPEN | Real browser and keyboard, mobile/desktop/zoom, measured contrast, no hidden regressions |
+| Docker image build/boot; Node 20 CI-equivalent | OPEN | Release phase; no image publish or service deployment |
+| Actual cloud transport | BLOCKED pending owner-authorized supported transport proof | Local mock ≠ verified ChatGPT cloud; no insecure fallback |
+| Independent final certification | OPEN | Four cross-reviewers where possible; failed items remediate |
+
+Statuses refer to executed baseline checks only, not implementation findings. Every verified backlog item must identify targeted regression, exact commit, commands, outcome and integrated phase. No production data or paid inference. Existing test scripts and docs/audit references provide detailed fixtures.

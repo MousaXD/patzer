@@ -1,0 +1,23 @@
+# Baseline certification ledger
+
+Exact source baseline f94e34df86d0700e1376b85d8a35aff76a5e73b9; documentation-only integration cbdfd5f. Local repository and origin verified; original main remote SHA f94e34df...; integration branch did not exist remotely at initial inspection. No production DB, credentials, service, deployment or upstream synchronization used.
+
+Environment: Linux x86_64, Node v22.23.2, npm 11.18.0, SQLite 3.49.2 (in-memory probe). 12 logical CPUs; memory availability varies (observed 2634 MiB at baseline benchmark). npm ci succeeded (340 packages added; lockfile unchanged). Existing setup script installed Stockfish 17, SHA-256 4c22bce76bb3b08b20d761e5c268b802df2d52bdbbd98494d558e880bd6beceb, uciok and readyok. Explicit synthetic DB path under /tmp/patzer-marathon-20261208.N8vBHo. Test suites use own scratch fixtures.
+
+| Check | Result | Evidence |
+|---|---|---|
+| Git diff --check 97de93d HEAD | PASS | Eight documentation additions only |
+| npm ci | PASS | 340 added, audit warned 13 vulnerabilities; lock unchanged |
+| npm run typecheck | PASS | exit 0, wall 43.14s, max RSS 820512 KiB |
+| npm test with PATZER_TEST_STOCKFISH | PASS | 153/153 files, 1497/1497 tests, wall 58.01s, max RSS 485432 KiB |
+| npm run build | PASS | exit 0, wall 47.34s, max RSS 786792 KiB; largest chunk warning (655.21 kB, 206.08 kB gzip) |
+| node --test integrations/mcp/test.mjs (empty env except PATH) | PASS | 7/7 fake-backend tests, not cloud proof |
+| Existing read-budget script | PASS | 20,000 synthetic games/5,000 aggregate-only analyses; 5 warmups + 60 measured |
+| Independent UCI baseline | PASS | 9 searches, 0 failures, depth 8, 3 trials/position, Threads 1, Hash 16MiB, MultiPV 3 |
+| npm run test:e2e; test:resume; test:oidc | PASS | Each exit 0 against isolated scratch DB; all protocol, resume and SSO checks passed |
+| node scripts/test-review-migration.mjs | PASS | Verified legacy source constraint rebuild, online backup/restore, idempotence and malformed/interrupted migration rollback (expected negative controls) |
+| Browser, Docker, Node 20 and real cloud | OPEN | Not yet run; no claimed pass |
+
+Measured read budget (ms): library p50 8.348, p95 9.865, max 12.335; Insights p50 48.591, p95 56.836, max 61.431. Aggregate-only fixture, not realistic full-ply load. Independent UCI 3 positions/3 trials, no score spread per position, mean elapsed rounded 2/0/2ms; shallow tiny corpus, not a classification quality certificate. Real-engine tests enabled, not a sealed independent holdout. No observed baseline application test failures in core typecheck/test/build; install audit warnings and bundle warning retained as existing risks. Local raw logs under /tmp/patzer-marathon-20261208.N8vBHo; UCI report ignored under qa/review-excellence/results/uci-reference.json.
+
+CI normal triggers main pushes/PRs, other dedicated named branches and release tags; integration branch pushes will not trigger ordinary CI. Local equivalent checks remain required. Do not infer Node 20, Docker or physical-device certification from current results.
