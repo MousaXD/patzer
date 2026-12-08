@@ -1,8 +1,9 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { MAX_OWN_MOVES, afterTry, isDue, nextDay, positionAfter, puzzleLine } from '../src/chess/gamePuzzles.js';
+import { saveFixtureAnalysis } from './fixtures/admittedAnalysis.js';
 
 // The routes open the real database on import, so point it at a throwaway
 // file first.
@@ -13,6 +14,11 @@ process.env.DB_PATH = join(dir, 'train.db');
 const BACK_RANK = '3r2k1/5ppp/5q2/8/8/8/3Q1PPP/3R2K1 w - - 0 1';
 // White checks for ever: Qe4+ Kg8 Qe8+ Kh7 …
 const CHECKS = '8/7k/8/4Q3/8/8/8/6K1 w - - 0 1';
+const pgnAt = (fen: string, san: string) => `[SetUp "1"]\n[FEN "${fen}"]\n\n1. ${san} *`;
+const backRankPgn = pgnAt(BACK_RANK, 'Qd3');
+const checksPgn = pgnAt(CHECKS, 'Qd5');
+const backRankAnalysis = { scores: [2000, 0], best: { 1: 'Qxd8+' }, pv: { 1: ['Qxd8+', 'Qxd8', 'Rxd8#'] } };
+const checksAnalysis = { scores: [900, 100], best: { 1: 'Qe4+' } };
 
 describe('the solution line', () => {
   it('goes on while the engine line goes on with forcing moves', () => {
@@ -119,34 +125,22 @@ describe('/api/train', () => {
     db.prepare(`INSERT INTO profiles (user_id, display_name) VALUES (1, 'Me')`).run();
     cookie = `${SESSION_COOKIE_NAME}=${encodeURIComponent(createSession(1))}`;
 
-    db.prepare(`INSERT INTO games (id, user_id, source, pgn, white, black, result, end_time, user_color) VALUES (1, 1, 'played', '', 'me', 'Bot', 'loss', '2026-09-01 10:00:00', 'white')`).run();
+    db.prepare(`INSERT INTO games (id, user_id, source, pgn, white, black, result, end_time, user_color) VALUES (1, 1, 'played', ?, 'me', 'Bot', 'loss', '2026-09-01 10:00:00', 'white')`).run(backRankPgn);
     // Ply 1 is yours: you played Qd3 and missed the back-rank mate.
-    const blunder = {
-      ply: 1, san: 'Qd3', uci: 'd2d3', fen_before: BACK_RANK, fen_after: BACK_RANK,
-      eval_before_cp: 2000, eval_after_cp: 0, mate_before: 2, mate_after: null,
-      best_move_uci: 'd2d8', best_move_san: 'Qxd8+', best_pv: ['Qxd8+', 'Qxd8', 'Rxd8#'],
-      centipawn_loss: 900, classification: 'miss',
-    };
-    db.prepare(`INSERT INTO analyses
-      (game_id, depth, moves_json, scoring_version, source_hash, source_revision, analysis_generation)
-      VALUES (1, 14, ?, ?, 'current-fixture-source', 0, 1)`)
-      .run(JSON.stringify([blunder]), SCORING_VERSION);
+    const admitted = saveFixtureAnalysis(db, 1, backRankAnalysis);
 
     // Even a current and complete analysis is not a *personal* puzzle if the
     // import lacks a trustworthy side attribution. Never assume White.
     db.prepare(`INSERT INTO games (id, user_id, source, pgn, white, black, result, end_time, user_color)
-      VALUES (2, 1, 'chesscom', '', 'Unknown', 'Opponent', 'loss', '2026-09-02 10:00:00', NULL)`).run();
-    db.prepare(`INSERT INTO analyses
-      (game_id, depth, moves_json, scoring_version, source_hash, source_revision, analysis_generation)
-      VALUES (2, 14, ?, ?, 'current-fixture-source', 0, 1)`)
-      .run(JSON.stringify([blunder]), SCORING_VERSION);
+      VALUES (2, 1, 'chesscom', ?, 'Unknown', 'Opponent', 'loss', '2026-09-02 10:00:00', NULL)`).run(backRankPgn);
+    saveFixtureAnalysis(db, 2, backRankAnalysis);
 
     // Legacy analysis with no provenance is never allowed to create new
     // tactical positions even if it reports a recent classifier version.
     db.prepare(`INSERT INTO games (id, user_id, source, pgn, white, black, result, end_time, user_color)
-      VALUES (3, 1, 'chesscom', '', 'Me', 'Opponent', 'loss', '2026-09-03 10:00:00', 'white')`).run();
+      VALUES (3, 1, 'chesscom', ?, 'Me', 'Opponent', 'loss', '2026-09-03 10:00:00', 'white')`).run(backRankPgn);
     db.prepare(`INSERT INTO analyses (game_id, depth, moves_json, scoring_version)
-      VALUES (3, 14, ?, ?)`).run(JSON.stringify([blunder]), SCORING_VERSION);
+      VALUES (3, 14, ?, ?)`).run(JSON.stringify(admitted.moves), SCORING_VERSION);
   });
 
   afterAll(() => {
@@ -175,6 +169,15 @@ describe('/api/train', () => {
     expect(await call('/check', { game_id: 1, ply: 1, step: 0, uci: 'a1a8' })).toEqual({ ok: false });
     expect((await call<{ error: string }>('/check', { game_id: 1, ply: 1, step: 1, uci: 'f6d8' })).error).toBe('invalid_input');
   });
+
+  it.runIf(Boolean(process.env.PATZER_TEST_STOCKFISH && existsSync(process.env.PATZER_TEST_STOCKFISH))
+    && process.env.ENGINE_BACKEND === 'local'
+    && process.env.STOCKFISH_PATH === process.env.PATZER_TEST_STOCKFISH)('evaluates a legal alternative with the pinned local engine without recording an attempt', async () => {
+    const before = db.prepare('SELECT COUNT(*) AS n FROM puzzle_attempts').get();
+    const result = await call<{ ok: boolean | null }>('/check', { game_id: 1, ply: 1, step: 0, uci: 'd2d5' });
+    expect(typeof result.ok).toBe('boolean');
+    expect(db.prepare('SELECT COUNT(*) AS n FROM puzzle_attempts').get()).toEqual(before);
+  }, 30_000);
 
   it('brings a missed puzzle back the next day, and lets it go once solved', async () => {
     expect(await call('/attempt', { game_id: 1, ply: 1, solved: false, attempted_uci: 'd2d3', today })).toMatchObject({ counted: true, done: false });
@@ -238,16 +241,8 @@ describe('/api/train', () => {
   });
 
   it('does not revive a different old puzzle at the same ply after fresh reanalysis', async () => {
-    const replacement = {
-      ply: 1, san: 'Qd5', uci: 'e5d5', fen_before: CHECKS, fen_after: CHECKS,
-      eval_before_cp: 900, eval_after_cp: 100, mate_before: null, mate_after: null,
-      best_move_uci: 'e5e4', best_move_san: 'Qe4+', best_pv: ['Qe4+'],
-      centipawn_loss: 700, classification: 'blunder',
-    };
-    db.prepare(`UPDATE analyses SET moves_json = ?, source_hash = 'fresh-reanalysis',
-      source_revision = (SELECT source_revision FROM games WHERE id = 1),
-      analysis_generation = analysis_generation + 1 WHERE game_id = 1`)
-      .run(JSON.stringify([replacement]));
+    db.prepare('UPDATE games SET pgn = ? WHERE id = 1').run(checksPgn);
+    saveFixtureAnalysis(db, 1, checksAnalysis);
 
     // This is the *first* try of the new puzzle, not an overdue review of
     // Qxd8+ in the previous game. Its due count must also be zero.
@@ -261,15 +256,8 @@ describe('/api/train', () => {
 
     // A further game edit and fresh analysis brings back a different FEN at
     // ply 1; even a *solved* attempt at the previous position cannot hide it.
-    db.prepare(`UPDATE games SET pgn = '1. d4 d5 2. c4 e6 1-0' WHERE id = 1`).run();
-    const initial = {
-      ...replacement, san: 'Qd3', uci: 'd2d3', fen_before: BACK_RANK,
-      best_move_uci: 'd2d8', best_move_san: 'Qxd8+', best_pv: ['Qxd8+', 'Qxd8', 'Rxd8#'],
-    };
-    db.prepare(`UPDATE analyses SET moves_json = ?, source_hash = 'second-reanalysis',
-      source_revision = (SELECT source_revision FROM games WHERE id = 1),
-      analysis_generation = analysis_generation + 1 WHERE game_id = 1`)
-      .run(JSON.stringify([initial]));
+    db.prepare('UPDATE games SET pgn = ? WHERE id = 1').run(backRankPgn);
+    saveFixtureAnalysis(db, 1, backRankAnalysis);
     expect(await call<Next>(`/next?today=${today}`)).toMatchObject({
       puzzle: { game_id: 1, ply: 1, review: false, line: ['d2d8', 'f6d8', 'd1d8'] }, due: 0,
     });
@@ -285,16 +273,8 @@ describe('/api/train', () => {
     };
     const old = db.prepare(`SELECT fen, solution_uci, solved, due_on, last_day FROM puzzle_attempts
       WHERE user_id = 1 AND game_id = 1 AND ply = 1`).get();
-    db.prepare(`UPDATE games SET pgn = '1. Nf3 d5 2. g3 c5 1-0' WHERE id = 1`).run();
-    const replacement = {
-      ply: 1, san: 'Qd5', uci: 'e5d5', fen_before: CHECKS, fen_after: CHECKS,
-      eval_before_cp: 900, eval_after_cp: 100, mate_before: null, mate_after: null,
-      best_move_uci: 'e5e4', best_move_san: 'Qe4+', best_pv: ['Qe4+'],
-      centipawn_loss: 700, classification: 'blunder',
-    };
-    db.prepare(`UPDATE analyses SET moves_json=?, source_hash='third-reanalysis',
-      source_revision=(SELECT source_revision FROM games WHERE id=1),
-      analysis_generation=analysis_generation+1 WHERE game_id=1`).run(JSON.stringify([replacement]));
+    db.prepare('UPDATE games SET pgn = ? WHERE id = 1').run(checksPgn);
+    saveFixtureAnalysis(db, 1, checksAnalysis);
 
     const staleAttempt = await router.request('/attempt', {
       method: 'POST', headers: { Cookie: cookie, 'Content-Type': 'application/json' },
@@ -332,15 +312,11 @@ describe('/api/train', () => {
   it('does not declare training complete when the first 60 newer analyzed games have no fresh puzzles', async () => {
     const addGame = db.prepare(`INSERT INTO games
       (id, user_id, source, pgn, white, black, result, end_time, user_color)
-      VALUES (?, 1, 'chesscom', '', 'Me', 'Opponent', 'win', '2026-11-11 10:00:00', 'white')`);
-    const addAnalysis = db.prepare(`INSERT INTO analyses
-      (game_id, depth, moves_json, scoring_version, source_hash, source_revision, analysis_generation)
-      VALUES (?, 14, '[]', ?, 'scanned-without-mistakes', 0, 1)`);
-    const { SCORING_VERSION } = await import('../src/chess/classifier.js');
+      VALUES (?, 1, 'chesscom', '1. e4 e5 *', 'Me', 'Opponent', 'win', '2026-11-11 10:00:00', 'white')`);
     for (let i = 0; i < 60; i++) {
       const id = 100 + i;
       addGame.run(id);
-      addAnalysis.run(id, SCORING_VERSION);
+      saveFixtureAnalysis(db, id);
     }
     // A legitimate eligible blunder is in game 1, ranked 61st. A scan that
     // imposes a global LIMIT 60 reports an empty queue incorrectly.

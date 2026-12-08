@@ -13,25 +13,23 @@ import { z } from 'zod';
 import { Chess } from 'chess.js';
 import { db } from '../db.js';
 import { requireAuth } from '../auth/middleware.js';
-import { SCORING_VERSION, cpToWinPct, normalizeEval } from '../chess/classifier.js';
+import { cpToWinPct, normalizeEval } from '../chess/classifier.js';
 import { createAnalysisEngine, type AnalysisEngine } from '../chess/engine.js';
 import { dayOf } from '../chess/openingTrainer.js';
 import { afterTry, isDue, isPuzzleMove, positionAfter, puzzleLine, type QueueState } from '../chess/gamePuzzles.js';
-import { readAnalysisMoves } from './analysisData.js';
+import { USER_ANALYSIS_COLUMNS, CURRENT_USER_EVIDENCE_SQL, admitUserAnalysis, scoredChoice, type UserAnalysisRow } from '../chess/currentUserAnalysis.js';
 import type { AnalyzedMove } from '../types.js';
 
 const router = new Hono();
 router.use('*', requireAuth);
 
-interface PuzzleCandidate {
-  game_id: number;
+interface PuzzleCandidate extends UserAnalysisRow {
   user_color: 'white' | 'black';
   source_revision: number;
   analysis_generation: number;
   end_time: string | null;
   white: string;
   black: string;
-  moves_json: string;
 }
 
 type AttemptRow = QueueState & { game_id: number; ply: number; fen: string; solution_uci: string };
@@ -48,17 +46,19 @@ function samePuzzle(attempt: AttemptRow, move: AnalyzedMove): boolean {
 // The browser's calendar day (?today= or { today }), like the opening trainer.
 const todayOf = (v: unknown) => dayOf(typeof v === 'string' ? v : null);
 
-// Training must use the same current-source provenance gates as detailed
-// analysis and Insights. A game edit invalidates its previous analysis, so
-// neither a new puzzle nor an old queued attempt may use those obsolete moves.
-const CURRENT_ANALYSIS_SQL = `a.scoring_version >= ? AND a.source_hash IS NOT NULL
-  AND a.source_revision = g.source_revision AND a.analysis_generation > 0`;
-
 const GAME_SQL = `
-  SELECT g.id AS game_id, g.user_color, g.end_time, g.white, g.black,
-         a.source_revision, a.analysis_generation, a.moves_json
+  SELECT ${USER_ANALYSIS_COLUMNS}, g.end_time, g.white, g.black
   FROM analyses a JOIN games g ON g.id = a.game_id
-  WHERE g.user_id = ? AND g.user_color IN ('white', 'black') AND (${CURRENT_ANALYSIS_SQL})`;
+  WHERE g.user_id = ? AND g.user_color IN ('white', 'black') AND (${CURRENT_USER_EVIDENCE_SQL})`;
+
+function admittedMoves(row: PuzzleCandidate): AnalyzedMove[] | null {
+  const admitted = admitUserAnalysis(row);
+  return admitted.status === 'valid' ? admitted.analysis.moves : null;
+}
+
+function eligibleMove(move: AnalyzedMove, game: PuzzleCandidate): boolean {
+  return scoredChoice(move, game.user_color) && isPuzzleMove(move, game.user_color);
+}
 
 function safePuzzleLine(m: AnalyzedMove): ReturnType<typeof puzzleLine> | null {
   if (typeof m.fen_before !== 'string' || typeof m.best_move_uci !== 'string') return null;
@@ -74,7 +74,7 @@ function safePuzzleLine(m: AnalyzedMove): ReturnType<typeof puzzleLine> | null {
 }
 
 function toPuzzle(r: PuzzleCandidate, m: AnalyzedMove, review: boolean) {
-  if (!isPuzzleMove(m, r.user_color)) return null;
+  if (!eligibleMove(m, r)) return null;
   const line = safePuzzleLine(m);
   if (!line) return null;
   return {
@@ -107,10 +107,10 @@ function toPuzzle(r: PuzzleCandidate, m: AnalyzedMove, review: boolean) {
 
 /** The user's puzzle move at `ply` of `gameId`, if it still is one. */
 function loadPuzzleMove(userId: number, gameId: number, ply: number): { game: PuzzleCandidate; move: AnalyzedMove } | null {
-  const game = db.prepare(`${GAME_SQL} AND g.id = ?`).get(userId, SCORING_VERSION, gameId) as PuzzleCandidate | undefined;
+  const game = db.prepare(`${GAME_SQL} AND g.id = ?`).get(userId, gameId) as PuzzleCandidate | undefined;
   if (!game) return null;
-  const move = readAnalysisMoves(game.moves_json).find((m) => m.ply === ply);
-  if (!move || !isPuzzleMove(move, game.user_color) || !safePuzzleLine(move)) return null;
+  const move = admittedMoves(game)?.[ply - 1];
+  if (!move || !eligibleMove(move, game) || !safePuzzleLine(move)) return null;
   return { game, move };
 }
 
@@ -118,62 +118,32 @@ function loadPuzzleMove(userId: number, gameId: number, ply: number): { game: Pu
 // changes. It counts as *current* practice only while its original board and
 // answer still match an eligible move in the latest authoritative analysis.
 // Both the due counter and practice progress use this exact eligibility gate.
-const CURRENT_ATTEMPT_SQL = `g.user_color IN ('white', 'black') AND (${CURRENT_ANALYSIS_SQL})
-  AND EXISTS (
-    SELECT 1 FROM json_each(
-      CASE WHEN json_valid(a.moves_json)
-        THEN CASE WHEN json_type(a.moves_json) = 'array' THEN a.moves_json ELSE '[]' END
-        ELSE '[]' END
-    ) AS m
-    WHERE m.type = 'object'
-      AND json_extract(m.value, '$.ply') = p.ply
-      AND json_extract(m.value, '$.fen_before') = p.fen
-      AND lower(json_extract(m.value, '$.best_move_uci')) = lower(p.solution_uci)
-      AND json_extract(m.value, '$.classification') IN ('blunder', 'miss', 'mistake')
-      AND json_extract(m.value, '$.best_move_san') IS NOT NULL
-      AND json_extract(m.value, '$.best_move_uci') <> json_extract(m.value, '$.uci')
-  )`;
-
-type CurrentAttemptCandidate = AttemptRow & {
-  user_color: 'white' | 'black';
-  moves_json: string;
-};
-
 /** Count only historical attempts that could still be served as playable
- * puzzles. SQL cheaply filters source provenance and position identity; the
- * final Chess.js legality check matches the queue's authoritative rules.
- * On /next, scan only due candidates rather than every solved history row. */
+ * puzzles. Stream one admitted analysis per game, not one full blob per
+ * attempt. On /next, only scan games with potentially due attempts. */
 function currentAttemptCoverage(userId: number, today: string, dueOnly = false) {
   const dueClause = dueOnly ? `AND p.solved = 0
     AND (p.due_on IS NULL OR p.due_on <= ?)
     AND (p.last_day IS NULL OR p.last_day < ?)` : '';
-  const args = dueOnly ? [userId, today, today, SCORING_VERSION] : [userId, SCORING_VERSION];
-  const rows = db.prepare(`
-    SELECT p.game_id, p.ply, p.fen, p.solution_uci, p.solved,
-      p.due_on, p.last_day, g.user_color, a.moves_json
-    FROM puzzle_attempts p
-    JOIN games g ON g.id = p.game_id AND g.user_id = p.user_id
-    JOIN analyses a ON a.game_id = g.id
-    WHERE p.user_id = ? ${dueClause}
-      AND (${CURRENT_ATTEMPT_SQL})
-  `).all(...args) as CurrentAttemptCandidate[];
-
-  const movesByGame = new Map<number, Map<number, AnalyzedMove>>();
+  const dateArgs = dueOnly ? [today, today] : [];
+  const games = db.prepare(`${GAME_SQL} AND EXISTS (
+    SELECT 1 FROM puzzle_attempts p WHERE p.game_id = g.id AND p.user_id = g.user_id ${dueClause}
+  )`);
+  const attempts = db.prepare(`SELECT p.game_id, p.ply, p.fen, p.solution_uci, p.solved, p.due_on, p.last_day
+    FROM puzzle_attempts p WHERE p.user_id = ? AND p.game_id = ? ${dueClause}`);
   let total = 0;
   let solved = 0;
   let due = 0;
-  for (const row of rows) {
-    let moves = movesByGame.get(row.game_id);
-    if (!moves) {
-      moves = new Map(readAnalysisMoves(row.moves_json).map((m) => [m.ply, m]));
-      movesByGame.set(row.game_id, moves);
+  for (const game of games.iterate(userId, ...dateArgs) as Iterable<PuzzleCandidate>) {
+    const moves = admittedMoves(game);
+    if (!moves) continue;
+    for (const row of attempts.iterate(userId, game.game_id, ...dateArgs) as Iterable<AttemptRow>) {
+      const move = moves[row.ply - 1];
+      if (!move || !eligibleMove(move, game) || !samePuzzle(row, move) || !safePuzzleLine(move)) continue;
+      total++;
+      if (row.solved === 1) solved++;
+      else if (isDue(row, today)) due++;
     }
-    const move = moves.get(row.ply);
-    if (!move || !isPuzzleMove(move, row.user_color) || !samePuzzle(row, move)
-      || !safePuzzleLine(move)) continue;
-    total++;
-    if (row.solved === 1) solved++;
-    else if (isDue(row, today)) due++;
   }
   return { total, solved, due };
 }
@@ -183,15 +153,18 @@ function dueCount(userId: number, today: string): number {
 }
 
 function awaitingAnalysisCount(userId: number): number {
+  const finished = `g.result IS NOT NULL AND g.result <> '*'`;
   const row = db.prepare(`
     SELECT COUNT(*) AS n FROM games g
-    LEFT JOIN analyses a ON a.game_id = g.id
     WHERE g.user_id = ? AND g.user_color IN ('white', 'black')
-      AND g.result IS NOT NULL AND g.result <> '*'
-      AND NOT COALESCE(a.scoring_version >= ? AND a.source_hash IS NOT NULL
-        AND a.source_revision = g.source_revision AND a.analysis_generation > 0, 0)
-  `).get(userId, SCORING_VERSION) as { n: number };
-  return row.n;
+      AND ${finished}
+  `).get(userId) as { n: number };
+  let admitted = 0;
+  for (const game of db.prepare(`${GAME_SQL} AND ${finished}`).iterate(userId) as Iterable<PuzzleCandidate>) {
+    const moves = admittedMoves(game);
+    if (moves && moves.every(m => m.eval_before_cp !== null && m.eval_after_cp !== null)) admitted++;
+  }
+  return Math.max(0, row.n - admitted);
 }
 
 // GET /api/train/next — the next puzzle: one due for review first, else the
@@ -240,32 +213,24 @@ router.get('/next', (c) => {
   // Search the full analyzed-game library, not just its first 60 games.
   // A lifelong learner can have hundreds of analyzed games: once the newest
   // batch is exhausted, older, untried mistakes must still be discoverable.
-  // Keep each SQLite result page small rather than materializing all moves.
-  const PAGE_SIZE = 60;
+  // Stream one bounded analysis at a time rather than materializing all moves.
   const where = filterGameId != null ? 'AND g.id = ?' : '';
-  const params: unknown[] = [me.id, SCORING_VERSION];
+  const params: unknown[] = [me.id];
   if (filterGameId != null) params.push(filterGameId);
-  const page = db.prepare(`${GAME_SQL} ${where} ORDER BY g.end_time DESC, g.id DESC LIMIT ? OFFSET ?`);
+  const candidates = db.prepare(`${GAME_SQL} ${where} ORDER BY g.end_time DESC, g.id DESC`);
 
-  // Newest first, but advance until a usable mistake is found or the user's
-  // entire analyzed library has been scanned. LIMIT bounds memory per read.
-  let offset = 0;
-  while (true) {
-    const rows = page.all(...params, PAGE_SIZE, offset) as PuzzleCandidate[];
-    for (const r of rows) {
-      const moves = readAnalysisMoves(r.moves_json);
-      for (const m of moves) {
-        if (skipped.has(`${r.game_id}:${m.ply}`)) continue;
-        if (!isPuzzleMove(m, r.user_color)) continue;
-        const previous = tried.get(`${r.game_id}:${m.ply}`);
-        const before = previous && samePuzzle(previous, m) ? previous : null;
-        if (excludeSolved && before && !isDue(before, today)) continue;
-        const puzzle = toPuzzle(r, m, !!before && before.solved === 0);
-        if (puzzle) return c.json({ puzzle, due });
-      }
+  for (const r of candidates.iterate(...params) as Iterable<PuzzleCandidate>) {
+    const moves = admittedMoves(r);
+    if (!moves) continue;
+    for (const m of moves) {
+      if (skipped.has(`${r.game_id}:${m.ply}`)) continue;
+      if (!eligibleMove(m, r)) continue;
+      const previous = tried.get(`${r.game_id}:${m.ply}`);
+      const before = previous && samePuzzle(previous, m) ? previous : null;
+      if (excludeSolved && before && !isDue(before, today)) continue;
+      const puzzle = toPuzzle(r, m, !!before && before.solved === 0);
+      if (puzzle) return c.json({ puzzle, due });
     }
-    if (rows.length < PAGE_SIZE) break;
-    offset += PAGE_SIZE;
   }
   return c.json({ puzzle: null, due, awaiting_analysis: awaitingAnalysisCount(me.id) });
 });
@@ -282,6 +247,15 @@ const snapshotSchema = {
 function matchesSnapshot(game: PuzzleCandidate, snapshot: { source_revision: number; analysis_generation: number }) {
   return game.source_revision === snapshot.source_revision
     && game.analysis_generation === snapshot.analysis_generation;
+}
+
+// Compare exact raw evidence, not only the generation/revision or puzzle's
+// first move. A direct repair/corruption can leave the stamps unchanged.
+function sameEvidence(a: PuzzleCandidate, b: PuzzleCandidate): boolean {
+  const { white: _aw, black: _ab, end_time: _at, ...before } = a;
+  const { white: _bw, black: _bb, end_time: _bt, ...after } = b;
+  return Object.keys(before).length === Object.keys(after).length
+    && Object.entries(before).every(([key, value]) => Object.is(value, after[key as keyof typeof after]));
 }
 
 // POST /api/train/attempt — the first try at a puzzle: solved or not. The
@@ -303,41 +277,45 @@ router.post('/attempt', async (c) => {
   const { game_id, ply, solved, attempted_uci } = parsed.data;
   const today = todayOf(parsed.data.today);
 
-  const found = loadPuzzleMove(me.id, game_id, ply);
-  if (!found) return c.json({ error: 'not_found' }, 404);
-  const { game, move } = found;
-  if (!matchesSnapshot(game, parsed.data)) return c.json({ error: 'stale_puzzle' }, 409);
+  // Acquire the write lock before reading the source/attempt. No other
+  // connection can change the validated evidence before this write commits.
+  return db.transaction(() => {
+    const found = loadPuzzleMove(me.id, game_id, ply);
+    if (!found) return c.json({ error: 'not_found' }, 404);
+    const { game, move } = found;
+    if (!matchesSnapshot(game, parsed.data)) return c.json({ error: 'stale_puzzle' }, 409);
 
-  const before = db.prepare(`
-    SELECT game_id, ply, fen, solution_uci, solved, due_on, last_day FROM puzzle_attempts WHERE user_id = ? AND game_id = ? AND ply = ?
-  `).get(me.id, game_id, ply) as AttemptRow | undefined;
-  const previous = before && samePuzzle(before, move) ? before : null;
-  const next = afterTry(previous, solved, today);
+    const before = db.prepare(`
+      SELECT game_id, ply, fen, solution_uci, solved, due_on, last_day FROM puzzle_attempts WHERE user_id = ? AND game_id = ? AND ply = ?
+    `).get(me.id, game_id, ply) as AttemptRow | undefined;
+    const previous = before && samePuzzle(before, move) ? before : null;
+    const next = afterTry(previous, solved, today);
 
-  if (!before) {
-    db.prepare(`
-      INSERT INTO puzzle_attempts (user_id, game_id, ply, fen, solution_uci, attempted_uci, solved, due_on, last_day)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(me.id, game_id, ply, move.fen_before, move.best_move_uci!.toLowerCase(), attempted_uci?.toLowerCase() ?? null, next.solved, next.due_on, next.last_day);
-  } else if (!previous) {
-    // The old attempt was from another position at this ply. Replace its
-    // identity and retry history atomically instead of inheriting a prior
-    // failed/successful result or violating the unique game/ply constraint.
-    db.prepare(`
-      UPDATE puzzle_attempts
-      SET fen = ?, solution_uci = ?, attempted_uci = ?, solved = ?, due_on = ?,
-          last_day = ?, created_at = datetime('now')
-      WHERE user_id = ? AND game_id = ? AND ply = ?
-    `).run(move.fen_before, move.best_move_uci!.toLowerCase(), attempted_uci?.toLowerCase() ?? null,
-      next.solved, next.due_on, next.last_day, me.id, game_id, ply);
-  } else if (next.counts) {
-    db.prepare(`
-      UPDATE puzzle_attempts SET solved = ?, due_on = ?, last_day = ?, attempted_uci = ?, created_at = datetime('now')
-      WHERE user_id = ? AND game_id = ? AND ply = ?
-    `).run(next.solved, next.due_on, next.last_day, attempted_uci?.toLowerCase() ?? null, me.id, game_id, ply);
-  }
+    if (!before) {
+      db.prepare(`
+        INSERT INTO puzzle_attempts (user_id, game_id, ply, fen, solution_uci, attempted_uci, solved, due_on, last_day)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(me.id, game_id, ply, move.fen_before, move.best_move_uci!.toLowerCase(), attempted_uci?.toLowerCase() ?? null, next.solved, next.due_on, next.last_day);
+    } else if (!previous) {
+      // The old attempt was from another position at this ply. Replace its
+      // identity and retry history atomically instead of inheriting a prior
+      // failed/successful result or violating the unique game/ply constraint.
+      db.prepare(`
+        UPDATE puzzle_attempts
+        SET fen = ?, solution_uci = ?, attempted_uci = ?, solved = ?, due_on = ?,
+            last_day = ?, created_at = datetime('now')
+        WHERE user_id = ? AND game_id = ? AND ply = ?
+      `).run(move.fen_before, move.best_move_uci!.toLowerCase(), attempted_uci?.toLowerCase() ?? null,
+        next.solved, next.due_on, next.last_day, me.id, game_id, ply);
+    } else if (next.counts) {
+      db.prepare(`
+        UPDATE puzzle_attempts SET solved = ?, due_on = ?, last_day = ?, attempted_uci = ?, created_at = datetime('now')
+        WHERE user_id = ? AND game_id = ? AND ply = ?
+      `).run(next.solved, next.due_on, next.last_day, attempted_uci?.toLowerCase() ?? null, me.id, game_id, ply);
+    }
 
-  return c.json({ counted: next.counts, done: next.solved === 1, due_on: next.due_on });
+    return c.json({ counted: next.counts, done: next.solved === 1, due_on: next.due_on });
+  }).immediate();
 });
 
 // POST /api/train/check — is a move that isn't the line's just as good? The
@@ -396,6 +374,7 @@ router.post('/check', async (c) => {
   if (checkInflight.has(me.id)) return c.json({ error: 'already_analyzing' }, 429);
   checkInflight.add(me.id);
   let engine: AnalysisEngine | undefined;
+  let verdict: boolean | null = null;
   try {
     const mover = new Chess(fen).turn();
     // Win chance for the side that moved, from the engine's view of the
@@ -422,20 +401,20 @@ router.post('/check', async (c) => {
     };
     const wantWin = await winFor(want);
     const altWin = await winFor(alt);
-    // An engine check can take seconds. Do not validate an alternative for a
-    // puzzle that became obsolete while Stockfish was evaluating it.
-    const current = loadPuzzleMove(me.id, game_id, ply);
-    if (!current || !matchesSnapshot(current.game, parsed.data)) return c.json({ error: 'stale_puzzle' }, 409);
-    return c.json({ ok: wantWin - altWin < ALT_MAX_DROP });
+    verdict = wantWin - altWin < ALT_MAX_DROP;
   } catch {
-    const current = loadPuzzleMove(me.id, game_id, ply);
-    if (!current || !matchesSnapshot(current.game, parsed.data)) return c.json({ error: 'stale_puzzle' }, 409);
     // Missing evidence is neither a successful nor a failed attempt.
-    return c.json({ ok: null, engine: false, error: 'evaluation_unavailable' });
   } finally {
-    checkInflight.delete(me.id);
     await engine?.quit().catch(() => {});
+    checkInflight.delete(me.id);
   }
+  // Check after the last awaited operation, including engine shutdown.
+  const current = loadPuzzleMove(me.id, game_id, ply);
+  if (!current || !matchesSnapshot(current.game, parsed.data) || !sameEvidence(game, current.game))
+    return c.json({ error: 'stale_puzzle' }, 409);
+  return verdict === null
+    ? c.json({ ok: null, engine: false, error: 'evaluation_unavailable' })
+    : c.json({ ok: verdict });
 });
 
 router.get('/stats', (c) => {

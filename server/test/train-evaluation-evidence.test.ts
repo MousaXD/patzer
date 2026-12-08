@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Chess } from 'chess.js';
+import { saveFixtureAnalysis } from './fixtures/admittedAnalysis.js';
 
 const mocks = vi.hoisted(() => ({ create: vi.fn(), start: vi.fn(), evaluate: vi.fn(), quit: vi.fn() }));
 vi.mock('../src/chess/engine.js', () => ({ createAnalysisEngine: mocks.create }));
@@ -29,24 +30,15 @@ beforeAll(async () => {
   ({ db } = await import('../src/db.js'));
   router = (await import('../src/routes/train.js')).default;
   const { createSession, SESSION_COOKIE_NAME } = await import('../src/auth/sessions.js');
-  const { SCORING_VERSION } = await import('../src/chess/classifier.js');
   db.prepare("INSERT INTO users (id,username,password_hash,role) VALUES (1,'me','x','user')").run();
   db.prepare("INSERT INTO profiles (user_id,display_name) VALUES (1,'Me')").run();
   cookie = `${SESSION_COOKIE_NAME}=${encodeURIComponent(createSession(1))}`;
 
   function addGame(id: number, board: Chess, played: string, best: string, bestSan: string) {
-    const fen = board.fen();
-    const actual = board.move(played);
+    board.move(played);
     db.prepare(`INSERT INTO games (id,user_id,source,pgn,white,black,result,user_color)
       VALUES (?,1,'played',?,'Me','Opponent','loss','white')`).run(id, board.pgn());
-    const move = {
-      ply: 1, san: actual.san, uci: actual.lan, fen_before: fen, fen_after: board.fen(),
-      best_move_uci: best, best_move_san: bestSan, best_pv: [bestSan],
-      classification: 'mistake', centipawn_loss: 300,
-    };
-    db.prepare(`INSERT INTO analyses
-      (game_id,depth,moves_json,scoring_version,source_hash,source_revision,analysis_generation)
-      VALUES (?,14,?,?,'synthetic',0,1)`).run(id, JSON.stringify([move]), SCORING_VERSION);
+    saveFixtureAnalysis(db, id, { scores: [600, 0], best: { 1: bestSan } });
   }
   addGame(1, new Chess(), 'd4', 'e2e4', 'e4');
   addGame(2, new Chess('7k/5Q2/6K1/8/8/8/8/8 w - - 0 1'), 'Qd5', 'f7e8', 'Qe8#');
@@ -122,6 +114,32 @@ describe('personal puzzle alternative evidence', () => {
       db.prepare('UPDATE analyses SET analysis_generation = 2 WHERE game_id = 1').run();
       throw new Error('network timeout');
     });
+    expect(await check()).toEqual({ status: 409, body: { error: 'stale_puzzle' } });
+    expect(db.prepare('SELECT COUNT(*) AS n FROM puzzle_attempts').get()).toEqual({ n: 0 });
+    db.prepare('UPDATE analyses SET analysis_generation = 1 WHERE game_id = 1').run();
+  });
+
+  it('rejects an otherwise valid alternative when the exact payload changes during engine shutdown', async () => {
+    const original = db.prepare('SELECT moves_json FROM analyses WHERE game_id = 1').get() as { moves_json: string };
+    mocks.evaluate.mockResolvedValue(score(0, null));
+    mocks.quit.mockImplementationOnce(async () => {
+      // Semantically identical, still admitted, same stamp, different raw evidence.
+      db.prepare('UPDATE analyses SET moves_json = ? WHERE game_id = 1').run(' ' + original.moves_json);
+    });
+    try {
+      expect(await check()).toEqual({ status: 409, body: { error: 'stale_puzzle' } });
+    } finally {
+      db.prepare('UPDATE analyses SET moves_json = ? WHERE game_id = 1').run(original.moves_json);
+    }
+  });
+
+  it('rejects PGN ABA during a successful search', async () => {
+    const original = db.prepare('SELECT pgn FROM games WHERE id = 1').get() as { pgn: string };
+    mocks.evaluate.mockImplementationOnce(async () => {
+      db.prepare('UPDATE games SET pgn = ? WHERE id = 1').run('1. e4 *');
+      db.prepare('UPDATE games SET pgn = ? WHERE id = 1').run(original.pgn);
+      return score(0, null);
+    }).mockResolvedValueOnce(score(0, null));
     expect(await check()).toEqual({ status: 409, body: { error: 'stale_puzzle' } });
     expect(db.prepare('SELECT COUNT(*) AS n FROM puzzle_attempts').get()).toEqual({ n: 0 });
   });

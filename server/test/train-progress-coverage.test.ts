@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Chess } from 'chess.js';
+import { saveFixtureAnalysis } from './fixtures/admittedAnalysis.js';
 
 // A throwaway database: never inspect or mutate production game history.
 const temp = mkdtempSync(join(tmpdir(), 'patzer-train-progress-'));
@@ -13,11 +14,8 @@ let router: typeof import('../src/routes/train.js')['default'];
 let cookie: string;
 
 const sample = {
-  ply: 1, san: 'Qd3', uci: 'd2d3',
   fen_before: '3r2k1/5ppp/5q2/8/8/8/3Q1PPP/3R2K1 w - - 0 1',
-  fen_after: '3r2k1/5ppp/5q2/8/8/8/3Q1PPP/3R2K1 w - - 0 1',
-  best_move_uci: 'd2d8', best_move_san: 'Qxd8+', best_pv: ['Qxd8+', 'Qxd8', 'Rxd8#'],
-  classification: 'miss', centipawn_loss: 800,
+  best_pv: ['Qxd8+', 'Qxd8', 'Rxd8#'],
 };
 
 async function get(path: string) {
@@ -30,7 +28,6 @@ beforeAll(async () => {
   ({ db } = await import('../src/db.js'));
   router = (await import('../src/routes/train.js')).default;
   const { createSession, SESSION_COOKIE_NAME } = await import('../src/auth/sessions.js');
-  const { SCORING_VERSION } = await import('../src/chess/classifier.js');
 
   db.prepare("INSERT INTO users (id,username,password_hash,role) VALUES (1,'me','x','user'),(2,'another','x','user')").run();
   db.prepare("INSERT INTO profiles (user_id,display_name) VALUES (1,'Me'),(2,'Another')").run();
@@ -39,17 +36,13 @@ beforeAll(async () => {
   const game = db.prepare(`INSERT INTO games
     (id,user_id,source,pgn,white,black,result,end_time,user_color)
     VALUES (?, ?, 'chesscom', ?, 'Me','Opponent','loss','2026-11-12','white')`);
-  game.run(1, 1, '1. e4 e5');
+  game.run(1, 1, `[SetUp "1"]\n[FEN "${sample.fen_before}"]\n\n1. Qd3 *`);
   game.run(2, 1, '1. d4 d5');
   game.run(3, 1, '1. Nf3 d5');
   game.run(4, 2, '1. c4 c5');
 
-  db.prepare(`INSERT INTO analyses
-    (game_id,depth,moves_json,scoring_version,source_hash,source_revision,analysis_generation)
-    VALUES (1,14,?,?, 'original-game',0,1)`).run(JSON.stringify([sample]), SCORING_VERSION);
-  db.prepare(`INSERT INTO analyses
-    (game_id,depth,moves_json,scoring_version,source_hash,source_revision,analysis_generation)
-    VALUES (3,14,'[]',?, 'analyzed-empty',0,1)`).run(SCORING_VERSION);
+  saveFixtureAnalysis(db, 1, { scores: [2000, 0], best: { 1: 'Qxd8+' }, pv: { 1: sample.best_pv } });
+  saveFixtureAnalysis(db, 3);
   // A real historical solve. A subsequent source edit makes it obsolete.
   db.prepare(`INSERT INTO puzzle_attempts
     (user_id,game_id,ply,fen,solution_uci,solved,due_on,last_day)
@@ -91,18 +84,12 @@ describe('personal training progress and analysis coverage', () => {
   it('serves and counts Black-first puzzles only for their actual player', async () => {
     const board = new Chess('rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR b KQkq - 0 42');
     const fen = board.fen();
-    const played = board.move('e5');
-    const blackMove = { ...sample, fen_before: fen, fen_after: board.fen(),
-      san: played.san, uci: played.lan, best_move_uci: 'd7d5', best_move_san: 'd5', best_pv: ['d5'] };
-    const { SCORING_VERSION } = await import('../src/chess/classifier.js');
     for (const [id, color] of [[5, 'black'], [6, 'white']] as const) {
       db.prepare(`INSERT INTO games
         (id,user_id,source,pgn,white,black,result,end_time,user_color)
         VALUES (?,1,'chesscom',?,'White','Black','loss','2026-11-13',?)`)
         .run(id, `[SetUp "1"]\n[FEN "${fen}"]\n\n42... e5`, color);
-      db.prepare(`INSERT INTO analyses
-        (game_id,depth,moves_json,scoring_version,source_hash,source_revision,analysis_generation)
-        VALUES (?,14,?,?,'black-first',0,1)`).run(id, JSON.stringify([blackMove]), SCORING_VERSION);
+      saveFixtureAnalysis(db, id, { scores: [-600, 0], best: { 1: 'd5' } });
       db.prepare(`INSERT INTO puzzle_attempts
         (user_id,game_id,ply,fen,solution_uci,solved,due_on,last_day)
         VALUES (1,?,1,?,'d7d5',0,'2026-11-12','2026-11-11')`).run(id, fen);
