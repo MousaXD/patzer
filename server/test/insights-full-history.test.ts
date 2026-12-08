@@ -67,6 +67,23 @@ describe('complete-history Insights aggregates', () => {
     expect(list.total).toBe(260);
     expect(list.games).toHaveLength(100);
   });
+  it('bounds the rating series with exact lifetime counts, endpoints, extrema and owner scope',async()=>{
+    db.prepare("INSERT INTO users(id,username,password_hash,role) VALUES(2,'rating-other','x','user')").run();
+    const insert=db.prepare("INSERT INTO rating_history(game_id,user_id,time_class,rating_before,rating_after,rd_before,rd_after,created_at) VALUES(1,?,'rapid',1000,?,100,100,?)");
+    db.transaction(()=>{
+      for(let i=0;i<3001;i++)insert.run(1,i===143?500:i===1973?2700:1000+i%200,new Date(Date.UTC(2025,0,1,0,i)).toISOString());
+      insert.run(2,9999,'2026-01-01T00:00:00.000Z');
+    })();
+    const res=await route.request('/',{headers:{Cookie:cookie}});
+    const json=await res.json() as {rating_trajectory:Record<string,{t:string;r:number}[]>;rating_trajectory_counts:Record<string,number>};
+    const points=json.rating_trajectory.rapid!;
+    expect(json.rating_trajectory_counts.rapid).toBe(3001);
+    expect(points.length).toBeLessThanOrEqual(320);
+    expect(points[0]).toEqual({t:'2025-01-01T00:00:00.000Z',r:1000});
+    expect(points.at(-1)).toEqual({t:new Date(Date.UTC(2025,0,1,0,3000)).toISOString(),r:1000});
+    expect(Math.min(...points.map(p=>p.r))).toBe(500);
+    expect(Math.max(...points.map(p=>p.r))).toBe(2700);
+  });
   it('legacy Insights aggregates all 230 analyzed games too', async () => {
     const res = await oldRoute.request('/?limit=2', { headers: { Cookie: cookie } });
     expect(res.status).toBe(200);

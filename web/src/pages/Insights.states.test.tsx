@@ -205,6 +205,23 @@ describe('Insights data states', () => {
     expect(screen.getByText('Only recorded rating updates appear here. Changes compare the first and last recorded value in each time class.')).toBeTruthy();
   });
 
+  it('uses exact lifetime rating count for an already condensed server series',async()=>{
+    mocks.get.mockImplementation((url: string) => {
+      if (url === '/api/achievements') return Promise.resolve({ achievements: [] });
+      return Promise.resolve({
+        games_total: 4000, games_analyzed: 0, activity_heatmap: [], time_class_stats: {},
+        opening_repertoire: [], mistake_taxonomy: {}, accuracy_trend: [],
+        phase_accuracy: {opening:0,middlegame:0,endgame:0},
+        rating_trajectory:{rapid:[{t:'2026-01-01T00:00:00Z',r:1000},{t:'2026-06-01T00:00:00Z',r:1400}]},
+        rating_trajectory_counts:{rapid:4000},
+      });
+    });
+    mount();
+    expect(await screen.findByText('4000 recorded ratings',{exact:false})).toBeTruthy();
+    expect(screen.getByText('+400 since first recorded rating')).toBeTruthy();
+    expect(screen.getByText(/Long histories are condensed/)).toBeTruthy();
+  });
+
   it('labels an accuracy history by analyzed-game count and recorded period', async () => {
     mocks.get.mockImplementation((url: string) => {
       if (url === '/api/achievements') return Promise.resolve({ achievements: [] });

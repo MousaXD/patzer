@@ -36,6 +36,7 @@ interface InsightsV2 {
   personal_puzzle_positions?: boolean;
   activity_heatmap: { day: string; games: number; wins: number }[];
   rating_trajectory: Record<string, { t: string; r: number }[]>;
+  rating_trajectory_counts?: Record<string,number>;
   time_class_stats: Record<string, { games: number; wins: number; draws: number; losses: number; analyzed_games?: number; accuracy_games?: number; avg_accuracy: number | null }>;
   opening_repertoire: OpeningRow[];
   mistake_taxonomy: {
@@ -145,7 +146,7 @@ export default function Insights() {
 
       {/* Rating trajectory + accuracy trend */}
       <div className="grid gap-4 md:grid-cols-2">
-        <RatingTrajectoryCard data={data.rating_trajectory} />
+        <RatingTrajectoryCard data={data.rating_trajectory} counts={data.rating_trajectory_counts} />
         {data.games_analyzed > 0 && <AccuracyTrendCard data={data.accuracy_trend} />}
       </div>
 
@@ -491,7 +492,7 @@ function ActivityHeatmap({ data }: { data: InsightsV2['activity_heatmap'] }) {
 }
 
 /* ───── Rating trajectory ─────────────────────────────────────────────── */
-function RatingTrajectoryCard({ data }: { data: InsightsV2['rating_trajectory'] }) {
+function RatingTrajectoryCard({ data,counts }: { data: InsightsV2['rating_trajectory'];counts?:Record<string,number> }) {
   const { t, i18n } = useTranslation();
   const series = ratingHistorySeries(data);
 
@@ -527,7 +528,7 @@ function RatingTrajectoryCard({ data }: { data: InsightsV2['rating_trajectory'] 
   const pad = Math.max(20, Math.round((max - min) * 0.08));
   min -= pad; max += pad;
   const plotted = series.map((s) => ({ ...s, plotPoints: condenseRatingHistory(s.points) }));
-  const condensed = plotted.some((s) => s.plotPoints.length < s.points.length);
+  const condensed = plotted.some((s) => s.plotPoints.length < (counts?.[s.key] ?? s.points.length));
 
   const W = 480, H = 140, padX = 28, padY = 14;
   const colors: Record<string, string> = {
@@ -605,8 +606,8 @@ function RatingTrajectoryCard({ data }: { data: InsightsV2['rating_trajectory'] 
             </p>
             <p className="mt-1 text-[11px] text-chesscom-500">
               {t('insights.ratingEntries', {
-                defaultValue: s.points.length === 1 ? '{{count}} recorded rating' : '{{count}} recorded ratings',
-                count: s.points.length,
+                defaultValue: (counts?.[s.key] ?? s.points.length) === 1 ? '{{count}} recorded rating' : '{{count}} recorded ratings',
+                count: counts?.[s.key] ?? s.points.length,
               })}
               {s.points.length > 1 && ` · ${date(s.first.t)} – ${date(s.last.t)}`}
             </p>

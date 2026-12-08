@@ -60,18 +60,36 @@ router.get('/', (c) => {
       ORDER BY day ASC
     `).all(me.id) as DayRow[];
 
-    // Rating trajectory — per time_class series of (date, rating_after).
-    interface TrajRow { time_class: string; created_at: string; rating_after: number }
-    const trajRows = db.prepare(`
-      SELECT time_class, created_at, rating_after
-      FROM rating_history
-      WHERE user_id = ?
-      ORDER BY created_at ASC
-    `).all(me.id) as TrajRow[];
+    // Bound the wire and Node heap, without dropping the real first/last
+    // rating, global extrema or lifetime count. Each consecutive index
+    // bucket retains its actual low/high rows. SQLite scans full owner history
+    // within this snapshot; this is not a constant-time lifetime query.
     const trajectory: Record<string, { t: string; r: number }[]> = { bullet: [], blitz: [], rapid: [], daily: [] };
-    for (const r of trajRows) {
-      const arr = trajectory[r.time_class];
-      if (arr) arr.push({ t: r.created_at, r: Math.round(r.rating_after) });
+    const rating_trajectory_counts: Record<string,number> = { bullet:0,blitz:0,rapid:0,daily:0 };
+    const rowsForRating = db.prepare(`
+      WITH ordered AS (
+        SELECT id,time_class,created_at,rating_after,
+          ROW_NUMBER() OVER (PARTITION BY time_class ORDER BY julianday(created_at),id) AS rn,
+          COUNT(*) OVER (PARTITION BY time_class) AS n
+        FROM rating_history WHERE user_id=? AND time_class IN ('bullet','blitz','rapid','daily')
+          AND julianday(created_at) IS NOT NULL
+      ), buckets AS (
+        SELECT *, CASE WHEN n<=320 THEN rn
+          WHEN rn=1 THEN 0 WHEN rn=n THEN 160
+          ELSE 1+((rn-2)*159)/(n-2) END AS bucket
+        FROM ordered
+      ), ranked AS (
+        SELECT *,
+          ROW_NUMBER() OVER (PARTITION BY time_class,bucket ORDER BY rating_after ASC,rn ASC) AS lo,
+          ROW_NUMBER() OVER (PARTITION BY time_class,bucket ORDER BY rating_after DESC,rn ASC) AS hi
+        FROM buckets
+      )
+      SELECT time_class,created_at,rating_after,n FROM ranked
+      WHERE lo=1 OR hi=1 ORDER BY time_class,rn
+    `).iterate(me.id) as IterableIterator<{time_class:string;created_at:string;rating_after:number;n:number}>;
+    for (const r of rowsForRating) {
+      trajectory[r.time_class]!.push({t:r.created_at,r:Math.round(r.rating_after)});
+      rating_trajectory_counts[r.time_class]=r.n;
     }
 
     // Per-time-class W/D/L + average accuracy from analyses (player's side).
@@ -211,6 +229,7 @@ router.get('/', (c) => {
       personal_puzzle_positions: personalPuzzlePositions,
       activity_heatmap: heatmap,
       rating_trajectory: trajectory,
+      rating_trajectory_counts,
       time_class_stats,
       opening_repertoire,
       mistake_taxonomy: tax,
