@@ -144,6 +144,16 @@ setInterval(() => {
   }
 }, 5 * 60_000).unref();
 
+function parsePlayEnvelope(raw: string): (Record<string, unknown> & { type: string }) | null {
+  try {
+    const value: unknown = JSON.parse(raw);
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+    const msg = value as Record<string, unknown>;
+    if (typeof msg.type !== 'string' || msg.type.length > 64) return null;
+    return msg as Record<string, unknown> & { type: string };
+  } catch { return null; }
+}
+
 function send(ws: WebSocket, type: string, data: Record<string, unknown> = {}) {
   if (ws.readyState === ws.OPEN) ws.send(JSON.stringify({ type, ...data }));
 }
@@ -242,7 +252,7 @@ async function quickClassify(args: {
 // ---- ATTACH ----
 
 export function attachPlayWebSocket(server: Server) {
-  const wss = new WebSocketServer({ noServer: true });
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 });
 
   server.on('upgrade', (req, socket, head) => {
     if (!req.url?.startsWith('/ws/play')) return;
@@ -264,6 +274,9 @@ export function attachPlayWebSocket(server: Server) {
       return;
     }
     wss.handleUpgrade(req, socket, head, (ws) => {
+      // Protocol/size errors can occur after upgrade; consume the socket error
+      // and let the close handler release the session.
+      ws.on('error', () => {});
       routeConnection(ws, user, req);
     });
   });
@@ -312,14 +325,14 @@ async function handleBotConnection(ws: WebSocket, user: AuthedUser) {
   send(ws, 'hello', { user: { id: user.id, username: user.username, display_name: user.profile.display_name } });
 
   ws.on('message', async (raw) => {
-    let msg: Record<string, unknown>;
-    try { msg = JSON.parse(raw.toString()); } catch { return; }
-    const type = msg.type as string;
+    const msg = parsePlayEnvelope(raw.toString());
+    if (!msg) return;
+    const type = msg.type;
 
     try {
       if (type === 'new_game') {
         const rawDiff = typeof msg.difficulty === 'string' ? msg.difficulty : 'medium';
-        if (!(rawDiff in DIFFICULTY)) { send(ws, 'error', { message: 'invalid difficulty' }); return; }
+        if (!Object.hasOwn(DIFFICULTY, rawDiff)) { send(ws, 'error', { message: 'invalid difficulty' }); return; }
         const difficulty = rawDiff as Difficulty;
         // From a position: you play the colour you ask for (Game Review: your
         // own, from any move), else the side to move (Lab, "try this move
@@ -470,7 +483,7 @@ async function handleBotConnection(ws: WebSocket, user: AuthedUser) {
         if (session.chess.turn() !== session.userColor[0]) await playBotMove(ws, session);
       } else if (type === 'move' && session) {
         if (session.saved) return;
-        const uci = msg.uci as string;
+        const uci = typeof msg.uci === 'string' ? msg.uci : '';
         if (!uci || uci.length < 4) return;
         const turn = session.chess.turn();
         const expected = session.userColor[0];
@@ -558,7 +571,7 @@ async function handleBotConnection(ws: WebSocket, user: AuthedUser) {
         await playBotMove(ws, session);
       } else if (type === 'preview_move' && session) {
         // Used by kid mode — pre-evaluate before committing
-        const uci = msg.uci as string;
+        const uci = typeof msg.uci === 'string' ? msg.uci : '';
         if (!uci || uci.length < 4) return;
         const fenBefore = session.chess.fen();
         const probe = new Chess(fenBefore);
@@ -843,9 +856,9 @@ async function handlePvpConnection(ws: WebSocket, user: AuthedUser, gameId: numb
   if (opp.ws) send(opp.ws, 'opponent_status', { online: true });
 
   ws.on('message', async (raw) => {
-    let msg: Record<string, unknown>;
-    try { msg = JSON.parse(raw.toString()); } catch { return; }
-    const type = msg.type as string;
+    const msg = parsePlayEnvelope(raw.toString());
+    if (!msg) return;
+    const type = msg.type;
 
     if (!session) return;
     // A stale tab must not play moves, offer draws or resign on behalf of a
@@ -855,7 +868,7 @@ async function handlePvpConnection(ws: WebSocket, user: AuthedUser, gameId: numb
     try {
       if (type === 'move') {
         if (session.saved) { send(ws, 'error', { message: 'game_over' }); return; }
-        const uci = msg.uci as string;
+        const uci = typeof msg.uci === 'string' ? msg.uci : '';
         if (!uci || uci.length < 4) return;
         const turn = session.chess.turn();
         if ((turn === 'w' && me !== session.white) || (turn === 'b' && me !== session.black)) {
@@ -906,7 +919,7 @@ async function handlePvpConnection(ws: WebSocket, user: AuthedUser, gameId: numb
         const turn = session.chess.turn();
         const isMyTurn = (turn === 'w' && me === session.white) || (turn === 'b' && me === session.black);
         if (!isMyTurn) { send(ws, 'preview_result', { ok: false, message: 'not_your_turn' }); return; }
-        const uci = msg.uci as string;
+        const uci = typeof msg.uci === 'string' ? msg.uci : '';
         if (!uci || uci.length < 4) return;
         const fenBefore = session.chess.fen();
         const probe = new Chess(fenBefore);
