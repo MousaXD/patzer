@@ -81,7 +81,7 @@ suite('actual authenticated Hono engine-source cache, bounded Stockfish depth 8'
     const freshBody = await fresh.json() as { analysis: Record<string, unknown> };
     expect(freshBody).toMatchObject({ cached: false, analysis: {
       source_revision: 0, analysis_generation: 1, score_perspective: 'white',
-      engine_provenance: { version: 2, evidence_score_perspective: 'side_to_move', position_mode: 'fen_only', configured_backend: 'local', actual_backend: 'local',
+      engine_provenance: { version: 3, evidence_score_perspective: 'side_to_move', position_mode: 'uci_history', configured_backend: 'local', actual_backend: 'local',
         score_perspective: 'white', requested_depth: 8, requested_multipv: 3,
         local: { uci_name: expect.stringMatching(/Stockfish/i),
           binary_sha256: createHash('sha256').update(readFileSync(enginePath!)).digest('hex'),
@@ -124,6 +124,7 @@ suite('actual authenticated Hono engine-source cache, bounded Stockfish depth 8'
       const saved = await first.json() as {cached:boolean;analysis:{analysis_generation:number;engine_provenance:EngineProvenance}};
       expect(saved.cached).toBe(false);
       const descriptor = saved.analysis.engine_provenance;
+      expect(descriptor).toMatchObject({version:3,position_mode:'uci_history'});
       expect(descriptor.positions).toHaveLength(5);
       expect(descriptor.positions.every(p=>p.candidate_count===3 && p.evidence?.candidates.length===3)).toBe(true);
       const initial = descriptor.positions[0]!.evidence!;
@@ -148,6 +149,7 @@ suite('actual authenticated Hono engine-source cache, bounded Stockfish depth 8'
       const update = db.prepare('UPDATE analyses SET engine_provenance_json=? WHERE game_id=6');
       const original = JSON.stringify(descriptor);
       for (const corrupt of [
+        (p:EngineProvenance)=>{p.positions[1]!.history_sha256='0'.repeat(64);},
         (p:EngineProvenance)=>{p.positions[0]!.evidence!.cp=123456;},
         (p:EngineProvenance)=>{p.positions[0]!.evidence!.candidates[1]=p.positions[0]!.evidence!.candidates[0]!;},
         (p:EngineProvenance)=>{p.positions[0]!.evidence!.candidates[0]![0]='a1a8';},
@@ -162,7 +164,7 @@ suite('actual authenticated Hono engine-source cache, bounded Stockfish depth 8'
       // evidence and cannot satisfy the current computation cache.
       const historical=structuredClone(descriptor);
       historical.version=1;delete historical.evidence_score_perspective;delete historical.position_mode;
-      historical.positions.forEach(p=>delete p.evidence);
+      historical.positions.forEach(p=>{delete p.evidence;delete p.history_sha256;});
       update.run(JSON.stringify(historical));
       expect(await (await games('/6',{headers:{Cookie:cookie}})).json()).toMatchObject({analysis_status:'valid'});
       update.run(original);
@@ -353,14 +355,14 @@ suite('actual authenticated Hono engine-source cache, bounded Stockfish depth 8'
     const original = stockfish.prototype.evaluateMulti;
     let first = true;
     const spy = vi.spyOn(stockfish.prototype, 'evaluateMulti').mockImplementation(async function (
-      this: InstanceType<typeof stockfish>, fen, depth, lines,
+      this: InstanceType<typeof stockfish>, fen, depth, lines, history,
     ) {
       if (first) {
         first = false;
         signalEntered();
         await release;
       }
-      return original.call(this, fen, depth, lines);
+      return original.call(this, fen, depth, lines, history);
     });
     try {
       const inflight = post(id);

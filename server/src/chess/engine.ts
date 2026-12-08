@@ -41,7 +41,7 @@ export interface AnalysisEngine {
   start(): Promise<void>;
   setOption(name: string, value: string | number): Promise<void>;
   newGame(): Promise<void>;
-  evaluateMulti(fen: string, depth: number, n: number): Promise<EngineMultiEval>;
+  evaluateMulti(fen: string, depth: number, n: number, history?: import('./searchHistory.js').SearchHistory): Promise<EngineMultiEval>;
   quit(): Promise<void>;
 }
 

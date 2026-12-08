@@ -1,3 +1,4 @@
+import { searchHistoryDigest } from './searchHistory.js';
 import { Chess } from 'chess.js';
 import {
   BOOK_PLIES, CLASSIFICATION_ORDER, SCORING_VERSION, classifyByWpDrop,
@@ -82,10 +83,11 @@ export function validEngineProvenance(value: unknown, result: AnalysisResult): v
   if (value == null) return true;
   const exactKeys = (o: Record<string, unknown>, keys: string[]) =>
     Object.keys(o).length === keys.length && keys.every(k => Object.hasOwn(o, k));
-  if (!record(value) || (value.version !== 1 && value.version !== 2) || value.score_perspective !== 'white'
-    || (value.version === 2 && (value.evidence_score_perspective !== 'side_to_move' || value.position_mode !== 'fen_only' || !result.moves.length))
+  if (!record(value) || (value.version !== 1 && value.version !== 2 && value.version !== 3) || value.score_perspective !== 'white'
+    || (value.version !== 1 && (value.evidence_score_perspective !== 'side_to_move' || value.position_mode !== (value.version===3?'uci_history':'fen_only') || !result.moves.length))
+    || (value.version===3 && (value.configured_backend!=='local'||value.actual_backend!=='local'))
     || !exactKeys(value, ['version', 'configured_backend', 'actual_backend', 'local', 'score_perspective', 'requested_depth', 'requested_multipv', 'positions',
-      ...(value.version === 2 ? ['evidence_score_perspective', 'position_mode'] : [])])
+      ...(value.version !== 1 ? ['evidence_score_perspective', 'position_mode'] : [])])
     || (value.configured_backend !== 'local' && value.configured_backend !== 'chessapi')
     || (value.actual_backend !== 'local' && value.actual_backend !== 'unknown')
     || !Number.isInteger(value.requested_depth) || !range(value.requested_depth, 1, 22)
@@ -126,10 +128,12 @@ export function validEngineProvenance(value: unknown, result: AnalysisResult): v
   const depths: number[] = [];
   for (let i = 0; i < value.positions.length; i++) {
     const p: unknown = value.positions[i];
-    if (!record(p) || !exactKeys(p, ['depth', 'candidate_count', 'kind', ...(value.version === 2 ? ['evidence'] : [])])
+    if (!record(p) || !exactKeys(p, ['depth', 'candidate_count', 'kind', ...(value.version !== 1 ? ['evidence'] : []), ...(value.version===3?['history_sha256']:[])])
       || !Number.isInteger(p.depth) || !range(p.depth, 0, 255)
       || !Number.isInteger(p.candidate_count) || !range(p.candidate_count, 0, 3)) return false;
-    if (value.version === 2 && !validArchivedSearch(p, result.moves, i)) return false;
+    if(value.version===3 && p.history_sha256!==(p.kind==='search'
+      ?searchHistoryDigest(result.moves[0]!.fen_before,result.moves.slice(0,i).map(m=>m.uci)):null)) return false;
+    if (value.version !== 1 && !validArchivedSearch(p, result.moves, i)) return false;
     if (p.depth > 0) depths.push(p.depth);
     if (p.kind === 'search') continue;
     if (p.depth !== 0 || p.candidate_count !== 0) return false;
@@ -144,7 +148,7 @@ export function validEngineProvenance(value: unknown, result: AnalysisResult): v
       }
     } else return false;
   }
-  if (value.version === 2) {
+  if (value.version !== 1) {
     const roots = value.positions.map(p => (p as { evidence: ArchivedSearchEvidence }).evidence);
     let leftBook = false;
     for (let i = 0; i < result.moves.length; i++) {
@@ -382,7 +386,7 @@ export function validateAnalysisPayload(value: unknown, scoringVersion: number):
       const previous = moves[i - 1];
       if (previous && previous.eval_after_cp !== null && m.eval_before_cp !== null
         && !approximately(previous.eval_after_cp, m.eval_before_cp)) return null;
-      if (currentModel && (!record(value.engine_provenance) || value.engine_provenance.version !== 2) && !validScoredMove(m, legalCount)) return null;
+      if (currentModel && (!record(value.engine_provenance) || (value.engine_provenance.version !== 2 && value.engine_provenance.version !== 3)) && !validScoredMove(m, legalCount)) return null;
     }
     const seen = new Set<number>();
     if (!value.key_moments.every((moment) => validMoment(moment, moves, seen))) return null;

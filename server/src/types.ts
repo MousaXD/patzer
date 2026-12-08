@@ -121,13 +121,15 @@ export interface EngineSearchCoverage {
   kind: 'search' | 'terminal' | 'claimed_draw';
   /** Required for v2; absent in historical v1. */
   evidence?: ArchivedSearchEvidence;
+  /** v3: exact observed local prefix for searches; null for rule-derived roots. */
+  history_sha256?: string | null;
 }
 
 export interface EngineProvenance {
-  version: 1 | 2;
+  version: 1 | 2 | 3;
   /** Required on v2: the nested raw scores use STM, not White POV. */
   evidence_score_perspective?: 'side_to_move';
-  position_mode?: 'fen_only';
+  position_mode?: 'fen_only' | 'uci_history';
   configured_backend: 'local' | 'chessapi';
   actual_backend: 'local' | 'unknown';
   local: LocalEngineIdentity | null;

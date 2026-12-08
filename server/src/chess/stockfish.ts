@@ -1,3 +1,4 @@
+import { checkedSearchHistory, type SearchHistory } from './searchHistory.js';
 import { acquireEngineProcess, type EngineProcessLease } from './engineProcessBudget.js';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { existsSync } from 'node:fs';
@@ -87,6 +88,8 @@ export interface EngineMultiEval extends EngineEval {
   candidates: PvCandidate[]; // sorted by multipv ascending; index 0 == best
   /** Present only when the actual UCI session produced this result. */
   local_identity?: LocalEngineIdentity;
+  /** Only emitted by a completed native search with a validated prefix. */
+  history_sha256?: string;
 }
 
 export class StockfishEngine {
@@ -575,10 +578,11 @@ export class StockfishEngine {
   // requested depth. Required for "Great" (only-good-move detection) and for
   // gap-aware Brilliant gating. Tracks per-multipv lastInfo so a deeper line
   // for rank 2 doesn't overwrite a shallower line for rank 1.
-  async evaluateMulti(fen: string, depth: number, n: number): Promise<EngineMultiEval> {
+  async evaluateMulti(fen: string, depth: number, n: number, history?: SearchHistory): Promise<EngineMultiEval> {
     assertNoNewline(fen, 'fen');
     if (!Number.isSafeInteger(depth) || depth < 1 || depth > 256 || !Number.isSafeInteger(n))
       throw new Error('engine_invalid_depth');
+    const prefix=history?checkedSearchHistory(fen,history):null;
     return this.withSearch(async () => {
       const root = new Chess(fen);
       const terminal = root.isCheckmate() ? 'mate' : root.isStalemate() ? 'draw' : null;
@@ -596,7 +600,7 @@ export class StockfishEngine {
         // Drain earlier option diagnostics before observing this search.
         // UCI reports emitted by a previous setoption are not search evidence.
         await this.sendAndWait('isready', (line) => line === 'readyok');
-        await this.send(`position fen ${fen}`);
+        await this.send(prefix?.command??`position fen ${fen}`);
         const perRank = new Map<number, { cp: number | null; mate: number | null; pv: string[]; depth: number; seldepth: number }>();
         const bestMove = await this.runSearch(`go depth ${depth}`, (line) => {
           this.observeSearch(line);
@@ -650,6 +654,7 @@ export class StockfishEngine {
           pv: candidates[0]?.pv ?? [],
           depth: top?.depth ?? 0,
           candidates,
+          ...(prefix?{history_sha256:prefix.digest}:{}),
           local_identity: {
             uci_name: this.uciName, binary_sha256: this.binarySha256,
             options_sent: { ...this.optionsSent },
