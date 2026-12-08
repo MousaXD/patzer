@@ -38,14 +38,18 @@ export function createPvpGamePair(args: GamePairArgs): GamePair {
     INSERT INTO games (user_id, source, external_id, pgn, white, black, result, time_control, end_time, user_color, opponent_user_id, rated, time_class)
     VALUES (?, 'pvp', ?, '', ?, ?, NULL, ?, NULL, ?, ?, ?, ?)
   `);
-  const rWhite = insert.run(args.whiteUserId, args.externalId, args.whiteName, args.blackName, tcString, 'white', args.blackUserId, rated, tcClass);
-  const rBlack = insert.run(args.blackUserId, args.externalId, args.whiteName, args.blackName, tcString, 'black', args.whiteUserId, rated, tcClass);
-  return {
-    externalId: args.externalId,
-    whiteGameId: Number(rWhite.lastInsertRowid),
-    blackGameId: Number(rBlack.lastInsertRowid),
-    timeControl: tcString,
-    timeClass: tcClass,
-    rated: rated === 1,
-  };
+  // Also works as a nested savepoint inside challenge acceptance. Neither
+  // player's row is durable unless both inserts and the outer receipt commit.
+  return db.transaction(() => {
+    const rWhite = insert.run(args.whiteUserId, args.externalId, args.whiteName, args.blackName, tcString, 'white', args.blackUserId, rated, tcClass);
+    const rBlack = insert.run(args.blackUserId, args.externalId, args.whiteName, args.blackName, tcString, 'black', args.whiteUserId, rated, tcClass);
+    return {
+      externalId: args.externalId,
+      whiteGameId: Number(rWhite.lastInsertRowid),
+      blackGameId: Number(rBlack.lastInsertRowid),
+      timeControl: tcString,
+      timeClass: tcClass,
+      rated: rated === 1,
+    };
+  })();
 }

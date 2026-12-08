@@ -154,55 +154,67 @@ router.get('/history', (c) => {
 router.post('/:id/accept', (c) => {
   const me = c.get('user');
   const id = Number(c.req.param('id'));
-  // A player can leave an invitation open without fetching either list.
-  // Enforce the same 15-minute TTL at the mutation boundary, otherwise an
-  // expired challenge can still create a fresh, unwanted PvP game.
-  expireStaleChallenges();
-  const row = loadChallenge(id);
-  if (!row) return c.json({ error: 'not_found' }, 404);
-  if (row.to_user_id !== me.id) return c.json({ error: 'forbidden' }, 403);
-  if (row.status !== 'pending') return c.json({ error: 'not_pending' }, 409);
+  // The write lock covers expiry, authorization, both perspective rows and
+  // the accepted receipt. A second process cannot accept the same invite
+  // between the pending-state read and the committed game pair.
+  const outcome = db.transaction(() => {
+    expireStaleChallenges();
+    const row = loadChallenge(id);
+    if (!row) return { error: 'not_found', status: 404 } as const;
+    if (row.to_user_id !== me.id) return { error: 'forbidden', status: 403 } as const;
 
-  // Resolve color
-  const finalColor: 'white' | 'black' = row.color === 'random'
-    ? (Math.random() < 0.5 ? 'white' : 'black')
-    : row.color;
-  // Acceptor gets the picked color, challenger gets the opposite (if 'random')
-  const challengerColor: 'white' | 'black' = finalColor === 'white' ? 'black' : 'white';
+    if (row.status === 'accepted') {
+      // A lost HTTP acknowledgement must not create another match. Check
+      // both exact, reciprocal, owner-scoped perspectives before reuse.
+      const receipt = db.prepare(`
+        SELECT a.id AS game_id, a.external_id, a.user_color AS your_color
+        FROM games a JOIN games b
+          ON b.source = 'pvp' AND b.external_id = a.external_id
+          AND b.user_id = ? AND b.opponent_user_id = a.user_id
+          AND ((a.user_color = 'white' AND b.user_color = 'black')
+            OR (a.user_color = 'black' AND b.user_color = 'white'))
+        WHERE a.id = ? AND a.user_id = ? AND a.source = 'pvp'
+          AND a.opponent_user_id = ?
+      `).get(row.from_user_id, row.game_id, me.id, row.from_user_id) as
+        { game_id: number; external_id: string; your_color: 'white' | 'black' } | undefined;
+      if (!receipt) return { error: 'inconsistent_pair', status: 409 } as const;
+      return { response: { challenge_id: id, ...receipt, time_control: row.time_control }, notice: null };
+    }
+    if (row.status !== 'pending') return { error: 'not_pending', status: 409 } as const;
 
-  // Create the underlying game pair (one row per user). Each side is handed
-  // *their own* row id — see createPvpGamePair (and #2 for why it matters).
-  const externalId = `pvp-${id}-${Date.now()}`;
-  const pair = createPvpGamePair({
-    externalId,
-    whiteUserId: challengerColor === 'white' ? row.from_user_id : row.to_user_id,
-    blackUserId: challengerColor === 'white' ? row.to_user_id : row.from_user_id,
-    whiteName: challengerColor === 'white' ? row.from_display_name! : row.to_display_name!,
-    blackName: challengerColor === 'white' ? row.to_display_name! : row.from_display_name!,
-    timeControl: row.time_control,
-  });
-  const challengerGameId = challengerColor === 'white' ? pair.whiteGameId : pair.blackGameId;
-  const acceptorGameId = finalColor === 'white' ? pair.whiteGameId : pair.blackGameId;
+    const finalColor: 'white' | 'black' = row.color === 'random'
+      ? (Math.random() < 0.5 ? 'white' : 'black')
+      : row.color;
+    const challengerColor: 'white' | 'black' = finalColor === 'white' ? 'black' : 'white';
+    const externalId = `pvp-${id}-${Date.now()}`;
+    const pair = createPvpGamePair({
+      externalId,
+      whiteUserId: challengerColor === 'white' ? row.from_user_id : row.to_user_id,
+      blackUserId: challengerColor === 'white' ? row.to_user_id : row.from_user_id,
+      whiteName: challengerColor === 'white' ? row.from_display_name! : row.to_display_name!,
+      blackName: challengerColor === 'white' ? row.to_display_name! : row.from_display_name!,
+      timeControl: row.time_control,
+    });
+    const challengerGameId = challengerColor === 'white' ? pair.whiteGameId : pair.blackGameId;
+    const acceptorGameId = finalColor === 'white' ? pair.whiteGameId : pair.blackGameId;
 
-  db.prepare(`UPDATE challenges SET status = 'accepted', game_id = ? WHERE id = ?`).run(acceptorGameId, id);
+    const accepted = db.prepare(`UPDATE challenges SET status = 'accepted', game_id = ?
+      WHERE id = ? AND to_user_id = ? AND status = 'pending'`).run(acceptorGameId, id, me.id);
+    if (accepted.changes !== 1) throw new Error('challenge_accept_conflict');
+    return {
+      response: { challenge_id: id, game_id: acceptorGameId, external_id: externalId, your_color: finalColor, time_control: row.time_control },
+      notice: { userId: row.from_user_id, payload: {
+        type: 'challenge_accepted', challenge_id: id, game_id: challengerGameId,
+        external_id: externalId, your_color: challengerColor, time_control: row.time_control,
+      } },
+    };
+  }).immediate();
 
-  // Notify challenger so they navigate into the game, using their own row id
-  notifyUser(row.from_user_id, {
-    type: 'challenge_accepted',
-    challenge_id: id,
-    game_id: challengerGameId,
-    external_id: externalId,
-    your_color: challengerColor,
-    time_control: row.time_control,
-  });
-
-  return c.json({
-    challenge_id: id,
-    game_id: acceptorGameId,
-    external_id: externalId,
-    your_color: finalColor,
-    time_control: row.time_control,
-  });
+  if ('error' in outcome) return c.json({ error: outcome.error }, outcome.status);
+  // Publish only after the durable transaction has committed. Repeated HTTP
+  // receipts are read-only and do not send a second lobby navigation event.
+  if (outcome.notice) notifyUser(outcome.notice.userId, outcome.notice.payload);
+  return c.json(outcome.response);
 });
 
 router.post('/:id/decline', (c) => {
@@ -214,7 +226,9 @@ router.post('/:id/decline', (c) => {
   if (row.to_user_id !== me.id) return c.json({ error: 'forbidden' }, 403);
   if (row.status !== 'pending') return c.json({ error: 'not_pending' }, 409);
 
-  db.prepare(`UPDATE challenges SET status = 'declined' WHERE id = ?`).run(id);
+  const changed = db.prepare(`UPDATE challenges SET status = 'declined'
+    WHERE id = ? AND to_user_id = ? AND status = 'pending'`).run(id, me.id);
+  if (changed.changes !== 1) return c.json({ error: 'not_pending' }, 409);
   notifyUser(row.from_user_id, { type: 'challenge_declined', challenge_id: id });
   return c.json({ ok: true });
 });
@@ -228,7 +242,9 @@ router.delete('/:id', (c) => {
   if (row.from_user_id !== me.id) return c.json({ error: 'forbidden' }, 403);
   if (row.status !== 'pending') return c.json({ error: 'not_pending' }, 409);
 
-  db.prepare(`UPDATE challenges SET status = 'cancelled' WHERE id = ?`).run(id);
+  const changed = db.prepare(`UPDATE challenges SET status = 'cancelled'
+    WHERE id = ? AND from_user_id = ? AND status = 'pending'`).run(id, me.id);
+  if (changed.changes !== 1) return c.json({ error: 'not_pending' }, 409);
   notifyUser(row.to_user_id, { type: 'challenge_cancelled', challenge_id: id });
   return c.json({ ok: true });
 });
