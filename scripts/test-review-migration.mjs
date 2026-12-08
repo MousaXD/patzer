@@ -51,7 +51,7 @@ try {
     if (legacy) {
       const db = new Database(file);
       db.pragma('foreign_keys=OFF');
-      db.exec('DROP TRIGGER trg_games_source_revision');
+      db.exec('DROP TRIGGER trg_games_source_revision; DROP TRIGGER trg_games_owner_revision');
       for (const [table, column] of [['games', 'source_revision'], ['analyses', 'source_hash'],
         ['analyses', 'source_revision'], ['analyses', 'analysis_generation']]) db.exec(`ALTER TABLE ${table} DROP COLUMN ${column}`);
       const sql = db.prepare("SELECT sql FROM sqlite_master WHERE name='games'").get().sql;
