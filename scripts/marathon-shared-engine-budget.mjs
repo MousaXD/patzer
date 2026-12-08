@@ -130,10 +130,27 @@ try{
   };
   const empty=legacy('empty-v1',false),occupied=legacy('occupied-v1',true);
   await runFresh('upgrade-empty',empty);
-  const upgraded=new Database(empty,{readonly:true});assert.equal(JSON.parse(upgraded.prepare('SELECT metadata FROM budget_meta').get().metadata)[0],2);assert.equal(upgraded.prepare('SELECT COUNT(*) AS n FROM engine_leases').get().n,0);upgraded.close();
+  const upgraded=new Database(empty,{readonly:true});assert.equal(JSON.parse(upgraded.prepare('SELECT metadata FROM budget_meta').get().metadata)[0],3);assert.equal(upgraded.prepare('SELECT COUNT(*) AS n FROM engine_leases').get().n,0);upgraded.close();
   await runFresh('reject-occupied',occupied,'engine_shared_budget_mismatch');
   const retained=new Database(occupied,{readonly:true});assert.equal(JSON.parse(retained.prepare('SELECT metadata FROM budget_meta').get().metadata)[0],1);assert.equal(retained.prepare('SELECT COUNT(*) AS n FROM engine_leases').get().n,1);retained.close();
-  console.log(JSON.stringify({status:'PASS',real_processes:true,weighted_cap:true,play_reserve:true,config_mismatch:true,live_release_refused:true,immutable_attachment:true,actual_pid_disappearance:true,synthetic_orphan_retained:true,synthetic_pid_reuse:true,synthetic_unknown_retained:true,insecure_directory_rejected:true,insecure_file_rejected:true,empty_v1_upgraded:true,nonempty_v1_retained:true}));
+  // v2 has one owner column on the job and native lease. Exercise both
+  // empty migration and rejection of a live/uncertain v2 ticket.
+  const v2=(name,occupied)=>{
+    const path=legacy(name,false),d=new Database(path);
+    d.exec("ALTER TABLE engine_leases ADD COLUMN owner_key TEXT; CREATE TABLE http_jobs(seq INTEGER PRIMARY KEY AUTOINCREMENT,token TEXT NOT NULL UNIQUE,owner_key TEXT NOT NULL UNIQUE,parent_pid INTEGER NOT NULL,parent_start TEXT NOT NULL,state TEXT NOT NULL CHECK(state IN ('waiting','running')),deadline INTEGER NOT NULL)");
+    const metadata=JSON.parse(d.prepare('SELECT metadata FROM budget_meta').get().metadata);metadata[0]=2;
+    d.prepare('UPDATE budget_meta SET metadata=?').run(JSON.stringify(metadata));
+    if(occupied)d.prepare("INSERT INTO http_jobs(token,owner_key,parent_pid,parent_start,state,deadline) VALUES('unknown','owner',?,'0','running',0)").run(process.pid);
+    d.close();return path;
+  };
+  const emptyV2=v2('empty-v2',false),occupiedV2=v2('occupied-v2',true);
+  await runFresh('upgrade-v2',emptyV2);
+  const v3=new Database(emptyV2,{readonly:true});assert.equal(JSON.parse(v3.prepare('SELECT metadata FROM budget_meta').get().metadata)[0],3);
+  assert(v3.prepare('PRAGMA table_info(http_jobs)').all().some(c=>c.name==='peer_key'));v3.close();
+  await runFresh('reject-v2',occupiedV2,'engine_shared_budget_mismatch');
+  const oldV2=new Database(occupiedV2,{readonly:true});assert.equal(JSON.parse(oldV2.prepare('SELECT metadata FROM budget_meta').get().metadata)[0],2);
+  assert.equal(oldV2.prepare('SELECT COUNT(*) AS n FROM http_jobs').get().n,1);oldV2.close();
+  console.log(JSON.stringify({status:'PASS',real_processes:true,weighted_cap:true,play_reserve:true,config_mismatch:true,live_release_refused:true,immutable_attachment:true,actual_pid_disappearance:true,synthetic_orphan_retained:true,synthetic_pid_reuse:true,synthetic_unknown_retained:true,insecure_directory_rejected:true,insecure_file_rejected:true,empty_v1_upgraded:true,nonempty_v1_retained:true,empty_v2_upgraded:true,nonempty_v2_retained:true}));
 }finally{
   view?.close();
   for(const w of workers){w.lines.close();if(w.child.exitCode===null)w.child.kill('SIGKILL');await w.exited;}

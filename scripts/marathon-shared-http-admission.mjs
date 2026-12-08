@@ -16,24 +16,67 @@ if(process.argv[2]==='--worker'){
   const {issueReadGrant}=await import('../server/src/mcp/grants.ts');
   const {Hono}=await import('hono');
   const {serve}=await import('@hono/node-server');
-  const {grantRouteBoundary}=await import('../server/src/auth/middleware.ts');
+  const {grantRouteBoundary,requireAuth}=await import('../server/src/auth/middleware.ts');
+  const {saveFixtureAnalysis}=await import('../server/test/fixtures/admittedAnalysis.ts');
+  const {explainCoaching}=await import('../server/src/coach/coaching.ts');
+  const {enqueueFinishedAnalysis,claimFinishedAnalysis}=await import('../server/src/chess/finishedAnalysisJobs.ts');
+  const {kickFinishedAnalysis}=await import('../server/src/finishedAnalysisWorker.ts');
   const {acquireSharedHttpJob}=await import('../server/src/chess/sharedEngineBudget.ts');
   const app=new Hono();
   app.use('*',grantRouteBoundary);
   app.route('/api/analyze',(await import('../server/src/routes/analyze.ts')).default);
+  app.route('/api/train',(await import('../server/src/routes/train.ts')).default);
+  // Harness-only adapter, not a production HTTP endpoint. Uses the actual
+  // deterministic coach engine; no LLM or external provider is configured.
+  app.post('/fixture/coach',requireAuth,async c=>{
+    const result=await explainCoaching({fen:'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1',
+      played_san:'d4',best_san:'e4',classification:'mistake',
+      userId:c.get('user').id,ownMove:false,signal:c.req.raw.signal},'en','beginner');
+    return c.json({before:result.eval_before_cp,after:result.eval_after_cp});
+  });
   const creds={};
   db.transaction(()=>{
     for(let id=1;id<=8;id++){
       db.prepare("INSERT OR IGNORE INTO users(id,username,password_hash,role) VALUES(?,?,'x','user')").run(id,'synthetic-'+id);
       db.prepare("INSERT OR IGNORE INTO profiles(user_id,display_name) VALUES(?,?)").run(id,'Synthetic '+id);
       const session=createSession(id),grant=issueReadGrant(session,id,3600,'local_analysis');
-      assert(grant);creds[id]={session,grant:grant.grant,grantId:grant.id};
+      assert(grant);
+      const game=100+id;
+      if(db.prepare("INSERT OR IGNORE INTO games(id,user_id,source,pgn,white,black,result,user_color) VALUES(?,?,'played','1. d4 *','Synthetic','Other','loss','white')").run(game,id).changes)
+        saveFixtureAnalysis(db,game,{scores:[600,0],best:{1:'e4'}});
+      const stamp=db.prepare('SELECT g.analysis_epoch,g.source_revision,a.analysis_generation FROM games g JOIN analyses a ON a.game_id=g.id WHERE g.id=?').get(game);
+      assert(stamp);creds[id]={session,grant:grant.grant,grantId:grant.id,game,stamp};
     }
   }).immediate();
   const server=serve({fetch:app.fetch,hostname:'127.0.0.1',port:0},info=>process.send({ready:true,port:info.port,creds}));
   process.on('disconnect',()=>server.close(()=>{db.close();process.exit(0);}));
   process.on('message',async msg=>{
     if(msg==='end'){server.close(()=>{db.close();process.exit(0);});}
+    if(msg==='bot-seed'){
+      db.transaction(()=>{
+        db.prepare("INSERT INTO games(id,user_id,source,external_id,pgn,user_color,result,end_time) VALUES(203,8,'played','fixture-bot','1. e4 1-0','white','win',datetime('now'))").run();
+        enqueueFinishedAnalysis(db,[203]);
+      }).immediate();
+      process.send({seeded:true});
+    }
+    if(msg==='finished-seed'){
+      db.transaction(()=>{
+        const insert=db.prepare("INSERT INTO games(id,user_id,source,external_id,pgn,user_color,result,opponent_user_id,end_time) VALUES(?,?,'pvp','fixture-pair',?,?,?, ?,datetime('now'))");
+        const pgn='1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 4. Ba4 Nf6 1-0';
+        insert.run(201,6,pgn,'white','win',7);insert.run(202,7,pgn,'black','loss',6);
+        enqueueFinishedAnalysis(db,[201,202]);
+      }).immediate();
+      process.send({seeded:true});
+    }
+    if(msg==='finished-sweep'){
+      process.send({saved:[...await kickFinishedAnalysis()]});
+    }
+    if(msg==='finished-abandon'){
+      // Actual worker exits with a durable claim but without spawning a
+      // native child. The parent waits for the real lease deadline.
+      const claim=claimFinishedAnalysis(db);
+      assert(claim);process.send({claimed:claim.id});process.exit(0);
+    }
     if(msg==='abandon'){
       const job=await acquireSharedHttpJob(process.env.STOCKFISH_SHARED_BUDGET_DB,cap,db.name,8,new AbortController().signal);
       assert(job);process.send({abandoned:true});process.exit(0);
@@ -77,6 +120,22 @@ if(process.argv[2]==='--worker'){
     }).then(async r=>({status:r.status,body:await r.json()}),e=>({error:e.name}));
     requests.push({controller,promise});return promise;
   }
+  function browserPost(w,creds,path,body){
+    const controller=new AbortController();
+    const promise=fetch('http://127.0.0.1:'+w.port+path,{method:'POST',signal:controller.signal,
+      headers:{'Content-Type':'application/json','X-Requested-With':'patzer',Cookie:'chess_session='+creds.session},
+      body:JSON.stringify(body)}).then(async r=>({status:r.status,body:await r.json()}),e=>({error:e.name}));
+    requests.push({controller,promise});return promise;
+  }
+  const training=(w,creds)=>browserPost(w,creds,'/api/train/check',{game_id:creds.game,ply:1,...creds.stamp,step:0,uci:'g1f3'});
+  const coaching=(w,creds)=>browserPost(w,creds,'/fixture/coach',{});
+  function command(w,msg,ms=30000){
+    return new Promise((resolve,reject)=>{
+      const timer=setTimeout(()=>{w.child.off('message',reply);reject(Error('command deadline '+msg));},ms);
+      function reply(value){clearTimeout(timer);resolve(value);}
+      w.child.once('message',reply);w.child.send(msg);
+    });
+  }
   const jobs=()=>view.prepare('SELECT * FROM http_jobs ORDER BY seq').all();
   const leases=()=>view.prepare('SELECT * FROM engine_leases').all();
   const job=(w,state)=>jobs().find(j=>j.parent_pid===w.child.pid&&j.state===state);
@@ -85,8 +144,8 @@ if(process.argv[2]==='--worker'){
     return {ppid:Number(parts[1]),start:parts[19],state:parts[0],exe:readlinkSync('/proc/'+pid+'/exe')};
   }catch{return null;}};
   const same=(pid,row)=>{const s=stat(pid);return s&&s.ppid===row.parent_pid&&s.start===row.child_start&&s.exe===realpathSync(binary);};
-  async function hold(w){
-    const row=await until(()=>leases().find(r=>r.parent_pid===w.child.pid&&r.child_pid&&r.threads===2&&r.hashMb===64),'weighted engine '+w.name);
+  async function hold(w,threads=2,hashMb=64){
+    const row=await until(()=>leases().find(r=>r.parent_pid===w.child.pid&&r.child_pid&&r.threads===threads&&r.hashMb===hashMb),'weighted engine '+w.name);
     assert(same(row.child_pid,row),'exact scratch native identity');
     process.kill(row.child_pid,'SIGSTOP');stopped.push(row);
     await until(()=>stat(row.child_pid)?.state==='T','stopped '+w.name);
@@ -111,6 +170,21 @@ if(process.argv[2]==='--worker'){
     const ra=await hold(a);
     assert.equal((await request(b,b.creds[1],'mcp',8,1)).status,429);
     pass('cross-process browser/MCP same-owner exclusion');
+    assert.deepEqual(await training(b,b.creds[1]),{status:200,body:{ok:null,engine:false,error:'evaluation_unavailable'}});
+    assert.deepEqual(await coaching(b,b.creds[1]),{status:200,body:{before:null,after:null}});
+    assert.equal(leases().length,1);assert.equal(jobs().length,1);
+    pass('actual Training and coach adapter abstain under cross-process same-owner contention');
+    const independent=await coaching(b,b.creds[2]);
+    assert.equal(independent.status,200);
+    assert.equal(typeof independent.body.before,'number');assert.equal(typeof independent.body.after,'number');
+    assert.equal(leases().length,1);assert.equal(jobs().length,1);
+    pass('different-owner real coach pair completes both searches and releases its ticket');
+    const independentTrain=await training(b,b.creds[2]);
+    assert.equal(independentTrain.status,200);assert.equal(typeof independentTrain.body.ok,'boolean');
+    assert.equal(leases().length,1);assert.equal(jobs().length,1);
+    assert.equal(writer.prepare('SELECT COUNT(*) AS n FROM puzzle_attempts').get().n,0);
+    pass('different-owner actual Training evaluation completes without recording an attempt');
+
     const {withEngineOwner,acquireSharedEngineBudget}=await import('../server/src/chess/sharedEngineBudget.ts');
     process.env.STOCKFISH_SHARED_BUDGET_DB=ledger;
     const reserve={processes:1,threads:1,hashMb:32},initial={threads:1,hashMb:16};
@@ -185,6 +259,43 @@ if(process.argv[2]==='--worker'){
     view.exec('DROP TRIGGER fixture_abort');
     const recovered=await take(5);assert(recovered);recovered.release();
     pass('pending cleanup survives transaction rollback');
+    // Atomic pair acquisition, order independence, and abort without a
+    // partial reservation. A direct engine lease carries both owner keys.
+    const paired=await take([2,1]);assert(paired);
+    assert.equal(await take(1),null);assert.equal(await take(2),null);assert.equal(await take([2,3]),null);
+    assert.equal(nativeFor(1),null);assert.equal(nativeFor(2),null);
+    const pairLease=withEngineOwner(main,[1,2],()=>acquireSharedEngineBudget(ledger,cap,reserve,initial),paired.token);
+    assert(pairLease);
+    paired.release();
+    assert.equal(await take(1),null);assert.equal(await take(2),null);
+    assert.equal(pairLease.release(),true);
+    const available=await take([1,2]);assert(available);available.release();
+    pass('atomic paired admission and both owner keys retained on native lease until release');
+    const x=await take(3),y=await take(4);assert(x&&y);
+    const pairCancel=new AbortController(),waitingPair=take([2,1],pairCancel.signal);
+    await until(()=>jobs().some(j=>j.state==='waiting'&&j.peer_key),'paired waiter');
+    assert.equal(await take(1),null);assert.equal(await take(2),null);
+    pairCancel.abort();assert.equal(await waitingPair,null);
+    x.release();y.release();assert.equal(jobs().length,0);
+    pass('queued pair cancellation removes both reservations');
+    // Actual worker runs the durable paired analysis on the real engine.
+    // Use the unrevoked browser/MCP credentials from the other participant.
+    assert.deepEqual(await command(b,'finished-seed'),{seeded:true});
+    const sweep=command(b,'finished-sweep');
+    const pairNative=await hold(b,1,16);
+    assert(pairNative.peer_key);assert(job(b,'running').peer_key);
+    assert.equal((await request(a,a.creds[7],'mcp',8,1)).status,429);
+    assert.equal((await request(a,a.creds[6],'browser',8,1)).status,429);
+    assert.equal((await request(a,a.creds[2],'browser',8,1)).status,200);
+    assert(same(pairNative.child_pid,pairNative));
+    process.kill(pairNative.child_pid,'SIGCONT');
+    assert.deepEqual(await sweep,{saved:[201,202]});
+    await gone(pairNative);
+    assert.equal(writer.prepare('SELECT COUNT(*) n FROM analyses WHERE game_id IN (201,202)').get().n,2);
+    assert.equal(writer.prepare('SELECT state FROM finished_analysis_jobs WHERE game_id=201').get().state,'complete');
+    assert.deepEqual(await command(b,'finished-sweep'),{saved:[]});
+    pass('real durable PvP worker excludes both browser/MCP owners, shares search, and completes once');
+
     // Reuse two server slots, never four concurrent participants.
     b.child.send('end');await b.exit;
     const d=await worker('separate',separate);otherWriter=new Database(separate);
@@ -201,6 +312,18 @@ if(process.argv[2]==='--worker'){
     const after=await request(replacement,replacement.creds[8],'mcp',8,1);
     assert.equal(after.status,200);assert(!jobs().some(j=>j.parent_pid===d.child.pid));
     pass('actual abandoned HTTP ticket recovery after process restart');
+    assert.equal(jobs().length,0);assert.equal(leases().length,0);
+    assert.deepEqual(await command(replacement,'bot-seed'),{seeded:true});
+    const abandoned=command(replacement,'finished-abandon');
+    assert.deepEqual(await abandoned,{claimed:203});await replacement.exit;
+    const leaseUntil=otherWriter.prepare('SELECT lease_until FROM finished_analysis_jobs WHERE game_id=203').get().lease_until;
+    const restart=await worker('finished-restart',separate);
+    assert.deepEqual(await command(restart,'finished-sweep'),{saved:[]});
+    await delay(Math.max(0,leaseUntil-Date.now()+100));
+    assert.deepEqual(await command(restart,'finished-sweep'),{saved:[203]});
+    assert.equal(otherWriter.prepare('SELECT state FROM finished_analysis_jobs WHERE game_id=203').get().state,'complete');
+    assert.deepEqual(await command(restart,'finished-sweep'),{saved:[]});
+    pass('actual durable bot claim abandoned by exiting process, real lease expiry and restart completion');
     assert.equal(jobs().length,0);assert.equal(leases().length,0);
     console.log(JSON.stringify({status:'PASS',gates,real_loopback_http:true,pinned_engine:true}));
   }finally{

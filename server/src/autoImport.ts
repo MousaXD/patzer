@@ -1,4 +1,4 @@
-import { withEngineOwner } from './chess/sharedEngineBudget.js';
+import { runOwnerAnalysis } from './chess/engineProcessBudget.js';
 // Automatic Chess.com import. On a schedule, Patzer pulls each profile's recent
 // Chess.com games, dedupes them into `games`, then analyzes and reviews the new
 // ones in the background — so a game you finish on Chess.com shows up here
@@ -77,9 +77,12 @@ async function analyzePending(): Promise<void> {
     },5000);
     heartbeat.unref();
     try{
-      const analysis=await withEngineOwner(db.name,job.source.user_id,()=>analyzePgnFull(job.source.pgn,14,{
-        score:null,userColor:job.source.user_color,opponentRating:job.source.opponent_rating_before,opponentRd:null,
-      },abort.signal));
+      const analysis=await runOwnerAnalysis(db.name,job.source.user_id,()=>{
+        if(!renewAutoAnalysis(db,job))throw Error('analysis_source_changed');
+        return analyzePgnFull(job.source.pgn,14,{
+          score:null,userColor:job.source.user_color,opponentRating:job.source.opponent_rating_before,opponentRd:null,
+        },abort.signal);
+      },abort.signal);
       if(abort.signal.aborted||!completeAutoAnalysis(db,job,analysis))throw Error('analysis_source_changed');
       console.log(`[chesscom-sync] analyzed game ${job.id}`);
     }catch(err){

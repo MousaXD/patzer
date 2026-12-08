@@ -51,7 +51,7 @@ function openLedger(path:string,cap:BudgetResources):Ledger {
   const parent=identity(process.pid);
   if(parent.state!=='present')throw Error('engine_shared_budget_unavailable');
   const boot=readFileSync('/proc/sys/kernel/random/boot_id','utf8').trim(),ns=readlinkSync('/proc/self/ns/pid');
-  const metadata=JSON.stringify([2,boot,ns,cap]);
+  const metadata=JSON.stringify([3,boot,ns,cap]);
   if(ledger){
     if(ledger.path!==path||ledger.metadata!==metadata)throw Error('engine_shared_budget_mismatch');
     checkLedger(ledger);return ledger;
@@ -71,21 +71,26 @@ function openLedger(path:string,cap:BudgetResources):Ledger {
       if(tables.some(t=>!['budget_meta','engine_leases','http_jobs'].includes(t.name)))throw Error('engine_shared_budget_wrong_database');
       db.exec(`CREATE TABLE IF NOT EXISTS budget_meta(id INTEGER PRIMARY KEY CHECK(id=1),metadata TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS engine_leases(id TEXT PRIMARY KEY,parent_pid INTEGER NOT NULL,parent_start TEXT NOT NULL,
-          child_pid INTEGER,child_start TEXT,owner_key TEXT,threads INTEGER NOT NULL,hashMb INTEGER NOT NULL,
+          child_pid INTEGER,child_start TEXT,owner_key TEXT,peer_key TEXT,threads INTEGER NOT NULL,hashMb INTEGER NOT NULL,
           CHECK(threads>=1 AND hashMb>=1));`);
       db.prepare('INSERT OR IGNORE INTO budget_meta VALUES(1,?)').run(metadata);
       const row=db.prepare('SELECT metadata FROM budget_meta WHERE id=1').get() as {metadata:string};
       if(row.metadata!==metadata){
-        // Upgrade only an empty v1 ledger with identical boot, namespace and
-        // caps. Operators must stop ALL old participants first.
-        if(row.metadata!==JSON.stringify([1,boot,ns,cap])||db.prepare('SELECT 1 FROM engine_leases LIMIT 1').get())
+        // Stop all old participants first. An occupied or uncertain ledger
+        // cannot be upgraded without weakening its original reservations.
+        const v1=row.metadata===JSON.stringify([1,boot,ns,cap]);
+        const v2=row.metadata===JSON.stringify([2,boot,ns,cap]);
+        if((!v1&&!v2)||db.prepare('SELECT 1 FROM engine_leases LIMIT 1').get()
+          ||(tables.some(t=>t.name==='http_jobs')&&db.prepare('SELECT 1 FROM http_jobs LIMIT 1').get()))
           throw Error('engine_shared_budget_mismatch');
-        db.exec('ALTER TABLE engine_leases ADD COLUMN owner_key TEXT');
+        if(v1)db.exec('ALTER TABLE engine_leases ADD COLUMN owner_key TEXT');
+        db.exec('ALTER TABLE engine_leases ADD COLUMN peer_key TEXT');
+        if(tables.some(t=>t.name==='http_jobs'))db.exec('ALTER TABLE http_jobs ADD COLUMN peer_key TEXT');
         db.prepare('UPDATE budget_meta SET metadata=? WHERE id=1').run(metadata);
       }
       db.exec(`CREATE TABLE IF NOT EXISTS http_jobs(
         seq INTEGER PRIMARY KEY AUTOINCREMENT, token TEXT NOT NULL UNIQUE,
-        owner_key TEXT NOT NULL UNIQUE,parent_pid INTEGER NOT NULL,parent_start TEXT NOT NULL,
+        owner_key TEXT NOT NULL UNIQUE,peer_key TEXT,parent_pid INTEGER NOT NULL,parent_start TEXT NOT NULL,
         state TEXT NOT NULL CHECK(state IN ('waiting','running')),deadline INTEGER NOT NULL
       ); CREATE INDEX IF NOT EXISTS engine_leases_owner ON engine_leases(owner_key);`);
     }).immediate();
@@ -122,7 +127,7 @@ function reap(l:Ledger){
   }
 }
 
-type OwnerContext={key:string;jobToken?:string};
+type OwnerContext={key:string;peer:string|null;jobToken?:string};
 const ownerContext=new AsyncLocalStorage<OwnerContext>();
 function ownerKey(database:string,owner:number){
   if(!Number.isSafeInteger(owner)||owner<1)throw Error('engine_invalid_owner');
@@ -131,16 +136,22 @@ function ownerKey(database:string,owner:number){
   // Numeric account IDs are local to a database, not global identities.
   return createHash('sha256').update(JSON.stringify([String(st.dev),String(st.ino),owner])).digest('hex');
 }
-export function withEngineOwner<T>(database:string,owner:number,work:()=>T,jobToken?:string):T{
+function ownerKeys(database:string,owners:number|readonly number[]){
+  const ids=typeof owners==='number'?[owners]:[...owners];
+  if(ids.length<1||ids.length>2||new Set(ids).size!==ids.length)throw Error('engine_invalid_owner');
+  const keys=ids.map(id=>ownerKey(database,id)).sort();
+  return {key:keys[0]!,peer:keys[1]??null};
+}
+export function withEngineOwner<T>(database:string,owner:number|readonly number[],work:()=>T,jobToken?:string):T{
   if(process.env.STOCKFISH_SHARED_BUDGET_DB===undefined)return work();
-  return ownerContext.run({key:ownerKey(database,owner),jobToken},work);
+  return ownerContext.run({...ownerKeys(database,owner),jobToken},work);
 }
 export type SharedHttpJob={token:string;release:()=>void};
 /** Bounded FIFO for opted-in authenticated HTTP work only. No per-owner
  * duplicate, at most two running and sixteen waiting across participants.
  * Waiting expiry removes ONLY a ticket, never a native resource row. */
-export async function acquireSharedHttpJob(path:string,cap:BudgetResources,database:string,owner:number,signal:AbortSignal):Promise<SharedHttpJob|null>{
-  const l=openLedger(path,cap),{db}=l,key=ownerKey(database,owner),token=randomUUID();
+export async function acquireSharedHttpJob(path:string,cap:BudgetResources,database:string,owner:number|readonly number[],signal:AbortSignal):Promise<SharedHttpJob|null>{
+  const l=openLedger(path,cap),{db}=l,{key,peer}=ownerKeys(database,owner),token=randomUUID();
   const end=performance.now()+5000;
   const deadline=Date.now()+5000;
   let inserted=false,admitted=false;
@@ -155,17 +166,17 @@ export async function acquireSharedHttpJob(path:string,cap:BudgetResources,datab
         const status=ledgerTransaction(l,()=>{
           reap(l);
           if(!inserted){
-            if(db.prepare('SELECT 1 FROM http_jobs WHERE owner_key=?').get(key)
-              ||db.prepare('SELECT 1 FROM engine_leases WHERE owner_key=?').get(key))return 'duplicate';
+            if(db.prepare('SELECT 1 FROM http_jobs WHERE owner_key IN (?,?) OR peer_key IN (?,?)').get(key,peer,key,peer)
+              ||db.prepare('SELECT 1 FROM engine_leases WHERE owner_key IN (?,?) OR peer_key IN (?,?)').get(key,peer,key,peer))return 'duplicate';
             if((db.prepare("SELECT COUNT(*) n FROM http_jobs WHERE state='waiting'").get() as {n:number}).n>=16)return 'busy';
-            db.prepare("INSERT INTO http_jobs(token,owner_key,parent_pid,parent_start,state,deadline) VALUES(?,?,?,?,'waiting',?)")
-              .run(token,key,process.pid,l.parentStart,deadline);
+            db.prepare("INSERT INTO http_jobs(token,owner_key,peer_key,parent_pid,parent_start,state,deadline) VALUES(?,?,?,?,?,'waiting',?)")
+              .run(token,key,peer,process.pid,l.parentStart,deadline);
           }
           const own=db.prepare('SELECT seq FROM http_jobs WHERE token=?').get(token) as {seq:number}|undefined;
           if(!own)return 'expired';
           const head=db.prepare("SELECT seq FROM http_jobs WHERE state='waiting' ORDER BY seq LIMIT 1").get() as {seq:number}|undefined;
           const running=(db.prepare("SELECT COUNT(*) n FROM http_jobs WHERE state='running'").get() as {n:number}).n;
-          if(head?.seq===own.seq&&running<2&&!db.prepare('SELECT 1 FROM engine_leases WHERE owner_key=?').get(key)){
+          if(head?.seq===own.seq&&running<2&&!db.prepare('SELECT 1 FROM engine_leases WHERE owner_key IN (?,?) OR peer_key IN (?,?)').get(key,peer,key,peer)){
             db.prepare("UPDATE http_jobs SET state='running' WHERE token=?").run(token);return 'admitted';
           }
           return 'waiting';
@@ -191,13 +202,16 @@ export function acquireSharedEngineBudget(path:string,cap:BudgetResources,reserv
   try {admitted=ledgerTransaction(l,()=>{
     reap(l);
     if(owner){
-      const job=db.prepare('SELECT token,state FROM http_jobs WHERE owner_key=?').get(owner.key) as {token:string;state:string}|undefined;
-      if((job&&(job.token!==owner.jobToken||job.state!=='running'))||(!job&&owner.jobToken)
-        ||db.prepare('SELECT 1 FROM engine_leases WHERE owner_key=?').get(owner.key))return false;
+      const {key,peer,jobToken}=owner;
+      const jobs=db.prepare('SELECT token,state,owner_key,peer_key FROM http_jobs WHERE owner_key IN (?,?) OR peer_key IN (?,?)')
+        .all(key,peer,key,peer) as {token:string;state:string;owner_key:string;peer_key:string|null}[];
+      if(jobToken ? jobs.length!==1||jobs[0]!.token!==jobToken||jobs[0]!.state!=='running'
+        ||jobs[0]!.owner_key!==key||jobs[0]!.peer_key!==peer : jobs.length!==0)return false;
+      if(db.prepare('SELECT 1 FROM engine_leases WHERE owner_key IN (?,?) OR peer_key IN (?,?)').get(key,peer,key,peer))return false;
     }
     if(!fits({processes:1,...initial}))return false;
-    db.prepare('INSERT INTO engine_leases(id,parent_pid,parent_start,threads,hashMb,owner_key) VALUES(?,?,?,?,?,?)')
-      .run(id,process.pid,parentStart,initial.threads,initial.hashMb,owner?.key??null);
+    db.prepare('INSERT INTO engine_leases(id,parent_pid,parent_start,threads,hashMb,owner_key,peer_key) VALUES(?,?,?,?,?,?,?)')
+      .run(id,process.pid,parentStart,initial.threads,initial.hashMb,owner?.key??null,owner?.peer??null);
     return true;
   });}
   catch(e){if(busy(e))return null;throw e;}

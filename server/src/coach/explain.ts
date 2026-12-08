@@ -81,6 +81,7 @@ export async function coachExplain(
     classification: params.classification,
     userId,
     ownMove: params.user_perspective ?? false,
+    signal:opts.signal,
   }, lang, aud);
   opts.signal?.throwIfAborted();
   const mate = evidence.claims.find((c) => c.evidence_type === 'reply_mate_in_one')?.variation_san?.[0];
@@ -158,7 +159,7 @@ export async function coachHint(
     await onChunk(fallback[lang]);
     return { actions: [] };
   }
-  const coaching = await hintCoaching(fen, userId, lang, aud);
+  const coaching = await hintCoaching(fen, userId, lang, aud,opts.signal);
   opts.signal?.throwIfAborted();
   let answer = fallback[lang];
   if (llmConfigured()) {

@@ -13,7 +13,11 @@ import { z } from 'zod';
 import { Chess } from 'chess.js';
 import { db } from '../db.js';
 import { requireAuth } from '../auth/middleware.js';
+import { browserWorkGuard } from '../auth/browserWorkGuard.js';
 import { cpToWinPct, normalizeEval } from '../chess/classifier.js';
+import { runOwnerAnalysis } from '../chess/engineProcessBudget.js';
+import { stopEngineOnAbort } from '../chess/analysisAgentWork.js';
+import { validRawScore } from '../chess/engineScore.js';
 import { createAnalysisEngine, type AnalysisEngine } from '../chess/engine.js';
 import { dayOf } from '../chess/openingTrainer.js';
 import { afterTry, isDue, isPuzzleMove, positionAfter, puzzleLine, type QueueState } from '../chess/gamePuzzles.js';
@@ -347,7 +351,9 @@ const checkSchema = z.object({
 
 router.post('/check', async (c) => {
   const me = c.get('user');
+  const guard=browserWorkGuard(c,me.id);
   const parsed = checkSchema.safeParse(await c.req.json().catch(() => ({})));
+  if(!guard.check())return c.json({error:'analysis_session_revoked'},403);
   if (!parsed.success) return c.json({ error: 'invalid_input' }, 400);
   const { game_id, ply, step } = parsed.data;
   const uci = parsed.data.uci.toLowerCase();
@@ -383,42 +389,58 @@ router.post('/check', async (c) => {
 
   if (checkInflight.has(me.id)) return c.json({ error: 'already_analyzing' }, 429);
   checkInflight.add(me.id);
-  let engine: AnalysisEngine | undefined;
   let verdict: boolean | null = null;
   try {
-    const mover = new Chess(fen).turn();
-    // Win chance for the side that moved, from the engine's view of the
-    // position after the move (where the other side is to move).
-    const winFor = async (chess: Chess) => {
-      // Board-proven terminal results need no engine evidence. Mate zero
-      // from an engine in a nonterminal position is not a valid score.
-      if (chess.isCheckmate()) return 100;
-      if (chess.isDraw()) return 50;
-      if (!engine) {
-        engine = createAnalysisEngine();
-        await engine.start();
-        await engine.setOption('Threads', '2');
-        await engine.setOption('Hash', '64');
+    guard.start();
+    verdict=await runOwnerAnalysis(db.name,me.id,async()=>{
+      let engine: AnalysisEngine | undefined;
+      let stop: (()=>void)|undefined;
+      const signal=guard.signal;
+      guard.assert();
+      const fresh=loadPuzzleMove(me.id,game_id,ply);
+      if(!fresh||!matchesSnapshot(fresh.game,parsed.data)||!sameEvidence(game,fresh.game))throw Error('stale_puzzle');
+      try{
+        const mover = new Chess(fen).turn();
+        // Win chance for the side that moved, from the engine's view of the
+        // position after the move (where the other side is to move).
+        const winFor = async (chess: Chess) => {
+          // Board-proven terminal results need no engine evidence. Mate zero
+          // from an engine in a nonterminal position is not a valid score.
+          if (chess.isCheckmate()) return 100;
+          if (chess.isStalemate()||chess.isInsufficientMaterial()||Number(chess.fen().split(' ')[4])>=150) return 50;
+          signal.throwIfAborted();
+          if (!engine) {
+            engine = createAnalysisEngine();
+            stop=stopEngineOnAbort(signal,engine);
+            signal.throwIfAborted();
+            await engine.start();
+            await engine.setOption('Threads', '2');
+            await engine.setOption('Hash', '64');
+          }
+          const e = await engine.evaluateMulti(chess.fen(), CHECK_DEPTH, 1);
+          signal.throwIfAborted();
+          const valid = e && validRawScore(e);
+          if (!valid) throw new Error('evaluation_unavailable');
+          const white = normalizeEval(e.cp, e.mate, chess.turn());
+          return cpToWinPct(mover === 'w' ? white : -white);
+        };
+        const wantWin = await winFor(want);
+        const altWin = await winFor(alt);
+        return wantWin - altWin < ALT_MAX_DROP;
+      } finally {
+        stop?.();
+        await engine?.quit();
       }
-      const e = await engine.evaluateMulti(chess.fen(), CHECK_DEPTH, 1);
-      const valid = e && (
-        (e.mate === null && typeof e.cp === 'number' && Number.isFinite(e.cp))
-        || (e.cp === null && Number.isSafeInteger(e.mate) && e.mate !== 0)
-      );
-      if (!valid) throw new Error('evaluation_unavailable');
-      const white = normalizeEval(e.cp, e.mate, chess.turn());
-      return cpToWinPct(mover === 'w' ? white : -white);
-    };
-    const wantWin = await winFor(want);
-    const altWin = await winFor(alt);
-    verdict = wantWin - altWin < ALT_MAX_DROP;
+    },guard.signal);
   } catch {
     // Missing evidence is neither a successful nor a failed attempt.
   } finally {
-    await engine?.quit().catch(() => {});
+    guard.close();
     checkInflight.delete(me.id);
   }
   // Check after the last awaited operation, including engine shutdown.
+  if(!guard.check())return c.json({error:'analysis_session_revoked'},403);
+  if(guard.signal.aborted)return c.json({ok:null,engine:false,error:'evaluation_unavailable'});
   const current = loadPuzzleMove(me.id, game_id, ply);
   if (!current || !matchesSnapshot(current.game, parsed.data) || !sameEvidence(game, current.game))
     return c.json({ error: 'stale_puzzle' }, 409);

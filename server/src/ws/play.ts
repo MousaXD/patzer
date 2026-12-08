@@ -8,11 +8,13 @@ import { applyTakeback } from '../chess/takeback.js';
 import { persistLiveBotGame, loadLiveBotGame, updateLiveBotGame, finalizeLiveBotGame, isLiveBotController, type LiveBotLease, type LiveBotRow } from '../chess/liveBotGames.js';
 import { lookupUser, SESSION_COOKIE_NAME } from '../auth/sessions.js';
 import { isAllowedWsOrigin, parseCookies } from './cookies.js';
+import { runOwnerAnalysis } from '../chess/engineProcessBudget.js';
 import { StockfishEngine } from '../chess/stockfish.js';
+import { validBoardScore } from '../chess/engineScore.js';
 import { BoundedAnalysisQueue, ensureLiveAnalysisEngine } from '../chess/analysisAgentWork.js';
 import { db } from '../db.js';
-import { analyzePgn, analyzePgnFull, saveAnalysis } from '../routes/analyze.js';
-import { kickAutoReview } from '../autoReview.js';
+import { enqueueFinishedAnalysis } from '../chess/finishedAnalysisJobs.js';
+import { kickFinishedAnalysis } from '../finishedAnalysisWorker.js';
 import { classifyByWpDrop, refineClassification, normalizeEval, cpToWinPct, SCORING_VERSION } from '../chess/classifier.js';
 import { classifyTimeControl, type TimeClass } from '../chess/timeClass.js';
 import { GLICKO_DEFAULTS, inflateRd, updatePair } from '../chess/glicko.js';
@@ -21,7 +23,6 @@ import { coachExplain } from '../coach/explain.js';
 import type { AuthedUser, Difficulty, Classification } from '../types.js';
 import { notifyUser } from './lobby.js';
 import { startFromPosition, startFenOf } from '../chess/startFen.js';
-import { loadAnalysisSnapshot } from '../chess/analysisSource.js';
 
 // `Skill Level` alone produces tiers that don't match their labels — at
 // `Skill 3 / depth 4`, "Beginner" already plays around 1400 Elo, so a
@@ -176,19 +177,54 @@ function stopLiveAnalysis(holder: LiveAnalysisHolder): void {
   void holder.analysisEngine?.quit().catch(() => {});
 }
 
-// FIFO per session, bounded including the running request. Retire idle
-// analysis children after a burst; a quiet live session must not hoard the
-// shared capacity indefinitely. The next job awaits actual exit before spawn.
-function runOnAnalysisEngine(holder: LiveAnalysisHolder, fn: () => Promise<void>,
+// FIFO per session, bounded including the running request. With a shared
+// ledger, each analysis request owns its ticket and child through shutdown.
+// A PvP session may alternate requesting owners; never reuse a child
+// charged to the preceding owner. Ordinary bot play retains its own reserve.
+type AnalysisFollowup = (signal: AbortSignal) => Promise<void>;
+function runOnAnalysisEngine(holder: LiveAnalysisHolder, owner: number, ws: WebSocket,
+  fn: () => Promise<void | AnalysisFollowup>,
   onRejected: (error: string) => void = () => {}): Promise<void> {
-  const work = holder.analysisQueue.tryRun(fn);
+  const controller = new AbortController();
+  const signal=AbortSignal.any([controller.signal,holder.analysisQueue.signal]);
+  const onClose = () => controller.abort();
+  ws.once('close', onClose);
+  const check=()=>{if(!socketAuthorized(ws))controller.abort();};
+  check();
+  const watcher=setInterval(check,200);watcher.unref();
+  const shared = process.env.STOCKFISH_SHARED_BUDGET_DB !== undefined;
+  const work = holder.analysisQueue.tryRun(async () => {
+    signal.throwIfAborted();
+    const evaluate = async () => {
+      signal.throwIfAborted();
+      const stop = () => { void holder.analysisEngine?.quit().catch(() => {}); };
+      signal.addEventListener('abort', stop, {once:true});
+      try {
+        return await fn();
+      } finally {
+        signal.removeEventListener('abort', stop);
+        if (shared) await holder.analysisEngine?.quit();
+      }
+    };
+    const followup = shared
+      ? await runOwnerAnalysis(db.name, owner, evaluate, signal)
+      : await evaluate();
+    // Coaching can acquire its own ticket only AFTER classification has
+    // retired its child. Keep the followup inside the bounded session queue.
+    signal.throwIfAborted();
+    await followup?.(signal);
+  });
   if (!work) {
+    clearInterval(watcher);
+    ws.off('close', onClose);
     onRejected('engine_busy');
     return Promise.resolve();
   }
   return work.catch(error => onRejected(error instanceof Error ? error.message : String(error)))
     .finally(() => {
-      if (holder.analysisQueue.inUse === 0)
+      clearInterval(watcher);
+      ws.off('close', onClose);
+      if (!shared && holder.analysisQueue.inUse === 0)
         void holder.analysisEngine?.quit().catch(() => {});
     });
 }
@@ -209,11 +245,10 @@ export async function quickClassify(args: {
   const stmBefore: 'w' | 'b' = (args.fenBefore.split(' ')[1] === 'w' ? 'w' : 'b');
   const stmAfter: 'w' | 'b' = (args.fenAfter.split(' ')[1] === 'w' ? 'w' : 'b');
 
-  const valid = (e: { cp: number | null; mate: number | null }, fen: string) =>
-    e.mate === null
-      ? e.cp !== null && Number.isFinite(e.cp)
-      : e.cp === null && Number.isSafeInteger(e.mate)
-        && (e.mate !== 0 || new Chess(fen).isCheckmate());
+  const valid = (e: { cp: number | null; mate: number | null }, fen: string) => {
+    const board=new Chess(fen);
+    return validBoardScore(e,board,Number(board.fen().split(' ')[4])>=150);
+  };
   if (!valid(evBefore, args.fenBefore) || !valid(evAfter, args.fenAfter)) {
     throw new Error('engine_invalid_score');
   }
@@ -575,50 +610,35 @@ async function handleBotConnection(ws: WebSocket, user: AuthedUser) {
         const fenAfterUserMove = session.chess.fen();
         const userPly = session.chess.history().length;
         const active = session;
-        void runOnAnalysisEngine(active, async () => {
-          if (session !== active || !socketAuthorized(ws)) return;
+        void runOnAnalysisEngine(active, user.id, ws, async () => {
+          if (session !== active || !currentBot(active) || !socketAuthorized(ws)) return;
           try {
-            const a = await ensureAnalysisEngine(active, () => session === active && socketAuthorized(ws));
-            if (session !== active || !socketAuthorized(ws)) return;
+            const a = await ensureAnalysisEngine(active, () => session === active && currentBot(active) && socketAuthorized(ws));
+            if (session !== active || !currentBot(active) || !socketAuthorized(ws)) return;
             const result = await quickClassify({
               engine: a, fenBefore, fenAfter: fenAfterUserMove,
               moveUci: uci, depth: 10,
             });
-            if (session !== active || !socketAuthorized(ws)) return;
-            send(ws, 'move_classified', {
-              ply: userPly, uci,
-              classification: result.classification,
-              cp_loss: result.cp_loss,
-              best_uci: result.best_uci,
-              best_san: result.best_san,
-              by: 'user',
-            });
-            if (session !== active || !socketAuthorized(ws)) return;
-            // Auto-pedagogical coach: when the user's coach_behavior is
-            // `always_on_pedagogical` AND the move was a blunder/mistake,
-            // fire a 2-sentence "what went wrong" stream. Gated by the coach
-            // LLM being configured + user setting; never fires for routine moves.
-            if (
-              user.profile.coach_behavior === 'always_on_pedagogical' &&
-              llmConfigured() &&
-              (result.classification === 'blunder' || result.classification === 'mistake')
-            ) {
+            if (session !== active || !currentBot(active) || !socketAuthorized(ws)) return;
+            return async (signal:AbortSignal) => {
+              if (session !== active || !currentBot(active) || !socketAuthorized(ws)) return;
+              send(ws,'move_classified',{
+                ply:userPly,uci,classification:result.classification,cp_loss:result.cp_loss,
+                best_uci:result.best_uci,best_san:result.best_san,by:'user',
+              });
+              if(user.profile.coach_behavior!=='always_on_pedagogical'||!llmConfigured()
+                ||!['blunder','mistake'].includes(result.classification))return;
               try {
-                const answer = await coachExplain({
-                  fen: fenBefore,
-                  player: fenBefore.split(' ')[1] === 'w' ? 'White' : 'Black',
-                  played_san: move.san,
-                  best_san: result.best_san,
-                  classification: result.classification,
-                  cp_loss: result.cp_loss,
-                  user_perspective: true,
-                }, user.id, user.profile.language, user.profile.audience, { numPredict: 200, temperature: 0.2 });
-                send(ws, 'coach_chunk', { ply: userPly, text: answer.text });
-                send(ws, 'coach_done', { ply: userPly, text: answer.text, actions: answer.actions });
-              } catch (err) {
-                console.warn('[auto-coach] failed', err);
-              }
-            }
+                const answer=await coachExplain({
+                  fen:fenBefore,player:fenBefore.split(' ')[1]==='w'?'White':'Black',
+                  played_san:move.san,best_san:result.best_san,classification:result.classification,
+                  cp_loss:result.cp_loss,user_perspective:true,
+                },user.id,user.profile.language,user.profile.audience,{numPredict:200,temperature:0.2,signal});
+                if(session!==active||!currentBot(active)||!socketAuthorized(ws)||signal.aborted)return;
+                send(ws,'coach_chunk',{ply:userPly,text:answer.text});
+                send(ws,'coach_done',{ply:userPly,text:answer.text,actions:answer.actions});
+              }catch(err){console.warn('[auto-coach] failed',err);}
+            };
           } catch (err) {
             console.error('[classify-user-move]', err);
           }
@@ -636,23 +656,27 @@ async function handleBotConnection(ws: WebSocket, user: AuthedUser) {
         if (!m) { send(ws, 'preview_result', { ok: false, message: 'illegal' }); return; }
         const fenAfter = probe.fen();
         const active = session;
-        await runOnAnalysisEngine(active, async () => {
-          if (session !== active || !socketAuthorized(ws)) return;
+        await runOnAnalysisEngine(active, user.id, ws, async () => {
+          if (session !== active || !currentBot(active) || !socketAuthorized(ws)) return;
           if (active.saved || active.chess.fen() !== fenBefore) {
             send(ws, 'preview_result', { ok: false, message: 'position_changed' }); return;
           }
           try {
-            const a = await ensureAnalysisEngine(active, () => session === active && socketAuthorized(ws));
-            if (session !== active || !socketAuthorized(ws)) return;
+            const a = await ensureAnalysisEngine(active, () => session === active && currentBot(active) && socketAuthorized(ws));
+            if (session !== active || !currentBot(active) || !socketAuthorized(ws)) return;
             const result = await quickClassify({
               engine: a, fenBefore, fenAfter,
               moveUci: uci, depth: 10,
             });
-            if (session !== active || !socketAuthorized(ws)) return;
+            if (session !== active || !currentBot(active) || !socketAuthorized(ws)) return;
             if (active.saved || active.chess.fen() !== fenBefore) {
               send(ws, 'preview_result', { ok: false, message: 'position_changed' }); return;
             }
-            send(ws, 'preview_result', { ok: true, uci, ...result });
+            return async () => {
+              if(session!==active||!currentBot(active)||!socketAuthorized(ws))return;
+              if(active.chess.fen()!==fenBefore){send(ws,'preview_result',{ok:false,message:'position_changed'});return;}
+              send(ws,'preview_result',{ok:true,uci,...result});
+            };
           } catch (err) {
             send(ws, 'preview_result', { ok: false, message: (err as Error).message });
           }
@@ -664,20 +688,24 @@ async function handleBotConnection(ws: WebSocket, user: AuthedUser) {
         // and keeps the bot game state clean.
         const fen = session.chess.fen();
         const active = session;
-        await runOnAnalysisEngine(active, async () => {
-          if (session !== active || !socketAuthorized(ws)) return;
+        await runOnAnalysisEngine(active, user.id, ws, async () => {
+          if (session !== active || !currentBot(active) || !socketAuthorized(ws)) return;
           if (active.saved || active.chess.fen() !== fen) {
             send(ws, 'hint', { best_uci: null, error: 'position_changed' }); return;
           }
           try {
-            const a = await ensureAnalysisEngine(active, () => session === active && socketAuthorized(ws));
-            if (session !== active || !socketAuthorized(ws)) return;
+            const a = await ensureAnalysisEngine(active, () => session === active && currentBot(active) && socketAuthorized(ws));
+            if (session !== active || !currentBot(active) || !socketAuthorized(ws)) return;
             const ev = await a.evaluate(fen, 12);
-            if (session !== active || !socketAuthorized(ws)) return;
+            if (session !== active || !currentBot(active) || !socketAuthorized(ws)) return;
             if (active.saved || active.chess.fen() !== fen) {
               send(ws, 'hint', { best_uci: null, error: 'position_changed' }); return;
             }
-            send(ws, 'hint', { best_uci: ev.bestMoveUci, eval_cp: ev.cp });
+            return async () => {
+              if(session!==active||!currentBot(active)||!socketAuthorized(ws))return;
+              if(active.chess.fen()!==fen){send(ws,'hint',{best_uci:null,error:'position_changed'});return;}
+              send(ws,'hint',{best_uci:ev.bestMoveUci,eval_cp:ev.cp});
+            };
           } catch (err) {
             send(ws, 'hint', { best_uci: null, error: (err as Error).message });
           }
@@ -768,7 +796,8 @@ async function endBotGame(ws: WebSocket, session: BotSession, result: '1-0' | '0
     ? `${session.timeControl.initial / 1000}+${session.timeControl.increment / 1000}`
     : 'untimed';
   const tcClass = classifyTimeControl(tcString);
-  const gameId = finalizeLiveBotGame(userId, session.lease, externalId => Number(db.prepare(`
+  const gameId = finalizeLiveBotGame(userId, session.lease, externalId => {
+    const id=Number(db.prepare(`
     INSERT INTO games (user_id, source, external_id, pgn, white, black, result, time_control, end_time, user_color, rated, time_class, start_fen)
     VALUES (?, 'played', ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
   `).run(
@@ -782,7 +811,10 @@ async function endBotGame(ws: WebSocket, session: BotSession, result: '1-0' | '0
     session.userColor,
     tcClass,
     session.startFen,
-  ).lastInsertRowid));
+  ).lastInsertRowid);
+    enqueueFinishedAnalysis(db,[id]);
+    return id;
+  });
   session.saved = true;
   // Saved first, announced second, with the id on the announcement: the page
   // closes a bot socket as soon as the game is over, and a separate
@@ -795,20 +827,9 @@ async function endBotGame(ws: WebSocket, session: BotSession, result: '1-0' | '0
   session.engine.quit().catch(() => { /* ignore */ });
   // Through the analysis queue: the last move's classification may still be
   // running on this engine ("engine not started" in the log otherwise).
-  void session.analysisQueue.seal().then(() => session.analysisEngine?.quit()).catch(() => {});
-  setImmediate(async () => {
-    try {
-      const snapshot = loadAnalysisSnapshot(db, gameId, userId);
-      const source=snapshot?.game;
-      if (!source || snapshot?.analysis || source.source_revision!==0 || source.analysis_epoch!==0 || source.pgn !== pgn) return;
-      const analysis = await analyzePgn(pgn, 14);
-      // The full row — key moments and phase split included — so the written
-      // Game Review has what it needs without a second analysis.
-      if (saveAnalysis(gameId, analysis, source)) kickAutoReview();
-    } catch (err) {
-      console.error('[auto-analyze]', err);
-    }
-  });
+  const drained=session.analysisQueue.seal().then(() => session.analysisEngine?.quit());
+  void drained.catch(() => {});
+  void drained.catch(()=>undefined).then(()=>kickFinishedAnalysis());
 }
 
 // ---- PVP GAME ----
@@ -864,6 +885,15 @@ function currentPvpRows(session: PvpSession) {
       white.rated !== black.rated || white.time_class !== black.time_class ||
       white.time_control !== black.time_control) throw new Error('inconsistent_pair');
   return {white,black};
+}
+
+function currentPvpAnalysis(session:PvpSession):boolean{
+  try{
+    const {white,black}=currentPvpRows(session);
+    return !session.saved&&!session.rated&&white.rated===0&&black.rated===0&&unfinished(white.result)&&unfinished(black.result)
+      &&white.pgn===session.persistedPgn&&white.source_revision===session.persistedWhiteRevision
+      &&black.source_revision===session.persistedBlackRevision;
+  }catch{return false;}
 }
 
 async function handlePvpConnection(ws: WebSocket, user: AuthedUser, gameId: number) {
@@ -1067,22 +1097,26 @@ async function handlePvpConnection(ws: WebSocket, user: AuthedUser, gameId: numb
         }
         if (!m) { send(ws, 'preview_result', { ok: false, message: 'illegal' }); return; }
         const fenAfter = probe.fen();
-        await runOnAnalysisEngine(session, async () => {
-          if (me.ws !== ws || !socketAuthorized(ws)) return;
+        await runOnAnalysisEngine(session, me.user_id, ws, async () => {
+          if (me.ws !== ws || !socketAuthorized(ws) || !currentPvpAnalysis(session!)) return;
           if (session!.saved || session!.chess.fen() !== fenBefore) {
             send(ws, 'preview_result', { ok: false, message: 'position_changed' }); return;
           }
           try {
-            const a = await ensureAnalysisEngine(session!, () => me.ws === ws && !session!.saved && socketAuthorized(ws));
+            const a = await ensureAnalysisEngine(session!, () => me.ws === ws && currentPvpAnalysis(session!) && socketAuthorized(ws));
             const result = await quickClassify({
               engine: a, fenBefore, fenAfter,
               moveUci: uci, depth: 10,
             });
-            if (me.ws !== ws || !socketAuthorized(ws)) return;
+            if (me.ws !== ws || !socketAuthorized(ws) || !currentPvpAnalysis(session!)) return;
             if (session!.saved || session!.chess.fen() !== fenBefore) {
               send(ws, 'preview_result', { ok: false, message: 'position_changed' }); return;
             }
-            send(ws, 'preview_result', { ok: true, uci, ...result });
+            return async () => {
+              if(me.ws!==ws||!socketAuthorized(ws)||!currentPvpAnalysis(session!))return;
+              if(session!.chess.fen()!==fenBefore){send(ws,'preview_result',{ok:false,message:'position_changed'});return;}
+              send(ws,'preview_result',{ok:true,uci,...result});
+            };
           } catch (err) {
             send(ws, 'preview_result', { ok: false, message: (err as Error).message });
           }
@@ -1174,19 +1208,23 @@ async function handlePvpConnection(ws: WebSocket, user: AuthedUser, gameId: numb
         const isMyTurn = (turn === 'w' && me === session.white) || (turn === 'b' && me === session.black);
         if (!isMyTurn) { send(ws, 'hint', { best_uci: null, error: 'not_your_turn' }); return; }
         const fen = session.chess.fen();
-        await runOnAnalysisEngine(session, async () => {
-          if (me.ws !== ws || !socketAuthorized(ws)) return;
+        await runOnAnalysisEngine(session, me.user_id, ws, async () => {
+          if (me.ws !== ws || !socketAuthorized(ws) || !currentPvpAnalysis(session!)) return;
           if (session!.saved || session!.chess.fen() !== fen) {
             send(ws, 'hint', { best_uci: null, error: 'position_changed' }); return;
           }
           try {
-            const a = await ensureAnalysisEngine(session!, () => me.ws === ws && !session!.saved && socketAuthorized(ws));
+            const a = await ensureAnalysisEngine(session!, () => me.ws === ws && currentPvpAnalysis(session!) && socketAuthorized(ws));
             const ev = await a.evaluate(fen, 12);
-            if (me.ws !== ws || !socketAuthorized(ws)) return;
+            if (me.ws !== ws || !socketAuthorized(ws) || !currentPvpAnalysis(session!)) return;
             if (session!.saved || session!.chess.fen() !== fen) {
               send(ws, 'hint', { best_uci: null, error: 'position_changed' }); return;
             }
-            send(ws, 'hint', { best_uci: ev.bestMoveUci, eval_cp: ev.cp });
+            return async () => {
+              if(me.ws!==ws||!socketAuthorized(ws)||!currentPvpAnalysis(session!))return;
+              if(session!.chess.fen()!==fen){send(ws,'hint',{best_uci:null,error:'position_changed'});return;}
+              send(ws,'hint',{best_uci:ev.bestMoveUci,eval_cp:ev.cp});
+            };
           } catch (err) {
             send(ws, 'hint', { best_uci: null, error: (err as Error).message });
           }
@@ -1271,6 +1309,7 @@ async function endPvpGame(session: PvpSession, result: '1-0' | '0-1' | '1/2-1/2'
     }
     applyRatedUpdate(session,result);
     const committed=currentPvpRows(session);
+    enqueueFinishedAnalysis(db,[white.id,black.id]);
     return {newlyCommitted:true,whiteId:white.id,blackId:black.id,whiteRevision:committed.white.source_revision,blackRevision:committed.black.source_revision};
   }).immediate();
   session.chess = finalChess;
@@ -1291,51 +1330,16 @@ async function endPvpGame(session: PvpSession, result: '1-0' | '0-1' | '1/2-1/2'
   // Its normal idle TTL will clean it up.
   if (!receipt.newlyCommitted) return;
 
-  // Background analyze for both rows
-  setImmediate(async () => {
-    try {
-      // Bind the deferred job to the exact committed receipt and original
-      // owners, rather than reading whichever game a reused session now has.
-      const eligible=[
-        {id:receipt.whiteId,owner:session.white.user_id,revision:receipt.whiteRevision},
-        {id:receipt.blackId,owner:session.black.user_id,revision:receipt.blackRevision},
-      ].flatMap(r=>{
-        const snapshot=loadAnalysisSnapshot(db,r.id,r.owner);
-        if(!snapshot||snapshot.analysis||snapshot.game.pgn!==pgn||snapshot.game.source_revision!==r.revision
-          ||snapshot.game.analysis_epoch!==0)return [];
-        return [{row:snapshot.game,source:snapshot.game}];
-      });
-      const savedIds = new Set<number>();
-      if (eligible.length > 0) {
-        const primary = eligible[0]!.row;
-        // Analyze the shared PGN once instead of running Stockfish twice.
-        const analysis = await analyzePgnFull(pgn, 14, {
-          score: primary.user_color ? scoreFor(result, primary.user_color) : null,
-          userColor: primary.user_color,
-          opponentRating: primary.opponent_rating_before,
-          opponentRd: null,
-        });
-        for (const { row: r, source } of eligible) {
-          if (saveAnalysis(r.id, analysis, source)) savedIds.add(r.id);
-        }
-      }
-      if (savedIds.size) kickAutoReview();
-      // Notify only for rows whose fenced write actually succeeded.
-      for (const color of ['white', 'black'] as const) {
-        const player = color === 'white' ? session.white : session.black;
-        const id = color==='white' ? receipt.whiteId : receipt.blackId;
-        if (player.ws && savedIds.has(id) && (color==='white'?session.whiteGameId:session.blackGameId)===id) send(player.ws, 'analysis_ready', {game_id:id});
-      }
-    } catch (err) {
-      console.error('[pvp-auto-analyze]', err);
+  // The durable receipt has committed. Notification is best-effort and
+  // never claims a row that was not actually written by this sweep.
+  void session.analysisQueue.seal().then(()=>kickFinishedAnalysis()).then(savedIds=>{
+    for(const color of ['white','black'] as const){
+      const player=session[color];
+      const id=color==='white'?receipt.whiteId:receipt.blackId;
+      if(player.ws&&savedIds.has(id)&&(color==='white'?session.whiteGameId:session.blackGameId)===id)
+        send(player.ws,'analysis_ready',{game_id:id});
     }
-  });
-}
-
-function scoreFor(result: '1-0' | '0-1' | '1/2-1/2', color: 'white' | 'black'): 0 | 0.5 | 1 {
-  if (result === '1/2-1/2') return 0.5;
-  if (result === '1-0') return color === 'white' ? 1 : 0;
-  return color === 'black' ? 1 : 0;
+  }).catch(e=>console.warn('[finished-analysis]',e));
 }
 
 interface RatingRowDb { rating: number; rd: number; games_played: number; last_played_at: string | null }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { AnalysisAdmission, AnalysisResultCache, stopEngineOnAbort } from '../src/chess/analysisAgentWork.js';
+import { AnalysisAdmission, AnalysisResultCache, BoundedAnalysisQueue, stopEngineOnAbort } from '../src/chess/analysisAgentWork.js';
 
 describe('analysis-agent engine admission', () => {
   it('never exceeds the global slot count and releases exactly once', () => {
@@ -89,5 +89,24 @@ describe('analysis-agent cancellation cleanup', () => {
     detach();
     controller.abort();
     expect(stopped).toBe(0);
+  });
+});
+
+describe('live queue authority cancellation',()=>{
+  it('sealing drains while cancellation aborts active ownership and rejects queued work',async()=>{
+    const queue=new BoundedAnalysisQueue();
+    let finish!:()=>void;
+    const first=queue.tryRun(()=>new Promise<void>(resolve=>{finish=resolve;}))!;
+    await Promise.resolve();
+    const second=queue.tryRun(async()=>42)!;
+    const cancelled=expect(second).rejects.toThrow('engine_terminated');
+    const sealed=queue.seal();
+    expect(queue.signal.aborted).toBe(false);
+    queue.cancel();
+    expect(queue.signal.aborted).toBe(true);
+    finish();
+    await first;await cancelled;await sealed;
+    expect(queue.inUse).toBe(0);
+    expect(queue.tryRun(async()=>1)).toBeNull();
   });
 });

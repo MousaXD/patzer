@@ -2,6 +2,7 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import { streamSSE } from 'hono/streaming';
 import { requireAuth } from '../auth/middleware.js';
+import { browserWorkGuard } from '../auth/browserWorkGuard.js';
 import { llmConfigured } from '../coach/llm.js';
 import { coachExplain, coachHint } from '../coach/explain.js';
 import type { Audience, Classification, Language } from '../types.js';
@@ -47,22 +48,27 @@ router.post('/explain', async (c) => {
     c.req.raw.signal.addEventListener('abort', abort, { once: true });
     stream.onAbort(abort);
     if (c.req.raw.signal.aborted) abort();
+    const guard=browserWorkGuard(c,user.id,controller.signal);
+    guard.start();
     try {
+      guard.assert();
       // Generated in full and checked against the verdict before it is sent
       // (see coach/explain.ts), so it arrives in one piece, not token by token.
       const answer = await coachExplain(
         { ...params, classification: params.classification as Classification },
-        user.id, lang, aud, { signal: controller.signal },
+        user.id, lang, aud, { signal: guard.signal },
       );
-      controller.signal.throwIfAborted();
+      guard.assert();
       if (answer.actions.length) await stream.writeSSE({ event: 'actions', data: JSON.stringify(answer.actions) });
+      guard.assert();
       await stream.writeSSE({ data: answer.text });
     } catch (err) {
-      if (!controller.signal.aborted) await stream.writeSSE({ event: 'error', data: err instanceof Error ? err.message : String(err) });
+      if (!guard.signal.aborted) await stream.writeSSE({ event: 'error', data: err instanceof Error ? err.message : String(err) });
     } finally {
+      guard.close();
       c.req.raw.signal.removeEventListener('abort', abort);
     }
-    if (!controller.signal.aborted) await stream.writeSSE({ event: 'done', data: '' });
+    if (guard.check()&&!guard.signal.aborted) await stream.writeSSE({ event: 'done', data: '' });
   });
 });
 
@@ -87,20 +93,24 @@ router.post('/hint', async (c) => {
     c.req.raw.signal.addEventListener('abort', abort, { once: true });
     stream.onAbort(abort);
     if (c.req.raw.signal.aborted) abort();
+    const guard=browserWorkGuard(c,user.id,controller.signal);
+    guard.start();
     try {
+      guard.assert();
       const { actions } = await coachHint(
         parsed.data.fen, parsed.data.history ?? [], user.id, lang, aud,
-        async (chunk) => { await stream.writeSSE({ data: chunk }); },
-        { signal: controller.signal },
+        async (chunk) => { guard.assert(); await stream.writeSSE({ data: chunk }); },
+        { signal: guard.signal },
       );
-      controller.signal.throwIfAborted();
+      guard.assert();
       if (actions.length) await stream.writeSSE({ event: 'actions', data: JSON.stringify(actions) });
     } catch (err) {
-      if (!controller.signal.aborted) await stream.writeSSE({ event: 'error', data: err instanceof Error ? err.message : String(err) });
+      if (!guard.signal.aborted) await stream.writeSSE({ event: 'error', data: err instanceof Error ? err.message : String(err) });
     } finally {
+      guard.close();
       c.req.raw.signal.removeEventListener('abort', abort);
     }
-    if (!controller.signal.aborted) await stream.writeSSE({ event: 'done', data: '' });
+    if (guard.check()&&!guard.signal.aborted) await stream.writeSSE({ event: 'done', data: '' });
   });
 });
 

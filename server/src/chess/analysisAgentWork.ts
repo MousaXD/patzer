@@ -89,6 +89,7 @@ export class BoundedAnalysisQueue {
   private pending = 0;
   private sealed = false;
   private cancelled = false;
+  private readonly cancellation=new AbortController();
 
   constructor(readonly limit = 3) {
     if (!Number.isSafeInteger(limit) || limit < 1) throw new RangeError('invalid analysis queue bound');
@@ -115,10 +116,12 @@ export class BoundedAnalysisQueue {
 
   cancel(): Promise<void> {
     this.cancelled = true;
+    this.cancellation.abort();
     return this.seal();
   }
 
   get isCancelled(): boolean { return this.cancelled; }
+  get signal():AbortSignal{return this.cancellation.signal;}
   get inUse(): number { return this.pending; }
 }
 

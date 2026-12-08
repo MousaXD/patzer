@@ -1,3 +1,4 @@
+import { installFinishedAnalysisJobs } from './chess/finishedAnalysisJobs.js';
 import { installAutoAnalysisJobs } from './chess/autoAnalysisJobs.js';
 import Database from 'better-sqlite3';
 import { config } from './config.js';
@@ -285,6 +286,7 @@ db.exec(`
 `);
 
 installAutoAnalysisJobs(db);
+installFinishedAnalysisJobs(db);
 db.exec(`CREATE TABLE IF NOT EXISTS analysis_personal_summaries (
   game_id INTEGER PRIMARY KEY REFERENCES analyses(game_id) ON DELETE CASCADE,
   evidence_digest TEXT NOT NULL,

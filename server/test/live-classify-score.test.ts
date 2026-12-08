@@ -21,6 +21,7 @@ function classify(pre:EngineEval, post:EngineEval, fenBefore=before.fen(), fenAf
 describe('live classification requires usable score evidence', () => {
   it.each([
     score(null,null),score(NaN,null),score(null,1.5),score(null,0),score(10,2),
+    score(1.5,null),score(100001,null),score(null,1000),
   ])('abstains for invalid pre or post score %j',async invalid => {
     await expect(classify(invalid,score(0,null))).rejects.toThrow('engine_invalid_score');
     await expect(classify(score(0,null),invalid)).rejects.toThrow('engine_invalid_score');

@@ -21,9 +21,10 @@ const score = (cp: unknown, mate: unknown) => ({ cp, mate });
 function currentStamp(gameId = 1) {
   return db.prepare('SELECT g.analysis_epoch, g.source_revision, a.analysis_generation FROM games g JOIN analyses a ON a.game_id=g.id WHERE g.id=?').get(gameId) as typeof stamp & { analysis_epoch: number };
 }
-async function check(uci = 'g1f3', game_id = 1, captured: typeof stamp & { analysis_epoch?: number } = currentStamp(game_id)) {
+async function check(uci = 'g1f3', game_id = 1, captured: typeof stamp & { analysis_epoch?: number } = currentStamp(game_id), signal?:AbortSignal) {
   const response = await router.request('/check', {
     method: 'POST', headers: { Cookie: cookie, 'Content-Type': 'application/json' },
+    signal,
     body: JSON.stringify({ game_id, ply: 1, ...captured, step: 0, uci }),
   });
   return { status: response.status, body: await response.json() };
@@ -67,6 +68,7 @@ describe('personal puzzle alternative evidence', () => {
     score(null, null), score(undefined, undefined), score(NaN, null),
     score(Infinity, null), score('0', null), score(null, 0), score(null, 1.5),
     score(null, Infinity), score(0, 1), score(0, undefined),
+    score(1.5,null), score(100001,null), score(null,1000),
   ])('abstains on malformed score %j in either search', async (invalid) => {
     mocks.evaluate.mockResolvedValueOnce(invalid);
     expect(await check()).toEqual({ status: 200, body: unavailable });
@@ -110,6 +112,44 @@ describe('personal puzzle alternative evidence', () => {
     release(score(null, null));
     expect(await pending).toEqual({ status: 200, body: unavailable });
     expect(db.prepare('SELECT COUNT(*) AS n FROM puzzle_attempts').get()).toEqual({ n: 0 });
+  });
+
+  it('abstains when shutdown fails after otherwise valid evidence',async()=>{
+    mocks.evaluate.mockResolvedValue(score(0,null));
+    mocks.quit.mockRejectedValueOnce(new Error('engine_exit_timeout'));
+    expect(await check()).toEqual({status:200,body:unavailable});
+    expect(db.prepare('SELECT COUNT(*) AS n FROM puzzle_attempts').get()).toEqual({n:0});
+  });
+
+  it('cancels native work on request abort and does not deliver its late score',async()=>{
+    const controller=new AbortController();
+    let finish!:(value:unknown)=>void;
+    let entered!:()=>void;
+    const started=new Promise<void>(resolve=>{entered=resolve;});
+    mocks.evaluate.mockImplementationOnce(()=>{entered();return new Promise(resolve=>{finish=resolve;});});
+    const pending=check('g1f3',1,currentStamp(),controller.signal);
+    await started;
+    controller.abort();
+    expect(mocks.quit).toHaveBeenCalled();
+    finish(score(0,null));
+    expect(await pending).toEqual({status:200,body:unavailable});
+    expect(mocks.evaluate).toHaveBeenCalledTimes(1);
+    expect(db.prepare('SELECT COUNT(*) AS n FROM puzzle_attempts').get()).toEqual({n:0});
+  });
+
+  it('rejects a revoked original browser session after teardown even with a valid score',async()=>{
+    const {createSession,SESSION_COOKIE_NAME}=await import('../src/auth/sessions.js');
+    const original=cookie;
+    const signed=createSession(1);
+    cookie=SESSION_COOKIE_NAME+'='+encodeURIComponent(signed);
+    mocks.evaluate.mockResolvedValue(score(0,null));
+    mocks.quit.mockImplementationOnce(async()=>{
+      db.prepare('DELETE FROM sessions WHERE token=?').run(signed.split('.')[0]);
+    });
+    try{
+      expect(await check()).toEqual({status:403,body:{error:'analysis_session_revoked'}});
+      expect(db.prepare('SELECT COUNT(*) AS n FROM puzzle_attempts').get()).toEqual({n:0});
+    }finally{cookie=original;}
   });
 
   it('reports stale when source changes during unavailable evidence', async () => {

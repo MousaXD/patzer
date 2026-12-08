@@ -54,11 +54,12 @@ const results=(ids:number[])=>db.prepare('SELECT id,result,end_time,user_rating_
 function history(ids:number[]) { return db.prepare('SELECT COUNT(*) n FROM rating_history WHERE game_id IN (?,?)').get(...ids); }
 
 describe('durable PvP finalization',()=>{
-  it.each(['second_result','rating_history'])('rolls both results and ratings back on %s failure, retries once',async fault=>{
+  it.each(['second_result','rating_history','analysis_receipt'])('rolls both results and ratings back on %s failure, retries once',async fault=>{
     const p=pair('final-'+fault), ids=[p.whiteGameId,p.blackGameId];
     const a=await connect(ids[0],1), b=await connect(ids[1],2);
     await wait(()=>a.messages.some(m=>m.type==='pvp_hello')&&b.messages.some(m=>m.type==='pvp_hello'));
     if(fault==='second_result') db.exec(`CREATE TRIGGER fail_final BEFORE UPDATE OF result ON games WHEN OLD.id=${ids[1]} BEGIN SELECT RAISE(ABORT,'injected result'); END`);
+    else if(fault==='analysis_receipt')db.exec("CREATE TRIGGER fail_final BEFORE INSERT ON finished_analysis_jobs BEGIN SELECT RAISE(ABORT,'injected receipt'); END");
     else db.exec(`CREATE TRIGGER fail_final BEFORE INSERT ON rating_history WHEN NEW.game_id=${ids[1]} BEGIN SELECT RAISE(ABORT,'injected rating'); END`);
     try {
       a.ws.send(JSON.stringify({type:'resign'}));
@@ -67,6 +68,7 @@ describe('durable PvP finalization',()=>{
       expect(b.messages.some(m=>m.type==='game_over')).toBe(false);
       expect(results(ids)).toEqual(ids.map(id=>({id,result:null,end_time:null,user_rating_after:null})));
       expect(history(ids)).toEqual({n:0});
+      expect(db.prepare('SELECT COUNT(*) n FROM finished_analysis_jobs WHERE game_id IN (?,?)').get(...ids)).toEqual({n:0});
     } finally {db.exec('DROP TRIGGER fail_final');}
     a.ws.send(JSON.stringify({type:'resign'}));
     await wait(()=>a.messages.some(m=>m.type==='game_saved')&&b.messages.some(m=>m.type==='game_saved'));
@@ -75,6 +77,7 @@ describe('durable PvP finalization',()=>{
       {id:ids[1],result:'win',end_time:expect.any(String),user_rating_after:expect.any(Number)},
     ]);
     expect(history(ids)).toEqual({n:2});
+    expect(db.prepare('SELECT game_id,peer_id FROM finished_analysis_jobs WHERE game_id=?').get(ids[0])).toEqual({game_id:ids[0],peer_id:ids[1]});
     a.ws.send(JSON.stringify({type:'resign'}));
     const re=await connect(ids[0],1);
     await wait(()=>re.messages.some(m=>m.type==='pvp_hello'));

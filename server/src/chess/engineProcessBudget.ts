@@ -1,4 +1,4 @@
-import { acquireSharedEngineBudget,acquireSharedHttpJob } from './sharedEngineBudget.js';
+import { acquireSharedEngineBudget,acquireSharedHttpJob,withEngineOwner } from './sharedEngineBudget.js';
 // Process-local reservations for every native Stockfish child, including
 // hosted fallback, background analysis, coaching, practice and live play.
 // These account for configured UCI search Threads and transposition Hash,
@@ -119,11 +119,28 @@ export function acquireEngineProcess(priority: EnginePriority): EngineProcessLea
 }
 
 /** Uses the same cap/configuration identity as native reservations. */
-export async function acquireSharedHttpAnalysis(database:string,owner:number,signal:AbortSignal){
+export async function acquireSharedHttpAnalysis(database:string,owner:number|readonly number[],signal:AbortSignal){
   const path=process.env.STOCKFISH_SHARED_BUDGET_DB;
   if(path===undefined)return undefined;
   if(sharedPath!==undefined&&path!==sharedPath)throw Error('engine_shared_budget_mismatch');
   if(sharedPath===undefined&&active.processes>0)throw Error('engine_shared_budget_mismatch');
   sharedPath=path;
   return acquireSharedHttpJob(path,limits(),database,owner,signal);
+}
+
+/** Opt-in shared analysis ticket for non-analyze entrypoints. The caller must
+ * await native teardown inside work. Live play itself uses the distinct
+ * reserved resource lane; this wrapper is for analysis, not bot moves. */
+export async function runOwnerAnalysis<T>(
+  database:string,owner:number|readonly number[],work:()=>Promise<T>,signal:AbortSignal=new AbortController().signal,
+):Promise<T>{
+  signal.throwIfAborted();
+  const job=await acquireSharedHttpAnalysis(database,owner,signal);
+  try{
+    signal.throwIfAborted();
+    if(job===null)throw Error('engine_busy');
+    const result=await withEngineOwner(database,owner,work,job?.token);
+    signal.throwIfAborted();
+    return result;
+  }finally{job?.release();}
 }
