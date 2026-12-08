@@ -1303,7 +1303,7 @@ async function endPvpGame(session: PvpSession, result: '1-0' | '0-1' | '1/2-1/2'
         const snapshot=loadAnalysisSnapshot(db,r.id,r.owner);
         if(!snapshot||snapshot.analysis||snapshot.game.pgn!==pgn||snapshot.game.source_revision!==r.revision
           ||snapshot.game.analysis_epoch!==0)return [];
-        return [{row:{id:r.id,...snapshot.game},source:snapshot.game}];
+        return [{row:snapshot.game,source:snapshot.game}];
       });
       const savedIds = new Set<number>();
       if (eligible.length > 0) {
