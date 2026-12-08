@@ -6,6 +6,12 @@ import type { AnalyzedMove, Color } from '../types.js';
 /** Select these fields together from games g JOIN analyses a. Aliasing the
  * game's revision is essential: the analysis revision is a separate claim.
  * Omit prose and unrelated game metadata from evidence reads/cache identity. */
+export const EVIDENCE_TEXT_COLUMNS = {
+  pgn:'g.pgn',start_fen:'g.start_fen',user_color:'g.user_color',result:'g.result',
+  source_hash:'a.source_hash',opening_eco:'a.opening_eco',opening_name:'a.opening_name',
+  moves_json:'a.moves_json',key_moments_json:'a.key_moments_json',
+  phase_split_json:'a.phase_split_json',engine_provenance_json:'a.engine_provenance_json',
+} as const;
 export const USER_ANALYSIS_COLUMNS = `
   g.id AS game_id, g.user_id AS evidence_owner_id, g.pgn, g.start_fen, g.user_color, g.result,
   g.opponent_rating_before, g.user_rd_before,
@@ -14,7 +20,9 @@ export const USER_ANALYSIS_COLUMNS = `
   a.depth, a.accuracy_white, a.accuracy_black,
   a.estimated_elo_white, a.estimated_elo_black, a.performance_white, a.performance_black,
   a.opening_eco, a.opening_name, a.moves_json, a.key_moments_json, a.phase_split_json,
-  a.engine_provenance_json
+  a.engine_provenance_json,
+  ${Object.entries(EVIDENCE_TEXT_COLUMNS).map(([key,column])=>
+    'CAST('+column+' AS BLOB) AS evidence_bytes_'+key).join(', ')}
 `;
 
 export interface UserAnalysisRow extends StoredAnalysisRow, Omit<AnalysisGameSource, 'source_revision'> {

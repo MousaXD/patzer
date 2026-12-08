@@ -308,7 +308,7 @@ export function persistAnalysisSnapshotIfFresh(
     // before returning it to callers or trusting the derived summary.
     const actual = database.prepare(`SELECT ${USER_ANALYSIS_COLUMNS} FROM games g JOIN analyses a ON a.game_id=g.id WHERE g.id=?`).get(gameId) as PersonalEvidenceInput|undefined;
     const digest = evidenceDigest(expected);
-    if (!actual || !digest || evidenceDigest(actual)!==digest) throw mismatch;
+    if (!actual || !digest || evidenceDigest(actual,true)!==digest) throw mismatch;
     return { status: 'saved', stamp: updated, analysis: validated } as const;
   }).immediate(); } catch (error) {
     if (error === mismatch) return { status: 'invalid' };

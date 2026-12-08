@@ -12,6 +12,8 @@ interface ResultRow { result: string }
 router.get('/me', (c) => {
   const me = c.get('user');
 
+  // One read snapshot for counts, evidence and streak across cooperating writers.
+  return db.transaction(()=>{
   const counts = db.prepare(`
     SELECT
       COUNT(*) AS total,
@@ -55,6 +57,7 @@ router.get('/me', (c) => {
     accuracy_games: accN,
     streak: streakKind ? { kind: streakKind, count: streak } : null,
   });
+  })();
 });
 
 export default router;

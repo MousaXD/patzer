@@ -63,6 +63,27 @@ describe('exact compact personal evidence cache',()=>{
     expect(cache.get(nullRow)).not.toBeNull();
     expect(cache.get(infinite)).toBeNull();
   });
+  it('binds SQLite text bytes even when distinct invalid UTF-8 decodes identically',()=>{
+    saveFixtureAnalysis(db,1);
+    const load=()=>read();
+    const before=load();
+    try{
+      // SQLite permits invalid bytes in TEXT. Both byte sequences are decoded
+      // by the JS driver into the same replacement character.
+      writer.exec("UPDATE analyses SET opening_name=CAST(X'80' AS TEXT) WHERE game_id=1");
+      const a=load();
+      writer.exec("UPDATE analyses SET opening_name=CAST(X'81' AS TEXT) WHERE game_id=1");
+      const b=load();
+      expect(a.opening_name).toBe(b.opening_name);
+      // Control the epoch solely in the digest fixture to isolate byte identity.
+      const sameStamp={...b,current_analysis_epoch:a.current_analysis_epoch};
+      expect(evidenceDigest(a,true)).not.toBeNull();
+      expect(evidenceDigest(sameStamp,true)).not.toBeNull();
+      expect(evidenceDigest(a,true)).not.toBe(evidenceDigest(sameStamp,true));
+      expect(evidenceDigest(a,true)).not.toBe(evidenceDigest({...a,evidence_bytes_opening_name:Buffer.from(a.opening_name!)} as UserAnalysisRow,true));
+      expect(evidenceDigest(before,true)).not.toBe(evidenceDigest(a,true));
+    }finally{saveFixtureAnalysis(db,1);}
+  });
   it('rejects signed and in-memory reuse across exact-byte ABA even with the same generation',async()=>{
     saveFixtureAnalysis(db,1);
     const original=read(), cache=new PersonalSummaryCache(2);
@@ -106,6 +127,21 @@ describe('exact compact personal evidence cache',()=>{
     expect(new PersonalSummaryCache(1).get(read())).toBeNull();
     saveFixtureAnalysis(db,1);
     expect(new PersonalSummaryCache(1).get(read())?.accuracy).toBe(100);
+  });
+  it('rejects stale analysis after source kind ABA and game ID reincarnation',()=>{
+    const insert=db.prepare("INSERT INTO games(id,user_id,source,pgn,user_color,result) VALUES(?,1,'imported','1. e4 e5 *','white','win')");
+    insert.run(10);insert.run(11);
+    try{
+      const kind=loadAnalysisGameSource(db,10)!;
+      const incarnation=loadAnalysisGameSource(db,11)!;
+      writer.exec("UPDATE games SET source='chesscom' WHERE id=10; UPDATE games SET source='imported' WHERE id=10; DELETE FROM games WHERE id=11");
+      insert.run(11);
+      expect(persistAnalysisSnapshotIfFresh(db,10,fixtureAnalysis(kind.pgn),kind,SCORING_VERSION).status).toBe('stale');
+      expect(persistAnalysisSnapshotIfFresh(db,11,fixtureAnalysis(incarnation.pgn),incarnation,SCORING_VERSION).status).toBe('stale');
+      saveFixtureAnalysis(db,10);saveFixtureAnalysis(db,11);
+      expect(new PersonalSummaryCache(2).get(read(10),db)?.accuracy).toBe(100);
+      expect(new PersonalSummaryCache(2).get(read(11),db)?.accuracy).toBe(100);
+    }finally{db.exec('DELETE FROM games WHERE id IN (10,11)');}
   });
   it('fences concurrent newer generation, same-stamp mutation ABA and delete/reinsert',()=>{
     const original=loadAnalysisGameSource(db,1)!;

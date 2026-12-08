@@ -254,6 +254,36 @@ db.exec(`
 `);
 
 installAnalysisEpochTriggers(db);
+// Source kind affects actor attribution. Explicit numeric ID reuse must
+// not resurrect a deleted game's old analysis authority. Retain only a
+// monotonic revision/epoch floor, not the deleted game's contents.
+db.exec(`
+  CREATE TABLE IF NOT EXISTS deleted_game_identity_floors (
+    game_id INTEGER PRIMARY KEY,
+    source_revision INTEGER NOT NULL,
+    analysis_epoch INTEGER NOT NULL
+  );
+  CREATE TRIGGER IF NOT EXISTS trg_games_source_kind_revision
+  AFTER UPDATE OF source ON games WHEN OLD.source IS NOT NEW.source
+  BEGIN UPDATE games SET source_revision=source_revision+1 WHERE id=NEW.id; END;
+  CREATE TRIGGER IF NOT EXISTS trg_games_identity_delete BEFORE DELETE ON games
+  BEGIN
+    INSERT INTO deleted_game_identity_floors(game_id,source_revision,analysis_epoch)
+    VALUES(OLD.id,OLD.source_revision,OLD.analysis_epoch)
+    ON CONFLICT(game_id) DO UPDATE SET
+      source_revision=MAX(source_revision,excluded.source_revision),
+      analysis_epoch=MAX(analysis_epoch,excluded.analysis_epoch);
+  END;
+  CREATE TRIGGER IF NOT EXISTS trg_games_identity_insert AFTER INSERT ON games
+  WHEN EXISTS(SELECT 1 FROM deleted_game_identity_floors WHERE game_id=NEW.id)
+  BEGIN
+    UPDATE games SET
+      source_revision=MAX(source_revision,(SELECT source_revision+1 FROM deleted_game_identity_floors WHERE game_id=NEW.id)),
+      analysis_epoch=MAX(analysis_epoch,(SELECT analysis_epoch+1 FROM deleted_game_identity_floors WHERE game_id=NEW.id))
+    WHERE id=NEW.id;
+  END;
+`);
+
 installAutoAnalysisJobs(db);
 db.exec(`CREATE TABLE IF NOT EXISTS analysis_personal_summaries (
   game_id INTEGER PRIMARY KEY REFERENCES analyses(game_id) ON DELETE CASCADE,

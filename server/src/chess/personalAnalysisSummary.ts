@@ -3,7 +3,7 @@
 // use a matching revision as a substitute for validating the actual bytes.
 import type Database from 'better-sqlite3';
 import { createHash,createHmac,timingSafeEqual } from 'node:crypto';
-import { admitUserAnalysis, hasMeasuredAccuracy, measuredUserAccuracy, USER_ANALYSIS_COLUMNS,CURRENT_USER_EVIDENCE_SQL,type UserAnalysisRow } from './currentUserAnalysis.js';
+import { admitUserAnalysis, hasMeasuredAccuracy, measuredUserAccuracy, USER_ANALYSIS_COLUMNS,EVIDENCE_TEXT_COLUMNS,CURRENT_USER_EVIDENCE_SQL,type UserAnalysisRow } from './currentUserAnalysis.js';
 import { phaseFor, hasBackRankSignature } from './phases.js';
 import { isPuzzleMove, puzzleLine } from './gamePuzzles.js';
 import { CLASSIFICATION_ORDER,SCORING_VERSION } from './classifier.js';
@@ -47,17 +47,24 @@ const fields = [
 ] as const satisfies readonly (keyof UserAnalysisRow)[];
 
 export type PersonalEvidenceInput=UserAnalysisRow;
-export function evidenceDigest(row: PersonalEvidenceInput): string | null {
-  const hash=createHash('sha256').update('patzer-exact-evidence-v5\0');
-  let chars=0;
+export function evidenceDigest(row: PersonalEvidenceInput,requireSqlBytes=false): string | null {
+  const hash=createHash('sha256').update('patzer-exact-evidence-v6\0');
+  let bytes=0;
+  const rawRow=row as unknown as Record<string,unknown>;
   for (const field of fields) {
     const value=row[field];
     if (typeof value==='string') {
-      chars+=value.length;
-      if(chars>13_000_000) return null;
-      // SQLite text is UTF-8; use UTF-16LE to distinguish even malformed JS
-      // surrogate strings at this boundary. Length prefix separates fields.
-      hash.update('s'+value.length+':').update(value,'utf16le');
+      const key='evidence_bytes_'+field;
+      const actual=rawRow[key];
+      // Bind SQLite storage bytes, not the lossy decoded JS string. For
+      // canonical in-memory writes use the bytes SQLite will receive.
+      if(requireSqlBytes&&(!Object.hasOwn(EVIDENCE_TEXT_COLUMNS,field)||!Buffer.isBuffer(actual)))return null;
+      if(actual!==undefined&&(!Buffer.isBuffer(actual)||actual.toString('utf8')!==value))return null;
+      const raw=Buffer.isBuffer(actual)?actual:Buffer.from(value,'utf8');
+      if(raw.toString('utf8')!==value)return null;
+      bytes+=raw.length;
+      if(bytes>26_000_000)return null;
+      hash.update('s'+raw.length+':').update(raw);
     } else if(typeof value==='number') {
       hash.update('n'+(Object.is(value,-0)?'-0':String(value))+';');
     } else if(value===null) hash.update('z;');
@@ -131,7 +138,7 @@ function deriveValidated(row:PersonalEvidenceInput,analysis:AnalysisResult):Pers
 // database-only edit cannot bless arbitrary evidence or a forged summary:
 // the signature uses the installation's separately stored session secret,
 // domain-separated from session/grant signatures. Rotation causes cold misses.
-export const PERSONAL_SUMMARY_DOMAIN='patzer-personal-evidence-v5';
+export const PERSONAL_SUMMARY_DOMAIN='patzer-personal-evidence-v6';
 const registered=new WeakMap<Database.Database,{secret:string}>();
 const signedReaders=new WeakMap<Database.Database,Database.Statement>();
 export function registerPersonalSummaryDatabase(db:Database.Database,secret:string) {
@@ -196,7 +203,7 @@ export class PersonalSummaryCache {
     if(!Number.isSafeInteger(limit)||limit<1) throw new RangeError('invalid evidence cache limit');
   }
   get(row:UserAnalysisRow,db?:Database.Database):PersonalSummary|null {
-    const digest=evidenceDigest(row);
+    const digest=evidenceDigest(row,db!==undefined);
     if(!digest) return derive(row);
     const key=JSON.stringify([row.evidence_owner_id,row.game_id]);
     const existing=this.entries.get(key);
@@ -227,14 +234,14 @@ export function materializePersonalSummaryBatch(db:Database.Database,afterId=0,l
   let written=0,already=0,skipped=0;
   for(const {id} of ids) {
     const row=load.get(id) as UserAnalysisRow|undefined;
-    const digest=row&&evidenceDigest(row);
+    const digest=row&&evidenceDigest(row,true);
     if(!row||!digest){skipped++;continue;}
     if(signedSummary(db,row,digest)){already++;continue;}
     const value=derive(row);
     if(!value){skipped++;continue;}
     const saved=db.transaction(()=>{
       const latest=load.get(id) as UserAnalysisRow|undefined;
-      return !!latest&&evidenceDigest(latest)===digest&&writeSigned(db,row,digest,value);
+      return !!latest&&evidenceDigest(latest,true)===digest&&writeSigned(db,row,digest,value);
     }).immediate();
     if(saved)written++;else skipped++;
   }

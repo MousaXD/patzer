@@ -51,7 +51,7 @@ try {
     if (legacy) {
       const db = new Database(file);
       db.pragma('foreign_keys=OFF');
-      db.exec('DROP TRIGGER trg_games_source_revision; DROP TRIGGER trg_games_owner_revision; DROP TRIGGER trg_analysis_epoch_insert; DROP TRIGGER trg_analysis_epoch_update; DROP TRIGGER trg_analysis_epoch_delete; DROP TRIGGER trg_profiles_mcp_import_delete; DROP TRIGGER trg_profiles_mcp_import_link_revision; DROP TABLE analysis_personal_summaries; DROP TABLE mcp_import_grants');
+      db.exec('DROP TRIGGER trg_games_identity_insert; DROP TRIGGER trg_games_identity_delete; DROP TRIGGER trg_games_source_kind_revision; DROP TABLE deleted_game_identity_floors; DROP TRIGGER trg_games_source_revision; DROP TRIGGER trg_games_owner_revision; DROP TRIGGER trg_analysis_epoch_insert; DROP TRIGGER trg_analysis_epoch_update; DROP TRIGGER trg_analysis_epoch_delete; DROP TRIGGER trg_profiles_mcp_import_delete; DROP TRIGGER trg_profiles_mcp_import_link_revision; DROP TABLE analysis_personal_summaries; DROP TABLE mcp_import_grants');
       for (const [table, column] of [['profiles', 'mcp_import_link_revision'], ['games', 'analysis_epoch'], ['games', 'source_revision'], ['analyses', 'source_hash'],
         ['analyses', 'source_revision'], ['analyses', 'analysis_generation']]) db.exec(`ALTER TABLE ${table} DROP COLUMN ${column}`);
       const sql = db.prepare("SELECT sql FROM sqlite_master WHERE name='games'").get().sql;
@@ -72,7 +72,7 @@ try {
   const epochUpgrade=join(scratch,'epoch-upgrade.db');
   seed(epochUpgrade);
   let epochDb=new Database(epochUpgrade);
-  epochDb.exec('DROP TRIGGER trg_analysis_epoch_insert; DROP TRIGGER trg_analysis_epoch_update; DROP TRIGGER trg_analysis_epoch_delete; ALTER TABLE games DROP COLUMN analysis_epoch');
+  epochDb.exec('DROP TRIGGER trg_analysis_epoch_insert; DROP TRIGGER trg_analysis_epoch_update; DROP TRIGGER trg_analysis_epoch_delete; DROP TRIGGER trg_games_identity_insert; DROP TRIGGER trg_games_identity_delete; ALTER TABLE games DROP COLUMN analysis_epoch');
   epochDb.prepare('UPDATE analyses SET analysis_generation=7 WHERE game_id=1').run();
   const preEpoch=epochDb.prepare('SELECT * FROM analyses ORDER BY game_id').all();
   epochDb.close();
