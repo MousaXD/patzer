@@ -1,6 +1,7 @@
 import Database from 'better-sqlite3';
 import { config } from './config.js';
 import { widenGamesSourceCheck } from './dbMigrations.js';
+import { reconcileGoals } from './chess/goals.js';
 
 export const db = new Database(config.dbPath);
 db.pragma('journal_mode = WAL');
@@ -452,9 +453,9 @@ db.exec(`CREATE INDEX IF NOT EXISTS idx_games_external_id ON games(external_id)`
 db.exec(`CREATE INDEX IF NOT EXISTS idx_games_user_source_end ON games(user_id, source, end_time DESC)`);
 db.exec(`CREATE INDEX IF NOT EXISTS idx_games_user_opponent ON games(user_id, opponent_user_id)`);
 
-function pruneStaleRows(): void {
+export function pruneStaleRows(): void {
   try {
-    db.prepare(`UPDATE goals SET status='expired' WHERE status='active' AND datetime(completes_at) < datetime('now')`).run();
+    reconcileGoals(db);
     db.prepare(`DELETE FROM sessions WHERE datetime(expires_at) < datetime('now')`).run();
     db.prepare(`DELETE FROM auth_tokens WHERE used_at IS NOT NULL OR datetime(expires_at) < datetime('now')`).run();
     db.prepare(`DELETE FROM live_bot_games WHERE datetime(updated_at) < datetime('now','-14 days')`).run();

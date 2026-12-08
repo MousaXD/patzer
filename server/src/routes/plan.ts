@@ -9,25 +9,10 @@ import { db } from '../db.js';
 import { requireAuth } from '../auth/middleware.js';
 import { SCORING_VERSION } from '../chess/classifier.js';
 import type { Color } from '../types.js';
+import { computeProgress, reconcileGoals, parseMeta, CURRENT_ANALYSIS_SQL, type GoalKind, type GoalRow } from '../chess/goals.js';
 
 const router = new Hono();
 router.use('*', requireAuth);
-
-type GoalKind = 'puzzles_solve' | 'opening_play' | 'review_games' | 'accuracy' | 'win_streak';
-
-interface GoalRow {
-  id: number;
-  user_id: number;
-  kind: string;
-  title: string;
-  description: string;
-  target: number;
-  metadata: string | null;
-  status: 'active' | 'completed' | 'expired';
-  created_at: string;
-  completes_at: string;
-  completed_at: string | null;
-}
 
 interface GoalOut {
   id: number;
@@ -50,94 +35,6 @@ const ICON_BY_KIND: Record<GoalKind, string> = {
   accuracy: 'TrendingUp',
   win_streak: 'Flame',
 };
-
-// Progress based on engine quality must never use a row made obsolete by a
-// game edit or a legacy analysis without authoritative source provenance.
-// Reuse the same current-source gate as Insights and personal Training.
-const CURRENT_ANALYSIS_SQL = `a.scoring_version >= ? AND a.source_hash IS NOT NULL
-  AND a.source_revision = g.source_revision AND a.analysis_generation > 0`;
-
-function parseMeta(s: string | null): Record<string, unknown> | null {
-  if (!s) return null;
-  try { return JSON.parse(s) as Record<string, unknown>; } catch { return null; }
-}
-
-// Progress queries — each kind reads only events that happened on or after
-// the goal's creation timestamp. Goals are weekly snapshots; pre-existing
-// activity doesn't count toward the current week.
-function computeProgress(userId: number, row: GoalRow): number {
-  switch (row.kind as GoalKind) {
-    case 'puzzles_solve': {
-      const r = db.prepare(`
-        SELECT
-          (SELECT COUNT(*) FROM puzzle_attempts
-            WHERE user_id = ? AND solved = 1 AND created_at >= ? AND created_at < ?)
-          +
-          (SELECT COUNT(*) FROM tactics_attempts
-            WHERE user_id = ? AND solved = 1 AND created_at >= ? AND created_at < ?) AS c
-      `).get(userId, row.created_at, row.completes_at,
-        userId, row.created_at, row.completes_at) as { c: number };
-      return r.c;
-    }
-    case 'opening_play': {
-      const meta = parseMeta(row.metadata);
-      const eco = typeof meta?.eco === 'string' ? meta.eco : null;
-      const color = typeof meta?.color === 'string' ? meta.color : null;
-      if (!eco || !color) return 0;
-      const r = db.prepare(`
-        SELECT COUNT(*) AS c FROM games
-        WHERE user_id = ? AND eco = ? AND user_color = ?
-          AND result IN ('win', 'loss', 'draw') AND end_time IS NOT NULL
-          AND datetime(end_time) >= datetime(?) AND datetime(end_time) < datetime(?)
-      `).get(userId, eco, color, row.created_at, row.completes_at) as { c: number };
-      return r.c;
-    }
-    case 'review_games': {
-      const r = db.prepare(`
-        SELECT COUNT(*) AS c FROM analyses a
-        JOIN games g ON g.id = a.game_id
-        WHERE g.user_id = ? AND a.created_at >= ? AND a.created_at < ?
-          AND (${CURRENT_ANALYSIS_SQL})
-      `).get(userId, row.created_at, row.completes_at, SCORING_VERSION) as { c: number };
-      return r.c;
-    }
-    case 'accuracy': {
-      const meta = parseMeta(row.metadata);
-      const min = typeof meta?.min_accuracy === 'number' ? meta.min_accuracy : 75;
-      const r = db.prepare(`
-        SELECT COUNT(*) AS c FROM analyses a
-        JOIN games g ON g.id = a.game_id
-        WHERE g.user_id = ? AND a.created_at >= ? AND a.created_at < ?
-          AND (${CURRENT_ANALYSIS_SQL})
-          AND ((g.user_color='white' AND a.accuracy_white >= ?)
-            OR (g.user_color='black' AND a.accuracy_black >= ?))
-      `).get(userId, row.created_at, row.completes_at, SCORING_VERSION, min, min) as { c: number };
-      return r.c;
-    }
-    case 'win_streak': {
-      // A weekly goal is earned by the *best* run within its window, not the
-      // current ongoing run. Later losses must not erase a streak already
-      // achieved, especially if the player only opens Plan days afterward.
-      interface ResRow { result: string | null }
-      const rows = db.prepare(`
-        SELECT result FROM games
-        WHERE user_id = ? AND end_time IS NOT NULL
-          AND datetime(end_time) >= datetime(?) AND datetime(end_time) < datetime(?)
-          AND result IS NOT NULL
-        ORDER BY datetime(end_time) ASC, id ASC
-      `).all(userId, row.created_at, row.completes_at) as ResRow[];
-      let streak = 0;
-      let best = 0;
-      for (const g of rows) {
-        if (g.result === 'win') streak++;
-        else streak = 0;
-        if (streak > best) best = streak;
-      }
-      return best;
-    }
-  }
-  return 0;
-}
 
 // Pick which kinds to seed for this user. We always want 3-4 goals; choose
 // kinds that match the user's data so the plan feels personalized:
@@ -260,7 +157,7 @@ function listAndScore(userId: number): GoalOut[] {
   for (const r of rows) {
     // Completed goals are latched achievements, not live streaks. A later
     // loss cannot make a verified completion display 0 / target.
-    let progress = r.status === 'completed' ? r.target : computeProgress(userId, r);
+    let progress = r.status === 'completed' ? r.target : computeProgress(db, userId, r);
     let status = r.status;
     if (status === 'active' && progress >= r.target) {
       db.prepare(`UPDATE goals SET status='completed', completed_at=datetime('now') WHERE id = ?`).run(r.id);
@@ -295,43 +192,28 @@ function listAndScore(userId: number): GoalOut[] {
 
 router.get('/', (c) => {
   const me = c.get('user');
-  // Check the bounded activity *before* closing an overdue week. A player
-  // may have earned a goal during its window without opening Plan to see it.
-  const overdue = db.prepare(`SELECT id,user_id,kind,title,description,target,metadata,status,
-    created_at,completes_at,completed_at FROM goals
-    WHERE user_id = ? AND status = 'active' AND completes_at <= datetime('now')
-  `).all(me.id) as GoalRow[];
-  const closeOverdue = db.transaction(() => {
-    for (const row of overdue) {
-      if (computeProgress(me.id, row) >= row.target) {
-        // Exact success time is not stored for all goal kinds. The deadline
-        // is a grounded latest-possible completion time, not the read time.
-        db.prepare(`UPDATE goals SET status='completed', completed_at=completes_at
-          WHERE id=? AND user_id=? AND status='active'`).run(row.id, me.id);
-      } else {
-        db.prepare(`UPDATE goals SET status='expired'
-          WHERE id=? AND user_id=? AND status='active'`).run(row.id, me.id);
-      }
-    }
-  });
-  closeOverdue();
-  // A completed goal still within its week prevents duplicate auto-seeding.
-  const current = db.prepare(`SELECT COUNT(*) AS c FROM goals
-    WHERE user_id = ? AND (
-      status = 'active' OR (status = 'completed' AND completes_at > datetime('now'))
-    )`).get(me.id) as { c: number };
-  if (current.c === 0) {
-    insertSeeds(me.id, pickSeedGoals(me.id));
-  }
-  return c.json({ goals: listAndScore(me.id) });
+  const goals = db.transaction(() => {
+    reconcileGoals(db, me.id);
+    // A completed goal still within its week prevents duplicate auto-seeding.
+    const current = db.prepare(`SELECT COUNT(*) AS c FROM goals
+      WHERE user_id = ? AND (
+        status = 'active' OR (status = 'completed' AND completes_at > datetime('now'))
+      )`).get(me.id) as { c: number };
+    if (current.c === 0) insertSeeds(me.id, pickSeedGoals(me.id));
+    return listAndScore(me.id);
+  }).immediate();
+  return c.json({ goals });
 });
 
 router.post('/regenerate', (c) => {
   const me = c.get('user');
-  // Mark prior active goals as expired (preserves history of completed ones).
-  db.prepare(`UPDATE goals SET status='expired' WHERE user_id = ? AND status = 'active'`).run(me.id);
-  insertSeeds(me.id, pickSeedGoals(me.id));
-  return c.json({ goals: listAndScore(me.id) });
+  // Reconcile earned work first, and commit the replacement plan together.
+  const goals = db.transaction(() => {
+    reconcileGoals(db, me.id, true);
+    insertSeeds(me.id, pickSeedGoals(me.id));
+    return listAndScore(me.id);
+  }).immediate();
+  return c.json({ goals });
 });
 
 export default router;

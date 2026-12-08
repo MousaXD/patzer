@@ -49,6 +49,35 @@ afterAll(() => {
 });
 
 describe('weekly Plan uses real play and training progress', () => {
+
+  it('maintenance reconciles overdue earned goals before expiring them', async () => {
+    const { pruneStaleRows } = await import('../src/db.js');
+    db.prepare(`INSERT INTO goals(user_id,kind,title,description,target,status,created_at,completes_at)
+      VALUES(4,'win_streak','Maintenance goal','Past week',1,'active',datetime('now','-9 days'),datetime('now','-2 days'))`).run();
+    db.prepare(`INSERT INTO games(id,user_id,source,pgn,white,black,result,end_time,user_color)
+      VALUES(4401,4,'played','','Other Player','Bot','win',datetime('now','-4 days'),'white')`).run();
+    pruneStaleRows();
+    expect(db.prepare("SELECT status FROM goals WHERE title='Maintenance goal'").get()).toEqual({status:'completed'});
+    pruneStaleRows();
+    expect(db.prepare("SELECT status FROM goals WHERE title='Maintenance goal'").get()).toEqual({status:'completed'});
+  });
+
+  it('regenerate latches earned goals and rolls back closure when seeding fails', async () => {
+    db.prepare(`INSERT INTO goals(user_id,kind,title,description,target,status,created_at,completes_at)
+      VALUES(4,'win_streak','Earned before regenerate','Current week',1,'active',datetime('now','-1 day'),datetime('now','+6 days'))`).run();
+    db.prepare(`INSERT INTO games(id,user_id,source,pgn,white,black,result,end_time,user_color)
+      VALUES(4402,4,'played','','Other Player','Bot','win',datetime('now','-1 hour'),'white')`).run();
+    db.exec("CREATE TRIGGER fail_goal_seed BEFORE INSERT ON goals WHEN NEW.user_id=4 BEGIN SELECT RAISE(ABORT,'injected seed failure'); END");
+    try {
+      const response=await plan.request('/regenerate',{method:'POST',headers:{Cookie:cookie(4)}});
+      expect(response.status).toBe(500);
+      expect(db.prepare("SELECT status FROM goals WHERE title='Earned before regenerate'").get()).toEqual({status:'active'});
+    } finally { db.exec('DROP TRIGGER fail_goal_seed'); }
+    const response=await plan.request('/regenerate',{method:'POST',headers:{Cookie:cookie(4)}});
+    expect(response.status).toBe(200);
+    expect(db.prepare("SELECT status FROM goals WHERE title='Earned before regenerate'").get()).toEqual({status:'completed'});
+  });
+
   it('credits one solved Lichess tactic plus one solved personal puzzle without double counting', async () => {
     db.prepare(`INSERT INTO goals
       (user_id,kind,title,description,target,status,created_at,completes_at)
