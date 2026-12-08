@@ -90,13 +90,15 @@ export function parseChessApiResponse(body: unknown, fen: string): EngineMultiEv
   }
 
   const sign = fen.split(' ')[1] === 'b' ? -1 : 1;
-  const rawMate = j.mate == null ? null : Number(j.mate);
+  const numeric=(value:unknown):number=>typeof value==='number'?value:
+    typeof value==='string'&&/^[+-]?\d+$/.test(value.trim())?Number(value):NaN;
+  const rawMate = j.mate == null ? null : numeric(j.mate);
   // A zero-distance mate can only be a terminal checkmate, already handled by
   // terminalEval (which returns no best move). Fractional mate lengths are
   // likewise invalid; neither can be promoted into a winning score.
   const mate = rawMate !== null && Number.isSafeInteger(rawMate) && rawMate !== 0 && Math.abs(rawMate) <= 999 ? rawMate * sign : null;
   if(rawMate!==null&&mate===null)throw new Error('chessapi: no score (invalid mate)');
-  const rawCp = j.centipawns == null ? null : Number(j.centipawns);
+  const rawCp = j.centipawns == null ? null : numeric(j.centipawns);
   const cp = mate === null && rawCp !== null && Number.isSafeInteger(rawCp) && Math.abs(rawCp)<=100_000 ? rawCp * sign : null;
   if (cp === null && mate === null) throw new Error('chessapi: no score');
 
@@ -113,7 +115,7 @@ export function parseChessApiResponse(body: unknown, fen: string): EngineMultiEv
       pv.push(u);
     }
   }
-  const depth = j.depth == null ? 0 : Number(j.depth);
+  const depth = j.depth == null ? 0 : numeric(j.depth);
   if (!Number.isSafeInteger(depth) || depth < 0) throw new Error('chessapi: invalid depth');
   return { cp, mate, bestMoveUci: move, pv, depth, candidates: [{ cp, mate, pv, multipv: 1 }] };
 }

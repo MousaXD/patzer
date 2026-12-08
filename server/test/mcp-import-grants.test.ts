@@ -101,6 +101,19 @@ describe('provider-bound public import grant',()=>{
    expect(fetchMock).not.toHaveBeenCalled();
    expect((await request(body,body.length)).status).toBe(200);
  });
+ it('rejects legacy link ABA while bounded consent stream is pending',async()=>{
+   const bytes=new TextEncoder().encode(JSON.stringify(importBody));
+   let entered!:()=>void, controller!:ReadableStreamDefaultController<Uint8Array>;
+   const ready=new Promise<void>(resolve=>{entered=resolve;});
+   const stream=new ReadableStream<Uint8Array>({start(c){controller=c;},pull(){entered();}},{highWaterMark:0});
+   const pending=app.request(base+'/api/games/import/chesscom',{method:'POST',headers:{Host:'127.0.0.1:8800','X-Requested-With':'patzer','X-Patzer-MCP':'legacy-v1',Cookie:owner,'Content-Type':'application/json','Content-Length':String(bytes.length)},body:stream,duplex:'half'} as RequestInit & {duplex:'half'},env);
+   await ready;
+   writer.exec("UPDATE profiles SET chesscom_username='public_b' WHERE user_id=1; UPDATE profiles SET chesscom_username='public_a' WHERE user_id=1");
+   controller.enqueue(bytes);controller.close();
+   expect((await pending).status).toBe(403);
+   expect(fetchMock).not.toHaveBeenCalled();expect(count()).toBe(0);
+   expect((await req('/api/games/import/chesscom','POST',{'X-Patzer-MCP':'legacy-v1',Cookie:owner},importBody)).status).toBe(200);
+ });
  it('rejects a reported win after an automatic draw and illegal continuation beyond fivefold',async()=>{
    const g=await grant();
    const shuffle='1. Nf3 Nf6 2. Ng1 Ng8 3. Nf3 Nf6 4. Ng1 Ng8 5. Nf3 Nf6 6. Ng1 Ng8 7. Nf3 Nf6 8. Ng1 Ng8';

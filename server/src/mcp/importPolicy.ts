@@ -14,8 +14,9 @@ export function parseMcpImport(provider:ImportProvider,body:unknown) {
   }).strict().safeParse(body);
 }
 type ValidatedImportBody={username:string;limit:number;confirm_import:true};
+type ValidatedImportAuthority={owner:number;provider:ImportProvider;username:string;revision:number};
 declare module 'hono' {
-  interface ContextVariableMap { validatedMcpImport:ValidatedImportBody|undefined }
+  interface ContextVariableMap { validatedMcpImport:ValidatedImportBody|undefined; validatedMcpImportAuthority:ValidatedImportAuthority|undefined }
 }
 // The declared HTTP framing is not sufficient for synthetic/internal Request
 // adapters. Consume once, with actual byte and time bounds, then pass the
@@ -48,11 +49,19 @@ export async function admitMcpImport(c:Context,owner:number):Promise<Response|nu
   if(!provider || !localImportEnabled() || !directLocalMcpRequest(c) || c.req.header('Origin')!==undefined
     || c.req.header('X-Requested-With')!=='patzer' || !length || !/^\d+$/.test(length) || Number(length)>4096)
     return c.json({error:'mcp_import_unavailable'},403);
+  // Capture link authority before any asynchronous consent body read.
+  const captured=c.get('validatedMcpImportAuthority');
+  const linked=linkedImportAccount(owner,provider);
+  if(!linked || (captured && (captured.owner!==owner || captured.provider!==provider || captured.username!==linked.username || captured.revision!==linked.revision)))
+    return c.json({error:'linked_account_mismatch'},403);
+  const authority=captured??{owner,provider,...linked};
   const parsed=parseMcpImport(provider,c.get('validatedMcpImport')??await readImportBody(c,Number(length)));
   if(!parsed.success) return c.json({error:'invalid_import_consent'},400);
-  if(linkedImportAccount(owner,provider)?.username!==parsed.data.username.toLowerCase())
+  const current=linkedImportAccount(owner,provider);
+  if(!current || current.revision!==authority.revision || current.username!==authority.username || authority.username!==parsed.data.username.toLowerCase())
     return c.json({error:'linked_account_mismatch'},403);
   c.set('validatedMcpImport',parsed.data);
+  c.set('validatedMcpImportAuthority',authority);
   return null;
 }
 
@@ -70,7 +79,8 @@ export function mcpImportPermit(c:Context,owner:number,provider:ImportProvider,u
   if(!scoped&&!legacy) return undefined;
   const confirmed=c.get('validatedMcpImport');
   if(!confirmed||confirmed.confirm_import!==true||confirmed.username.toLowerCase()!==username.toLowerCase())throw Error('mcp_import_revoked');
-  const linked=linkedImportAccount(owner,provider);
+  const linked=c.get('validatedMcpImportAuthority');
+  if(!linked || linked.owner!==owner || linked.provider!==provider || linked.username!==username.toLowerCase())throw Error('mcp_import_revoked');
   const expires=performance.now()+60_000;
   const deadline=AbortSignal.timeout(60_000);
   const controller=new AbortController();

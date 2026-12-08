@@ -57,6 +57,15 @@ describe('hosted engine chess legality', () => {
     }
   });
 
+  it('does not coerce booleans, empty strings, arrays or objects into scores or depths', () => {
+    for(const value of [true,false,'','  ',[],[0],{},'0x0']){
+      expect(()=>parseChessApiResponse({move:'e2e4',centipawns:value},start)).toThrow('no score');
+      expect(()=>parseChessApiResponse({move:'e2e4',mate:value},start)).toThrow('no score');
+      expect(()=>parseChessApiResponse({move:'e2e4',centipawns:0,depth:value},start)).toThrow('invalid depth');
+    }
+    expect(parseChessApiResponse({move:'e2e4',centipawns:'0',depth:'12'},start)).toMatchObject({cp:0,depth:12});
+  });
+
   it('rejects malformed declared depths instead of reporting impossible search budgets', () => {
     for (const depth of [-1, 2.5, 'NaN', 'Infinity', 1e308]) {
       expect(() => parseChessApiResponse({ move: 'e2e4', centipawns: 30, depth }, start), String(depth))
