@@ -139,7 +139,7 @@ describe('exact compact personal evidence cache',()=>{
     const page=async()=>{
       const response=await library.request('/?limit=1',{headers:{Cookie:cookie}});
       expect(response.status).toBe(200);
-      const body=await response.json();
+      const body=await response.json() as {games:unknown[]};
       return body.games[0];
     };
     try {
