@@ -12,6 +12,7 @@ import { importPgnArchive, MAX_PGN_ARCHIVE_BYTES, PgnImportError } from '../ches
 import { getHistoryStatus, startHistoryImport } from '../chess/historyImportJobs.js';
 import { SCORING_VERSION } from '../chess/classifier.js';
 import { admitStoredAnalysis, loadAnalysisSnapshot } from '../chess/analysisSource.js';
+import { admitUserAnalysis, hasMeasuredAccuracy, USER_ANALYSIS_COLUMNS, CURRENT_USER_EVIDENCE_SQL, type UserAnalysisRow } from '../chess/currentUserAnalysis.js';
 import { Chess } from 'chess.js';
 import { clearLiveBotGame, loadLiveBotGame, resumableSummary } from '../chess/liveBotGames.js';
 
@@ -26,19 +27,20 @@ const searchFold = (value: string) => value.normalize('NFC').toLowerCase();
 db.function('patzer_unicode_search_fold', {deterministic:true},
   (value: unknown) => searchFold(String(value ?? '')));
 
-router.get('/', (c) => {
+router.get('/', (c) => db.transaction(() => {
   const user = c.get('user');
   const query = parseGameListQuery(new URL(c.req.url).searchParams);
   if (!query) return c.json({ error: 'invalid_input' }, 400);
   const anchor = query.cursor ? decodeGameListCursor(user.id,query) : null;
   if (query.cursor && !anchor) return c.json({error:'invalid_cursor'},400);
 
-  // Both queries enforce user ownership. Stale analyses are not "analyzed".
+  // Both queries enforce user ownership. The analysis filter is a cheap
+  // stamped-candidate filter; only exact admitted page rows expose scores.
   const filters: string[] = ['g.user_id = ?'];
   const params: (string | number)[] = [user.id];
-  // Lightweight revision/provenance gate for paginated summaries. A PGN edit
-  // invalidates the displayed score immediately, even after a v9->v10
-  // aggregation migration. Full source/PGN replay remains in GET /:id.
+  // Candidate-only filter/count avoids scanning and replaying an entire
+  // library on every page. Numeric projection below independently admits
+  // each bounded visible row in this same SQLite read snapshot.
   const usableAnalysisSql = `a.game_id IS NOT NULL AND a.scoring_version >= ?
     AND a.source_hash IS NOT NULL AND a.source_revision = g.source_revision
     AND a.analysis_generation > 0`;
@@ -128,18 +130,33 @@ router.get('/', (c) => {
     ORDER BY ${order}
     LIMIT ? OFFSET ?
   `).all(SCORING_VERSION, SCORING_VERSION, SCORING_VERSION, SCORING_VERSION, SCORING_VERSION,
-    ...pageParams, query.limit + 1, anchor ? 0 : query.offset) as {id:number;end_time:string|null}[];
-  const visible = rows.slice(0, query.limit);
+    ...pageParams, query.limit + 1, anchor ? 0 : query.offset) as {id:number;end_time:string|null;analyzed:number;accuracy_white:number|null;accuracy_black:number|null;performance_white:number|null;performance_black:number|null}[];
+  const evidenceRow = db.prepare(`SELECT ${USER_ANALYSIS_COLUMNS}
+    FROM games g JOIN analyses a ON a.game_id=g.id
+    WHERE g.id=? AND g.user_id=? AND (${CURRENT_USER_EVIDENCE_SQL})`);
+  const visible = rows.slice(0, query.limit).map(row=>{
+    const candidate=row.analyzed;
+    const evidence=candidate ? evidenceRow.get(row.id,user.id) as UserAnalysisRow|undefined : undefined;
+    const admitted=evidence ? admitUserAnalysis(evidence) : null;
+    const analysis=admitted?.status==='valid' ? admitted.analysis : null;
+    const complete=!!analysis && analysis.moves.every(m=>m.eval_before_cp!==null&&m.eval_after_cp!==null);
+    const white=complete&&hasMeasuredAccuracy(analysis!.moves,'white');
+    const black=complete&&hasMeasuredAccuracy(analysis!.moves,'black');
+    return {...row,analysis_candidate:candidate,analyzed:complete?1:0,
+      analysis_status:analysis ? (complete?'valid':'partial') : candidate?'invalid_or_stale':'unavailable',
+      accuracy_white:white?analysis!.accuracy_white:null, accuracy_black:black?analysis!.accuracy_black:null,
+      performance_white:white?analysis!.performance_white:null, performance_black:black?analysis!.performance_black:null};
+  });
   const hasMore = rows.length > query.limit;
   const last = visible.at(-1);
   return c.json({
-    games: visible, total: total.n,
+    games: visible, total: total.n, analysis_filter_basis: 'stamped_candidates',
     limit: query.limit, offset: query.offset,
     has_more: hasMore,
     next_cursor: hasMore && last ? encodeGameListCursor(user.id,query,
       {endTime:last.end_time,id:last.id,maxId}) : null,
   });
-});
+})());
 
 // Compact, account-scoped opening discovery for the Game Library. Query only
 // stored classifications, never infer an opening or a result from a PGN here.

@@ -1313,7 +1313,7 @@ function GameCard({ g, accountId, starredOnly, focusLinkRef, restoreKeyboardFocu
           </div>
         ) : (
           <span className="badge hidden shrink-0 gap-1 bg-chesscom-100 text-chesscom-500 dark:bg-chesscom-700 dark:text-chesscom-300 sm:inline-flex">
-            <BookOpen aria-hidden="true" className="h-3 w-3" /> {t('review.analyze', { defaultValue: 'Analyze' })}
+            <BookOpen aria-hidden="true" className="h-3 w-3" /> {g.analysis_candidate ? t('review.reanalyze', {defaultValue:'Re-analyze'}) : t('review.analyze', { defaultValue: 'Analyze' })}
           </span>
         )}
       </Link>
@@ -1322,7 +1322,7 @@ function GameCard({ g, accountId, starredOnly, focusLinkRef, restoreKeyboardFocu
           {g.analyzed && g.user_color
             ? `${t('review.accuracy')}: ${fmtAccuracy(g.user_color === 'black' ? g.accuracy_black : g.accuracy_white)}`
             : g.analyzed ? t('review.analysisReady', { defaultValue: 'Analysis available' })
-              : t('review.notAnalyzed', { defaultValue: 'Not reviewed yet' })}
+              : g.analysis_candidate ? t('review.reanalyze', {defaultValue:'Re-analyze'}) : t('review.notAnalyzed', { defaultValue: 'Not reviewed yet' })}
         </span>
       {g.analyzed && g.end_time && g.result !== '*' && g.result !== 'ongoing' ? (
         <Link to={`/review/${g.id}?practice=1`}

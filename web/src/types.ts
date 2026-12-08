@@ -86,6 +86,8 @@ export interface GameRow {
   end_time: string;
   user_color: 'white' | 'black' | null;
   analyzed: number;
+  analysis_candidate?: number;
+  analysis_status?: 'valid' | 'partial' | 'invalid_or_stale' | 'unavailable';
   accuracy_white: number | null;
   accuracy_black: number | null;
   performance_white: number | null;

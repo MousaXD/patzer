@@ -81,11 +81,10 @@ describe('20,000-game isolated API regression', () => {
     expect(oldest.games[0]?.id).toBe(last.games.at(-1)?.id);
   });
 
-  it('filters current-version analyses and returns null for stale/unscored games', async () => {
+  it('filters stamped candidates but does not expose fabricated scores from them', async () => {
     const analyzed = await list('/?analyzed=1&limit=1');
     expect(analyzed.total).toBe(5_000);
-    expect(analyzed.games[0]?.analyzed).toBe(1);
-    expect(analyzed.games[0]?.accuracy_white).toBe(83);
+    expect(analyzed.games[0]).toMatchObject({analysis_candidate:1,analyzed:0,accuracy_white:null,analysis_status:'invalid_or_stale'});
     const missing = await list('/?analyzed=0&limit=1');
     expect(missing.total).toBe(15_000);
     expect(missing.games[0]?.analyzed).toBe(0);

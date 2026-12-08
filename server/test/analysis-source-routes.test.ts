@@ -222,6 +222,8 @@ suite('actual authenticated Hono engine-source cache, bounded Stockfish depth 8'
     const accuracy = genuine.analysis.accuracy_white === 50 ? 60 : 50;
     db.prepare('UPDATE analyses SET accuracy_white = ? WHERE game_id = 5').run(accuracy);
     expect(await readDetail()).toMatchObject({ analysis: null, analysis_status: 'invalid', analysis_stale: true });
+    const list = await (await games('/?limit=10', {headers:{Cookie:cookie}})).json() as {games:{id:number}[]};
+    expect(list.games.find(g=>g.id===5)).toMatchObject({analysis_candidate:1,analyzed:0,accuracy_white:null});
     const repaired = await post(5);
     expect(repaired.status).toBe(200);
     const repairedBody = await repaired.json() as { cached: boolean; analysis: { analysis_generation: number } };

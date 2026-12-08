@@ -203,10 +203,11 @@ describe('platform API with 1,200 isolated synthetic games plus another user', (
 
   it('applies structured filters and current-version analysis coverage', async () => {
     const response = await get('/?source=chesscom&time_class=rapid&result=win&analyzed=1&limit=200');
-    const data = await response.json() as { total: number; games: { analyzed: number }[] };
+    const data = await response.json() as { total: number; analysis_filter_basis:string; games: { analyzed: number; analysis_candidate:number;accuracy_white:number|null }[] };
+    expect(data.analysis_filter_basis).toBe('stamped_candidates');
     expect(data.total).toBe(100);
     expect(data.games).toHaveLength(100);
-    expect(data.games.every((g) => g.analyzed === 1)).toBe(true);
+    expect(data.games.every((g) => g.analysis_candidate === 1 && g.analyzed === 0 && g.accuracy_white===null)).toBe(true);
     const without = await get('/?analyzed=0&bookmarked=1');
     expect((await without.json() as typeof data).total).toBe(60);
     const literal = await get('/?q=%25');
