@@ -13,10 +13,11 @@ vi.mock('../lib/sounds', () => ({ soundForMove: vi.fn(), inferMoveFlagsFromSan: 
 vi.mock('../components/BetaBadge', () => ({ default: () => null }));
 vi.mock('../components/TacticsPuzzles', () => ({ default: () => null }));
 vi.mock('../components/CoachPanel', () => ({ default: () => null }));
-vi.mock('../components/ChessBoard', () => ({ default: ({ onMove }: { onMove: (uci: string) => void }) => (
+vi.mock('../components/ChessBoard', () => ({ default: ({ onMove, fen, movable }: { onMove: (uci: string) => void; fen: string; movable: boolean }) => (
   <>
-    <button type="button" onClick={() => onMove('e2e4')}>Play e4</button>
-    <button type="button" onClick={() => onMove('g1f3')}>Play Nf3</button>
+    <output data-testid="board-fen">{fen}</output>
+    <button type="button" disabled={!movable} onClick={() => onMove('e2e4')}>Play e4</button>
+    <button type="button" disabled={!movable} onClick={() => onMove('g1f3')}>Play Nf3</button>
   </>
 ) }));
 
@@ -117,6 +118,68 @@ describe('personal puzzle attempt persistence', () => {
     expect(mocks.post.mock.calls[0]?.[1]).toMatchObject({ source_revision: 0, analysis_generation: 1, step: 0, uci: 'g1f3' });
     expect(screen.queryByText('train.puzzles.wrong')).toBeNull();
     expect(screen.queryByRole('button', { name: 'train.puzzles.hint' })).toBeNull();
+  });
+
+  it.each([
+    { label: 'null verdict', response: { ok: null, engine: false }, error: undefined },
+    { label: 'legacy engine failure', response: { ok: false, engine: false }, error: undefined },
+    { label: 'contradictory engine failure', response: { ok: true, engine: false }, error: undefined },
+    { label: 'malformed verdict', response: {}, error: undefined },
+    { label: 'network failure', response: undefined, error: new Error('offline') },
+    { label: 'busy engine', response: undefined, error: Object.assign(new Error('already_analyzing'), { status: 429 }) },
+  ])('keeps the first attempt clean and retryable after $label', async ({ response, error }) => {
+    if (error) mocks.post.mockRejectedValueOnce(error);
+    else mocks.post.mockResolvedValueOnce(response);
+    mocks.post.mockResolvedValueOnce({ ok: true })
+      .mockResolvedValueOnce({ counted: true, done: true, due_on: null });
+    mount();
+    fireEvent.click(await screen.findByRole('button', { name: 'Play Nf3' }));
+    await screen.findByText(/Move check unavailable/);
+    expect(screen.getByTestId('board-fen').textContent).toBe(puzzle.fen);
+    expect((screen.getByRole('button', { name: 'Play Nf3' }) as HTMLButtonElement).disabled).toBe(false);
+    expect(screen.queryByText('train.puzzles.wrong')).toBeNull();
+    expect(mocks.post).toHaveBeenCalledTimes(1);
+    expect(mocks.post.mock.calls[0]?.[0]).toBe('/api/train/check');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Play Nf3' }));
+    await screen.findByText('train.mine.learned');
+    expect(screen.queryByText(/Move check unavailable/)).toBeNull();
+    expect(mocks.post).toHaveBeenCalledTimes(3);
+    expect(mocks.post.mock.calls[1]).toEqual(mocks.post.mock.calls[0]);
+    expect(mocks.post.mock.calls[2]).toEqual(['/api/train/attempt', expect.objectContaining({
+      game_id: 101, ply: 1, solved: true, attempted_uci: 'g1f3',
+      source_revision: 0, analysis_generation: 1,
+    })]);
+  });
+
+  it('retries the receipt for an accepted alternative with the actual attempted move', async () => {
+    mocks.post.mockResolvedValueOnce({ ok: true })
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce({ counted: true, done: true, due_on: null });
+    mount();
+    fireEvent.click(await screen.findByRole('button', { name: 'Play Nf3' }));
+    await screen.findByRole('alert');
+    expect(mocks.post.mock.calls[1]).toEqual(['/api/train/attempt', expect.objectContaining({
+      solved: true, attempted_uci: 'g1f3',
+    })]);
+    fireEvent.click(screen.getByRole('button', { name: 'Retry saving' }));
+    await screen.findByText('train.mine.learned');
+    expect(mocks.post.mock.calls[2]).toEqual(mocks.post.mock.calls[1]);
+  });
+
+  it('records an explicitly inferior alternative once, even after a later correct move', async () => {
+    mocks.post.mockResolvedValueOnce({ ok: false })
+      .mockResolvedValueOnce({ counted: true, done: false, due_on: '2026-11-13' });
+    mount();
+    fireEvent.click(await screen.findByRole('button', { name: 'Play Nf3' }));
+    await screen.findByText('train.puzzles.wrong');
+    await screen.findByText('train.mine.comesBack');
+    expect(mocks.post.mock.calls[1]).toEqual(['/api/train/attempt', expect.objectContaining({
+      solved: false, attempted_uci: 'g1f3',
+    })]);
+    fireEvent.click(screen.getByRole('button', { name: 'Play e4' }));
+    await screen.findByText('Correct!');
+    expect(mocks.post).toHaveBeenCalledTimes(2);
   });
 
   it('retries the same failed first attempt instead of changing its outcome', async () => {

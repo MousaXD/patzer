@@ -219,7 +219,7 @@ function FromYourGames({ onPuzzles }: { onPuzzles: () => void }) {
 // 'play': your move; 'checking': the engine looks at a move that isn't the
 // line's; 'wrong': a wrong try, the board went back; 'solved': done;
 // 'shown': "show me" plays the rest of the line.
-type Status = 'play' | 'checking' | 'wrong' | 'solved' | 'shown';
+type Status = 'play' | 'checking' | 'unavailable' | 'wrong' | 'solved' | 'shown';
 
 interface AttemptResult { counted: boolean; done: boolean; due_on: string | null }
 interface AttemptPayload {
@@ -296,7 +296,7 @@ function OwnPuzzle({ puzzle, onNext, onLeaveUnsaved }: { puzzle: Puzzle; onNext:
 
   const pos = useMemo(() => positionAt(line, n), [line, n]);
   const done = n >= puzzle.line.length;
-  const yourTurn = !done && saveState !== 'stale' && n % 2 === 0 && (status === 'play' || status === 'wrong');
+  const yourTurn = !done && saveState !== 'stale' && n % 2 === 0 && (status === 'play' || status === 'wrong' || status === 'unavailable');
 
   function send(solved: boolean, attempted?: string) {
     if (attemptRef.current) return;
@@ -313,9 +313,9 @@ function OwnPuzzle({ puzzle, onNext, onLeaveUnsaved }: { puzzle: Puzzle; onNext:
     setClean(false);
     send(false, attempted);
   }
-  function solve() {
+  function solve(attempted: string) {
     setStatus('solved');
-    if (clean) send(true, puzzle.line[0]);
+    if (clean) send(true, attempted);
   }
 
   // The opponent's replies after a short pause — and, after "show me", yours.
@@ -352,6 +352,12 @@ function OwnPuzzle({ puzzle, onNext, onLeaveUnsaved }: { puzzle: Puzzle; onNext:
     lose(n === 0 ? uci : undefined);
   }
 
+  function unavailable() {
+    setTrying(null);
+    setBoardKey((k) => k + 1);
+    setStatus('unavailable');
+  }
+
   function onMove(uci: string) {
     if (!yourTurn) { setBoardKey((k) => k + 1); return; }
     if (isLineMove(uci)) {
@@ -359,7 +365,7 @@ function OwnPuzzle({ puzzle, onNext, onLeaveUnsaved }: { puzzle: Puzzle; onNext:
       setHint('none');
       if (n + 1 >= puzzle.line.length) {
         setN(puzzle.line.length);
-        solve();
+        solve(n === 0 ? uci : puzzle.line[0]!);
       } else {
         setStatus('play');
         setN(n + 1);
@@ -380,18 +386,19 @@ function OwnPuzzle({ puzzle, onNext, onLeaveUnsaved }: { puzzle: Puzzle; onNext:
     const tried = { san: m.san, fen: chess.fen(), lastMove: [m.from, m.to] as [string, string] };
     setTrying(tried);
     setStatus('checking');
-    api.post<{ ok: boolean }>('/api/train/check', {
+    api.post<{ ok: boolean | null; engine?: boolean }>('/api/train/check', {
       game_id: puzzle.game_id, ply: puzzle.ply,
       source_revision: puzzle.source_revision, analysis_generation: puzzle.analysis_generation,
       step: n, uci,
     })
       .then((r) => {
-        if (!r.ok) { wrong(uci); return; }
+        if (r?.engine === false || (r?.ok !== true && r?.ok !== false)) { unavailable(); return; }
+        if (r.ok === false) { wrong(uci); return; }
         soundForMove(inferMoveFlagsFromSan(tried.san));
         setTrying(null);
         setAlt(tried);
         setHint('none');
-        solve();
+        solve(m.lan);
       })
       .catch((error: unknown) => {
         if (isObsoletePuzzleError(error)) {
@@ -400,12 +407,13 @@ function OwnPuzzle({ puzzle, onNext, onLeaveUnsaved }: { puzzle: Puzzle; onNext:
           setBoardKey((k) => k + 1);
           setSaveState('stale');
           void qc.invalidateQueries({ queryKey: ['train-stats', user?.id] });
-        } else wrong(uci);
+        } else unavailable();
       });
   }
 
   function showHint() {
     lose();
+    if (status === 'unavailable') setStatus('play');
     setHint(hint === 'none' ? 'piece' : 'move');
   }
 
@@ -491,6 +499,11 @@ function OwnPuzzle({ puzzle, onNext, onLeaveUnsaved }: { puzzle: Puzzle; onNext:
           {status === 'checking' && (
             <div className="flex items-center gap-2 text-sm text-chesscom-700 dark:text-chesscom-200">
               <Loader2 className="h-4 w-4 animate-spin text-chesscom-400" /> {t('train.mine.checking')}
+            </div>
+          )}
+          {status === 'unavailable' && (
+            <div role="status" className="text-sm text-chesscom-700 dark:text-chesscom-200">
+              {t('train.mine.checkUnavailable', { defaultValue: 'Move check unavailable. Try the move again; your attempt has not been penalized.' })}
             </div>
           )}
           {status === 'wrong' && (
