@@ -163,12 +163,14 @@ function send(ws: WebSocket, type: string, data: Record<string, unknown> = {}) {
 async function ensureAnalysisEngine(holder: { analysisEngine: StockfishEngine | null }): Promise<StockfishEngine> {
   if (holder.analysisEngine) return holder.analysisEngine;
   const e = new StockfishEngine();
-  await e.start();
-  await e.setOption('Skill Level', 20);
-  await e.setOption('Threads', '1');
-  await e.setOption('Hash', '32');
-  holder.analysisEngine = e;
-  return e;
+  try {
+    await e.start();
+    await e.setOption('Skill Level', 20);
+    await e.setOption('Threads', '1');
+    await e.setOption('Hash', '32');
+    holder.analysisEngine = e;
+    return e;
+  } catch (error) { await e.quit(); throw error; }
 }
 
 // Serialize work on the analysis engine. Two concurrent evaluate() calls would
@@ -396,7 +398,7 @@ async function handleBotConnection(ws: WebSocket, user: AuthedUser) {
           session = null;
         }
 
-        const engine = new StockfishEngine();
+        const engine = new StockfishEngine(undefined, 'play');
         try {
           await engine.start();
           const conf = DIFFICULTY[difficulty];
@@ -468,7 +470,7 @@ async function handleBotConnection(ws: WebSocket, user: AuthedUser) {
         const tcKey = row.time_control;
         const tc = TIME_CONTROLS[tcKey] ?? null;
 
-        const engine = new StockfishEngine();
+        const engine = new StockfishEngine(undefined, 'play');
         try {
           await engine.start();
           await engine.setOption('Threads', '1');

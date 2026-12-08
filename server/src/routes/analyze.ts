@@ -180,6 +180,7 @@ router.post('/', async (c) => {
     const issue = guard.check();
     if (issue) return c.json({ error: issue }, mcpComputeStatus(issue));
     const code = error instanceof Error ? error.message : '';
+    if (code === 'engine_busy') return c.json({ error: code }, 429);
     if (code === 'pgn_too_large') return c.json({ error: code }, 413);
     if (code === 'invalid_pgn') return c.json({ error: code }, 400);
     if (code === 'analysis_source_changed') return c.json({ error: code, stale: true }, 409);

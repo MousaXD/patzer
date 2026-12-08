@@ -381,6 +381,7 @@ All user-facing configuration is done **through the UI** and persisted in SQLite
 | `HOST` | `0.0.0.0` | Bind address |
 | `DB_PATH` | `./data/chess.db` | SQLite database file |
 | `STOCKFISH_PATH` | (auto) | Override Stockfish binary path |
+| `STOCKFISH_MAX_PROCESSES` | `6` | Per-server-process local engine ceiling (2–32), one slot reserved for live bot play; saturated requests fail fast |
 | `LICHESS_EXPLORER_URL` | `https://explorer.lichess.ovh` | Opening-explorer upstream for the *Master games* panel (a self-hosted `lila-openingexplorer` works) |
 | `UPDATE_CHECK` | `1` | Set to `0` to disable the six-hourly "a newer release exists" check for the whole deployment (there's also a toggle in *Admin → System*) |
 | `SESSION_SECRET` | (auto-generated) | Cookie signing secret. Persisted on first run. |

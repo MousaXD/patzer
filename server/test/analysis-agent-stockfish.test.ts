@@ -446,6 +446,31 @@ describeUnix('analysis-agent Stockfish subprocess lifecycle', () => {
     }
   });
 
+  it('shares a subprocess cap, reserves a play slot and recovers after failure', async () => {
+    const previous=process.env.STOCKFISH_MAX_PROCESSES;
+    process.env.STOCKFISH_MAX_PROCESSES='2';
+    const analysis=new StockfishEngine(fakeUci('normal'));
+    const another=new StockfishEngine(fakeUci('normal'));
+    const play=new StockfishEngine(fakeUci('normal'),'play');
+    const overflow=new StockfishEngine(fakeUci('normal'),'play');
+    try {
+      await analysis.start();
+      await expect(another.start()).rejects.toThrow('engine_busy');
+      await play.start();
+      await expect(overflow.start()).rejects.toThrow('engine_busy');
+      await analysis.quit();
+      await play.quit();
+      const broken=new StockfishEngine(fakeUci('crash-on-start'));
+      await expect(broken.start()).rejects.toThrow();
+      await broken.quit();
+      await another.start();
+      expect(another.isReady()).toBe(true);
+    } finally {
+      await Promise.all([analysis,another,play,overflow].map(e=>e.quit()));
+      if(previous===undefined)delete process.env.STOCKFISH_MAX_PROCESSES;else process.env.STOCKFISH_MAX_PROCESSES=previous;
+    }
+  });
+
   it('does not accept further work on a terminated process', async () => {
     const engine = new StockfishEngine(fakeUci('normal'));
     await engine.start();

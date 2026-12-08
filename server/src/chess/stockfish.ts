@@ -1,3 +1,4 @@
+import { acquireEngineProcess } from './engineProcessBudget.js';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -91,6 +92,7 @@ export interface EngineMultiEval extends EngineEval {
 export class StockfishEngine {
   readonly kind = 'local' as const;
   private proc: ChildProcessWithoutNullStreams | null = null;
+  private closing: Promise<void> | null = null;
   private buffer = '';
   private waiters: ((line: string) => void)[] = [];
   // Reject callbacks for in-flight evaluate()/bestMove() promises. quit() walks
@@ -189,7 +191,7 @@ export class StockfishEngine {
   private static readonly SEARCH_TIMEOUT_MS = 120_000;
   private static readonly HANDSHAKE_TIMEOUT_MS = 10_000;
 
-  constructor(path?: string) {
+  constructor(path?: string, private readonly priority: 'analysis' | 'play' = 'analysis') {
     const p = path ?? discoverStockfishPath();
     if (!p) throw new Error('Stockfish binary not found. Run setup.ps1 or set STOCKFISH_PATH.');
     this.path = p;
@@ -210,14 +212,24 @@ export class StockfishEngine {
   }
 
   async start(): Promise<void> {
-    if (this.proc) throw new Error('stockfish: already started');
+    if (this.proc || this.closing) throw new Error('stockfish: already started');
     this.uciName = null;
+    this.reportedNetworks.clear();
+    this.conflictingThreads = false;
+    this.buffer = '';
     this.optionsSent = { threads: null, hash_mb: null, skill_level: null };
     this.observations = this.emptyObservations();
     this.selectedNetworks = { eval_file: null, eval_file_small: null };
     this.binaryStamp = fileStamp(this.path);
     this.binarySha256 = digestFile(this.path);
-    const proc = spawn(this.path, [], { stdio: ['pipe', 'pipe', 'pipe'] });
+    const release = acquireEngineProcess(this.priority);
+    if (!release) throw new Error('engine_busy');
+    let proc: ChildProcessWithoutNullStreams;
+    try { proc = spawn(this.path, [], { stdio: ['pipe', 'pipe', 'pipe'] }); }
+    catch (error) { release(); throw error; }
+    proc.once('exit', release);
+    proc.once('close', release);
+    proc.once('error', () => { if (!proc.pid) release(); });
     this.proc = proc;
     proc.stdout.setEncoding('utf8');
     proc.stdout.on('data', (chunk: string) => {
@@ -599,6 +611,7 @@ export class StockfishEngine {
   // Async, idempotent shutdown. Reject waiters immediately, ask the child to
   // stop and quit, then force-kill after a bounded grace period.
   async quit(): Promise<void> {
+    if (this.closing) return this.closing;
     const proc = this.proc;
     if (!proc) {
       this.failWaiters(new Error('engine_terminated'));
@@ -613,22 +626,26 @@ export class StockfishEngine {
       proc.once('exit', () => resolveExit());
     });
     let killer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      await Promise.race([
-        exited,
-        new Promise<void>((resolveKill) => {
-          killer = setTimeout(() => {
-            if (proc.exitCode === null && proc.signalCode === null) {
-              try { proc.kill('SIGKILL'); } catch { /* ignore */ }
-            }
-            resolveKill();
-          }, 500);
-        }),
-      ]);
-    } finally {
-      if (killer) clearTimeout(killer);
-      this.buffer = '';
-    }
+    const closing = (async () => {
+      try {
+        await Promise.race([
+          exited,
+          new Promise<void>((resolveKill) => {
+            killer = setTimeout(() => {
+              if (proc.exitCode === null && proc.signalCode === null) {
+                try { proc.kill('SIGKILL'); } catch { /* ignore */ }
+              }
+              resolveKill();
+            }, 500);
+          }),
+        ]);
+      } finally {
+        if (killer) clearTimeout(killer);
+        this.buffer = '';
+      }
+    })();
+    this.closing = closing;
+    try { await closing; } finally { if (this.closing === closing) this.closing = null; }
   }
 
   isReady(): boolean { return this.ready; }
