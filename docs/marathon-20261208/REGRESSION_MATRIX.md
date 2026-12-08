@@ -21,3 +21,7 @@
 | Independent final certification | OPEN | Four cross-reviewers where possible; failed items remediate |
 
 Statuses refer to executed baseline checks only, not implementation findings. Every verified backlog item must identify targeted regression, exact commit, commands, outcome and integrated phase. No production data or paid inference. Existing test scripts and docs/audit references provide detailed fixtures.
+
+## Phase 1a partial integration
+
+Exact tested application commit `0b67d9e7f0fc3d1d423adab925af5c7a11ab05cf`: diff check PASS; typecheck PASS; real-engine-enabled full suite PASS 1552/1552 (159 files); build PASS; isolated PvP protocol PASS. These gates certify the tested candidate only, not completion of Phase 1 or the full marathon. Individual backlog acceptance and remaining integration gates are documented in PROGRESS.md.
