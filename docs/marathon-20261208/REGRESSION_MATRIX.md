@@ -25,3 +25,8 @@ Statuses refer to executed baseline checks only, not implementation findings. Ev
 ## Phase 1a partial integration
 
 Exact tested application commit `0b67d9e7f0fc3d1d423adab925af5c7a11ab05cf`: diff check PASS; typecheck PASS; real-engine-enabled full suite PASS 1552/1552 (159 files); build PASS; isolated PvP protocol PASS. These gates certify the tested candidate only, not completion of Phase 1 or the full marathon. Individual backlog acceptance and remaining integration gates are documented in PROGRESS.md.
+
+## Phase 1b partial integration
+
+- 65236d4d1a6ff6f916e1493ee9346643a2ea86a8: typecheck, 1587/1587 tests (163 files, pinned real Stockfish), build, 16/16 MCP mock tests, PvP protocol, extended real-Stockfish resume including eight added failure/recovery checks, OIDC and existing migration/backup/retry rehearsal PASS. Logs /tmp/patzer-phase1b-checks.KxdRpj and /tmp/patzer-phase1b-resume.la4i7q.
+- ef96d734737fc323d515a396fbd6e5abe65bfaf8: final integrated typecheck, 1590/1590 tests (163 files, pinned real Stockfish), build and diff check PASS. Logs /tmp/patzer-phase1b-final.wHP92x. The protocol and migration runs above were not repeated after the actor-only slice. Full browser/Docker/Node20/cloud, dedicated legacy bot/grant migration and performance certification remain open. No phase acceptance claimed.
