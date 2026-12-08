@@ -147,13 +147,62 @@ describe('full-history import API', () => {
       release();
       // The account-specific status endpoint no longer returns the old job.
       // Check the original job's state using its original linked identity.
-      const {getHistoryStatus}=await import('../src/chess/historyImportJobs.js');
+      const {getHistoryStatus,kickHistoryImports}=await import('../src/chess/historyImportJobs.js');
       for(let i=0;i<100;i++) {
         if(getHistoryStatus(41,'chesscom',username).state==='error') break;
         await new Promise(r=>setTimeout(r,10));
       }
       expect(getHistoryStatus(41,'chesscom',username)).toMatchObject({state:'error',imported:0,error:'linked_account_changed'});
       expect(db.prepare('SELECT count(*) AS n FROM games WHERE user_id=41').get()).toEqual({n:0});
+      await kickHistoryImports();
     } finally { release(); }
+  });
+
+  it('rejects a browser recent import after linked-account ABA during a provider request',async()=>{
+    const month=`https://api.chess.com/pub/player/${username}/games/2026/01`;
+    const fake=vi.fn(async(input:string|URL|Request)=>{
+      const url=String(input);
+      if(url.endsWith('/games/archives'))return Response.json({archives:[month]});
+      if(url===month){
+        db.exec("UPDATE profiles SET chesscom_username='different' WHERE user_id=41; UPDATE profiles SET chesscom_username='historyuser' WHERE user_id=41");
+        return Response.json({games:[chessGame(777)]});
+      }
+      return Response.json({username});
+    });
+    vi.stubGlobal('fetch',fake);
+    const response=await route.request('/import/chesscom',{method:'POST',headers:auth,body:'{}'});
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({error:'linked_account_changed'});
+    expect(db.prepare('SELECT COUNT(*) n FROM games WHERE user_id=41').get()).toEqual({n:0});
+  });
+
+  it('retains only committed history batches after originating session revocation during a stalled stream',async()=>{
+    const {createSession,SESSION_COOKIE_NAME}=await import('../src/auth/sessions.js');
+    const session=createSession(41);
+    const previous=auth;
+    auth={...auth,Cookie:`${SESSION_COOKIE_NAME}=${encodeURIComponent(session)}`};
+    const bytes=new TextEncoder().encode(Array.from({length:100},(_,i)=>JSON.stringify(lichessGame(i+900))).join('\n')+'\n');
+    let delivered=false,cancelled=false;
+    vi.stubGlobal('fetch',vi.fn(async()=>new Response(new ReadableStream({
+      pull(controller){if(!delivered){delivered=true;controller.enqueue(bytes);}},
+      cancel(){cancelled=true;},
+    },{highWaterMark:0}))));
+    try{
+      await start('lichess');
+      for(let i=0;i<100;i++){
+        if((db.prepare("SELECT COUNT(*) n FROM games WHERE user_id=41").get() as {n:number}).n===100)break;
+        await new Promise(r=>setTimeout(r,10));
+      }
+      expect(db.prepare('SELECT COUNT(*) n FROM games WHERE user_id=41').get()).toEqual({n:100});
+      db.prepare('DELETE FROM sessions WHERE token=?').run(session.split('.')[0]);
+      for(let i=0;i<300;i++){
+        if(cancelled&&db.prepare("SELECT state FROM history_import_jobs WHERE owner_id=41 AND provider='lichess'").get()&&
+          (db.prepare("SELECT state FROM history_import_jobs WHERE owner_id=41 AND provider='lichess'").get() as {state:string}).state==='error')break;
+        await new Promise(r=>setTimeout(r,10));
+      }
+      expect(cancelled).toBe(true);
+      expect(db.prepare("SELECT state,session_token FROM history_import_jobs WHERE owner_id=41 AND provider='lichess'").get()).toEqual({state:'error',session_token:null});
+      expect(db.prepare('SELECT COUNT(*) n FROM games WHERE user_id=41').get()).toEqual({n:100});
+    }finally{auth=previous;}
   });
 });

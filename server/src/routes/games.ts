@@ -4,6 +4,9 @@ import { decodeGameListCursor, encodeGameListCursor } from './gameListCursor.js'
 import { z } from 'zod';
 import { db } from '../db.js';
 import { requireAuth } from '../auth/middleware.js';
+import { browserWorkGuard } from '../auth/browserWorkGuard.js';
+import { captureImportLink,acquireProviderImport,providerImportPermit,sameImportLink,type ImportLink } from '../chess/providerImportJobs.js';
+import type { Context } from 'hono';
 import { mcpImportPermit } from '../mcp/importPolicy.js';
 import { getPlayer } from '../chess/chesscom.js';
 import { importChessComGames } from '../chess/chesscomImport.js';
@@ -367,13 +370,36 @@ const importSchema = z.object({
 // Automatic background sync keeps its existing independent schedule.
 const chesscomImportsRunning = new Set<number>();
 
+function requestImportPermit(c:Context,link:ImportLink,username:string){
+  if(!sameImportLink(db,link))throw Error('linked_account_changed');
+  const scoped=mcpImportPermit(c,link.owner,link.provider,username);
+  const guard=scoped?undefined:browserWorkGuard(c,link.owner);
+  const authority=()=>{scoped?.assert();guard?.assert();};
+  try{
+    authority();
+    // Do not allow fresh recent requests to overtake an explicit pending
+    // history job on the same provider or account.
+    const claim=db.transaction(()=>{
+      if(db.prepare("SELECT 1 FROM history_import_jobs WHERE state='running' AND next_attempt_at<=? AND (owner_id=? OR provider=?)").get(Date.now(),link.owner,link.provider))
+        return null;
+      return acquireProviderImport(db,link);
+    }).immediate();
+    if(!claim)throw Error(scoped?'mcp_import_busy':'import_in_progress');
+    const permit=providerImportPermit(db,claim,authority,scoped?.signal??guard?.signal,!!scoped);
+    guard?.start();
+    return {...permit,close(){try{permit.close();}finally{guard?.close();scoped?.close();}}};
+  }catch(e){guard?.close();scoped?.close();throw e;}
+}
+
 router.post('/import/chesscom', async (c) => {
   const user = c.get('user');
+  const link=captureImportLink(db,user.id,'chesscom');
   const body = c.get('validatedMcpImport') ?? await c.req.json().catch(() => ({}));
   const parsed = importSchema.safeParse(body);
+  if(link&&!sameImportLink(db,link))return c.json({error:'linked_account_changed'},409);
   if (!parsed.success) return c.json({ error: 'invalid_input' }, 400);
   const linkedUsername = user.profile.chesscom_username?.trim();
-  if (!linkedUsername) return c.json({ error: 'no_chesscom_username' }, 400);
+  if (!linkedUsername||!link) return c.json({ error: 'no_chesscom_username' }, 400);
   const username = parsed.data.username ?? linkedUsername;
   if (username.toLowerCase() !== linkedUsername.toLowerCase()) return c.json({ error: 'linked_account_mismatch' }, 403);
 
@@ -382,9 +408,9 @@ router.post('/import/chesscom', async (c) => {
     return c.json({ error: 'import_in_progress' }, 429);
   }
   chesscomImportsRunning.add(user.id);
-  let permit: ReturnType<typeof mcpImportPermit>;
+  let permit: ReturnType<typeof requestImportPermit>|undefined;
   try {
-    permit=mcpImportPermit(c,user.id,'chesscom',username);
+    permit=requestImportPermit(c,link,username);
     const player = await getPlayer(username,permit);
     permit?.assert();
     if (!player) return c.json({ error: 'player_not_found' }, 404);
@@ -394,6 +420,8 @@ router.post('/import/chesscom', async (c) => {
   } catch (error) {
     try {permit?.assert();} catch(issue) {error=issue;}
     const message = error instanceof Error ? error.message : String(error);
+    if(message==='import_in_progress'||message==='import_lease_lost') return c.json({error:'import_in_progress'},429);
+    if(message==='analysis_session_revoked') return c.json({error:message},403);
     if(message==='mcp_import_busy') return c.json({error:message},429);
     if(message==='mcp_import_revoked') return c.json({error:message},403);
     if(message==='mcp_import_timeout') return c.json({error:message},504);
@@ -427,11 +455,13 @@ const lichessImportsRunning = new Set<number>();
 
 router.post('/import/lichess', async (c) => {
   const user = c.get('user');
+  const link=captureImportLink(db,user.id,'lichess');
   const body = c.get('validatedMcpImport') ?? await c.req.json().catch(() => ({}));
   const parsed = lichessImportSchema.safeParse(body);
+  if(link&&!sameImportLink(db,link))return c.json({error:'linked_account_changed'},409);
   if (!parsed.success) return c.json({ error: 'invalid_input' }, 400);
   const linkedUsername = user.profile.lichess_username?.trim();
-  if (!linkedUsername) return c.json({ error: 'no_lichess_username' }, 400);
+  if (!linkedUsername||!link) return c.json({ error: 'no_lichess_username' }, 400);
   const username = parsed.data.username ?? linkedUsername;
   if (username.toLowerCase() !== linkedUsername.toLowerCase()) return c.json({ error: 'linked_account_mismatch' }, 403);
   if (lichessImportsRunning.has(user.id) ||
@@ -440,15 +470,17 @@ router.post('/import/lichess', async (c) => {
   }
 
   lichessImportsRunning.add(user.id);
-  let permit: ReturnType<typeof mcpImportPermit>;
+  let permit: ReturnType<typeof requestImportPermit>|undefined;
   try {
-    permit=mcpImportPermit(c,user.id,'lichess',username);
+    permit=requestImportPermit(c,link,username);
     const counts=await importRecentLichessGames(user.id, username, parsed.data.limit, parsed.data.since,permit);
     permit?.assert();
     return c.json(counts);
   } catch (e) {
     try {permit?.assert();} catch(issue) {e=issue;}
     const code = (e as Error).message;
+    if(code==='import_in_progress'||code==='import_lease_lost') return c.json({error:'import_in_progress'},429);
+    if(code==='analysis_session_revoked') return c.json({error:code},403);
     if(code==='mcp_import_busy') return c.json({error:code},429);
     if(code==='mcp_import_revoked') return c.json({error:code},403);
     if(code==='mcp_import_timeout') return c.json({error:code},504);
@@ -483,7 +515,8 @@ router.post('/import/history/:source', async (c) => {
       source === 'lichess' && lichessImportsRunning.has(user.id)) {
     return c.json({ error: 'import_in_progress' }, 429);
   }
-  return c.json(startHistoryImport(user.id, source, username), 202);
+  try {return c.json(startHistoryImport(user.id,source,username,c.get('authenticatedCookie')??''),202);}
+  catch(e){const code=e instanceof Error?e.message:'';if(code==='analysis_session_revoked')return c.json({error:code},403);if(code==='linked_account_changed')return c.json({error:code},409);throw e;}
 });
 
 router.get('/import/history/:source', (c) => {

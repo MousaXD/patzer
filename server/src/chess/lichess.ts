@@ -194,7 +194,7 @@ export function fetchRecentGames(
     if (res.status === 429) throw new Error('rate_limited');
     if (!res.ok) throw new Error(`lichess_${res.status}`);
     const games=parseNdjson(permit?await boundedPublicBody(res as Response,permit):await res.text());
-    if(permit&&games.length>opts.max) throw new Error('mcp_import_response_too_large');
+    if(permit&&permit.completedOnly!==false&&games.length>opts.max) throw new Error('mcp_import_response_too_large');
     return games;
   });
 
@@ -209,6 +209,7 @@ export async function* streamAllGames(
   username: string,
   fetchImpl: typeof fetch = fetch,
   delay: (ms: number) => Promise<void> = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  permit?:ImportPermit,
 ): AsyncGenerator<LichessGame> {
   if (!isValidLichessUsername(username)) throw new Error('invalid_username');
   let release!: () => void;
@@ -218,6 +219,9 @@ export async function* streamAllGames(
   queue = predecessor.catch(() => undefined).then(() => released);
   await predecessor.catch(() => undefined);
   const controller = new AbortController();
+  const abort=()=>controller.abort();
+  permit?.signal.addEventListener('abort',abort,{once:true});
+  if(permit?.signal.aborted)abort();
   let timeout: ReturnType<typeof setTimeout> | undefined;
   const refreshTimeout = () => {
     if (timeout) clearTimeout(timeout);
@@ -226,15 +230,16 @@ export async function* streamAllGames(
     timeout = setTimeout(() => controller.abort(), 90_000);
   };
   try {
+    permit?.assert();
     const url = `${BASE}/api/games/user/${encodeURIComponent(username)}?${new URLSearchParams({
       pgnInJson: 'true', clocks: 'false', evals: 'false', opening: 'false', finished: 'true',
       sort: 'dateDesc',
     })}`;
     let res: Response | undefined;
     for (let attempt = 0; attempt < 2; attempt++) {
-      refreshTimeout();
+      permit?.assert();refreshTimeout();
       res = await fetchImpl(url, {
-        headers: { 'User-Agent': UA, Accept: 'application/x-ndjson' }, signal: controller.signal,
+        headers: { 'User-Agent': UA, Accept: 'application/x-ndjson' }, signal: controller.signal,...(permit?{redirect:'error' as const}:{}),
       });
       if (res.status !== 429) break;
       if (attempt === 1) throw new Error('rate_limited');
@@ -247,6 +252,9 @@ export async function* streamAllGames(
     if (!res.ok) throw new Error(`lichess_${res.status}`);
     if (!res.body) throw new Error('invalid_export');
     const reader = res.body.getReader();
+    const cancel=()=>{void reader.cancel().catch(()=>undefined);};
+    permit?.signal.addEventListener('abort',cancel,{once:true});
+    if(permit?.signal.aborted)cancel();
     const decoder = new TextDecoder('utf-8', { fatal: true });
     let pending = '';
     function parse(line: string): LichessGame {
@@ -257,8 +265,9 @@ export async function* streamAllGames(
     }
     try {
       for (;;) {
-        refreshTimeout();
+        permit?.assert();refreshTimeout();
         const { value, done } = await reader.read();
+        permit?.assert();
         if (done) break;
         pending += decoder.decode(value, { stream: true });
         let end: number;
@@ -274,10 +283,12 @@ export async function* streamAllGames(
       if (pending.trim()) yield parse(pending.trim());
     } finally {
       // Release an interrupted or malformed export immediately.
+      permit?.signal.removeEventListener('abort',cancel);
       await reader.cancel().catch(() => undefined);
       reader.releaseLock();
     }
   } finally {
+    permit?.signal.removeEventListener('abort',abort);
     if (timeout) clearTimeout(timeout);
     controller.abort();
     queued--;

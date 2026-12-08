@@ -32,6 +32,7 @@ import tacticsRoutes from './routes/tactics.js';
 import openingsRoutes from './routes/openings.js';
 import planRoutes from './routes/plan.js';
 import achievementsRoutes from './routes/achievements.js';
+import { startHistoryImportWorker } from './chess/historyImportJobs.js';
 import { startFinishedAnalysisWorker } from './finishedAnalysisWorker.js';
 import { startChessComSync } from './autoImport.js';
 import learnRoutes from './routes/learn.js';
@@ -181,3 +182,4 @@ attachLobbyWebSocket(server as unknown as Server);
 // games). Idempotent — safe to run alongside the manual Import button.
 startChessComSync();
 startFinishedAnalysisWorker();
+startHistoryImportWorker();

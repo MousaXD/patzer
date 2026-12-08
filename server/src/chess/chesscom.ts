@@ -105,7 +105,7 @@ export async function fetchRecentGames(username: string, limit: number, permit?:
   for (let i = archives.length - 1; i >= 0 && out.length < limit; i--) {
     const url = archives[i];
     if (!url) continue;
-    if(permit && archives.length-1-i>=24) throw new Error('mcp_import_archive_budget');
+    if(permit && permit.completedOnly!==false && archives.length-1-i>=24) throw new Error('mcp_import_archive_budget');
     const games = await getMonth(url,permit);
     // Skip variants — we only analyze standard chess; importing king-of-the-hill
     // games and feeding them to a standard-chess classifier produces nonsense.

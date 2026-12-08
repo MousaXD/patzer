@@ -7,7 +7,7 @@ import {recalculateAnalysisFromMoves} from './accuracyBackfill.js';
 import {SCORING_VERSION} from './classifier.js';
 import type {AnalysisResult} from '../types.js';
 
-const LEASE_MS=60_000;
+import {durableCandidates,DURABLE_LEASE_MS as LEASE_MS} from './durableAnalysisSchedule.js';
 const MAX_RETRY_MS=6*60*60_000;
 type Member={id:number;owner:number;epoch:number;digest:string};
 type JobRow={game_id:number;peer_id:number|null;owner_id:number;peer_owner_id:number|null;receipt:string;failures:number;token:string|null;lease_until:number};
@@ -95,15 +95,10 @@ function inspect(db:Database.Database,receipt:Member[]){
     (!r.analyzed&&r.member.epoch!==receipt[i]!.epoch))||!validPair(rows as Candidate[]))return null;
   return (rows as Candidate[]).filter(r=>!r.analyzed);
 }
-export function claimFinishedAnalysis(db:Database.Database,now=Date.now()):FinishedAnalysisJob|null{
+export function claimFinishedAnalysis(db:Database.Database,now=Date.now(),selectedId?:number):FinishedAnalysisJob|null{
   return db.transaction(()=>{
-    // Bound stale-receipt pruning per sweep. Both owners are reserved by
-    // this durable claim, regardless of which perspective needs analysis.
-    const rows=db.prepare(`SELECT j.* FROM finished_analysis_jobs j
-      WHERE j.state='pending' AND j.lease_until<=? AND j.next_attempt_at<=?
-      AND NOT EXISTS(SELECT 1 FROM finished_analysis_jobs a WHERE a.token IS NOT NULL AND a.lease_until>?
-        AND (a.owner_id IN (j.owner_id,j.peer_owner_id) OR a.peer_owner_id IN (j.owner_id,j.peer_owner_id)))
-      ORDER BY j.last_attempt_at,j.game_id LIMIT 32`).all(now,now,now) as JobRow[];
+    const rows=durableCandidates(db,now,'finished').filter(c=>selectedId===undefined||c.id===selectedId).map(c=>
+      db.prepare('SELECT * FROM finished_analysis_jobs WHERE game_id=?').get(c.id) as JobRow);
     for(const row of rows){
       let receipt:Member[]=[];
       try{const value:unknown=JSON.parse(row.receipt);

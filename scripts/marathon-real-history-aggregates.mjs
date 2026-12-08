@@ -11,6 +11,8 @@ import { tmpdir } from 'node:os';
 import { Chess } from 'chess.js';
 
 const stockfish=resolve(process.env.PATZER_TEST_STOCKFISH ?? 'bin/stockfish');
+const depth=Number(process.argv[2]??8);
+assert([8,12].includes(depth));
 assert.equal(createHash('sha256').update(readFileSync(stockfish)).digest('hex'),
   '4c22bce76bb3b08b20d761e5c268b802df2d52bdbbd98494d558e880bd6beceb');
 const corpus=[
@@ -19,6 +21,12 @@ const corpus=[
     source:'https://chessmotion.com/explore/famous-chess-games/opera-game-1858',
     pgn:'1. e4 e5 2. Nf3 d6 3. d4 Bg4 4. dxe5 Bxf3 5. Qxf3 dxe5 6. Bc4 Nf6 7. Qb3 Qe7 8. Nc3 c6 9. Bg5 b5 10. Nxb5 cxb5 11. Bxb5+ Nbd7 12. O-O-O Rd8 13. Rxd7 Rxd7 14. Rd1 Qe6 15. Bxd7+ Nxd7 16. Qb8+ Nxb8 17. Rd8# 1-0',
     anchors:[[31,'Qb8+'],[33,'Rd8#']], mate:true,
+    labels:[
+      [15,'Nc3','positive','Löwenthal: preferred to the immediate material gain'],
+      [19,'Nxb5','positive','Löwenthal: praises the combination starting at move ten'],
+      [31,'Qb8+','positive','Löwenthal: artistic queen sacrifice completing the combination'],
+    ],
+    labelSource:'https://www.chessage.com/books/morphys-games-of-chess/morphy-vs-duke-of-brunswick-and-count-isouard',
   },
   {
     name:'Reti–Tartakower, Vienna 1910', plies:19,
@@ -27,6 +35,12 @@ const corpus=[
     // Do not include the illustrative mate continuation as played moves.
     pgn:'1. e4 c6 2. d4 d5 3. Nc3 dxe4 4. Nxe4 Nf6 5. Qd3 e5 6. dxe5 Qa5+ 7. Bd2 Qxe5 8. O-O-O Nxe4 9. Qd8+ Kxd8 10. Bg5+ 1-0',
     anchors:[[17,'Qd8+'],[19,'Bg5+']], mate:false,
+    labels:[
+      [10,'e5','negative','Edward Lasker: unsound loss of development tempi'],
+      [15,'O-O-O','positive','Edward Lasker: prepares the mating combination'],
+      [16,'Nxe4','negative','Zeitnot: permits mate in three','https://zeitnot-chess.com/en/musee/reti-tartakower-1910'],
+    ],
+    labelSource:'https://classicchess.com/annotated/edward-lasker-chess-strategy-1921/reti-richard-vs-tartakower-saviely-1910-2/',
   },
   {
     name:'Capablanca–Tartakower, New York 1924', plies:103,
@@ -34,6 +48,11 @@ const corpus=[
     annotation:'https://en.chessbase.com/post/new-york-1924-round-6-lasker-and-lasker-play-remarkable-draw',
     pgn:'1. d4 e6 2. Nf3 f5 3. c4 Nf6 4. Bg5 Be7 5. Nc3 O-O 6. e3 b6 7. Bd3 Bb7 8. O-O Qe8 9. Qe2 Ne4 10. Bxe7 Nxc3 11. bxc3 Qxe7 12. a4 Bxf3 13. Qxf3 Nc6 14. Rfb1 Rae8 15. Qh3 Rf6 16. f4 Na5 17. Qf3 d6 18. Re1 Qd7 19. e4 fxe4 20. Qxe4 g6 21. g3 Kf8 22. Kg2 Rf7 23. h4 d5 24. cxd5 exd5 25. Qxe8+ Qxe8 26. Rxe8+ Kxe8 27. h5 Rf6 28. hxg6 hxg6 29. Rh1 Kf8 30. Rh7 Rc6 31. g4 Nc4 32. g5 Ne3+ 33. Kf3 Nf5 34. Bxf5 gxf5 35. Kg3 Rxc3+ 36. Kh4 Rf3 37. g6 Rxf4+ 38. Kg5 Re4 39. Kf6 Kg8 40. Rg7+ Kh8 41. Rxc7 Re8 42. Kxf5 Re4 43. Kf6 Rf4+ 44. Ke5 Rg4 45. g7+ Kg8 46. Rxa7 Rg1 47. Kxd5 Rc1 48. Kd6 Rc2 49. d5 Rc1 50. Rc7 Ra1 51. Kc6 Rxa4 52. d6 1-0',
     anchors:[[67,'Bxf5'],[69,'Kg3'],[103,'d6']], mate:false,
+    labels:[
+      [67,'Bxf5','positive','ChessBase: exclamation annotation'],
+      [69,'Kg3','positive','ChessBase: exclamation annotation'],
+    ],
+    labelSource:'https://en.chessbase.com/post/new-york-1924-round-6-lasker-and-lasker-play-remarkable-draw',
   },
 ];
 
@@ -45,6 +64,7 @@ const keys=['brilliant','great','best','excellent','good','book','forced','inacc
 const counts=()=>Object.fromEntries(keys.map(k=>[k,0]));
 const expected={1:counts(),2:counts()};
 const rows=[];
+const assessments=[];
 let db;
 try {
   ({db}=await import('../server/src/db.ts'));
@@ -65,7 +85,7 @@ try {
     assert.equal(history.length,g.plies);
     assert.equal(replay.isCheckmate(),g.mate);
     const started=performance.now();
-    const analysis=await analyzePgnFull(g.pgn,8,{score:null,userColor:null,opponentRating:null,opponentRd:null});
+    const analysis=await analyzePgnFull(g.pgn,depth,{score:null,userColor:null,opponentRating:null,opponentRd:null});
     assert.equal(analysis.moves.length,history.length);
     const p=analysis.engine_provenance;
     assert.equal(p?.actual_backend,'local');
@@ -84,6 +104,21 @@ try {
       assert.equal(m.san,san);
       return {ply,san,label:m.classification,cp_loss:m.centipawn_loss,mate_before:m.mate_before,mate_after:m.mate_after};
     });
+    // Directional mapping declared before evaluating. Historical praise is
+    // not equivalent to modern "brilliant"; positional criticism need not
+    // cross today's centipawn thresholds. Preserve disagreements verbatim.
+    for(const [ply,san,expectedDirection,note,url] of g.labels){
+      const move=analysis.moves[ply-1];
+      assert.equal(move.san,san);
+      const direction=['inaccuracy','mistake','blunder','miss'].includes(move.classification)?'negative':
+        ['brilliant','great','best','excellent','good'].includes(move.classification)?'positive':'neutral';
+      const item={game:g.name,ply,san,depth,expectedDirection,note,source:url??g.labelSource,
+        actual:move.classification,direction,agreement:direction===expectedDirection,
+        cp_before:move.eval_before_cp,cp_after:move.eval_after_cp,mate_before:move.mate_before,mate_after:move.mate_after,
+        cp_loss:move.centipawn_loss};
+      assessments.push(item);
+      console.log(JSON.stringify({annotation_assessment:item}));
+    }
     for(const owner of [1,2]){
       const id=i*2+owner;
       db.prepare("INSERT INTO games(id,user_id,source,pgn,result,user_color,end_time) VALUES(?,?,'imported',?,?,?,?)")
@@ -122,5 +157,7 @@ try {
   await verify('canonical');
   // A distinct score corpus is supplemental to the fresh-process synthetic
   // signed/unsigned/rotated-key corruption matrix, not a replacement for it.
-  console.log(JSON.stringify({status:'PASS',historical_games:corpus.length,played_plies:corpus.reduce((s,g)=>s+g.plies,0),owner_rows:rows.length,depth:8,score_source:'actual-local-stockfish',label_quality:'not-independently-adjudicated'}));
+  console.log(JSON.stringify({status:'PASS',historical_games:corpus.length,played_plies:corpus.reduce((s,g)=>s+g.plies,0),owner_rows:rows.length,depth,score_source:'actual-local-stockfish',
+    published_directional_labels:assessments.length,directional_agreements:assessments.filter(x=>x.agreement).length,
+    label_quality:'published-annotations-implementer-selected-directional-mapping-not-blinded-expert-adjudication'}));
 } finally {db?.close();rmSync(scratch,{recursive:true,force:true});}

@@ -1,7 +1,12 @@
+// One bounded dispatcher for durable imported and locally finished analysis.
+// Existing entrypoint kept for websocket finalization notifications.
 import {db} from './db.js';
 import {analyzePgnFull} from './routes/analyze.js';
 import {runOwnerAnalysis} from './chess/engineProcessBudget.js';
-import {claimFinishedAnalysis,renewFinishedAnalysis,completeFinishedAnalysis,failFinishedAnalysis} from './chess/finishedAnalysisJobs.js';
+import {claimDurableAnalysis} from './chess/durableAnalysisJobs.js';
+import {renewAutoAnalysis,completeAutoAnalysis,failAutoAnalysis} from './chess/autoAnalysisJobs.js';
+import {renewFinishedAnalysis,completeFinishedAnalysis,failFinishedAnalysis} from './chess/finishedAnalysisJobs.js';
+import {deferDurableAnalysis} from './chess/durableAnalysisSchedule.js';
 import {kickAutoReview} from './autoReview.js';
 
 let running:Promise<Set<number>>|null=null;
@@ -9,27 +14,37 @@ const MAX_PER_SWEEP=3;
 async function sweep(){
   const saved=new Set<number>();
   for(let i=0;i<MAX_PER_SWEEP;i++){
-    const job=claimFinishedAnalysis(db);
-    if(!job)break;
+    const claim=claimDurableAnalysis(db);
+    if(!claim)break;
+    const {job}=claim;
+    const owners=claim.kind==='auto'?[claim.job.source.user_id]:claim.job.owners;
+    const primary=claim.kind==='auto'?claim.job.source:claim.job.work[0]!.source;
+    const renew=()=>claim.kind==='auto'?renewAutoAnalysis(db,claim.job):renewFinishedAnalysis(db,claim.job);
     const controller=new AbortController();
     const heartbeat=setInterval(()=>{
-      try{if(!renewFinishedAnalysis(db,job))controller.abort();}
+      try{if(!renew())controller.abort();}
       catch{controller.abort();}
     },5000);
     heartbeat.unref();
     try{
-      const primary=job.work[0]!.source;
-      const analysis=await runOwnerAnalysis(db.name,job.owners,()=>{
-        if(!renewFinishedAnalysis(db,job))throw Error('finished_analysis_source_changed');
-        return analyzePgnFull(primary.pgn,14,{
-          score:null,userColor:null,opponentRating:null,opponentRd:null,
+      await runOwnerAnalysis(db.name,owners,async()=>{
+        if(!renew())throw Error('analysis_source_changed');
+        const analysis=await analyzePgnFull(primary.pgn,14,{
+          score:null,userColor:claim.kind==='auto'?primary.user_color:null,
+          opponentRating:claim.kind==='auto'?primary.opponent_rating_before:null,opponentRd:null,
         },controller.signal);
+        controller.signal.throwIfAborted();
+        // Keep shared ticket through the fenced completion transaction.
+        const complete=claim.kind==='auto'?completeAutoAnalysis(db,claim.job,analysis):completeFinishedAnalysis(db,claim.job,analysis);
+        if(!complete)throw Error('analysis_source_changed');
+        if(claim.kind==='auto')saved.add(claim.job.id);
+        else for(const {member} of claim.job.work)saved.add(member.id);
       },controller.signal);
-      if(controller.signal.aborted||!completeFinishedAnalysis(db,job,analysis))throw Error('finished_analysis_source_changed');
-      for(const {member} of job.work)saved.add(member.id);
     }catch(e){
-      failFinishedAnalysis(db,job);
-      console.warn('[finished-analysis]',job.id,e instanceof Error?e.message:e);
+      if(e instanceof Error&&e.message==='engine_busy')deferDurableAnalysis(db,claim.kind,job.id,job.token);
+      else if(claim.kind==='auto')failAutoAnalysis(db,claim.job);
+      else failFinishedAnalysis(db,claim.job);
+      console.warn('[durable-analysis]',claim.kind,job.id,e instanceof Error?e.message:e);
     }finally{clearInterval(heartbeat);}
   }
   if(saved.size)kickAutoReview();
@@ -38,15 +53,15 @@ async function sweep(){
 export function kickFinishedAnalysis():Promise<Set<number>>{
   if(!running){
     running=sweep().catch(e=>{
-      console.error('[finished-analysis]',e);
+      console.error('[durable-analysis]',e);
       return new Set<number>();
     }).finally(()=>{running=null;});
   }
   return running;
 }
 export function startFinishedAnalysisWorker(){
-  // Independent of external-provider import settings; only new durable
-  // finalization receipts can create work. A restart resumes pending jobs.
+  // No upstream provider access here. Pending imported games and locally
+  // finalized receipts recover independently of provider availability.
   setTimeout(()=>void kickFinishedAnalysis(),1000).unref();
   setInterval(()=>void kickFinishedAnalysis(),30_000).unref();
 }

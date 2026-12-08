@@ -14,8 +14,8 @@ export interface ImportCounts {
 /** Shared by bounded imports and full-history batches. Existing game content,
  * annotations, analysis and ratings are never replaced; every batch is atomic.
  */
-export function storeLichessGames(userId: number, username: string, games: LichessGame[],permit?:ImportPermit): ImportCounts {
-  const rows = games.map((game) => toImportRow(game, username)).filter((row) => row !== null).filter(row=>!permit||completedPublicPgn(row.pgn,row.user_color,row.result));
+export function storeLichessGames(userId: number, username: string, games: LichessGame[],permit?:ImportPermit,onCommit?:(counts:ImportCounts)=>void): ImportCounts {
+  const rows = games.map((game) => toImportRow(game, username)).filter((row) => row !== null).filter(row=>!permit||permit.completedOnly===false||completedPublicPgn(row.pgn,row.user_color,row.result));
   const insert = db.prepare(`
     INSERT INTO games (user_id, source, external_id, pgn, white, black, result, time_control, time_class, end_time, user_color, rated, eco, opening_name)
     VALUES (?, 'lichess', ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
@@ -42,7 +42,9 @@ export function storeLichessGames(userId: number, username: string, games: Liche
       }
     }
     permit?.assert();
-    return { imported, total: games.length, skipped: games.length - rows.length, duplicates, enriched };
+    const counts={ imported, total: games.length, skipped: games.length - rows.length, duplicates, enriched };
+    onCommit?.(counts);
+    return counts;
   }).immediate();
 }
 

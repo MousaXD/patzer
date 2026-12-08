@@ -7,7 +7,7 @@ import { completedPublicPgn, type ImportPermit } from './importPermit.js';
 import { Chess } from 'chess.js';
 import { importOpeningMetadata, prepareImportedOpeningEnrichment } from './importOpening.js';
 
-export async function importChessComGames(userId: number, username: string, limit: number,permit?:ImportPermit): Promise<{ imported: number; total: number; skipped: number; duplicates: number; enriched: number }> {
+export async function importChessComGames(userId: number, username: string, limit: number,permit?:ImportPermit,onCommit?:()=>void): Promise<{ imported: number; total: number; skipped: number; duplicates: number; enriched: number }> {
   const games = await fetchRecentGames(username, limit,permit);
   // Imported chess.com games are NEVER rated in Patzer's pool — they have their
   // own chess.com rating that lives there. Only PvP games inside Patzer count.
@@ -22,7 +22,7 @@ export async function importChessComGames(userId: number, username: string, limi
   const rows: ImportRow[] = [];
   for (const game of games) {
     const row = validImportRow(game, username);
-    if (row && (!permit||completedPublicPgn(row.pgn,row.userColor,row.result))) rows.push(row);
+    if (row && (!permit||permit.completedOnly===false||completedPublicPgn(row.pgn,row.userColor,row.result))) rows.push(row);
   }
   const skipped = games.length - rows.length;
 
@@ -48,6 +48,7 @@ export async function importChessComGames(userId: number, username: string, limi
       }
     }
     permit?.assert();
+    onCommit?.();
     return { imported, total: games.length, skipped, duplicates, enriched };
   }).immediate();
 }

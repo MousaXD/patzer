@@ -1,4 +1,3 @@
-import { runOwnerAnalysis } from './chess/engineProcessBudget.js';
 // Automatic Chess.com import. On a schedule, Patzer pulls each profile's recent
 // Chess.com games, dedupes them into `games`, then analyzes and reviews the new
 // ones in the background — so a game you finish on Chess.com shows up here
@@ -7,22 +6,22 @@ import { runOwnerAnalysis } from './chess/engineProcessBudget.js';
 
 import { db } from './db.js';
 import { importChessComGames } from './chess/chesscomImport.js';
-import { analyzePgnFull } from './routes/analyze.js';
 import { kickAutoReview } from './autoReview.js';
-import { claimAutoAnalysis,renewAutoAnalysis,completeAutoAnalysis,failAutoAnalysis } from './chess/autoAnalysisJobs.js';
+import {claimAutomaticImport,finishAutomaticImport,failAutomaticImport,providerImportPermit} from './chess/providerImportJobs.js';
+import { kickFinishedAnalysis } from './finishedAnalysisWorker.js';
 
 // Poll interval in minutes; 0 disables the timer (a one-off sync still runs on
 // boot so a restart always catches up).
 const SYNC_MINUTES = Number(process.env.CHESSCOM_SYNC_MINUTES ?? 15);
 const IMPORT_LIMIT = 20; // most recent games fetched per user per tick
-const MAX_ANALYZE_PER_RUN = 3; // bound chess-api.com load per tick
 
 let running = false;
+const bootSince=Date.now();
 
 export function startChessComSync(): void {
   // First catch-up shortly after boot, then on the interval.
-  setTimeout(() => void syncOnce(), 15_000);
-  if (SYNC_MINUTES > 0) setInterval(() => void syncOnce(), SYNC_MINUTES * 60_000);
+  setTimeout(() => void syncOnce(), 15_000).unref();
+  if (SYNC_MINUTES > 0) setInterval(() => void syncOnce(), 30_000).unref();
 }
 
 /** One full sync pass: import → analyze new games → review. Exported so a
@@ -32,7 +31,7 @@ export async function syncOnce(): Promise<void> {
   running = true;
   try {
     await importAll();
-    await analyzePending();
+    await kickFinishedAnalysis();
   } catch (err) {
     console.error('[chesscom-sync]', err);
   } finally {
@@ -50,44 +49,20 @@ export async function syncOnce(): Promise<void> {
 }
 
 async function importAll(): Promise<void> {
-  const profiles = db.prepare(`
-    SELECT user_id, chesscom_username FROM profiles
-    WHERE chesscom_username IS NOT NULL AND TRIM(chesscom_username) != ''
-  `).all() as { user_id: number; chesscom_username: string }[];
-
-  for (const p of profiles) {
-    try {
-      const r = await importChessComGames(p.user_id, p.chesscom_username.trim(), IMPORT_LIMIT);
-      if (r.imported > 0) console.log(`[chesscom-sync] user ${p.user_id}: imported ${r.imported} of ${r.total} recent games`);
-    } catch (err) {
-      // One bad username / a chess.com hiccup must not sink the sweep.
-      console.warn(`[chesscom-sync] user ${p.user_id} (${p.chesscom_username}):`, err instanceof Error ? err.message : err);
-    }
-  }
-}
-
-async function analyzePending(): Promise<void> {
-  for(let i=0;i<MAX_ANALYZE_PER_RUN;i++){
-    const job=claimAutoAnalysis(db);
-    if(!job)break;
-    const abort=new AbortController();
-    const heartbeat=setInterval(()=>{
-      try{if(!renewAutoAnalysis(db,job))abort.abort();}
-      catch{abort.abort();}
-    },5000);
-    heartbeat.unref();
+  // Bound each sweep. Failed providers back off durably; a changed link
+  // gets its own new receipt. A zero interval retains one boot catch-up.
+  const interval=SYNC_MINUTES>0?Math.max(60_000,SYNC_MINUTES*60_000):15*60_000;
+  const count=(db.prepare("SELECT COUNT(*) n FROM profiles WHERE chesscom_username IS NOT NULL").get() as {n:number}).n;
+  for(let i=0;i<count;i++){
+    const claim=claimAutomaticImport(db,Date.now(),SYNC_MINUTES===0?bootSince:0);
+    if(!claim)break;
+    const permit=providerImportPermit(db,claim);
     try{
-      const analysis=await runOwnerAnalysis(db.name,job.source.user_id,()=>{
-        if(!renewAutoAnalysis(db,job))throw Error('analysis_source_changed');
-        return analyzePgnFull(job.source.pgn,14,{
-          score:null,userColor:job.source.user_color,opponentRating:job.source.opponent_rating_before,opponentRd:null,
-        },abort.signal);
-      },abort.signal);
-      if(abort.signal.aborted||!completeAutoAnalysis(db,job,analysis))throw Error('analysis_source_changed');
-      console.log(`[chesscom-sync] analyzed game ${job.id}`);
-    }catch(err){
-      failAutoAnalysis(db,job);
-      console.warn(`[chesscom-sync] analyze game ${job.id}:`,err instanceof Error?err.message:err);
-    }finally{clearInterval(heartbeat);}
+      const r=await importChessComGames(claim.owner,claim.username,IMPORT_LIMIT,permit,()=>finishAutomaticImport(db,claim,interval));
+      if(r.imported>0)console.log('[chesscom-sync] imported',claim.owner,r.imported);
+    }catch(e){
+      failAutomaticImport(db,claim);
+      console.warn('[chesscom-sync]',claim.owner,e instanceof Error?e.message:e);
+    }finally{permit.close();}
   }
 }

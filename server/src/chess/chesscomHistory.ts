@@ -34,6 +34,7 @@ type HistoryDeps = {
   archives?: (username: string) => Promise<string[]>;
   month?: (url: string) => Promise<ChessComGame[]>;
   delay?: (ms: number) => Promise<void>;
+  commitMonth?: (progress: HistoryProgress) => void;
   onMonth?: (progress: HistoryProgress) => void | Promise<void>;
   alreadyCompleted?: ReadonlySet<string>;
   // The linked account can change while a multi-year archive downloads.
@@ -96,7 +97,8 @@ function gameRow(game: ChessComGame, username: string) {
   const black = game.black?.username;
   if (typeof white !== 'string' || typeof black !== 'string' || !white || !black) return null;
   const lc = username.toLowerCase();
-  const userColor: 'white' | 'black' | null = white.toLowerCase() === lc ? 'white' : black.toLowerCase() === lc ? 'black' : null;
+  const isWhite=white.toLowerCase()===lc,isBlack=black.toLowerCase()===lc;
+  const userColor: 'white' | 'black' | null = isWhite===isBlack?null:isWhite?'white':'black';
   if (!userColor) return null;
   // The opening lookup can return null for both legitimate unrecognized
   // openings and malformed PGNs; validate legality independently so corrupt
@@ -159,7 +161,7 @@ export async function importChessComHistory(
     VALUES (?, 'chesscom', ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
     ON CONFLICT(user_id, source, external_id) DO NOTHING
   `);
-  const insertMonth = database.transaction((games: ChessComGame[]) => {
+  const insertMonth = database.transaction((games: ChessComGame[],archive:string) => {
     deps.verifyAccount?.();
     let added = 0;
     let duplicates = 0;
@@ -172,12 +174,15 @@ export async function importChessComHistory(
         row.eco, row.openingName);
       if (saved.changes) added++; else duplicates++;
     }
+    deps.verifyAccount?.();
+    deps.commitMonth?.({archive,completed:result.completed+1,archives:safeArchives.length,fetched:games.length,added,duplicates,skipped});
     return { added, duplicates, skipped };
   });
   for (const archive of safeArchives) {
     if (deps.alreadyCompleted?.has(archive)) continue;
-    const games = await retryChessCom(() => (deps.month ?? getMonth)(archive), delay);
-    const { added, duplicates, skipped } = insertMonth(games);
+    deps.verifyAccount?.();
+    const games = await retryChessCom(() => {deps.verifyAccount?.();return (deps.month ?? getMonth)(archive);}, delay);
+    const { added, duplicates, skipped } = insertMonth.immediate(games,archive);
     result.completed++;
     result.gamesFetched += games.length;
     result.imported += added;

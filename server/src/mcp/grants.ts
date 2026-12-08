@@ -3,6 +3,7 @@ import type { Context } from 'hono';
 import { getConnInfo } from '@hono/node-server/conninfo';
 import { config } from '../config.js';
 import { db, getSetting } from '../db.js';
+import { captureImportLink } from '../chess/providerImportJobs.js';
 import { lookupUser } from '../auth/sessions.js';
 import type { AuthedUser, Profile, User } from '../types.js';
 
@@ -23,12 +24,8 @@ export function isGrantImportRoute(method: string, path: string) {
   return method === 'POST' && importProviderFor(path) !== null;
 }
 export function linkedImportAccount(owner: number, provider: ImportProvider) {
-  const column=provider==='chesscom'?'chesscom_username':'lichess_username';
-  const row=db.prepare(`SELECT ${column} AS username,mcp_import_link_revision AS revision FROM profiles WHERE user_id=?`)
-    .get(owner) as {username:string|null;revision:number}|undefined;
-  const name=row?.username;
-  const pattern=provider==='chesscom'?/^[A-Za-z0-9_-]{2,40}$/:/^[A-Za-z0-9_-]{2,30}$/;
-  return row&&typeof name==='string'&&pattern.test(name) ? {username:name.toLowerCase(),revision:row.revision} : null;
+  const link=captureImportLink(db,owner,provider);
+  return link?{username:link.username,revision:link.revision}:null;
 }
 
 export function localComputeEnabled(): boolean {

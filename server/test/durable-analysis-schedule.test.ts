@@ -1,0 +1,74 @@
+import {afterAll,beforeAll,beforeEach,describe,expect,it} from 'vitest';
+import {mkdtempSync,rmSync} from 'node:fs';
+import {join} from 'node:path';
+import {tmpdir} from 'node:os';
+import Database from 'better-sqlite3';
+import {claimDurableAnalysis} from '../src/chess/durableAnalysisJobs.js';
+import {claimAutoAnalysis,completeAutoAnalysis} from '../src/chess/autoAnalysisJobs.js';
+import {enqueueFinishedAnalysis,completeFinishedAnalysis} from '../src/chess/finishedAnalysisJobs.js';
+import {deferDurableAnalysis} from '../src/chess/durableAnalysisSchedule.js';
+import {fixtureAnalysis} from './fixtures/admittedAnalysis.js';
+
+const scratch=mkdtempSync(join(tmpdir(),'patzer-unified-analysis-'));
+process.env.DB_PATH=join(scratch,'test.db');
+let db:Database.Database,other:Database.Database;
+const pgn='1. e4 e5 2. Nf3 Nc6 1-0',t=100_000;
+beforeAll(async()=>{
+  db=(await import('../src/db.js')).db;
+  other=new Database(process.env.DB_PATH!);other.pragma('foreign_keys=ON');
+  for(const id of [1,2,3,4])db.prepare("INSERT INTO users(id,username,password_hash,role) VALUES(?,?,'unused','user')").run(id,'unified'+id);
+});
+beforeEach(()=>db.exec('DELETE FROM games;'));
+afterAll(()=>{other?.close();db?.close();rmSync(scratch,{recursive:true,force:true});});
+function imported(id:number,owner:number){
+  db.prepare("INSERT INTO games(id,user_id,source,external_id,pgn,user_color,result) VALUES(?,?,'chesscom',?,?,'white','win')").run(id,owner,'auto'+id,pgn);
+}
+function pair(id:number){
+  db.transaction(()=>{
+    const insert=db.prepare("INSERT INTO games(id,user_id,source,external_id,pgn,user_color,result,opponent_user_id,end_time) VALUES(?,?,'pvp',?,?,?,?,?,datetime('now'))");
+    insert.run(id,1,'pair'+id,pgn,'white','win',2);insert.run(id+1,2,'pair'+id,pgn,'black','loss',1);
+    enqueueFinishedAnalysis(db,[id,id+1]);
+  }).immediate();
+}
+describe('unified durable analysis selection',()=>{
+  it('holds precedence for an older pair while allowing unrelated work, even as later single-owner jobs arrive',()=>{
+    imported(1,1);pair(2);
+    const first=claimDurableAnalysis(db,t)!;
+    expect(first.kind).toBe('auto');expect(first.job.id).toBe(1);
+    for(let id=4;id<44;id++)imported(id,id%2?1:2);
+    imported(44,3);imported(45,4);
+    const otherOwner=claimDurableAnalysis(other,t+1)!;
+    expect(otherOwner.kind).toBe('auto');expect(otherOwner.job.id).toBe(44);
+    expect(claimDurableAnalysis(db,t+2)).toBeNull(); // global two claims
+    if(otherOwner.kind!=='auto'||first.kind!=='auto')throw Error('fixture');
+    expect(completeAutoAnalysis(other,otherOwner.job,fixtureAnalysis(pgn),t+3)).toBe(true);
+    const third=claimDurableAnalysis(other,t+4)!;
+    expect(third.job.id).toBe(45);expect(third.kind).toBe('auto');
+    if(third.kind!=='auto')throw Error('fixture');
+    expect(completeAutoAnalysis(db,third.job,fixtureAnalysis(pgn),t+5)).toBe(true);
+    expect(claimDurableAnalysis(other,t+6)).toBeNull(); // neither pair owner can overtake
+    expect(completeAutoAnalysis(db,first.job,fixtureAnalysis(pgn),t+7)).toBe(true);
+    const paired=claimDurableAnalysis(other,t+8)!;
+    expect(paired.kind).toBe('finished');expect(paired.job.id).toBe(2);
+    expect(claimAutoAnalysis(db,t+9)).toBeNull();
+    if(paired.kind!=='finished')throw Error('fixture');
+    expect(completeFinishedAnalysis(db,paired.job,fixtureAnalysis(pgn),t+10)).toBe(true);
+    expect(claimDurableAnalysis(db,t+11)?.job.id).toBe(4);
+  });
+  it('defers resource contention without counting a game failure, and fences an expired worker',()=>{
+    imported(50,1);pair(51);
+    const claim=claimDurableAnalysis(db,t)!;
+    expect(claim.kind).toBe('auto');
+    expect(deferDurableAnalysis(other,claim.kind,claim.job.id,claim.job.token,t+1)).toBe(true);
+    const paired=claimDurableAnalysis(other,t+2)!;
+    expect(paired.kind).toBe('finished');
+    expect(claimDurableAnalysis(db,t+5002)).toBeNull();
+    const takeover=claimDurableAnalysis(db,t+60003)!;
+    expect(takeover.kind).toBe('auto');expect(takeover.job.id).toBe(50);
+    expect(takeover.job.failures).toBe(0);
+    expect(deferDurableAnalysis(other,claim.kind,claim.job.id,claim.job.token,t+60004)).toBe(false);
+    if(claim.kind!=='auto'||takeover.kind!=='auto')throw Error('fixture');
+    expect(completeAutoAnalysis(db,claim.job,fixtureAnalysis(pgn),t+60004)).toBe(false);
+    expect(completeAutoAnalysis(db,takeover.job,fixtureAnalysis(pgn),t+60005)).toBe(true);
+  });
+});

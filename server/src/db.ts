@@ -1,4 +1,5 @@
 import { installFinishedAnalysisJobs } from './chess/finishedAnalysisJobs.js';
+import { installProviderImportJobs } from './chess/providerImportJobs.js';
 import { installAutoAnalysisJobs } from './chess/autoAnalysisJobs.js';
 import Database from 'better-sqlite3';
 import { config } from './config.js';
@@ -350,6 +351,8 @@ db.exec(`
     DELETE FROM mcp_import_grants WHERE owner_id = NEW.user_id;
   END;
 `);
+
+installProviderImportJobs(db);
 
 // v6.0.0 — Tactic Trainer attempts. Each row is one user attempt at a puzzle
 // extracted from one of their own blunders / missed mates.

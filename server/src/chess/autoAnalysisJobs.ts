@@ -1,13 +1,11 @@
-// Durable admission for the existing Chess.com automatic-analysis sweep.
-// Manual analysis keeps its own admission policy; the exact source CAS
-// protects against its concurrent writes. This is not a universal broker.
+// Durable Chess.com analysis receipts, selected by the common dispatcher.
 import type Database from 'better-sqlite3';
 import {randomUUID} from 'node:crypto';
 import {loadAnalysisGameSource,persistAnalysisIfFresh,type OwnedAnalysisGameSource} from './analysisSource.js';
 import {SCORING_VERSION} from './classifier.js';
 import type {AnalysisResult} from '../types.js';
 
-const LEASE_MS=60_000;
+import {durableCandidates,DURABLE_LEASE_MS as LEASE_MS} from './durableAnalysisSchedule.js';
 const RETRY_BASE_MS=60_000;
 const RETRY_MAX_MS=6*60*60*1000;
 export function installAutoAnalysisJobs(db:Database.Database){
@@ -27,18 +25,7 @@ export function installAutoAnalysisJobs(db:Database.Database){
 export interface AutoAnalysisJob {id:number;source:OwnedAnalysisGameSource;token:string;failures:number}
 export function claimAutoAnalysis(db:Database.Database,now=Date.now()):AutoAnalysisJob|null {
   return db.transaction(()=>{
-    // Oldest eligible game of the least-recently-served owner. A persistent
-    // cooldown skips a failing game without forgetting its retry eligibility.
-    const next=db.prepare(`SELECT g.id FROM games g
-      LEFT JOIN analyses a ON a.game_id=g.id
-      LEFT JOIN auto_analysis_jobs j ON j.game_id=g.id
-      WHERE g.source='chesscom' AND a.game_id IS NULL
-        AND (j.game_id IS NULL OR j.owner_id<>g.user_id OR j.source_revision<>g.source_revision
-             OR j.analysis_epoch<>g.analysis_epoch OR (j.lease_until<=? AND j.next_attempt_at<=?))
-        AND NOT EXISTS (SELECT 1 FROM auto_analysis_jobs active WHERE active.owner_id=g.user_id
-          AND active.token IS NOT NULL AND active.lease_until>?)
-      ORDER BY COALESCE((SELECT MAX(last_attempt_at) FROM auto_analysis_jobs served WHERE served.owner_id=g.user_id),0),
-        g.id ASC LIMIT 1`).get(now,now,now) as {id:number}|undefined;
+    const next=durableCandidates(db,now,'auto',1)[0];
     if(!next)return null;
     const source=loadAnalysisGameSource(db,next.id);
     if(!source)return null;

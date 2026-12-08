@@ -1,0 +1,146 @@
+// Same-app-database coordination for provider I/O. Separate from the native
+// engine lane: a stalled provider must not consume Stockfish/play capacity.
+// Expiry fences database writes, not proof that a remote HTTP call stopped.
+import type Database from 'better-sqlite3';
+import {randomUUID} from 'node:crypto';
+import type {ImportPermit} from './importPermit.js';
+
+export type Provider='chesscom'|'lichess';
+export type ImportLink={owner:number;provider:Provider;username:string;revision:number};
+export type ProviderClaim=ImportLink&{token:string};
+export type AutoImportClaim=ProviderClaim&{failures:number};
+const LEASE=60_000;
+export function installProviderImportJobs(db:Database.Database){
+  db.exec(`CREATE TABLE IF NOT EXISTS profile_link_floors(
+    owner_id INTEGER PRIMARY KEY, revision INTEGER NOT NULL
+  );
+  CREATE TRIGGER IF NOT EXISTS trg_profile_link_floor_delete BEFORE DELETE ON profiles
+  BEGIN INSERT INTO profile_link_floors VALUES(OLD.user_id,OLD.mcp_import_link_revision)
+    ON CONFLICT(owner_id) DO UPDATE SET revision=MAX(revision,excluded.revision); END;
+  CREATE TRIGGER IF NOT EXISTS trg_profile_link_floor_insert AFTER INSERT ON profiles
+  WHEN EXISTS(SELECT 1 FROM profile_link_floors WHERE owner_id=NEW.user_id)
+  BEGIN UPDATE profiles SET mcp_import_link_revision=MAX(mcp_import_link_revision,
+    (SELECT revision+1 FROM profile_link_floors WHERE owner_id=NEW.user_id))
+    WHERE user_id=NEW.user_id; END;
+  CREATE TABLE IF NOT EXISTS provider_import_leases(
+    owner_id INTEGER PRIMARY KEY,provider TEXT NOT NULL UNIQUE CHECK(provider IN ('chesscom','lichess')),
+    token TEXT NOT NULL UNIQUE,lease_until INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS automatic_import_jobs(
+    owner_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    username TEXT NOT NULL,link_revision INTEGER NOT NULL,token TEXT,
+    last_attempt_at INTEGER NOT NULL,next_attempt_at INTEGER NOT NULL,failures INTEGER NOT NULL DEFAULT 0
+  );
+  CREATE TABLE IF NOT EXISTS history_import_jobs(
+    owner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    provider TEXT NOT NULL CHECK(provider IN ('chesscom','lichess')),username TEXT NOT NULL,
+    link_revision INTEGER NOT NULL,job_id TEXT NOT NULL UNIQUE,
+    session_token TEXT REFERENCES sessions(token) ON DELETE SET NULL,session_proof TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('running','complete','error')),
+    status_json TEXT NOT NULL,token TEXT,last_attempt_at INTEGER NOT NULL DEFAULT 0,
+    failures INTEGER NOT NULL DEFAULT 0,next_attempt_at INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(owner_id,provider)
+  );
+  CREATE INDEX IF NOT EXISTS history_import_ready ON history_import_jobs(state,last_attempt_at,owner_id);`);
+}
+export function captureImportLink(db:Database.Database,owner:number,provider:Provider):ImportLink|null{
+  const field=provider==='chesscom'?'chesscom_username':'lichess_username';
+  const row=db.prepare(`SELECT ${field} name,CAST(${field} AS BLOB) bytes,mcp_import_link_revision revision FROM profiles WHERE user_id=?`)
+    .get(owner) as {name:string|null;bytes:Buffer|null;revision:number}|undefined;
+  if(typeof row?.name!=='string'||!Buffer.isBuffer(row.bytes)||!row.bytes.equals(Buffer.from(row.name,'utf8'))
+    ||!Number.isSafeInteger(row.revision)||row.revision<0)return null;
+  const username=row.name.trim().toLowerCase();
+  if(!(provider==='chesscom'?/^[a-z0-9_-]{2,40}$/:/^[a-z0-9_-]{2,30}$/).test(username))return null;
+  return {owner,provider,username,revision:row.revision};
+}
+export function sameImportLink(db:Database.Database,link:ImportLink){
+  const current=captureImportLink(db,link.owner,link.provider);
+  return !!current&&current.username===link.username&&current.revision===link.revision;
+}
+export function acquireProviderImport(db:Database.Database,link:ImportLink,now=Date.now()):ProviderClaim|null{
+  return db.transaction(()=>{
+    if(!sameImportLink(db,link))throw Error('linked_account_changed');
+    db.prepare('DELETE FROM provider_import_leases WHERE lease_until<=?').run(now);
+    if(db.prepare('SELECT 1 FROM provider_import_leases WHERE owner_id=? OR provider=?').get(link.owner,link.provider))return null;
+    const token=randomUUID();
+    db.prepare('INSERT INTO provider_import_leases VALUES(?,?,?,?)').run(link.owner,link.provider,token,now+LEASE);
+    return {...link,token};
+  }).immediate();
+}
+export function providerClaimCurrent(db:Database.Database,claim:ProviderClaim,now=Date.now()){
+  return sameImportLink(db,claim)&&!!db.prepare('SELECT 1 FROM provider_import_leases WHERE owner_id=? AND provider=? AND token=? AND lease_until>?')
+    .get(claim.owner,claim.provider,claim.token,now);
+}
+export function renewProviderImport(db:Database.Database,claim:ProviderClaim,now=Date.now()){
+  return db.transaction(()=>{
+    if(!providerClaimCurrent(db,claim,now))return false;
+    return db.prepare('UPDATE provider_import_leases SET lease_until=? WHERE owner_id=? AND token=?').run(now+LEASE,claim.owner,claim.token).changes===1;
+  }).immediate();
+}
+export function releaseProviderImport(db:Database.Database,claim:ProviderClaim){
+  return db.prepare('DELETE FROM provider_import_leases WHERE owner_id=? AND token=?').run(claim.owner,claim.token).changes===1;
+}
+export function providerImportPermit(db:Database.Database,claim:ProviderClaim,authority:()=>void=()=>{},extra?:AbortSignal,completedOnly=false):ImportPermit&{close():void}{
+  const controller=new AbortController();
+  const signal=AbortSignal.any([controller.signal,...(extra?[extra]:[])]);
+  let denial:Error|undefined,closed=false;
+  const assert=()=>{
+    if(denial)throw denial;
+    if(closed)throw Error('import_cancelled');
+    authority();
+    if(!sameImportLink(db,claim))throw Error('linked_account_changed');
+    if(!providerClaimCurrent(db,claim))throw Error('import_lease_lost');
+    signal.throwIfAborted();
+  };
+  const timer=setInterval(()=>{
+    try{assert();if(!renewProviderImport(db,claim))throw Error('import_lease_lost');}
+    catch(e){denial=e instanceof Error?e:Error('import_cancelled');controller.abort(denial);clearInterval(timer);}
+  },2000);
+  timer.unref();
+  return {signal,assert,completedOnly,close(){
+    if(closed)return;
+    closed=true;clearInterval(timer);controller.abort();
+    // A stale release cannot delete a replacement claim. Busy SQLite leaves
+    // the old row charged until its lease expires; no false release proof.
+    try{releaseProviderImport(db,claim);}catch(e){console.warn('[provider-import] release deferred',e instanceof Error?e.message:e);}
+  }};
+}
+
+export function claimAutomaticImport(db:Database.Database,now=Date.now(),bootSince=0):AutoImportClaim|null{
+  return db.transaction(()=>{
+    const rows=db.prepare(`SELECT p.user_id id FROM profiles p LEFT JOIN automatic_import_jobs j ON j.owner_id=p.user_id
+      WHERE p.chesscom_username IS NOT NULL AND TRIM(p.chesscom_username)<>''
+        AND (j.owner_id IS NULL OR j.link_revision<>p.mcp_import_link_revision OR j.next_attempt_at<=? OR (j.failures=0 AND j.token IS NULL AND j.last_attempt_at<?))
+        AND NOT EXISTS(SELECT 1 FROM provider_import_leases l WHERE l.lease_until>? AND (l.owner_id=p.user_id OR l.provider='chesscom'))
+        AND NOT EXISTS(SELECT 1 FROM history_import_jobs h WHERE h.state='running' AND h.next_attempt_at<=?
+          AND (h.owner_id=p.user_id OR h.provider='chesscom'))
+      ORDER BY COALESCE(j.last_attempt_at,0),p.user_id LIMIT 32`).all(now,bootSince,now,now) as {id:number}[];
+    for(const row of rows){
+      const link=captureImportLink(db,row.id,'chesscom');if(!link)continue;
+      const claim=acquireProviderImport(db,link,now);if(!claim)continue;
+      const saved=db.prepare(`INSERT INTO automatic_import_jobs(owner_id,username,link_revision,token,last_attempt_at,next_attempt_at)
+        VALUES(?,?,?,?,?,?) ON CONFLICT(owner_id) DO UPDATE SET
+        failures=CASE WHEN username=excluded.username AND link_revision=excluded.link_revision THEN failures ELSE 0 END,
+        username=excluded.username,link_revision=excluded.link_revision,token=excluded.token,
+        last_attempt_at=excluded.last_attempt_at,next_attempt_at=excluded.next_attempt_at RETURNING failures`)
+        .get(row.id,link.username,link.revision,claim.token,now,now) as {failures:number};
+      return {...claim,failures:saved.failures};
+    }
+    return null;
+  }).immediate();
+}
+export function finishAutomaticImport(db:Database.Database,claim:AutoImportClaim,interval:number,now=Date.now()){
+  // Must commit with the imported rows; keep the network lease until finally.
+  if(!db.inTransaction)throw Error('import_completion_requires_transaction');
+  if(!providerClaimCurrent(db,claim,now))throw Error('import_lease_lost');
+  if(db.prepare('UPDATE automatic_import_jobs SET token=NULL,failures=0,next_attempt_at=? WHERE owner_id=? AND token=? AND link_revision=?')
+    .run(now+interval,claim.owner,claim.token,claim.revision).changes!==1)throw Error('import_lease_lost');
+}
+export function failAutomaticImport(db:Database.Database,claim:AutoImportClaim,now=Date.now()){
+  return db.transaction(()=>{
+    if(!providerClaimCurrent(db,claim,now))return false;
+    const failures=Math.min(30,claim.failures+1),delay=Math.min(6*60*60_000,60_000*2**Math.min(12,failures-1));
+    return db.prepare('UPDATE automatic_import_jobs SET token=NULL,failures=?,next_attempt_at=? WHERE owner_id=? AND token=?')
+      .run(failures,now+delay,claim.owner,claim.token).changes===1;
+  }).immediate();
+}

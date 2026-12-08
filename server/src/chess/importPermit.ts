@@ -1,6 +1,6 @@
 import { recordedTermination } from './recordedTermination.js';
 import { Chess } from 'chess.js';
-export interface ImportPermit {signal:AbortSignal;assert():void}
+export interface ImportPermit {signal:AbortSignal;assert():void;completedOnly?:boolean}
 
 // Scoped imports may send only the confirmed linked public handle to the
 // public provider. Bound the response before parsing and refuse redirects.
