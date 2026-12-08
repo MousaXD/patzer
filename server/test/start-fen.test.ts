@@ -12,8 +12,13 @@ describe('games from a position', () => {
     expect(c.history()).toEqual(['Nf3']);
   });
 
-  it('refuses a black-to-move start, illegal moves, and finished games', () => {
-    expect(startFromPosition('rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1')).toBeNull();
+  it('allows a black-to-move start, refuses illegal moves and finished games', () => {
+    const black=startFromPosition('rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1')!;
+    expect(black.turn()).toBe('b');expect(black.history()).toEqual([]);
+    const fen=black.fen();black.move('c5');
+    const back=new Chess();back.loadPgn(black.pgn());
+    expect(startFenOf(back)).toBe(fen);expect(back.history()).toEqual(['c5']);
+    expect(back.history({verbose:true})[0]?.color).toBe('b');
     expect(startFromPosition(AFTER_E4_E5, ['e1e8'])).toBeNull();
     expect(startFromPosition(AFTER_E4_E5, ['g1f3', 'b8c6', 'f1c4'])).toBeNull();
     expect(startFromPosition('nonsense')).toBeNull();

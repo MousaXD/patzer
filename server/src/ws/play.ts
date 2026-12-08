@@ -434,8 +434,8 @@ async function handleBotConnection(ws: WebSocket, user: AuthedUser) {
           saved: false,
           startFen,
         };
-        // Spelled out even for the normal start position (a black move at ply
-        // 1 starts from there): the headers are what a resumed game, the
+        // Spelled out even for the normal start position: the headers
+        // are what a resumed game, the
         // analyzer and Game Review read the start from.
         if (startFen) { session.chess.header('SetUp', '1'); session.chess.header('FEN', startFen); }
         // Starting a game replaces whatever was in progress — you only get one.

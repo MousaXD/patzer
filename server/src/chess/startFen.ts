@@ -17,26 +17,16 @@ export function startFenOf(chess: Chess, pgn?: string): string | undefined {
   return undefined;
 }
 
-/**
- * A game to start from a position: `fen` with white to move, then `moves`
- * (UCI) already played. Null unless all of it is legal and the game isn't
- * over.
- *
- * Why white to move: Game Review, Insights and the analyzer all read a move's
- * side from its ply number (odd = white). A game from a black-to-move
- * position would flip every one of them. So "play from here" on a black move
- * starts one move earlier and replays the opponent's move from the game
- * first — the PGN then starts with white, like every other game.
- */
+/** Start at either side's exact board, or replay at most two explicitly
+ * supplied legacy prefix moves. Never insert a move just to change parity. */
 export function startFromPosition(fen: unknown, moves: unknown = []): Chess | null {
   if (typeof fen !== 'string' || fen.length > 100) return null;
   if (!Array.isArray(moves) || moves.length > 2) return null;
   try {
     const chess = new Chess(fen);
-    if (chess.turn() !== 'w') return null;
     for (const uci of moves) {
       if (typeof uci !== 'string' || !/^[a-h][1-8][a-h][1-8][nbrq]?$/.test(uci)) return null;
-      chess.move({ from: uci.slice(0, 2), to: uci.slice(2, 4), promotion: uci.slice(4) || undefined });
+      if(chess.move(uci).lan!==uci) return null;
     }
     return chess.isGameOver() ? null : chess;
   } catch {
