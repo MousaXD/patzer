@@ -30,3 +30,10 @@ Exact tested application commit `0b67d9e7f0fc3d1d423adab925af5c7a11ab05cf`: diff
 
 - 65236d4d1a6ff6f916e1493ee9346643a2ea86a8: typecheck, 1587/1587 tests (163 files, pinned real Stockfish), build, 16/16 MCP mock tests, PvP protocol, extended real-Stockfish resume including eight added failure/recovery checks, OIDC and existing migration/backup/retry rehearsal PASS. Logs /tmp/patzer-phase1b-checks.KxdRpj and /tmp/patzer-phase1b-resume.la4i7q.
 - ef96d734737fc323d515a396fbd6e5abe65bfaf8: final integrated typecheck, 1590/1590 tests (163 files, pinned real Stockfish), build and diff check PASS. Logs /tmp/patzer-phase1b-final.wHP92x. The protocol and migration runs above were not repeated after the actor-only slice. Full browser/Docker/Node20/cloud, dedicated legacy bot/grant migration and performance certification remain open. No phase acceptance claimed.
+
+
+## Phase 1c partial integration
+
+- 4c5cf0d797dc27ca28769d84cf2072f13e4cf033: diff check, typecheck, pinned real Stockfish full suite 1615/1615 (165 files, 121.46s), production build, MCP mock 16/16, real local MCP+Stockfish integration, isolated PvP negotiation, extended resume, local OIDC and synthetic review migration/backup/restore/retry rehearsal PASS.
+- Disposable approximation of pre-1c schema upgraded and reopened in separate processes; game/analysis/opening/goal rows preserved, legacy provenance null, new tables empty, quick_check and foreign_key_check clean. Does not certify all receipt crash/restart paths or actual production upgrades.
+- Logs /tmp/patzer-phase1c-checks.YJJYM3. Earlier full-browser, Node20/Docker, cloud, performance and independent final certification gaps remain. Existing large bundle warning persists. No phase acceptance claimed.

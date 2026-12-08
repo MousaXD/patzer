@@ -8,20 +8,20 @@ Baseline `f94e34df86d0700e1376b85d8a35aff76a5e73b9`; audit integration `cbdfd5f`
 | PZ-002 | P1 | C | 1 | Score boundary | SF-01 | - | IMPLEMENTED | Coach adapter converts STM cp/mate to White exactly once; production fake-UCI Black/White and mate controls. |
 | PZ-003 | P1 | C | 1 | Score boundary | SF-02 | - | IMPLEMENTED | Reject absent/malformed scores at bot and puzzle boundaries; terminal mate zero distinguished, no false draw or accepted alternative. |
 | PZ-004 | P1 | C/S | 1 | Evidence | R03 M03 | 001 | IN PROGRESS | Strict evidence shape and source/generation snapshot gate on persist, detail, cache and report; synthetic corruption, ABA and two-connection negatives. |
-| PZ-005 | P1 | C | 1 | Evidence | R02 SF-05 | 004 | OPEN | Actual engine/build/options, per-ply coverage and explicit perspective; cache mismatch and legacy unknown policy; no fabricated origin. |
+| PZ-005 | P1 | C | 1 | Evidence | R02 SF-05 | 004 | IN PROGRESS | Actual engine/build/options, per-ply coverage and explicit perspective; cache mismatch and legacy unknown policy; no fabricated origin. |
 | PZ-006 | P1 | C | 1 | Coach evidence | F1 REL-07 | 001 004 | IMPLEMENTED | Coach memory current verified source, known side, resilient parsing and invalidation; no stale personal claims. |
 | PZ-007 | P1 | C | 1 | Opening evidence | F2 T03 REL-07 | 001 004 | IMPLEMENTED | Opening accuracy/branches current validated source and exact FEN; unknown color null, malformed JSON tolerated; all-game population tracked in PZ-027. |
 | PZ-008 | P1 | C | 1 | Persistence | REL-01 | - | IMPLEMENTED | Atomic stable bot finalization; durable acknowledged moves, stale-controller fence, recoverable terminal and exactly-one receipt under injected failure. |
-| PZ-009 | P1 | C | 1 | Persistence | REL-02 | - | IN PROGRESS | Atomic challenge pair and finalization+ratings, stable reciprocal IDs, restart and deletion guards; fault/retry tests. |
+| PZ-009 | P1 | C | 1 | Persistence | REL-02 | - | IMPLEMENTED | Atomic challenge pair and finalization+ratings, stable reciprocal IDs, restart and deletion guards; fault/retry tests. |
 | PZ-010 | P1 | C | 1 | Auth/WS | REL-03 | - | IMPLEMENTED | Revocation, idle/expiry and account identity checked at mutation/private send incl async boundary; two sessions/accounts. |
 | PZ-011 | P1 | C | 1 | Auth/WS | REL-04 | - | IMPLEMENTED | Validated bounded WS envelope incl null, arrays, oversize and errors; socket survives invalid input; bounded resources. |
 | PZ-012 | P1 | C | 1 | Auth | REL-05 | - | IMPLEMENTED | Issue/spend recovery token and credential/verification/revocation atomically; prevent login race; admin patch all-or-nothing; injected failure. |
-| PZ-013 | P1 | C | 1 | Plan | T04 REL-06 | - | IN PROGRESS | One transactional goal closure before expiry, restart/regenerate/seed idempotency, fixed window and no blind retro-awards. |
+| PZ-013 | P1 | C | 1 | Plan | T04 REL-06 | - | IMPLEMENTED | One transactional goal closure before expiry, restart/regenerate/seed idempotency, fixed window and no blind retro-awards. |
 | PZ-014 | P1 | C | 1 | MCP | M01 | 010 012 | IMPLEMENTED | Immutable single-owner binding and revocable delegation; A/B isolation and mismatch/rotation controls; no password re-login after revocation. |
 | PZ-015 | P1 | C | 1 | MCP | M02 | 014 | IN PROGRESS | Read-only default and server-side enforced capabilities; opt-in writes/compute, local-only, completed-game gating; no live competitive assistance. |
-| PZ-016 | P1 | C | 1 | MCP | M03 | 004 014 015 | OPEN | Minimize list/detail (no notes/prose default), bounded projection with explicit evidence status and score perspective; hostile text/corruption tests. |
+| PZ-016 | P1 | C | 1 | MCP | M03 | 004 014 015 | IMPLEMENTED | Minimize list/detail (no notes/prose default), bounded projection with explicit evidence status and score perspective; hostile text/corruption tests. |
 | PZ-017 | P1 | C | 1 | Training | T02 | 003 | IMPLEMENTED | Neutral engine/busy/network/stale alternatives; actual UCI/step persisted; no penalty on unavailable evidence. |
-| PZ-018 | P1 | C | 1 | Opening saves | T05 REL-07 | - | OPEN | Acknowledged and retryable miss/review saves, stable operation IDs and transactional dedup; lost ack, queue full, account switch. |
+| PZ-018 | P1 | C | 1 | Opening saves | T05 REL-07 | - | IMPLEMENTED | Acknowledged and retryable miss/review saves, stable operation IDs and transactional dedup; lost ack, queue full, account switch. |
 | PZ-019 | P1 | C | 2 | Engine broker | SF-03 PF-02 | 003 | OPEN | Global process/thread/hash limits, priority for timed play, bounded queues, cancellation/dedup; all entrypoints instrumented. |
 | PZ-020 | P2 | C | 2 | Engine lifecycle | SF-04 SF-06 | 019 | OPEN | Timeout invalidates and reaps child; safe next-request lazy restart; fake late-ready/crash and ordered queue. |
 | PZ-021 | P2 | C | 2 | UCI parser | SF-07 | 003 | OPEN | Reject fractional/nonterminal zero mate and malformed outputs; accept actual terminal evidence; legal PV regressions. |
