@@ -2,7 +2,7 @@
 // all share a private Linux budget ledger. Never point this at real data.
 import {spawn} from 'node:child_process';
 import {createInterface} from 'node:readline';
-import {mkdtempSync,rmSync,readFileSync} from 'node:fs';
+import {mkdtempSync,rmSync,readFileSync,readlinkSync,mkdirSync,chmodSync,writeFileSync} from 'node:fs';
 import {join,isAbsolute} from 'node:path';
 import {tmpdir} from 'node:os';
 import {fileURLToPath} from 'node:url';
@@ -41,6 +41,7 @@ if(process.argv[2]==='--worker'){
       reply({ok:true});
     }catch(e){reply({error:e.message});}
   }
+  await engine?.quit();
   if(holder){holder.kill('SIGTERM');await holderExit;lease.release();}
   db.close();process.exit(0);
 }
@@ -106,8 +107,33 @@ try{
     await denied(b,'start analysis');assert.equal(totals().n,1);
     edit.prepare('DELETE FROM engine_leases WHERE id=?').run('fixture-unknown');
   }finally{edit.close();if(holder.exitCode===null&&holder.signalCode===null)holder.kill('SIGKILL');await holderExit;}
-  for(const w of workers)await ok(w,'end');
-  console.log(JSON.stringify({status:'PASS',real_processes:true,weighted_cap:true,play_reserve:true,config_mismatch:true,live_release_refused:true,immutable_attachment:true,actual_pid_disappearance:true,synthetic_orphan_retained:true,synthetic_pid_reuse:true,synthetic_unknown_retained:true}));
+  for(const w of workers){await ok(w,'end');await w.exited;}
+  // Compatibility fixtures use the actual v1 schema and metadata, not an
+  // invented v2 row. Each isolated participant exits before the next starts.
+  const runFresh=async(name,path,error)=>{
+    const w=worker(name,{STOCKFISH_SHARED_BUDGET_DB:path});
+    try{if(error)assert.equal((await w.cmd('start analysis')).error,error);
+      else {await ok(w,'start analysis');await ok(w,'quit');}}
+    finally{await ok(w,'end');await w.exited;}
+  };
+  const insecureDir=join(dir,'public');mkdirSync(insecureDir,{mode:0o755});chmodSync(insecureDir,0o755);
+  await runFresh('public-dir',join(insecureDir,'ledger.db'),'engine_shared_budget_insecure_directory');
+  const insecureFile=join(dir,'public-file.db');writeFileSync(insecureFile,'',{mode:0o644});chmodSync(insecureFile,0o644);
+  await runFresh('public-file',insecureFile,'engine_shared_budget_insecure');
+  const legacy=(name,nonempty)=>{
+    const path=join(dir,name+'.db');writeFileSync(path,'',{mode:0o600});
+    const d=new Database(path);
+    d.exec('CREATE TABLE budget_meta(id INTEGER PRIMARY KEY CHECK(id=1),metadata TEXT NOT NULL); CREATE TABLE engine_leases(id TEXT PRIMARY KEY,parent_pid INTEGER NOT NULL,parent_start TEXT NOT NULL,child_pid INTEGER,child_start TEXT,threads INTEGER NOT NULL,hashMb INTEGER NOT NULL,CHECK(threads>=1 AND hashMb>=1))');
+    d.prepare('INSERT INTO budget_meta VALUES(1,?)').run(JSON.stringify([1,readFileSync('/proc/sys/kernel/random/boot_id','utf8').trim(),readlinkSync('/proc/self/ns/pid'),{processes:3,threads:3,hashMb:96}]));
+    if(nonempty)d.prepare('INSERT INTO engine_leases(id,parent_pid,parent_start,threads,hashMb) VALUES(?,?,?,?,?)').run('unknown',process.pid,'0',1,16);
+    d.close();return path;
+  };
+  const empty=legacy('empty-v1',false),occupied=legacy('occupied-v1',true);
+  await runFresh('upgrade-empty',empty);
+  const upgraded=new Database(empty,{readonly:true});assert.equal(JSON.parse(upgraded.prepare('SELECT metadata FROM budget_meta').get().metadata)[0],2);assert.equal(upgraded.prepare('SELECT COUNT(*) AS n FROM engine_leases').get().n,0);upgraded.close();
+  await runFresh('reject-occupied',occupied,'engine_shared_budget_mismatch');
+  const retained=new Database(occupied,{readonly:true});assert.equal(JSON.parse(retained.prepare('SELECT metadata FROM budget_meta').get().metadata)[0],1);assert.equal(retained.prepare('SELECT COUNT(*) AS n FROM engine_leases').get().n,1);retained.close();
+  console.log(JSON.stringify({status:'PASS',real_processes:true,weighted_cap:true,play_reserve:true,config_mismatch:true,live_release_refused:true,immutable_attachment:true,actual_pid_disappearance:true,synthetic_orphan_retained:true,synthetic_pid_reuse:true,synthetic_unknown_retained:true,insecure_directory_rejected:true,insecure_file_rejected:true,empty_v1_upgraded:true,nonempty_v1_retained:true}));
 }finally{
   view?.close();
   for(const w of workers){w.lines.close();if(w.child.exitCode===null)w.child.kill('SIGKILL');await w.exited;}

@@ -111,6 +111,14 @@ if(process.argv[2]==='--worker'){
     const ra=await hold(a);
     assert.equal((await request(b,b.creds[1],'mcp',8,1)).status,429);
     pass('cross-process browser/MCP same-owner exclusion');
+    const {withEngineOwner,acquireSharedEngineBudget}=await import('../server/src/chess/sharedEngineBudget.ts');
+    process.env.STOCKFISH_SHARED_BUDGET_DB=ledger;
+    const reserve={processes:1,threads:1,hashMb:32},initial={threads:1,hashMb:16};
+    const nativeFor=owner=>withEngineOwner(main,owner,()=>acquireSharedEngineBudget(ledger,cap,reserve,initial));
+    assert.equal(nativeFor(1),null,'owner-context native admission cannot overlap its HTTP job');
+    const unrelated=nativeFor(6);assert(unrelated);assert.equal(unrelated.release(),true);
+    pass('same-owner native reservation excluded while real HTTP runs');
+
     const pb=request(b,b.creds[2],'mcp'),rb=await hold(b);
     assert.equal(jobs().filter(j=>j.state==='running').length,2);
     assert.deepEqual(leases().reduce((s,r)=>[s[0]+1,s[1]+r.threads,s[2]+r.hashMb],[0,0,0]),[2,4,128]);
@@ -135,6 +143,13 @@ if(process.argv[2]==='--worker'){
     assert.deepEqual(await queued,{status:403,body:{error:'mcp_compute_revoked'}});
     await until(()=>!job(a,'waiting'),'revoked ticket removed');
     pass('MCP revocation while queued');
+    const disconnected=request(a,a.creds[6],'browser',8,1);
+    const pendingTicket=await until(()=>job(a,'waiting'),'real HTTP cancellable waiter');
+    requests.at(-1).controller.abort();
+    assert.deepEqual(await disconnected,{error:'AbortError'});
+    await until(()=>!jobs().some(j=>j.token===pendingTicket.token),'HTTP disconnect releases ticket',3000);
+    pass('actual HTTP disconnect cancels queued ticket before expiry');
+
     const timeout=request(b,b.creds[5],'browser',8,1);
     await until(()=>job(b,'waiting'),'bounded waiter');
     assert.deepEqual(await timeout,{status:429,body:{error:'engine_busy'}});

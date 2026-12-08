@@ -27,6 +27,10 @@ cases.push(
   {name:'missed mate threat',start:new Chess().fen(),moves:['f2f3','e7e5','g2g4'],played:'d7d6'},
   {name:'mixed Ruy Lopez trajectory',start:new Chess().fen(),moves:['e2e4','e7e5','g1f3','b8c6','f1b5','a7a6','b5a4','g8f6','e1g1','f8e7','f1e1','b7b5','a4b3','d7d6','c2c3','e8g8','h2h3','c6b8','d2d4','b8d7','c3c4'],played:'c7c6'},
 );
+cases.push(
+  {name:'white mate-in-one tactical root',start:new Chess().fen(),moves:['e2e4','e7e5','d1h5','b8c6','f1c4','g8f6'],played:'h5f3',expectedMate:'h5f7'},
+  {name:'black custom-start queen capture',start:'3rk3/3Q4/8/8/8/8/8/4K3 b - - 0 80',moves:[],played:'d8d7'},
+);
 const depths=[8,12];
 async function direct(command,depth,nodeLimit) {
   const child=spawn(binary,[],{stdio:['pipe','pipe','pipe']});
@@ -98,6 +102,8 @@ try{
       const history=await direct(cmd(c.moves),depth,nodeLimit);
       const fenOnly=await direct('position fen '+root.fen(),depth,nodeLimit);
       const after=await direct(cmd([...c.moves,c.played]),depth,nodeLimit);
+      if(c.expectedMate)assert.deepEqual({kind:history.candidates[0].kind,score:history.candidates[0].score,move:history.candidates[0].move},{kind:'mate',score:1,move:c.expectedMate},'independently specified mating candidate');
+
       assert.deepEqual(await wrapped(root,start,c.moves,depth,nodeLimit),history,c.name+' root');
       assert.deepEqual(await wrapped(child,start,[...c.moves,c.played],depth,nodeLimit),after,c.name+' child');
       for(const [board,{candidates:ranks}] of [[root,history],[root,fenOnly],[child,after]]){
