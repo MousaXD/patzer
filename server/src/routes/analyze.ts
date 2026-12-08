@@ -16,9 +16,10 @@ import { extractKeyMoments } from '../chess/keyMoments.js';
 import { lookupOpeningByEpd, fenToEpd, lookupOpeningFromPgn } from '../chess/openings.js';
 import { startFenOf } from '../chess/startFen.js';
 import {
-  analysisMatchesGame, loadAnalysisGameSource, persistAnalysisIfFresh,
+  admitStoredAnalysis, loadAnalysisSnapshot, persistAnalysisIfFresh, persistAnalysisSnapshotIfFresh,
   type AnalysisGameSource,
 } from '../chess/analysisSource.js';
+import { canonicalAnalysis, parseAnalysisPayload, type AnalysisPayloadRow } from '../chess/analysisEvidence.js';
 import type { AnalysisResult, AnalyzedMove, Color, KeyMomentSummary, PhaseSplit } from '../types.js';
 
 const router = new Hono();
@@ -44,6 +45,7 @@ const engineSlots = new AnalysisAdmission(2);
 interface PositionResult {
   fen: string;
   depth: number;
+  score_perspective: 'side_to_move';
   lines: Array<{ uci: string; san: string; pv_san: string[]; cp: number | null; mate: number | null; multipv: number }>;
 }
 // Cache only successful ad-hoc results. Keys include user, backend, depth and
@@ -67,49 +69,14 @@ const variationSchema = z.object({
   ply: z.number().int().min(1).max(1024).optional(),
 }).strict();
 
-export interface AnalysisRow {
-  depth: number;
+export interface AnalysisRow extends AnalysisPayloadRow {
   accuracy_white: number;
   accuracy_black: number;
-  estimated_elo_white: number | null;
-  estimated_elo_black: number | null;
-  performance_white: number | null;
-  performance_black: number | null;
-  opening_eco: string | null;
-  opening_name: string | null;
-  key_moments_json: string | null;
-  phase_split_json: string | null;
-  moves_json: string;
 }
 
-interface GameRow {
-  pgn: string;
-  user_color: 'white' | 'black' | null;
-  opponent_user_id: number | null;
-  time_class: string | null;
-  user_rating_before: number | null;
-  opponent_rating_before: number | null;
-  user_rd_before: number | null;
-  result: 'win' | 'loss' | 'draw' | string | null;
-  start_fen: string | null;
-  source_revision: number;
-}
-
+/** For the automatic report worker, after checkReviewAnalysisSource. */
 export function rowToAnalysis(row: AnalysisRow): AnalysisResult {
-  return {
-    depth: row.depth,
-    accuracy_white: row.accuracy_white,
-    accuracy_black: row.accuracy_black,
-    estimated_elo_white: row.estimated_elo_white,
-    estimated_elo_black: row.estimated_elo_black,
-    performance_white: row.performance_white,
-    performance_black: row.performance_black,
-    opening_eco: row.opening_eco,
-    opening_name: row.opening_name,
-    key_moments: row.key_moments_json ? (JSON.parse(row.key_moments_json) as KeyMomentSummary[]) : [],
-    phase_split: row.phase_split_json ? (JSON.parse(row.phase_split_json) as PhaseSplit) : null,
-    moves: JSON.parse(row.moves_json) as AnalyzedMove[],
-  };
+  return canonicalAnalysis(parseAnalysisPayload(row) as AnalysisResult);
 }
 
 router.post('/', async (c) => {
@@ -119,33 +86,18 @@ router.post('/', async (c) => {
   if (!parsed.success) return c.json({ error: 'invalid_input' }, 400);
   const { game_id, depth, force } = parsed.data;
 
-  const game = db.prepare(`
-    SELECT pgn, user_color, opponent_user_id, time_class, start_fen, source_revision,
-           user_rating_before, opponent_rating_before, user_rd_before, result
-      FROM games WHERE id = ? AND user_id = ?
-  `).get(game_id, user.id) as GameRow | undefined;
-  if (!game) return c.json({ error: 'not_found' }, 404);
+  const snapshot = loadAnalysisSnapshot(db, game_id, user.id);
+  if (!snapshot) return c.json({ error: 'not_found' }, 404);
+  const { game, analysis: existing } = snapshot;
 
   if (inflight.has(user.id)) return c.json({ error: 'already_analyzing' }, 429);
 
-  if (!force) {
-    const existing = db.prepare('SELECT depth, scoring_version, source_hash, source_revision, analysis_generation, moves_json FROM analyses WHERE game_id = ?').get(game_id) as
-      | { depth: number; scoring_version: number; source_hash: string | null; source_revision: number | null; analysis_generation: number; moves_json: string }
-      | undefined;
-    if (existing && existing.depth >= depth && existing.scoring_version >= SCORING_VERSION
-      && existing.analysis_generation > 0
-      && analysisMatchesGame(game as AnalysisGameSource, existing)) {
-      const cached = db.prepare(`SELECT depth, accuracy_white, accuracy_black,
-                                        estimated_elo_white, estimated_elo_black,
-                                        performance_white, performance_black,
-                                        opening_eco, opening_name,
-                                        key_moments_json, phase_split_json, moves_json
-                                   FROM analyses WHERE game_id = ?`).get(game_id) as AnalysisRow;
-      // Snapshot could have changed between SELECTs (e.g. a second SQLite
-      // writer). Re-check provenance immediately before returning cached data.
-      const latest = loadAnalysisGameSource(db, game_id);
-      if (latest && analysisMatchesGame(latest, { ...existing, moves_json: cached.moves_json }))
-        return c.json({ analysis: rowToAnalysis(cached), cached: true });
+  if (!force && existing && existing.depth >= depth) {
+    const admitted = admitStoredAnalysis(game, existing);
+    if (admitted.status === 'valid') {
+      return c.json({ analysis: { ...admitted.analysis, ...admitted.stamp,
+        score_perspective: 'white', engine_provenance: null,
+        legacy_key_moment_actor_corrected: admitted.legacyActorCorrected }, cached: true });
     }
   }
 
@@ -162,8 +114,11 @@ router.post('/', async (c) => {
       // estimateGamePerformance defaults to RD=350 (low confidence).
       opponentRd: null,
     }, c.req.raw.signal);
-    if (!saveAnalysis(game_id, result, game as AnalysisGameSource)) throw new Error('analysis_source_changed');
-    return result;
+    const saved = persistAnalysisSnapshotIfFresh(db, game_id, result, game, SCORING_VERSION);
+    if (saved.status !== 'saved') throw new Error(saved.status === 'stale'
+      ? 'analysis_source_changed' : 'analysis_invalid_evidence');
+    return { ...saved.analysis, ...saved.stamp, score_perspective: 'white', engine_provenance: null,
+      legacy_key_moment_actor_corrected: false };
   })();
 
   inflight.set(user.id, work);
@@ -175,6 +130,7 @@ router.post('/', async (c) => {
     if (code === 'pgn_too_large') return c.json({ error: code }, 413);
     if (code === 'invalid_pgn') return c.json({ error: code }, 400);
     if (code === 'analysis_source_changed') return c.json({ error: code, stale: true }, 409);
+    if (code === 'analysis_invalid_evidence') return c.json({ error: code }, 503);
     return c.json({ error: 'analysis_failed' }, 503);
   } finally {
     inflight.delete(user.id);
@@ -254,6 +210,7 @@ router.post('/position', async (c) => {
       return {
         fen,
         depth: result.depth,
+        score_perspective: 'side_to_move',
         lines: linesOut,
       } satisfies PositionResult;
     } finally {
@@ -286,7 +243,7 @@ router.post('/variation-move', async (c) => {
   const r = parsed.data;
   const cacheKey = `${engineBackend()}|${user.id}|${r.fen_before}|${r.move_uci}|${r.depth}|${r.ply ?? ''}`;
   const cached = variationCache.get(cacheKey);
-  if (cached) return c.json({ quality: cached });
+  if (cached) return c.json({ quality: { ...cached, score_perspective: 'white' } });
   if (positionInflight.has(user.id)) return c.json({ error: 'already_analyzing' }, 429);
   const signal = c.req.raw.signal;
   if (signal.aborted) return c.json({ error: 'analysis_cancelled' }, 503);
@@ -304,7 +261,7 @@ router.post('/variation-move', async (c) => {
   try {
     const quality = await work;
     if (!signal.aborted) variationCache.set(cacheKey, quality);
-    return c.json({ quality });
+    return c.json({ quality: { ...quality, score_perspective: 'white' } });
   } catch (error) {
     if (error instanceof VariationScoringError) {
       const status = error.code === 'engine_timeout' ? 504

@@ -10,7 +10,7 @@ import { importRecentLichessGames } from '../chess/lichessImport.js';
 import { importPgnArchive, MAX_PGN_ARCHIVE_BYTES, PgnImportError } from '../chess/pgnImport.js';
 import { getHistoryStatus, startHistoryImport } from '../chess/historyImportJobs.js';
 import { SCORING_VERSION } from '../chess/classifier.js';
-import { analysisMatchesGame, type AnalysisGameSource } from '../chess/analysisSource.js';
+import { admitStoredAnalysis, loadAnalysisSnapshot } from '../chess/analysisSource.js';
 import { Chess } from 'chess.js';
 import { clearLiveBotGame, loadLiveBotGame, resumableSummary } from '../chess/liveBotGames.js';
 
@@ -301,23 +301,25 @@ router.get('/:id', (c) => {
   const user = c.get('user');
   const id = parseGameId(c.req.param('id'));
   if (id === null) return c.json({ error: 'invalid_input' }, 400);
-  const game = db.prepare('SELECT * FROM games WHERE id = ? AND user_id = ?').get(id, user.id) as AnalysisGameSource | undefined;
-  if (!game) return c.json({ error: 'not_found' }, 404);
-  const analysis = db.prepare('SELECT * FROM analyses WHERE game_id = ?').get(id) as
-    | { scoring_version: number; source_hash: string | null; source_revision: number | null; analysis_generation: number; moves_json: string }
-    | undefined;
-  // Legacy cached prose is retained until the user explicitly reanalyzes.
-  // Opening a migrated game must not silently replace its historical cache.
-  const unverified = !!analysis && (!analysis.source_hash || analysis.source_revision === null
-    || analysis.analysis_generation < 1);
-  const stale = !!(analysis && (analysis.scoring_version < SCORING_VERSION ||
-    analysis.analysis_generation < 1 ||
-    !analysisMatchesGame(game, analysis)));
+  const snapshot = loadAnalysisSnapshot(db, id, user.id);
+  if (!snapshot) return c.json({ error: 'not_found' }, 404);
+  const { game, analysis } = snapshot;
+  const admitted = admitStoredAnalysis(game, analysis);
+  const stale = admitted.status !== 'valid' && admitted.status !== 'missing';
   return c.json({
     game,
-    analysis: stale ? null : analysis,
+    analysis: admitted.status === 'valid' && analysis ? {
+      ...analysis,
+      // The one known historical actor bug is corrected in the projection
+      // only; do not mutate stored evidence or its report-cache digest.
+      key_moments_json: admitted.legacyActorCorrected ? JSON.stringify(admitted.analysis.key_moments) : analysis.key_moments_json,
+      legacy_key_moment_actor_corrected: admitted.legacyActorCorrected,
+      score_perspective: 'white', engine_provenance: null,
+    } : null,
     analysis_stale: stale,
-    analysis_unverified: unverified,
+    analysis_unverified: admitted.status === 'unverified',
+    analysis_status: admitted.status,
+    analysis_reason: 'reason' in admitted ? admitted.reason : null,
   });
 });
 

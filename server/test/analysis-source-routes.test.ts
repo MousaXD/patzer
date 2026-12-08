@@ -50,6 +50,7 @@ suite('actual authenticated Hono engine-source cache, bounded Stockfish depth 8'
     insert.run(2, 'qa-source-2', altFour);
     insert.run(3, 'qa-source-race', fools);
     insert.run(4, 'qa-source-aba', fools);
+    insert.run(5, 'qa-source-corruption', fools);
   });
 
   afterAll(() => {
@@ -73,12 +74,15 @@ suite('actual authenticated Hono engine-source cache, bounded Stockfish depth 8'
   it('returns a genuine valid cache hit for unchanged source', async () => {
     const fresh = await post(1);
     expect(fresh.status).toBe(200);
-    expect(await fresh.json()).toMatchObject({ cached: false });
+    const freshBody = await fresh.json() as { analysis: Record<string, unknown> };
+    expect(freshBody).toMatchObject({ cached: false, analysis: {
+      source_revision: 0, analysis_generation: 1, score_perspective: 'white', engine_provenance: null,
+    } });
     expect(JSON.parse(source(1)!.moves_json)).toHaveLength(4);
     expect(source(1)!.source_hash).toMatch(/^[a-f0-9]{64}$/);
     const cached = await post(1);
     expect(cached.status).toBe(200);
-    expect(await cached.json()).toMatchObject({ cached: true });
+    expect(await cached.json()).toMatchObject({ cached: true, analysis: freshBody.analysis });
     const game = await games('/1', { headers: { Cookie: cookie } });
     expect((await game.json() as { analysis_stale: boolean }).analysis_stale).toBe(false);
   }, 60_000);
@@ -96,6 +100,7 @@ suite('actual authenticated Hono engine-source cache, bounded Stockfish depth 8'
     expect(listed.games.find((item) => item.id === 1)).toMatchObject({
       analyzed: 0, accuracy_white: null,
     });
+
     const staleFiltered = await games('/?analyzed=0&limit=10', { headers: { Cookie: cookie } });
     expect(((await staleFiltered.json()) as { games: { id: number }[] }).games.some((item) => item.id === 1))
       .toBe(true);
@@ -107,6 +112,26 @@ suite('actual authenticated Hono engine-source cache, bounded Stockfish depth 8'
     const freshFiltered = await games('/?analyzed=1&limit=10', { headers: { Cookie: cookie } });
     expect(((await freshFiltered.json()) as { games: { id: number }[] }).games.some((item) => item.id === 1))
       .toBe(true);
+  }, 60_000);
+
+  it('distinguishes missing and invalid evidence; bypasses a corrupt cache and restores a fresh generation', async () => {
+    const readDetail = async () => (await games('/5', { headers: { Cookie: cookie } })).json();
+    expect(await readDetail()).toMatchObject({ analysis: null, analysis_status: 'missing', analysis_stale: false });
+    expect((await post(5)).status).toBe(200);
+    const genuine = await readDetail() as { analysis: { accuracy_white: number; analysis_generation: number } };
+    const generation = genuine.analysis.analysis_generation;
+    const accuracy = genuine.analysis.accuracy_white === 50 ? 60 : 50;
+    db.prepare('UPDATE analyses SET accuracy_white = ? WHERE game_id = 5').run(accuracy);
+    expect(await readDetail()).toMatchObject({ analysis: null, analysis_status: 'invalid', analysis_stale: true });
+    const repaired = await post(5);
+    expect(repaired.status).toBe(200);
+    expect(await repaired.json()).toMatchObject({ cached: false, analysis: { analysis_generation: generation + 1 } });
+    db.prepare("UPDATE analyses SET phase_split_json = '{' WHERE game_id = 5").run();
+    expect(await readDetail()).toMatchObject({ analysis: null, analysis_status: 'invalid' });
+    const repairedAgain = await post(5);
+    expect(repairedAgain.status).toBe(200);
+    expect(await repairedAgain.json()).toMatchObject({ cached: false, analysis: { analysis_generation: generation + 2 } });
+    expect(await readDetail()).toMatchObject({ analysis_status: 'valid' });
   }, 60_000);
 
   it('same ply count in another game never qualifies as an old cache hit', async () => {

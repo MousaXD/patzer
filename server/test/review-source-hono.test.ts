@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Chess } from 'chess.js';
 import type { AnalyzedMove } from '../src/types.js';
-import { SCORING_VERSION } from '../src/chess/classifier.js';
+import { SCORING_VERSION, normalizeEval } from '../src/chess/classifier.js';
+import { recalculateAnalysisFromMoves } from '../src/chess/accuracyBackfill.js';
 import { analysisSourceHash, loadAnalysisGameSource } from '../src/chess/analysisSource.js';
 
 // The actual authenticated Hono route and actual SQLite persistence run with
@@ -44,10 +45,11 @@ function evidence(pgn: string): AnalyzedMove[] {
   return chess.history({ verbose: true }).map((m, index) => ({
     ply: index + 1, san: m.san, uci: `${m.from}${m.to}${m.promotion ?? ''}`,
     fen_before: m.before, fen_after: m.after,
-    eval_before_cp: 0, eval_after_cp: 0,
-    mate_before: null, mate_after: null,
+    eval_before_cp: 0, eval_after_cp: new Chess(m.after).isCheckmate()
+      ? normalizeEval(null, 0, new Chess(m.after).turn()) : 0,
+    mate_before: null, mate_after: new Chess(m.after).isCheckmate() ? 0 : null,
     best_move_uci: null, best_move_san: null, best_pv: [],
-    centipawn_loss: 0, classification: 'good' as const,
+    centipawn_loss: 0, classification: new Chess(m.before).moves().length === 1 ? 'forced' : 'excellent',
   }));
 }
 
@@ -79,11 +81,15 @@ function seed(pgn: string = fool, owner = 1, id = 1) {
   const source = loadAnalysisGameSource(db, id);
   const hash = source && analysisSourceHash(source);
   if (!source || !hash) throw new Error('Synthetic source identity could not be established');
+  const moves = evidence(pgn);
+  const summary = recalculateAnalysisFromMoves(moves, {
+    userColor: source.user_color, result: source.result, opponentRating: source.opponent_rating_before,
+  }, null);
   db.prepare(`INSERT INTO analyses
     (game_id, depth, moves_json, key_moments_json, scoring_version, accuracy_white, accuracy_black,
      source_hash, source_revision, analysis_generation)
-    VALUES (?, 8, ?, '[]', ?, 88, 91, ?, ?, 1)`)
-    .run(id, JSON.stringify(evidence(pgn)), SCORING_VERSION, hash, source.source_revision);
+    VALUES (?, 8, ?, '[]', ?, ?, ?, ?, ?, 1)`)
+    .run(id, JSON.stringify(moves), SCORING_VERSION, summary.accuracyWhite, summary.accuracyBlack, hash, source.source_revision);
 }
 
 beforeAll(async () => {
@@ -131,6 +137,18 @@ describe('authenticated Review source consistency (actual Hono + SQLite)', () =>
     const result = await generate();
     expect(result.status).toBe(409);
     expect(result.body).toContain('analysis_source_stale');
+    expect(analysisRow()?.prose_json).toBeNull();
+  });
+
+  it('rejects replay-correct corrupt evidence and malformed summaries before report generation', async () => {
+    const row = analysisRow()!;
+    const moves = JSON.parse(row.moves_json as string);
+    moves[0].classification = 'brilliant';
+    db.prepare('UPDATE analyses SET moves_json = ? WHERE game_id = 1').run(JSON.stringify(moves));
+    expect((await get()).body).toMatchObject({ review: null, stale: true, reason: 'analysis_malformed' });
+    expect((await generate()).status).toBe(409);
+    db.prepare('UPDATE analyses SET moves_json = ?, key_moments_json = ? WHERE game_id = 1').run(row.moves_json, '{');
+    expect((await generate()).status).toBe(409);
     expect(analysisRow()?.prose_json).toBeNull();
   });
 

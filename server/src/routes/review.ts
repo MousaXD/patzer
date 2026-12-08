@@ -6,7 +6,8 @@ import { llmConfigured } from '../coach/llm.js';
 import { buildGameReview, isMarkedReviewScoringStale, reviewCacheKey, type GameReview } from '../coach/review.js';
 import { isReviewSourceUnchanged, saveReviewIfFresh, type ReviewCacheSource } from '../coach/reviewCache.js';
 import { checkReviewAnalysisSource, reviewSourceDigest } from '../coach/reviewSource.js';
-import type { AnalysisResult, AnalyzedMove, KeyMomentSummary, PhaseSplit } from '../types.js';
+import type { AnalysisResult } from '../types.js';
+import { canonicalAnalysis, parseAnalysisPayload } from '../chess/analysisEvidence.js';
 
 const router = new Hono();
 router.use('*', requireAuth);
@@ -50,20 +51,7 @@ const staleProse = (reason: string, action: 'reanalyze_game' | 'regenerate_repor
 });
 
 function rowToAnalysis(row: AnalysisRow): AnalysisResult {
-  return {
-    depth: row.depth,
-    accuracy_white: row.accuracy_white,
-    accuracy_black: row.accuracy_black,
-    estimated_elo_white: row.estimated_elo_white,
-    estimated_elo_black: row.estimated_elo_black,
-    performance_white: row.performance_white,
-    performance_black: row.performance_black,
-    opening_eco: row.opening_eco,
-    opening_name: row.opening_name,
-    key_moments: row.key_moments_json ? (JSON.parse(row.key_moments_json) as KeyMomentSummary[]) : [],
-    phase_split: row.phase_split_json ? (JSON.parse(row.phase_split_json) as PhaseSplit) : null,
-    moves: JSON.parse(row.moves_json) as AnalyzedMove[],
-  };
+  return canonicalAnalysis(parseAnalysisPayload(row) as AnalysisResult);
 }
 
 router.get('/:id/review', (c) => {

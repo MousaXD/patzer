@@ -1,0 +1,259 @@
+import { Chess } from 'chess.js';
+import {
+  BOOK_PLIES, CLASSIFICATION_ORDER, SCORING_VERSION, classifyByWpDrop,
+  cpLossForPly, cpToWinPct, normalizeEval, refineClassification, winDropForPly,
+} from './classifier.js';
+import { recalculateAnalysisFromMoves } from './accuracyBackfill.js';
+import type { AnalysisResult, AnalyzedMove, KeyMomentSummary, PhaseSplit } from '../types.js';
+
+export const MAX_ANALYSIS_JSON = 4_000_000;
+const MAX_PLIES = 2048;
+const classes = new Set<string>(CLASSIFICATION_ORDER);
+const momentClasses = new Set<string>(['brilliant', 'great', 'miss', 'blunder', 'mistake', 'inaccuracy']);
+const uciPattern = /^[a-h][1-8][a-h][1-8][qrbn]?$/;
+const record = (x: unknown): x is Record<string, unknown> =>
+  x !== null && typeof x === 'object' && !Array.isArray(x);
+const finite = (x: unknown): x is number => typeof x === 'number' && Number.isFinite(x);
+const range = (x: unknown, min: number, max: number): x is number =>
+  finite(x) && x >= min && x <= max;
+const rating = (x: unknown) => x === null || (range(x, 300, 2900) && Number.isInteger(x));
+const nullableString = (x: unknown) => x === null || typeof x === 'string';
+const score = (x: unknown) => x === null || finite(x);
+const mate = (x: unknown) => x == null || Number.isSafeInteger(x);
+const approximately = (a: number, b: number, tolerance = 1e-6) => Math.abs(a - b) <= tolerance;
+const sideOf = (fen: string) => fen.split(' ')[1] === 'w' ? 'white' : 'black';
+
+export interface AnalysisPayloadRow {
+  depth: number;
+  accuracy_white: number | null;
+  accuracy_black: number | null;
+  estimated_elo_white: number | null;
+  estimated_elo_black: number | null;
+  performance_white: number | null;
+  performance_black: number | null;
+  opening_eco: string | null;
+  opening_name: string | null;
+  key_moments_json: string | null;
+  phase_split_json: string | null;
+  moves_json: string;
+}
+
+/** JSON is untrusted even when its source revision/hash is correct. Null
+ * optional summaries are valid historical absences, not empty JSON strings. */
+export function parseAnalysisPayload(row: AnalysisPayloadRow): unknown {
+  const parse = (value: unknown, absent: unknown) => {
+    if (value === null) return absent;
+    if (typeof value !== 'string' || value.length > MAX_ANALYSIS_JSON) throw new Error('invalid_analysis_json');
+    return JSON.parse(value) as unknown;
+  };
+  if (typeof row.moves_json !== 'string') throw new Error('invalid_analysis_json');
+  return {
+    depth: row.depth,
+    accuracy_white: row.accuracy_white, accuracy_black: row.accuracy_black,
+    estimated_elo_white: row.estimated_elo_white, estimated_elo_black: row.estimated_elo_black,
+    performance_white: row.performance_white, performance_black: row.performance_black,
+    opening_eco: row.opening_eco, opening_name: row.opening_name,
+    moves: parse(row.moves_json, null),
+    key_moments: parse(row.key_moments_json, []),
+    phase_split: parse(row.phase_split_json, null),
+  };
+}
+
+/** Only call after admission on the same snapshot. The side of an old
+ * Black-first key moment may be parity-derived; never pass that legacy value
+ * to a report. This projection leaves the stored bytes/digest untouched. */
+export function canonicalAnalysis(result: AnalysisResult): AnalysisResult {
+  if (result.key_moments.every((moment) =>
+    moment.side === sideOf(result.moves[moment.ply - 1]!.fen_before))) return result;
+  return {
+    ...result,
+    key_moments: result.key_moments.map((moment) => ({
+      ...moment, side: sideOf(result.moves[moment.ply - 1]!.fen_before),
+    })),
+  };
+}
+
+function validMove(value: unknown, i: number): value is AnalyzedMove {
+  if (!record(value) || value.ply !== i + 1
+    || typeof value.san !== 'string' || value.san.length > 32
+    || typeof value.uci !== 'string' || !uciPattern.test(value.uci)
+    || typeof value.fen_before !== 'string' || value.fen_before.length > 128
+    || typeof value.fen_after !== 'string' || value.fen_after.length > 128
+    || !classes.has(value.classification as string)
+    || !score(value.eval_before_cp) || !score(value.eval_after_cp)
+    || !mate(value.mate_before) || !mate(value.mate_after)
+    || !range(value.centipawn_loss, 0, 1000)
+    || !nullableString(value.best_move_uci) || !nullableString(value.best_move_san)
+    || !Array.isArray(value.best_pv) || value.best_pv.length > 64
+    || !value.best_pv.every((x) => typeof x === 'string' && x.length <= 32)) return false;
+  return true;
+}
+
+function legalLine(move: AnalyzedMove, board: Chess): boolean {
+  if ((move.best_move_uci === null) !== (move.best_move_san === null)) return false;
+  if (move.best_move_uci !== null) {
+    const uci = move.best_move_uci;
+    if (!uciPattern.test(uci)) return false;
+    const probe = new Chess(move.fen_before);
+    const applied = probe.move({ from: uci.slice(0, 2), to: uci.slice(2, 4), promotion: uci[4] });
+    if (applied.san !== move.best_move_san || applied.from + applied.to + (applied.promotion ?? '') !== uci) return false;
+    if (move.best_pv.length && move.best_pv[0] !== applied.san) return false;
+  }
+  for (const san of move.best_pv) {
+    if (board.move(san, { strict: true }).san !== san) return false;
+  }
+  return true;
+}
+
+function validMate(cp: number | null, count: number | null | undefined, fen: string, currentModel: boolean): boolean {
+  if (cp === null) return true;
+  if (count == null && !currentModel) return true;
+  const board = new Chess(fen);
+  if (currentModel && board.isCheckmate()) {
+    return count === 0 && cp === normalizeEval(null, 0, board.turn());
+  }
+  if (currentModel && (board.isStalemate() || board.isInsufficientMaterial())) {
+    return count == null && cp === 0;
+  }
+  if (count == null) return true;
+  if (count === 0 && !board.isCheckmate()) return false;
+  const turn = board.turn();
+  return approximately(cp, normalizeEval(null, turn === 'w' ? count : -count, turn));
+}
+
+function validScoredMove(m: AnalyzedMove, legalCount: number): boolean {
+  if (m.classification === 'forced' && legalCount !== 1) return false;
+  if (legalCount === 1 && m.classification !== 'forced') return false;
+  if (m.eval_before_cp === null || m.eval_after_cp === null) return true;
+  const side = sideOf(m.fen_before);
+  const sign = side === 'white' ? 1 : -1;
+  const before = sign * m.eval_before_cp, after = sign * m.eval_after_cp;
+  const loss = cpLossForPly(before, after);
+  if (!approximately(m.centipawn_loss, loss)) return false;
+  const drop = winDropForPly(before, after, cpToWinPct(before), cpToWinPct(after));
+  const isBest = m.uci === m.best_move_uci;
+  const base = classifyByWpDrop(drop, loss, isBest);
+  if (m.classification === 'book' && m.ply > 20) return false;
+  // Candidate search scores and the complete post-move PV were not archived.
+  // Check all available prerequisites, but never invent a MultiPV gap.
+  const deterministic = refineClassification({
+    base, isBest, cpLoss: loss, fenBefore: m.fen_before, fenAfter: m.fen_after,
+    sideToMove: side, playerEvalBeforeCp: before, playerEvalAfterCp: after,
+    ply: m.ply, legalMoveCount: legalCount, candidatePlayerCps: [],
+    inBook: m.classification === 'book',
+  });
+  if (m.classification === deterministic) return true;
+  if (legalCount === 1) return false;
+  // A genuine sacrifice may have been rejected by the original full reply PV.
+  // A Great move may be supported by an unarchived second candidate's score.
+  if (m.classification === 'best' || m.classification === 'great') {
+    return isBest && (m.classification === 'best' || m.ply > BOOK_PLIES);
+  }
+  return false;
+}
+
+function validMoment(value: unknown, moves: AnalyzedMove[], seen: Set<number>): value is KeyMomentSummary {
+  if (!record(value) || !Number.isSafeInteger(value.ply)) return false;
+  const ply = value.ply as number;
+  const m = moves[ply - 1];
+  if (!m || seen.has(ply) || value.san !== m.san || value.fen_before !== m.fen_before
+    || value.classification !== m.classification || !momentClasses.has(m.classification)
+    || value.cp_loss !== m.centipawn_loss
+    || value.best_san !== m.best_move_san
+    || !Array.isArray(value.best_pv) || value.best_pv.length !== m.best_pv.length
+    || value.best_pv.some((san, i) => san !== m.best_pv[i])
+    || !range(value.win_pct_delta, 0, 100)) return false;
+  const actualSide = sideOf(m.fen_before);
+  // Accept only the known historical parity bug in Black-first FEN games.
+  if (value.side !== actualSide && !(sideOf(moves[0]!.fen_before) === 'black'
+    && value.side === (ply % 2 ? 'white' : 'black'))) return false;
+  if (m.eval_before_cp !== null && m.eval_after_cp !== null
+    && !approximately(value.win_pct_delta, Math.abs(cpToWinPct(m.eval_before_cp) - cpToWinPct(m.eval_after_cp)), 0.55)) return false;
+  seen.add(ply);
+  return true;
+}
+
+function validPhases(value: unknown, totalPlies: number): value is PhaseSplit | null {
+  if (value === null) return true;
+  if (!record(value)) return false;
+  let last = 0;
+  let omitted = 0;
+  for (const name of ['opening', 'middlegame', 'endgame'] as const) {
+    const phase = value[name];
+    if (phase == null) { omitted++; continue; }
+    if (!record(phase) || !Number.isSafeInteger(phase.from_ply) || !Number.isSafeInteger(phase.to_ply)
+      || !range(phase.from_ply, last + 1, totalPlies)
+      // Phase summaries partition the game; the analyzer hides segments
+      // shorter than four plies, so only those omissions may create gaps.
+      || phase.from_ply - last - 1 > omitted * 3
+      || !range(phase.to_ply, phase.from_ply + 3, totalPlies)
+      || !range(phase.accuracy_white, 0, 100) || !range(phase.accuracy_black, 0, 100)
+      || !range(phase.acpl_white, 0, 300) || !range(phase.acpl_black, 0, 300)) return false;
+    last = phase.to_ply;
+    omitted = 0;
+  }
+  return totalPlies - last <= omitted * 3;
+}
+
+/** Validate evidence claims independently of source provenance. The caller
+ * separately checks exact legal PGN identity before admitting the payload.
+ * Recomputable claims must agree with the current scoring model. Historical
+ * missing scores remain missing; they cannot be used to recompute summaries. */
+export function validateAnalysisPayload(value: unknown, scoringVersion: number): AnalysisResult | null {
+  try {
+    if (!record(value) || !Number.isSafeInteger(value.depth) || !range(value.depth, 0, 22)
+      || !range(value.accuracy_white, 0, 100) || !range(value.accuracy_black, 0, 100)
+      || !rating(value.estimated_elo_white) || !rating(value.estimated_elo_black)
+      || !rating(value.performance_white) || !rating(value.performance_black)
+      || !nullableString(value.opening_eco) || !nullableString(value.opening_name)
+      || !Array.isArray(value.moves) || value.moves.length > MAX_PLIES
+      || !value.moves.every(validMove)
+      || !Array.isArray(value.key_moments) || value.key_moments.length > value.moves.length
+      || !validPhases(value.phase_split, value.moves.length)) return null;
+    const moves = value.moves as AnalyzedMove[];
+    const currentModel = scoringVersion === SCORING_VERSION;
+    for (let i = 0; i < moves.length; i++) {
+      const m = moves[i]!;
+      const board = new Chess(m.fen_before);
+      const legalCount = board.moves().length;
+      if (!legalLine(m, board) || !validMate(m.eval_before_cp, m.mate_before, m.fen_before, currentModel)
+        || !validMate(m.eval_after_cp, m.mate_after, m.fen_after, currentModel)) return null;
+      const previous = moves[i - 1];
+      if (previous && previous.eval_after_cp !== null && m.eval_before_cp !== null
+        && !approximately(previous.eval_after_cp, m.eval_before_cp)) return null;
+      if (currentModel && !validScoredMove(m, legalCount)) return null;
+    }
+    const seen = new Set<number>();
+    if (!value.key_moments.every((moment) => validMoment(moment, moves, seen))) return null;
+    const analysis = value as unknown as AnalysisResult;
+    if (currentModel && moves.every((m) => m.eval_before_cp !== null && m.eval_after_cp !== null)) {
+      // Performance uses the same own-strength estimate when opponent RD is
+      // unknown, as it is for every persisted analysis in the current model.
+      const expected = recalculateAnalysisFromMoves(moves, {
+        userColor: null, result: null, opponentRating: null,
+      }, analysis.phase_split);
+      if (!approximately(analysis.accuracy_white, expected.accuracyWhite, 0.11)
+        || !approximately(analysis.accuracy_black, expected.accuracyBlack, 0.11)) return null;
+      for (const [actual, calculated] of [
+        [analysis.estimated_elo_white, expected.estimatedEloWhite],
+        [analysis.estimated_elo_black, expected.estimatedEloBlack],
+        [analysis.performance_white, expected.performanceWhite],
+        [analysis.performance_black, expected.performanceBlack],
+      ]) {
+        if (actual !== null && (calculated === null || Math.abs(actual - calculated) > 1)) return null;
+      }
+      for (const name of ['opening', 'middlegame', 'endgame'] as const) {
+        const actual = analysis.phase_split?.[name];
+        const calculated = expected.phaseSplit?.[name];
+        if (actual && calculated && (
+          !approximately(actual.accuracy_white, calculated.accuracy_white, 0.11)
+          || !approximately(actual.accuracy_black, calculated.accuracy_black, 0.11)
+          || actual.acpl_white !== calculated.acpl_white
+          || actual.acpl_black !== calculated.acpl_black)) return null;
+      }
+    }
+    return canonicalAnalysis(analysis);
+  } catch {
+    return null;
+  }
+}

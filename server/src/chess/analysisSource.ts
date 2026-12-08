@@ -3,6 +3,10 @@ import Database from 'better-sqlite3';
 import { Chess } from 'chess.js';
 import { startFenOf } from './startFen.js';
 import type { AnalysisResult, AnalyzedMove } from '../types.js';
+import { SCORING_VERSION } from './classifier.js';
+import {
+  parseAnalysisPayload, validateAnalysisPayload, type AnalysisPayloadRow,
+} from './analysisEvidence.js';
 
 /** Database snapshot of every game field that can affect chess evidence or the
  * player-relative performance estimate. Bookmark, notes and clock changes do
@@ -22,6 +26,30 @@ export interface AnalysisProvenance {
   source_hash: string | null;
   source_revision: number | null;
 }
+
+export interface AnalysisStamp {
+  source_hash: string;
+  source_revision: number;
+  analysis_generation: number;
+  scoring_version: number;
+}
+
+export interface StoredAnalysisRow extends AnalysisPayloadRow, AnalysisProvenance {
+  analysis_generation: number | null;
+  scoring_version: number;
+}
+
+export type AnalysisEvidenceIssue = 'analysis_scoring_stale' | 'analysis_source_stale'
+  | 'analysis_game_mismatch' | 'analysis_malformed';
+
+export type AnalysisAdmission =
+  | { status: 'missing' }
+  | { status: 'unverified' | 'stale' | 'invalid'; reason: AnalysisEvidenceIssue }
+  | { status: 'valid'; analysis: AnalysisResult; stamp: AnalysisStamp; legacyActorCorrected: boolean };
+
+export type AnalysisPersistence =
+  | { status: 'saved'; stamp: AnalysisStamp; analysis: AnalysisResult }
+  | { status: 'stale' | 'invalid' };
 
 /** A reproducible, metadata-independent source fingerprint. The starting FEN
  * (including side-to-move and move counters), entire legal UCI line and all
@@ -90,6 +118,59 @@ export function analysisMatchesGame(
   }
 }
 
+/** A provenance check by itself cannot attest scores or independent summary
+ * JSON. Use this gate for consumers of persisted evidence. */
+export function admitStoredAnalysis(
+  game: AnalysisGameSource, row: StoredAnalysisRow | undefined | null,
+): AnalysisAdmission {
+  if (!row) return { status: 'missing' };
+  if (row.source_hash == null || row.source_revision == null
+    || row.analysis_generation == null || row.analysis_generation === 0) {
+    return { status: 'unverified', reason: 'analysis_source_stale' };
+  }
+  if (!Number.isSafeInteger(row.analysis_generation) || row.analysis_generation < 1
+    || !Number.isSafeInteger(row.source_revision) || row.source_revision < 0
+    || !Number.isSafeInteger(row.scoring_version)) {
+    return { status: 'invalid', reason: 'analysis_malformed' };
+  }
+  if (row.scoring_version !== SCORING_VERSION) {
+    return { status: 'stale', reason: 'analysis_scoring_stale' };
+  }
+  const hash = analysisSourceHash(game);
+  if (!hash || row.source_hash !== hash || row.source_revision !== game.source_revision) {
+    return { status: 'stale', reason: 'analysis_source_stale' };
+  }
+  try {
+    const payload = parseAnalysisPayload(row);
+    const analysis = validateAnalysisPayload(payload, row.scoring_version);
+    if (!analysis) return { status: 'invalid', reason: 'analysis_malformed' };
+    if (!analysisMovesMatchPgn(game.pgn, analysis.moves)) {
+      return { status: 'invalid', reason: 'analysis_game_mismatch' };
+    }
+    return {
+      status: 'valid', analysis, legacyActorCorrected: analysis !== payload,
+      stamp: { source_hash: hash, source_revision: row.source_revision,
+        analysis_generation: row.analysis_generation, scoring_version: row.scoring_version },
+    };
+  } catch {
+    return { status: 'invalid', reason: 'analysis_malformed' };
+  }
+}
+
+/** A short read transaction makes both SELECTs observe one SQLite snapshot,
+ * including when another process replaces a game's evidence between reads.
+ * Do not hold this transaction during PGN replay or engine work. */
+export function loadAnalysisSnapshot(database: Database.Database, gameId: number, userId: number) {
+  return database.transaction(() => {
+    const game = database.prepare('SELECT * FROM games WHERE id = ? AND user_id = ?')
+      .get(gameId, userId) as (AnalysisGameSource & { id: number; user_id: number }) | undefined;
+    if (!game) return undefined;
+    const analysis = database.prepare('SELECT * FROM analyses WHERE game_id = ?')
+      .get(gameId) as StoredAnalysisRow | undefined;
+    return { game, analysis };
+  })();
+}
+
 export function loadAnalysisGameSource(database: Database.Database, gameId: number): AnalysisGameSource | undefined {
   return database.prepare(`SELECT pgn, start_fen, user_color, result,
     opponent_rating_before, user_rd_before, source_revision FROM games WHERE id = ?`)
@@ -107,47 +188,64 @@ export function persistAnalysisIfFresh(
   source: AnalysisGameSource,
   scoringVersion: number,
 ): boolean {
+  return persistAnalysisSnapshotIfFresh(database, gameId, result, source, scoringVersion).status === 'saved';
+}
+
+/** Return the exact generation committed by this write. A post-commit SELECT
+ * could observe a different writer's generation and mislabel this result. */
+export function persistAnalysisSnapshotIfFresh(
+  database: Database.Database,
+  gameId: number,
+  result: AnalysisResult,
+  source: AnalysisGameSource,
+  scoringVersion: number,
+): AnalysisPersistence {
   const hash = analysisSourceHash(source);
-  if (!hash || !analysisMovesMatchPgn(source.pgn, result.moves)) return false;
-  const updated = database.prepare(`
-    INSERT INTO analyses (game_id, depth, accuracy_white, accuracy_black,
-      estimated_elo_white, estimated_elo_black,
-      performance_white, performance_black, opening_eco, opening_name,
-      key_moments_json, phase_split_json, moves_json, scoring_version,
-      source_hash, source_revision, analysis_generation)
-    SELECT g.id, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1
-      FROM games g
-     WHERE g.id = ? AND g.source_revision = ?
-       AND g.pgn IS ? AND g.start_fen IS ? AND g.user_color IS ?
-       AND g.result IS ? AND g.opponent_rating_before IS ? AND g.user_rd_before IS ?
-    ON CONFLICT(game_id) DO UPDATE SET
-      depth = excluded.depth,
-      accuracy_white = excluded.accuracy_white, accuracy_black = excluded.accuracy_black,
-      estimated_elo_white = excluded.estimated_elo_white, estimated_elo_black = excluded.estimated_elo_black,
-      performance_white = excluded.performance_white, performance_black = excluded.performance_black,
-      opening_eco = excluded.opening_eco, opening_name = excluded.opening_name,
-      key_moments_json = excluded.key_moments_json, phase_split_json = excluded.phase_split_json,
-      moves_json = excluded.moves_json, scoring_version = excluded.scoring_version,
-      source_hash = excluded.source_hash, source_revision = excluded.source_revision,
-      analysis_generation = analyses.analysis_generation + 1,
-      prose_json = NULL, prose_version = 0, prose_lang = NULL, prose_audience = NULL,
-      created_at = datetime('now')
-  `).run(
-    result.depth, result.accuracy_white, result.accuracy_black,
-    result.estimated_elo_white, result.estimated_elo_black,
-    result.performance_white, result.performance_black,
-    result.opening_eco, result.opening_name,
-    JSON.stringify(result.key_moments),
-    result.phase_split ? JSON.stringify(result.phase_split) : null,
-    JSON.stringify(result.moves), scoringVersion, hash, source.source_revision,
-    gameId, source.source_revision, source.pgn, source.start_fen,
-    source.user_color, source.result, source.opponent_rating_before, source.user_rd_before,
-  );
-  if (updated.changes !== 1) return false;
-  // Opening fields in games are display metadata, never inputs to source_hash.
-  if (result.opening_eco || result.opening_name) {
-    database.prepare('UPDATE games SET eco = ?, opening_name = ? WHERE id = ?')
-      .run(result.opening_eco, result.opening_name, gameId);
-  }
-  return true;
+  const validated = validateAnalysisPayload(result, scoringVersion);
+  if (!Number.isSafeInteger(scoringVersion) || scoringVersion < 1
+    || !hash || !validated || !analysisMovesMatchPgn(source.pgn, validated.moves)) return { status: 'invalid' };
+  return database.transaction(() => {
+    const updated = database.prepare(`
+      INSERT INTO analyses (game_id, depth, accuracy_white, accuracy_black,
+        estimated_elo_white, estimated_elo_black,
+        performance_white, performance_black, opening_eco, opening_name,
+        key_moments_json, phase_split_json, moves_json, scoring_version,
+        source_hash, source_revision, analysis_generation)
+      SELECT g.id, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1
+        FROM games g
+       WHERE g.id = ? AND g.source_revision = ?
+         AND g.pgn IS ? AND g.start_fen IS ? AND g.user_color IS ?
+         AND g.result IS ? AND g.opponent_rating_before IS ? AND g.user_rd_before IS ?
+      ON CONFLICT(game_id) DO UPDATE SET
+        depth = excluded.depth,
+        accuracy_white = excluded.accuracy_white, accuracy_black = excluded.accuracy_black,
+        estimated_elo_white = excluded.estimated_elo_white, estimated_elo_black = excluded.estimated_elo_black,
+        performance_white = excluded.performance_white, performance_black = excluded.performance_black,
+        opening_eco = excluded.opening_eco, opening_name = excluded.opening_name,
+        key_moments_json = excluded.key_moments_json, phase_split_json = excluded.phase_split_json,
+        moves_json = excluded.moves_json, scoring_version = excluded.scoring_version,
+        source_hash = excluded.source_hash, source_revision = excluded.source_revision,
+        analysis_generation = analyses.analysis_generation + 1,
+        prose_json = NULL, prose_version = 0, prose_lang = NULL, prose_audience = NULL,
+        created_at = datetime('now')
+      RETURNING source_hash, source_revision, analysis_generation, scoring_version
+    `).get(
+      validated.depth, validated.accuracy_white, validated.accuracy_black,
+      validated.estimated_elo_white, validated.estimated_elo_black,
+      validated.performance_white, validated.performance_black,
+      validated.opening_eco, validated.opening_name,
+      JSON.stringify(validated.key_moments),
+      validated.phase_split ? JSON.stringify(validated.phase_split) : null,
+      JSON.stringify(validated.moves), scoringVersion, hash, source.source_revision,
+      gameId, source.source_revision, source.pgn, source.start_fen,
+      source.user_color, source.result, source.opponent_rating_before, source.user_rd_before,
+    ) as AnalysisStamp | undefined;
+    if (!updated) return { status: 'stale' } as const;
+    // Opening fields in games are display metadata, never inputs to source_hash.
+    if (validated.opening_eco || validated.opening_name) {
+      database.prepare('UPDATE games SET eco = ?, opening_name = ? WHERE id = ?')
+        .run(validated.opening_eco, validated.opening_name, gameId);
+    }
+    return { status: 'saved', stamp: updated, analysis: validated } as const;
+  }).immediate();
 }
