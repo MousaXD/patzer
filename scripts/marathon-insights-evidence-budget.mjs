@@ -12,15 +12,83 @@ import { performance } from 'node:perf_hooks';
 import { Chess } from 'chess.js';
 
 const secret='synthetic-evidence-budget';
+// Independent numerical oracle: no imports from application scoring,
+// aggregation, phase or puzzle helpers. Scores are synthetic, not engine truth.
+const phases=['opening','middlegame','endgame'];
+const round=x=>Math.round(10*x)/10;
+const mean=xs=>xs.length?xs.reduce((a,b)=>a+b,0)/xs.length:0;
+const win=cp=>100/(1+Math.exp(-0.00368208*cp));
+const qualityKeys=['brilliant','great','best','excellent','good','book','forced','inaccuracy','mistake','blunder','miss'];
+const taxKeys=['hung_pieces','back_rank','missed_mate','opening_pitfalls','endgame_drift','one_move_blunders','promising_to_losing'];
+const zeros=keys=>Object.fromEntries(keys.map(k=>[k,0]));
+function accuracy(records,actor){
+  const rows=records.filter(m=>m.actor===actor&&m.kind!=='book'&&m.kind!=='forced');
+  if(!rows.length)return null;
+  const width=Math.min(8,Math.max(2,Math.ceil(rows.length/10)));
+  let total=0,weights=0,inverse=0;
+  for(let i=0;i<rows.length;i++){
+    const start=Math.max(0,i-Math.floor(width/2));
+    const window=rows.slice(start,start+width).map(r=>r.afterWin);
+    const average=mean(window);
+    const volatility=Math.sqrt(mean(window.map(x=>(x-average)**2)));
+    const loss=Math.max(0,rows[i].beforeWin-rows[i].afterWin);
+    const weight=Math.min(4,Math.max(.5,volatility,loss/2));
+    const value=Math.min(100,Math.max(0,103.1668*Math.exp(-.04354*loss)-3.1669));
+    total+=weight*value;weights+=weight;inverse+=1/Math.max(10,value);
+  }
+  return round((total/weights+rows.length/inverse)/2);
+}
+function independentGame(board,color,scores,book,split,best){
+  const records=[],quality=zeros(qualityKeys),taxonomy=zeros(taxKeys);
+  const owner=color==='white'?'w':color==='black'?'b':null;
+  let hasPuzzle=false;
+  for(const [i,m] of board.history({verbose:true}).entries()){
+    const ply=i+1,sign=m.color==='w'?1:-1;
+    const before=sign*scores[i],after=sign*scores[i+1],beforeWin=win(before),afterWin=win(after);
+    const loss=Math.min(1000,Math.max(0,before-after)),drop=Math.max(0,beforeWin-afterWin);
+    const legal=new Chess(m.before).moves({verbose:true});
+    let kind=drop<2&&loss<50?'excellent':drop<5&&loss<100?'good':drop<10?'inaccuracy':drop<20?'mistake':'blunder';
+    if(legal.length===1)kind='forced';
+    else if(book.includes(ply)&&kind!=='mistake'&&kind!=='blunder')kind='book';
+    else if(['inaccuracy','mistake','blunder'].includes(kind)&&before>=150&&after<50)kind='miss';
+    const phase=split?phases.find(p=>split[p]&&ply>=split[p].from_ply&&ply<=split[p].to_ply)??'middlegame':ply<=14?'opening':ply<=40?'middlegame':'endgame';
+    records.push({actor:m.color,kind,beforeWin,afterWin,ply});
+    if(owner!==m.color)continue;
+    quality[kind]++;
+    if(['blunder','mistake','miss'].includes(kind)&&best[ply])hasPuzzle=true;
+    if(kind==='blunder'||kind==='mistake'){
+      if(loss>=200)taxonomy.hung_pieces++;
+      const back=new Chess(m.after).board()[owner==='w'?7:0].filter(p=>p?.color===owner);
+      if(kind==='blunder'&&back.length===1&&back[0].type==='k')taxonomy.back_rank++;
+      if(phase==='opening')taxonomy.opening_pitfalls++;
+      if(phase==='endgame')taxonomy.endgame_drift++;
+      if(kind==='blunder'&&loss>=300&&Math.abs(scores[i])<200)taxonomy.one_move_blunders++;
+    }
+    if(kind==='miss')taxonomy.missed_mate++;
+    if(before>=150&&after<=50)taxonomy.promising_to_losing++;
+  }
+  const white=accuracy(records,'w'),black=accuracy(records,'b');
+  const phaseAccuracy={};
+  if(split&&owner)for(const p of phases){
+    const part=split[p];if(!part)continue;
+    const v=accuracy(records.filter(r=>r.ply>=part.from_ply&&r.ply<=part.to_ply),owner);
+    if(v!==null)phaseAccuracy[p]=v;
+  }
+  return {quality,taxonomy,hasPuzzle,phaseAccuracy,white,black,personal:owner==='w'?white:owner==='b'?black:null};
+}
+
 if (process.argv[2] === '--read') {
   const file=process.argv[3];
   assert(file.startsWith(join(tmpdir(),'patzer-insights-evidence-budget-')) && file.endsWith('/test.db'));
-  Object.assign(process.env,{DB_PATH:file,SESSION_SECRET:secret,ENGINE_BACKEND:'local',OIDC_ISSUER:'',OIDC_CLIENT_ID:''});
+  Object.assign(process.env,{DB_PATH:file,SESSION_SECRET:process.argv[7]==='rotated'?secret+'-rotated':secret,ENGINE_BACKEND:'local',OIDC_ISSUER:'',OIDC_CLIENT_ID:''});
   const count=Number(process.argv[4]), corrupt=Number(process.argv[5]), order=process.argv[6];
   const oracle=JSON.parse(readFileSync(join(file,'..','oracle.json'),'utf8'));
   const own=oracle.filter(x=>x.owner===1), valid=own.filter(x=>x.id!==corrupt), measured=valid.filter(x=>x.personal!==null);
   const expectedQuality={brilliant:0,great:0,best:0,excellent:0,good:0,book:0,forced:0,inaccuracy:0,mistake:0,blunder:0,miss:0};
   for(const x of valid)for(const [k,n] of Object.entries(x.quality))expectedQuality[k]+=n;
+  const expectedTax=zeros(taxKeys);
+  for(const x of valid)for(const k of taxKeys)expectedTax[k]+=x.taxonomy[k];
+  const phaseValues=Object.fromEntries(phases.map(p=>[p,valid.flatMap(x=>x.phaseAccuracy[p]===undefined?[]:[x.phaseAccuracy[p]])]));
   const {db}=await import('../server/src/db.ts');
   try {
     const {createSession,SESSION_COOKIE_NAME}=await import('../server/src/auth/sessions.ts');
@@ -43,11 +111,12 @@ if (process.argv[2] === '--read') {
       assert.equal(data.games_analyzed,valid.length);
       assert.deepEqual(data.move_quality.counts,expectedQuality);
       assert.deepEqual(data.move_quality.brilliant,[]);
-      assert(Object.values(data.mistake_taxonomy).every(x=>x===0));
-      assert.deepEqual(data.phase_samples,{opening:0,middlegame:0,endgame:0});
-      assert.equal(data.personal_puzzle_positions,false);
-      assert.deepEqual(data.time_class_stats.other,{games:count,analyzed_games:valid.length,accuracy_games:measured.length,wins:count,draws:0,losses:0,avg_accuracy:measured.length?100:null});
-      assert.deepEqual(data.accuracy_trend,measured.slice(-50).map(x=>({t:x.time,acc:100,result:'win'})));
+      assert.deepEqual(data.mistake_taxonomy,expectedTax);
+      assert.deepEqual(data.phase_samples,Object.fromEntries(phases.map(p=>[p,phaseValues[p].length])));
+      assert.deepEqual(data.phase_accuracy,Object.fromEntries(phases.map(p=>[p,round(mean(phaseValues[p]))])));
+      assert.equal(data.personal_puzzle_positions,valid.some(x=>x.hasPuzzle));
+      assert.deepEqual(data.time_class_stats.other,{games:count,analyzed_games:valid.length,accuracy_games:measured.length,wins:count,draws:0,losses:0,avg_accuracy:measured.length?round(mean(measured.map(x=>x.personal))):null});
+      assert.deepEqual(data.accuracy_trend,measured.slice(-50).map(x=>({t:x.time,acc:x.personal,result:'win'})));
       assert.equal(data.rating_trajectory_counts.rapid,count*3);
       const ratings=data.rating_trajectory.rapid;
       assert(ratings.length<=320);
@@ -89,6 +158,7 @@ if (process.argv[2] === '--read') {
   process.exit(0);
 }
 
+const nonneutral=process.argv.includes('--nonneutral');
 const count = Number(process.argv[2] ?? 30);
 assert(Number.isSafeInteger(count) && count >= 1 && count <= 12000, 'game count must be 1..12000');
 const maxPlies=Number(process.argv[3]??40);
@@ -116,23 +186,26 @@ try {
       // before playing. All synthetic scores are neutral, so non-book,
       // non-forced choices have 100 accuracy and excellent quality.
       const color=i%7===0?null:i%2===0?'black':'white';
-      const actor=color==='white'?'w':color==='black'?'b':null;
-      const quality={excellent:0,book:0,forced:0},eligible={w:0,b:0},book=[];
+      const book=[],best={};
       for (let j = 0; j < maxPlies && !board.isGameOver(); j++) {
-        const moves = board.moves({ verbose: true }), turn=board.turn();
-        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
-        board.move(moves[seed % moves.length]);
-        if (board.isGameOver()) { board.undo(); break; }
-        const kind=moves.length===1?'forced':j===0&&i%3===0?'book':'excellent';
-        if(kind==='book')book.push(j+1);
-        if(kind==='excellent')eligible[turn]++;
-        if(turn===actor)quality[kind]++;
+        const moves=board.moves({verbose:true});
+        seed=(Math.imul(seed,1664525)+1013904223)>>>0;
+        const played=moves[seed%moves.length];
+        board.move(played);
+        if(board.isGameOver()){board.undo();break;}
+        if(j===0&&i%3===0)book.push(j+1);
+        if(nonneutral&&moves.length>1&&j%5===0)best[j+1]=moves.find(m=>m.lan!==played.lan).san;
       }
+      const n=board.history().length;
+      const values=[-540,-320,-140,-65,0,30,90,180,340,610,65,15];
+      const scores=Array.from({length:n+1},(_,j)=>nonneutral?values[(i*7+j*5+Math.floor(j/4))%values.length]:0);
+      const part=(from_ply,to_ply)=>({from_ply,to_ply,accuracy_white:0,accuracy_black:0,acpl_white:0,acpl_black:0});
+      const split=nonneutral&&n>=32?{opening:part(1,12),middlegame:part(13,28),endgame:part(29,n)}:null;
       const time=new Date(1700000000000+i*1000).toISOString();
       insert.run(i,1,board.pgn(),color,time);
-      const expected={owner:1,id:i,color,time,quality,white:eligible.w?100:null,black:eligible.b?100:null,personal:actor&&eligible[actor]?100:null};
+      const expected={owner:1,id:i,color,time,...independentGame(board,color,scores,book,split,best)};
       oracle.push(expected);
-      plies += saveFixtureAnalysis(db, i,{book}).moves.length;
+      plies+=saveFixtureAnalysis(db,i,{book,best,scores,...(split?{phases:split}:{})}).moves.length;
       for(let j=0;j<3;j++){
         const k=(i-1)*3+j;
         rating.run(i,k===0?500:k===1?2700:1000+k%200,new Date(1700000000000+k*1000).toISOString());
@@ -142,12 +215,13 @@ try {
     saveFixtureAnalysis(db,count+1);
   })();
   writeFileSync(join(scratch,'oracle.json'),JSON.stringify(oracle));
-  const fresh=(corrupt=0,order='insights-first')=>JSON.parse(execFileSync(process.execPath,
-    ['--import','tsx',fileURLToPath(import.meta.url),'--read',join(scratch,'test.db'),String(count),String(corrupt),order],
+  const fresh=(corrupt=0,order='insights-first',key='original')=>JSON.parse(execFileSync(process.execPath,
+    ['--import','tsx',fileURLToPath(import.meta.url),'--read',join(scratch,'test.db'),String(count),String(corrupt),order,key],
     {encoding:'utf8',timeout:300_000}).trim().split('\n').at(-1));
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM analysis_personal_summaries').get().n,count+1);
   const signed_restart=fresh();
   const signed_library_first_restart=fresh(0,'library-first');
+  const rotated_restart=nonneutral?fresh(0,'library-first','rotated'):null;
   db.prepare('DELETE FROM analysis_personal_summaries').run();
   const legacy_restart=fresh();
   const legacy_library_first_restart=fresh(0,'library-first');
@@ -176,6 +250,6 @@ try {
   const aba_restart=fresh(0,'library-first');
   db.prepare("UPDATE analyses SET moves_json='[]' WHERE game_id=?").run(count);
   const corrupt_evidence_restart=fresh(count,'library-first');
-  console.log(JSON.stringify({games:count,plies,max_plies:maxPlies,signed_restart,legacy_restart,
+  console.log(JSON.stringify({games:count,plies,max_plies:maxPlies,nonneutral,signed_restart,legacy_restart,rotated_restart,
     signed_library_first_restart,legacy_library_first_restart,backfill_ms,backfilled_restart,tampered_summary_restart,aba_restart,corrupt_evidence_restart,corruption_control:'PASS'},null,2));
 } finally { db?.close(); rmSync(scratch, { recursive: true, force: true }); }
