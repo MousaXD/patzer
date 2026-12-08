@@ -1,7 +1,7 @@
 import type { MiddlewareHandler } from 'hono';
 import { getCookie } from 'hono/cookie';
 import { lookupUser, SESSION_COOKIE_NAME } from '../auth/sessions.js';
-import { db } from '../db.js';
+import { hasActiveRatedGame } from './computeGuard.js';
 import { directLocalMcpRequest } from './grants.js';
 import { completedReplay, loadBoundedGame } from './completedGame.js';
 
@@ -35,9 +35,7 @@ export const legacyMcpBoundary: MiddlewareHandler = async (c, next) => {
   if (position || gameAnalysis || review) {
     // Conservative: an unfinished rated row (including an ambiguous result)
     // blocks compute for this owner. No external-game detection is claimed.
-    const active = db.prepare(`SELECT 1 FROM games WHERE user_id=? AND source='pvp'
-      AND COALESCE(rated,1)<>0 AND (end_time IS NULL OR result IS NULL
-        OR result NOT IN ('win','loss','draw')) LIMIT 1`).get(user.id);
+    const active = hasActiveRatedGame(user.id);
     if (active) return deny('legacy_mcp_active_rated_game');
   }
   if (gameAnalysis || review) {

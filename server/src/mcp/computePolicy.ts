@@ -1,7 +1,7 @@
 import type { Context } from 'hono';
 import { Chess } from 'chess.js';
 import { z } from 'zod';
-import { db } from '../db.js';
+import { hasActiveRatedGame } from './computeGuard.js';
 import { localComputeEnabled } from './grants.js';
 import { completedReplay, loadBoundedGame } from './completedGame.js';
 
@@ -35,9 +35,7 @@ export async function admitGrantCompute(c: Context, owner: number): Promise<Resp
     try { new Chess(parsed.data.fen); } catch { return c.json({ error: 'invalid_fen' }, 400); }
   } else return deny('forbidden');
   // Check immediately before forwarding, after the async body read.
-  const active = db.prepare(`SELECT 1 FROM games WHERE user_id=? AND source='pvp'
-    AND COALESCE(rated,1)<>0 AND (end_time IS NULL OR result IS NULL
-      OR result NOT IN ('win','loss','draw')) LIMIT 1`).get(owner);
+  const active = hasActiveRatedGame(owner);
   if (active) return deny('mcp_active_rated_game');
   return null;
 }

@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { Chess } from 'chess.js';
 import { db } from '../db.js';
 import { requireAuth } from '../auth/middleware.js';
+import { mcpComputeGuard } from '../mcp/computeGuard.js';
 import { createAnalysisEngine, engineBackend } from '../chess/engine.js';
 import { configuredLocalFingerprint, type EngineMultiEval } from '../chess/stockfish.js';
 import { sameLocalIdentity, reusableLocalIdentity } from '../chess/localEngineIdentity.js';
@@ -109,12 +110,17 @@ router.post('/', async (c) => {
   const snapshot = loadAnalysisSnapshot(db, game_id, user.id);
   if (!snapshot) return c.json({ error: 'not_found' }, 404);
   const { game, analysis: existing } = snapshot;
+  const guard = mcpComputeGuard(c, user.id, { id: game_id, revision: game.source_revision });
+  const denied = guard.check();
+  if (denied) return c.json({ error: denied }, 403);
 
   if (inflight.has(user.id)) return c.json({ error: 'already_analyzing' }, 429);
 
   if (!force && existing && existing.depth >= depth) {
     const admitted = admitStoredAnalysis(game, existing);
     if (admitted.status === 'valid' && reusableGameProvenance(admitted.analysis.engine_provenance, depth)) {
+      const issue = guard.check();
+      if (issue) return c.json({ error: issue }, 403);
       return c.json({ analysis: { ...admitted.analysis, ...admitted.stamp,
         score_perspective: 'white', engine_provenance: admitted.analysis.engine_provenance ?? null,
         legacy_key_moment_actor_corrected: admitted.legacyActorCorrected }, cached: true });
@@ -124,7 +130,9 @@ router.post('/', async (c) => {
   const release = engineSlots.tryAcquire();
   if (!release) return c.json({ error: 'engine_busy' }, 429);
 
+  guard.start();
   const work = (async () => {
+    guard.assert();
     const result = await analyzePgnFull(game.pgn, depth, {
       score: scoreFromResultForUser(game.result, game.user_color ?? 'white'),
       userColor: game.user_color ?? 'white',
@@ -133,8 +141,14 @@ router.post('/', async (c) => {
       // silently corrupt the performance-blend confidence weighting. Use null;
       // estimateGamePerformance defaults to RD=350 (low confidence).
       opponentRd: null,
-    }, c.req.raw.signal);
-    const saved = persistAnalysisSnapshotIfFresh(db, game_id, result, game, SCORING_VERSION);
+    }, guard.signal);
+    const persist = () => {
+      guard.assert();
+      const value = persistAnalysisSnapshotIfFresh(db, game_id, result, game, SCORING_VERSION);
+      guard.assert();
+      return value;
+    };
+    const saved = guard.protectedRequest ? db.transaction(persist).immediate() : persist();
     if (saved.status !== 'saved') throw new Error(saved.status === 'stale'
       ? 'analysis_source_changed' : 'analysis_invalid_evidence');
     return { ...saved.analysis, ...saved.stamp, score_perspective: 'white', engine_provenance: saved.analysis.engine_provenance ?? null,
@@ -144,8 +158,12 @@ router.post('/', async (c) => {
   inflight.set(user.id, work);
   try {
     const result = await work;
+    const issue = guard.check();
+    if (issue) return c.json({ error: issue }, 403);
     return c.json({ analysis: result, cached: false });
   } catch (error) {
+    const issue = guard.check();
+    if (issue) return c.json({ error: issue }, 403);
     const code = error instanceof Error ? error.message : '';
     if (code === 'pgn_too_large') return c.json({ error: code }, 413);
     if (code === 'invalid_pgn') return c.json({ error: code }, 400);
@@ -153,6 +171,7 @@ router.post('/', async (c) => {
     if (code === 'analysis_invalid_evidence') return c.json({ error: code }, 503);
     return c.json({ error: 'analysis_failed' }, 503);
   } finally {
+    guard.close();
     inflight.delete(user.id);
     release();
   }
@@ -180,18 +199,26 @@ router.post('/position', async (c) => {
     return c.json({ error: 'invalid_fen' }, 400);
   }
 
+  const guard = mcpComputeGuard(c, user.id);
+  const denied = guard.check();
+  if (denied) return c.json({ error: denied }, 403);
   const backend = engineBackend();
   const digest = backend === 'local' ? configuredLocalFingerprint() : null;
   const cacheKey = digest ? JSON.stringify([digest, AD_HOC_OPTIONS, SCORING_VERSION, user.id, depth, lines, fen]) : null;
   const cached = cacheKey ? positionCache.get(cacheKey) : undefined;
-  if (cached) return c.json(cached);
+  if (cached) {
+    const issue = guard.check();
+    return issue ? c.json({ error: issue }, 403) : c.json(cached);
+  }
   if (positionInflight.has(user.id)) return c.json({ error: 'already_analyzing' }, 429);
   const release = engineSlots.tryAcquire();
   if (!release) return c.json({ error: 'engine_busy' }, 429);
 
+  guard.start();
   const work = (async () => {
+    guard.assert();
     const engine = createAnalysisEngine(backend);
-    const signal = c.req.raw.signal;
+    const signal = guard.signal;
     const onAbort = () => { void engine.quit().catch(() => undefined); };
     signal.addEventListener('abort', onAbort, { once: true });
     try {
@@ -247,13 +274,18 @@ router.post('/position', async (c) => {
   positionInflight.set(user.id, work);
   try {
     const result = await work;
-    if (cacheKey && !c.req.raw.signal.aborted && reusableAdHoc(result.engine_provenance, digest))
+    const issue = guard.check();
+    if (issue) return c.json({ error: issue }, 403);
+    if (cacheKey && !guard.signal.aborted && reusableAdHoc(result.engine_provenance, digest))
       positionCache.set(cacheKey, result);
     return c.json(result);
   } catch {
+    const issue = guard.check();
+    if (issue) return c.json({ error: issue }, 403);
     // Never send local binary paths or process diagnostics to the browser.
     return c.json({ error: 'engine_error' }, 503);
   } finally {
+    guard.close();
     positionInflight.delete(user.id);
     release();
   }
