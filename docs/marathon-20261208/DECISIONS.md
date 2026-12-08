@@ -66,3 +66,11 @@
 - D054 — Public historical diagnostic complements synthetic numerical oracle and independent raw UCI comparison; use actual recorded moves, report actual observed classification labels, do not relabel fixtures as independent expert judgement. No threshold change or independent acceptance.
 
 Tested application `8b1b22288d3b919b9068c4265b74d04de73096a9`. Original eight independent audit files and all 63 original backlog rows byte-for-byte unchanged. Ledger remains 17 IMPLEMENTED / 13 IN PROGRESS / 33 OPEN / 0 independently VERIFIED. Phase 1 is not certified.
+
+## Phase 1m — durable scheduling and provider authority
+
+- D055 — Common application-SQLite durable analysis candidate policy, two active claims total, stable oldest eligible game heads before cross-owner service ordering, both pair owners protected; no native reservation inferred from claim, no expired interactive credential replay.
+- D056 — Shared native ticket covers completion transaction; busy admission defers rather than counts a game failure. Retain v3 native weights/play reserve and fail-closed unknown pre-attachment rule. No unsafe age-only native release.
+- D057 — Separate provider lane, one lease per provider and owner, durable recurring automatic receipt and explicit history job with original session/link incarnation proof. Batch and progress atomic; terminal credential references cleared, retries bounded; upstream fetches may repeat, owned game rows deduped. Ready history precedence intentionally non-preemptive; broader fairness remains open.
+- D058 — Published historical directional annotations mapped before actual depth 8/12 evaluations; record mismatches without tuning thresholds. Supplemental keyboard/ARIA probe reports actual gaps, not accessibility certification.
+Application `6b3793936f36be7a2a5ddbcf81b871d75c36d44b`. Original eight independent audit files and all 63 original backlog rows byte-for-byte unchanged. 17 IMPLEMENTED / 13 IN PROGRESS / 33 OPEN / 0 independently VERIFIED. Phase 1 certification withheld.

@@ -226,3 +226,51 @@ Raw logs /tmp/patzer-phase1l.k0CE4O/bench30.log and bench300.log. No controlled 
 Supplemental diagnostic a964b2a90bfaad01a2f2c399153fa4ed1e60720e (script-only; tested application unchanged): three published historical scores, 155 actually played plies, six owner-perspective stored rows, actual pinned local Stockfish depth 8 with history, exact trajectory/provenance and API aggregation/owner isolation. Seven published move anchors recorded with actual classifier labels, not independent adjudication. Reti score stops at contemporary reported resignation; no invented final moves. Source URLs in script and raw log. Not a representative independent curated label-quality corpus.
 
 Raw history results /tmp/patzer-phase1l.k0CE4O/real-history.log.
+
+## Phase 1m representative diagnostic rerun
+
+Application `6b3793936f36be7a2a5ddbcf81b871d75c36d44b`. Fresh processes, legal histories, nonneutral synthetic scores; all 18 oracle/owner cases and corruption controls passed.
+
+| Games / plies | Cold signed / unsigned Insights ms | Cold signed / unsigned library-first ms | Materialization ms | Oracle/owner |
+|---|---:|---:|---:|---:|
+| 30 / 1200 | 37 / 589 | 36 / 564 | 329 | 9/9 |
+| 300 / 12000 | 106 / 3571 | 37 / 738 | 3779 | 9/9 |
+
+| Games / plies | Case | Insights ms (cold/warm/warm) | Library ms (cold/warm/warm) | Scheduled-turn delays I / L ms | Peak RSS KiB | Response bytes I / L |
+|---|---|---|---|---|---:|---|
+| 30 / 1200 | signed_restart | 37/8/7 | 10/6/6 | 37/8/7 / 10/10/6 | 119344 | 6197 / 14565 |
+| 30 / 1200 | legacy_restart | 589/7/7 | 11/7/6 | 589/7/8 / 12/7/7 | 128204 | 6197 / 14565 |
+| 30 / 1200 | rotated_restart | 8/9/7 | 572/6/4 | 9/10/7 / 572/6/5 | 129336 | 6197 / 14565 |
+| 30 / 1200 | signed_library_first_restart | 12/7/6 | 36/6/5 | 13/10/6 / 36/6/5 | 115344 | 6197 / 14565 |
+| 30 / 1200 | legacy_library_first_restart | 9/7/8 | 564/6/6 | 10/7/9 / 564/6/6 | 130024 | 6197 / 14565 |
+| 30 / 1200 | backfilled_restart | 33/6/5 | 9/4/5 | 33/8/5 / 9/4/5 | 123196 | 6197 / 14565 |
+| 30 / 1200 | tampered_summary_restart | 8/5/8 | 86/9/6 | 9/5/9 / 86/9/6 | 119372 | 6197 / 14565 |
+| 30 / 1200 | aba_restart | 8/8/7 | 86/10/5 | 9/8/7 / 86/10/5 | 122916 | 6197 / 14565 |
+| 30 / 1200 | corrupt_evidence_restart | 8/5/7 | 54/8/5 | 8/5/7 / 54/8/5 | 126164 | 6138 / 14577 |
+| 300 / 12000 | signed_restart | 106/45/41 | 12/6/6 | 106/45/41 / 12/6/6 | 132164 | 17295 / 19531 |
+| 300 / 12000 | legacy_restart | 3571/36/36 | 9/7/5 | 3571/36/36 / 10/7/5 | 150152 | 17295 / 19531 |
+| 300 / 12000 | rotated_restart | 3395/47/44 | 702/7/7 | 3396/47/44 / 702/8/7 | 149224 | 17295 / 19531 |
+| 300 / 12000 | signed_library_first_restart | 65/41/39 | 37/7/7 | 66/41/39 / 38/7/7 | 132256 | 17295 / 19531 |
+| 300 / 12000 | legacy_library_first_restart | 3894/50/47 | 738/8/8 | 3894/50/47 / 738/8/8 | 147168 | 17295 / 19531 |
+| 300 / 12000 | backfilled_restart | 104/40/34 | 9/6/5 | 104/40/35 / 10/6/5 | 132928 | 17295 / 19531 |
+| 300 / 12000 | tampered_summary_restart | 58/34/31 | 71/5/4 | 58/34/32 / 71/6/4 | 136852 | 17295 / 19531 |
+| 300 / 12000 | aba_restart | 69/41/43 | 89/6/9 | 69/42/43 / 89/7/9 | 131720 | 17295 / 19531 |
+| 300 / 12000 | corrupt_evidence_restart | 74/44/42 | 57/10/6 | 74/44/42 / 57/11/6 | 132472 | 17295 / 19544 |
+
+Actual engine diagnostic: depths 8 and 12, 3 public historical scores / 155 played plies / six owner-perspective rows per depth, exact history trajectory, provenance, admission and aggregate parity passed. Directional agreement with predeclared mappings of published Löwenthal, Edward Lasker, Zeitnot and ChessBase annotations: 5/8 at depth 8, 6/8 at depth 12. Selection/mapping by implementer, external labels pre-existing but not blinded, representative or equivalent to Patzer's exact modern categories; no threshold changes. All discrepancies retained (history8.log/history12.log include before/after cp and mate scores). Reti recorded score ends at resignation, not illustrative continuation.
+| Game / move | Published direction | Depth 8 actual / cp loss | Depth 12 actual / cp loss | Source |
+|---|---|---|---|---|
+| Morphy consultation game, Paris 1858; 15 Nc3 | positive | inaccuracy / 89 | good / 28 | https://www.chessage.com/books/morphys-games-of-chess/morphy-vs-duke-of-brunswick-and-count-isouard |
+| Morphy consultation game, Paris 1858; 19 Nxb5 | positive | best / 0 | best / 0 | https://www.chessage.com/books/morphys-games-of-chess/morphy-vs-duke-of-brunswick-and-count-isouard |
+| Morphy consultation game, Paris 1858; 31 Qb8+ | positive | excellent / 0 | great / 0 | https://www.chessage.com/books/morphys-games-of-chess/morphy-vs-duke-of-brunswick-and-count-isouard |
+| Reti–Tartakower, Vienna 1910; 10 e5 | negative | best / 15 | good / 43 | https://classicchess.com/annotated/edward-lasker-chess-strategy-1921/reti-richard-vs-tartakower-saviely-1910-2/ |
+| Reti–Tartakower, Vienna 1910; 15 O-O-O | positive | excellent / 0 | best / 53 | https://classicchess.com/annotated/edward-lasker-chess-strategy-1921/reti-richard-vs-tartakower-saviely-1910-2/ |
+| Reti–Tartakower, Vienna 1910; 16 Nxe4 | negative | best / 1000 | best / 1000 | https://zeitnot-chess.com/en/musee/reti-tartakower-1910 |
+| Capablanca–Tartakower, New York 1924; 67 Bxf5 | positive | best / 0 | best / 0 | https://en.chessbase.com/post/new-york-1924-round-6-lasker-and-lasker-play-remarkable-draw |
+| Capablanca–Tartakower, New York 1924; 69 Kg3 | positive | best / 0 | best / 0 | https://en.chessbase.com/post/new-york-1924-round-6-lasker-and-lasker-play-remarkable-draw |
+
+Material unresolved PZ-024 discrepancy: Reti–Tartakower 8...Nxe4 has White-relative cp before 16 (depth 8) / 55 (depth 12), after 9970 and mate-in-3 at both depths; Patzer reports cp_loss=1000 yet classification=best. Source inspection: routes/analyze.ts sets isBest from root UCI match and classifier.ts classifyByWpDrop immediately returns best if isBest, before win-drop/centipawn guards. This is a concrete cross-search contradiction, not an independently proven universal label rule; no threshold or scoring-version change made. Next adjudicate contradictory root/child evidence and appropriate abstention/re-search policy under matched budget with independent labels.
+
+Supplemental actual Chromium keyboard/ARIA diagnostic, test-only revision f07ee3890e36299c2fc1007e442e497d7b19c49b: [{"name": "username-password-keyboard-order", "value": true}, {"name": "invalid-credentials-alert", "value": "assertive"}, {"name": "skip-link-focus-target", "value": "patzer-main"}, {"name": "/train-tab-contract", "value": {"tabs": [{"name": "From your games", "selected": "true", "controls": null, "tabindex": 0}, {"name": "PuzzlesBeta", "selected": "false", "controls": null, "tabindex": 0}], "arrowMoves": false, "panels": 0, "gap": true}}, {"name": "/openings-tab-contract", "value": {"tabs": [{"name": "Repertoire", "selected": "true", "controls": null, "tabindex": 0}, {"name": "TrainerBeta", "selected": "false", "controls": null, "tabindex": 0}], "arrowMoves": false, "panels": 0, "gap": true}}]. Observed gaps not silently passed or certified; no assistive technology, promotion focus, contrast, mobile-device or comprehensive WCAG acceptance.
+
+Raw local evidence: /tmp/patzer-phase1m.NSvqtR; application.sha, gates.tsv, reproduction.txt, all logs, browser screenshots, historical assessments and prior failure artifacts. Pinned engine SHA256 4c22bce76bb3b08b20d761e5c268b802df2d52bdbbd98494d558e880bd6beceb. No controlled cross-revision speedup or production SLA inference. Prior 1k evidence retained; 10k deferred. Original eight independent audit files and all 63 original backlog rows byte-for-byte unchanged. 17 IMPLEMENTED / 13 IN PROGRESS / 33 OPEN / 0 independently VERIFIED. Phase 1 certification withheld.
