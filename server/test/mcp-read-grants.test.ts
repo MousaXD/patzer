@@ -33,7 +33,7 @@ async function req(path: string, method = 'GET', headers: Record<string, string>
   }, env);
 }
 
-type Grant = { id: number; grant: string; owner_id: number; expires_at: string };
+type Grant = { id: number; grant: string; owner_id: number; expires_at: string; scope: 'cached_game_reads' | 'local_analysis' };
 async function issue(cookie = ownerCookie): Promise<Grant> {
   const response = await req('/api/mcp-grants', 'POST', { Cookie: cookie }, { expires_in: 3600 });
   expect(response.status).toBe(201);
@@ -45,7 +45,7 @@ const bearer = (grant: Grant) => ({ Authorization: 'Bearer ' + grant.grant });
 beforeAll(async () => {
   ({ db } = await import('../src/db.js'));
   sessions = await import('../src/auth/sessions.js');
-  const { grantRouteBoundary, requireAdmin } = await import('../src/auth/middleware.js');
+  const { grantRouteBoundary, requireAdmin, requireAuth } = await import('../src/auth/middleware.js');
   const grantRoutes = (await import('../src/routes/mcpGrants.js')).default;
   const games = (await import('../src/routes/games.js')).default;
   const reviews = (await import('../src/routes/review.js')).default;
@@ -58,8 +58,8 @@ beforeAll(async () => {
   app.route('/api/mcp-read', (await import('../src/routes/mcpReads.js')).default);
   // Negative controls for routes that otherwise bypass requireAuth or use
   // admin-cookie authentication. Any execution is a test failure.
-  app.post('/api/analyze', (c) => { effects++; return c.json({ ok: true }); });
-  app.post('/api/analyze/position', (c) => { effects++; return c.json({ ok: true }); });
+  app.post('/api/analyze', requireAuth, async (c) => { effects++; return c.json({ ok: true, owner: c.get('user').id, body: await c.req.json() }); });
+  app.post('/api/analyze/position', requireAuth, (c) => { effects++; return c.json({ ok: true, owner: c.get('user').id }); });
   app.post('/api/auth/logout', (c) => { effects++; return c.json({ ok: true }); });
   app.get('/api/admin/test', requireAdmin, (c) => { effects++; return c.json({ ok: true }); });
   app.get('/ws/play', (c) => { effects++; return c.json({ ok: true }); });
@@ -71,6 +71,66 @@ beforeAll(async () => {
            (22,2,'imported','1. d4 d5 1-0','Other','Opponent','win','white')`).run();
   ownerCookie = sessions.SESSION_COOKIE_NAME + '=' + sessions.createSession(1);
   otherCookie = sessions.SESSION_COOKIE_NAME + '=' + sessions.createSession(2);
+});
+
+describe('exclusive local analysis grant', () => {
+  it('requires explicit issuance, confines scope, rechecks owner, revocation and local engine', async () => {
+    const oldFlag = process.env.PATZER_LOCAL_MCP_COMPUTE;
+    const oldBackend = process.env.ENGINE_BACKEND;
+    const create = () => req('/api/mcp-grants', 'POST', { Cookie: ownerCookie }, { scope: 'local_analysis' });
+    const start = effects;
+    try {
+      delete process.env.PATZER_LOCAL_MCP_COMPUTE;
+      expect((await create()).status).toBe(403);
+      process.env.PATZER_LOCAL_MCP_COMPUTE = 'true';
+      process.env.ENGINE_BACKEND = 'chessapi';
+      expect((await create()).status).toBe(403);
+      process.env.ENGINE_BACKEND = 'local';
+      const issued = await create();
+      expect(issued.status).toBe(201);
+      const grant = await issued.json() as Grant;
+      expect(grant.scope).toBe('local_analysis');
+      const headers = { ...bearer(grant), 'Content-Length': '100' };
+      const post = (path: string, body: unknown, extra: Record<string,string> = {}) => req(path, 'POST', { ...headers, ...extra }, body);
+      expect(await (await req('/api/mcp-grants/identity', 'GET', headers)).json()).toEqual({ user: { id: 1, username: 'owner' }, scope: 'local_analysis' });
+      expect((await req('/api/mcp-read/games', 'GET', headers)).status).toBe(401);
+      for (const path of ['/api/games/import/chesscom','/api/games/11/review','/api/analyze/variation-move','/api/auth/logout','/api/mcp-grants']) {
+        expect((await post(path, {})).status).toBe(403);
+      }
+      expect((await post('/api/analyze', { game_id: 22 }, { Cookie: otherCookie })).status).toBe(404);
+      expect((await post('/api/analyze', { game_id: 11, force: true })).status).toBe(400);
+      expect((await post('/api/analyze', { game_id: 11, user_id: 2 })).status).toBe(400);
+      expect((await post('/api/analyze', { game_id: 11 }, { Authorization: 'Bearer invalid', Cookie: ownerCookie })).status).toBe(403);
+      expect((await post('/api/analyze', { game_id: 11 }, { 'X-Forwarded-For': '127.0.0.1' })).status).toBe(403);
+      expect((await post('/api/analyze', { game_id: 11 }, { 'Content-Length': '4097' })).status).toBe(403);
+      const readGrant = await issue();
+      expect((await post('/api/analyze', { game_id: 11 }, { ...bearer(readGrant), Cookie: ownerCookie })).status).toBe(403);
+      expect(effects).toBe(start);
+      const allowed = await post('/api/analyze', { game_id: 11 }, { Cookie: otherCookie });
+      expect(allowed.status).toBe(200);
+      expect(await allowed.json()).toMatchObject({ owner: 1, body: { game_id: 11 } });
+      const fen = new Chess().fen();
+      expect((await post('/api/analyze/position', { fen })).status).toBe(200);
+      expect(effects).toBe(start + 2);
+      db.prepare("INSERT INTO games(id,user_id,source,pgn,result,user_color,rated) VALUES(51,1,'pvp','1. e4 *',NULL,'white',1)").run();
+      expect((await post('/api/analyze/position', { fen })).status).toBe(403);
+      expect((await post('/api/analyze', { game_id: 11 })).status).toBe(403);
+      db.prepare('UPDATE games SET rated=0 WHERE id=51').run();
+      expect((await post('/api/analyze', { game_id: 51 })).status).toBe(404);
+      process.env.ENGINE_BACKEND = 'chessapi';
+      expect((await post('/api/analyze/position', { fen })).status).toBe(403);
+      process.env.ENGINE_BACKEND = 'local';
+      expect((await req('/api/mcp-grants/' + grant.id, 'DELETE', { Cookie: otherCookie })).status).toBe(404);
+      expect((await req('/api/mcp-grants/' + grant.id, 'DELETE', { Cookie: ownerCookie })).status).toBe(200);
+      expect((await post('/api/analyze', { game_id: 11 }, { Cookie: ownerCookie })).status).toBe(403);
+      expect(effects).toBe(start + 2);
+    } finally {
+      db.prepare('DELETE FROM games WHERE id=51').run();
+      if (oldFlag === undefined) delete process.env.PATZER_LOCAL_MCP_COMPUTE; else process.env.PATZER_LOCAL_MCP_COMPUTE = oldFlag;
+      if (oldBackend === undefined) delete process.env.ENGINE_BACKEND; else process.env.ENGINE_BACKEND = oldBackend;
+      effects = start;
+    }
+  });
 });
 
 afterAll(() => {

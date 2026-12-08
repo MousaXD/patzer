@@ -128,6 +128,7 @@ function ensureColumn(table: string, col: string, def: string) {
     db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${def}`);
   }
 }
+ensureColumn('mcp_read_grants', 'scope', "TEXT NOT NULL DEFAULT 'cached_game_reads' CHECK(scope IN ('cached_game_reads','local_analysis'))");
 ensureColumn('analyses', 'estimated_elo_white', 'INTEGER');
 ensureColumn('analyses', 'estimated_elo_black', 'INTEGER');
 // scoring_version lets us silently re-run analyses when the classifier or

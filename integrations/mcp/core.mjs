@@ -25,6 +25,8 @@ if (expectedId !== undefined && (!/^[1-9]\d*$/.test(expectedId) || !Number.isSaf
 }
 const grantFile = process.env.PATZER_MCP_GRANT_FILE;
 const grantMode = grantFile !== undefined;
+const grantScope = process.env.PATZER_MCP_GRANT_SCOPE ?? 'cached_game_reads';
+if (grantMode && !['cached_game_reads','local_analysis'].includes(grantScope)) throw Error('Invalid MCP grant scope');
 const legacyTools = !grantMode && process.env.PATZER_ALLOW_LEGACY_TOOLS === 'true';
 const password = grantMode ? '' : process.env.PATZER_PASSWORD_FILE
   ? readFileSync(process.env.PATZER_PASSWORD_FILE, 'utf8').replace(/\r?\n$/, '')
@@ -79,7 +81,9 @@ for (const d of defs) {
 }
 const byName = new Map(defs.map(d => [d.name, d]));
 const cachedReads = new Set(['list_games', 'get_game', 'get_game_review']);
-const enabled = n => cachedReads.has(n) || (legacyTools && isLoopback && byName.has(n));
+const enabled = n => grantMode && grantScope === 'local_analysis'
+  ? ['analyze_game','analyze_position'].includes(n)
+  : cachedReads.has(n) || (legacyTools && isLoopback && byName.has(n));
 function fail(message) { throw new Error(message); }
 function integer(v, name, min, max, fallback) {
   if (v === undefined && fallback !== undefined) return fallback;
@@ -144,9 +148,9 @@ async function request(path, method='GET', data) {
   if (!identity.ok) fail(`Patzer identity check failed (HTTP ${identity.status})`);
   const account = await identity.json().catch(() => null);
   checkActive();
-  if (grantMode && account?.scope !== 'cached_game_reads') revoke('Patzer read grant scope mismatch; reconnect explicitly');
+  if (grantMode && account?.scope !== grantScope) revoke('Patzer grant scope mismatch; reconnect explicitly');
   verifyOwner(account?.user);
-  const response=await fetch(new URL(path,apiBase),{method,redirect:'error',headers:{...authHeaders,'X-Requested-With':'patzer',...(method!=='GET'?{'X-Patzer-MCP':'legacy-v1'}:{}),...(data!==undefined?{'Content-Type':'application/json'}:{})},body:data===undefined?undefined:JSON.stringify(data),signal:AbortSignal.timeout(180000)});
+  const response=await fetch(new URL(path,apiBase),{method,redirect:'error',headers:{...authHeaders,'X-Requested-With':'patzer',...(!grantMode&&method!=='GET'?{'X-Patzer-MCP':'legacy-v1'}:{}),...(data!==undefined?{'Content-Type':'application/json'}:{})},body:data===undefined?undefined:JSON.stringify(data),signal:AbortSignal.timeout(180000)});
   if(response.status===401) revoke('Patzer session expired; reconnect explicitly');
   checkActive();
   if(!response.ok) {
@@ -165,6 +169,7 @@ async function request(path, method='GET', data) {
 async function callTool(n,a) {
   if (!enabled(n)) fail('Tool unavailable in this connection');
   checkArgs(n,a);
+  if (grantMode && a.force === true) fail('Forced refresh is unavailable for scoped grants');
   switch(n) {
     case 'list_games': { const p=new URLSearchParams();if(a.limit!==undefined)p.set('limit',String(a.limit));return request(`/api/mcp-read/games${p.size?'?'+p:''}`); }
     case 'get_game': return request(`/api/mcp-read/games/${gameId(a)}`);

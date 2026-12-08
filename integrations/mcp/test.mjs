@@ -22,11 +22,12 @@ let grantExpired=false;
 const mock=http.createServer(async(req,res)=>{
   calls.push(req.url);
   if(req.url.startsWith('/api/mcp-read/') && req.headers['x-patzer-mcp']) {res.writeHead(400);res.end('{}');return;}
-  if(req.method==='POST' && req.url!=='/api/auth/login' && req.headers['x-patzer-mcp']!=='legacy-v1') {res.writeHead(403);res.end('{}');return;}
+  if(req.method==='POST' && req.url!=='/api/auth/login' && !req.headers.authorization && req.headers['x-patzer-mcp']!=='legacy-v1') {res.writeHead(403);res.end('{}');return;}
   if(req.url===redirectPath) {res.writeHead(307,{location:'/redirect-target'});res.end();return;}
   if(req.url==='/api/auth/login') {res.writeHead(200,{'content-type':'application/json','set-cookie':'patzer_session=testsession; HttpOnly'});res.end(JSON.stringify({user:loginUser}));return;}
   if(req.headers.authorization) {
     if(req.headers.authorization!=='Bearer '+syntheticGrant || req.headers.cookie || grantExpired) {res.writeHead(401);res.end('{}');return;}
+    if(req.method==='POST' && (grantScope!=='local_analysis' || req.headers['x-patzer-mcp'] || !['/api/analyze','/api/analyze/position'].includes(req.url))) {res.writeHead(403);res.end('{}');return;}
     if(req.url==='/api/mcp-grants/identity') {res.setHeader('content-type','application/json');res.end(JSON.stringify({user:sessionUser,scope:grantScope}));return;}
   } else if(req.headers.cookie !== 'patzer_session=testsession') {res.writeHead(401);res.end('{}');return;}
   if(req.url==='/api/auth/me') {res.setHeader('content-type','application/json');res.end(JSON.stringify({user:sessionUser}));return;}
@@ -133,6 +134,26 @@ try {
     }
   });
   const grantEnv={PATZER_MCP_GRANT_FILE:grantFile,PATZER_PASSWORD_FILE:join(grantScratch,'missing-password'),PATZER_ALLOW_LEGACY_TOOLS:'true'};
+  await test('exclusive compute grant discovers and dispatches only analysis, never logs in',async()=>{
+    grantScope='local_analysis';
+    const before=calls.length;
+    try {
+      const [list,read,write,force,result]=await run([
+        {method:'tools/list'},game,tool('generate_game_review',{game_id:42}),
+        tool('analyze_game',{game_id:42,force:true}),tool('analyze_game',{game_id:42}),
+      ],{...grantEnv,PATZER_MCP_GRANT_SCOPE:'local_analysis'});
+      assert.deepEqual(list.tools.map(t=>t.name),['analyze_game','analyze_position']);
+      assert.ok([read,write,force].every(r=>r.isError));
+      assert.equal(JSON.parse(result.content[0].text).analysis.accuracy_white,90);
+      assert.deepEqual(calls.slice(before),['/api/mcp-grants/identity','/api/analyze']);
+    } finally {grantScope='cached_game_reads';}
+  });
+  await test('compute configuration refuses a read grant without forwarding compute',async()=>{
+    const before=calls.length;
+    const [result]=await run([tool('analyze_game',{game_id:42})],{...grantEnv,PATZER_MCP_GRANT_SCOPE:'local_analysis'});
+    assert.equal(result.isError,true);
+    assert.deepEqual(calls.slice(before),['/api/mcp-grants/identity']);
+  });
   await test('stdio grant mode ignores legacy opt-in and never logs in with a password',async()=>{
     const before=calls.length;
     const [list,denied,result]=await run([{method:'tools/list'},tool('analyze_game',{game_id:42}),game],grantEnv);
