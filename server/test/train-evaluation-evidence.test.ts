@@ -1,0 +1,128 @@
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Chess } from 'chess.js';
+
+const mocks = vi.hoisted(() => ({ create: vi.fn(), start: vi.fn(), evaluate: vi.fn(), quit: vi.fn() }));
+vi.mock('../src/chess/engine.js', () => ({ createAnalysisEngine: mocks.create }));
+
+const scratch = mkdtempSync(join(tmpdir(), 'patzer-train-evidence-'));
+process.env.DB_PATH = join(scratch, 'train.db');
+let db: typeof import('../src/db.js')['db'];
+let router: typeof import('../src/routes/train.js')['default'];
+let cookie: string;
+
+const stamp = { source_revision: 0, analysis_generation: 1 };
+const unavailable = { ok: null, engine: false, error: 'evaluation_unavailable' };
+const score = (cp: unknown, mate: unknown) => ({ cp, mate });
+
+async function check(uci = 'g1f3', game_id = 1) {
+  const response = await router.request('/check', {
+    method: 'POST', headers: { Cookie: cookie, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ game_id, ply: 1, ...stamp, step: 0, uci }),
+  });
+  return { status: response.status, body: await response.json() };
+}
+
+beforeAll(async () => {
+  ({ db } = await import('../src/db.js'));
+  router = (await import('../src/routes/train.js')).default;
+  const { createSession, SESSION_COOKIE_NAME } = await import('../src/auth/sessions.js');
+  const { SCORING_VERSION } = await import('../src/chess/classifier.js');
+  db.prepare("INSERT INTO users (id,username,password_hash,role) VALUES (1,'me','x','user')").run();
+  db.prepare("INSERT INTO profiles (user_id,display_name) VALUES (1,'Me')").run();
+  cookie = `${SESSION_COOKIE_NAME}=${encodeURIComponent(createSession(1))}`;
+
+  function addGame(id: number, board: Chess, played: string, best: string, bestSan: string) {
+    const fen = board.fen();
+    const actual = board.move(played);
+    db.prepare(`INSERT INTO games (id,user_id,source,pgn,white,black,result,user_color)
+      VALUES (?,1,'played',?,'Me','Opponent','loss','white')`).run(id, board.pgn());
+    const move = {
+      ply: 1, san: actual.san, uci: actual.lan, fen_before: fen, fen_after: board.fen(),
+      best_move_uci: best, best_move_san: bestSan, best_pv: [bestSan],
+      classification: 'mistake', centipawn_loss: 300,
+    };
+    db.prepare(`INSERT INTO analyses
+      (game_id,depth,moves_json,scoring_version,source_hash,source_revision,analysis_generation)
+      VALUES (?,14,?,?,'synthetic',0,1)`).run(id, JSON.stringify([move]), SCORING_VERSION);
+  }
+  addGame(1, new Chess(), 'd4', 'e2e4', 'e4');
+  addGame(2, new Chess('7k/5Q2/6K1/8/8/8/8/8 w - - 0 1'), 'Qd5', 'f7e8', 'Qe8#');
+  addGame(3, new Chess('7k/5Q2/6K1/8/8/8/8/8 w - - 0 1'), 'Qd5', 'f7e6', 'Qe6');
+});
+
+beforeEach(() => {
+  vi.resetAllMocks();
+  mocks.create.mockReturnValue({
+    start: mocks.start, setOption: async () => {}, evaluateMulti: mocks.evaluate, quit: mocks.quit,
+  });
+  mocks.start.mockResolvedValue(undefined);
+  mocks.quit.mockResolvedValue(undefined);
+});
+
+afterAll(() => {
+  db?.close();
+  rmSync(scratch, { recursive: true, force: true });
+});
+
+describe('personal puzzle alternative evidence', () => {
+  it.each([
+    score(null, null), score(undefined, undefined), score(NaN, null),
+    score(Infinity, null), score('0', null), score(null, 0), score(null, 1.5),
+    score(null, Infinity), score(0, 1), score(0, undefined),
+  ])('abstains on malformed score %j in either search', async (invalid) => {
+    mocks.evaluate.mockResolvedValueOnce(invalid);
+    expect(await check()).toEqual({ status: 200, body: unavailable });
+    mocks.evaluate.mockResolvedValueOnce(score(0, null)).mockResolvedValueOnce(invalid);
+    expect(await check()).toEqual({ status: 200, body: unavailable });
+    expect(db.prepare('SELECT COUNT(*) AS n FROM puzzle_attempts').get()).toEqual({ n: 0 });
+    expect(mocks.quit).toHaveBeenCalledTimes(2);
+  });
+
+  it('accepts genuine zero scores and compares mate from the mover perspective', async () => {
+    mocks.evaluate.mockResolvedValue(score(0, null));
+    expect(await check()).toEqual({ status: 200, body: { ok: true } });
+    mocks.evaluate.mockResolvedValueOnce(score(null, -2)).mockResolvedValueOnce(score(null, 2));
+    expect(await check()).toEqual({ status: 200, body: { ok: false } });
+    mocks.evaluate.mockResolvedValueOnce(score(null, -2)).mockResolvedValueOnce(score(null, -3));
+    expect(await check()).toEqual({ status: 200, body: { ok: true } });
+  });
+
+  it('uses board-proven mate and stalemate without requesting an engine score', async () => {
+    expect(await check('f7g7', 2)).toEqual({ status: 200, body: { ok: true } });
+    expect(await check('f7e6', 2)).toEqual({ status: 200, body: { ok: false } });
+    expect(await check('f7c4', 3)).toEqual({ status: 200, body: { ok: true } });
+    expect(mocks.create).not.toHaveBeenCalled();
+  });
+
+  it('does not penalize engine startup, transport, or busy failures', async () => {
+    mocks.create.mockImplementationOnce(() => { throw new Error('engine missing'); });
+    expect(await check()).toEqual({ status: 200, body: unavailable });
+    mocks.start.mockRejectedValueOnce(new Error('startup failed'));
+    expect(await check()).toEqual({ status: 200, body: unavailable });
+    mocks.evaluate.mockRejectedValueOnce(new Error('network timeout'));
+    expect(await check()).toEqual({ status: 200, body: unavailable });
+
+    let release!: (value: unknown) => void;
+    let started!: () => void;
+    const searching = new Promise<void>((resolve) => { started = resolve; });
+    mocks.evaluate.mockImplementationOnce(() => { started(); return new Promise((resolve) => { release = resolve; }); });
+    const pending = check();
+    await searching;
+    expect(await check()).toEqual({ status: 429, body: { error: 'already_analyzing' } });
+    release(score(null, null));
+    expect(await pending).toEqual({ status: 200, body: unavailable });
+    expect(db.prepare('SELECT COUNT(*) AS n FROM puzzle_attempts').get()).toEqual({ n: 0 });
+  });
+
+  it('reports stale when source changes during unavailable evidence', async () => {
+    mocks.evaluate.mockImplementationOnce(async () => {
+      db.prepare('UPDATE analyses SET analysis_generation = 2 WHERE game_id = 1').run();
+      throw new Error('network timeout');
+    });
+    expect(await check()).toEqual({ status: 409, body: { error: 'stale_puzzle' } });
+    expect(db.prepare('SELECT COUNT(*) AS n FROM puzzle_attempts').get()).toEqual({ n: 0 });
+  });
+});

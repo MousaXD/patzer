@@ -14,7 +14,7 @@ import { Chess } from 'chess.js';
 import { db } from '../db.js';
 import { requireAuth } from '../auth/middleware.js';
 import { SCORING_VERSION, cpToWinPct, normalizeEval } from '../chess/classifier.js';
-import { createAnalysisEngine } from '../chess/engine.js';
+import { createAnalysisEngine, type AnalysisEngine } from '../chess/engine.js';
 import { dayOf } from '../chess/openingTrainer.js';
 import { afterTry, isDue, isPuzzleMove, positionAfter, puzzleLine, type QueueState } from '../chess/gamePuzzles.js';
 import { readAnalysisMoves } from './analysisData.js';
@@ -388,22 +388,35 @@ router.post('/check', async (c) => {
   };
   const alt = after(uci);
   const want = after(expected);
-  if (!alt || !want) return c.json({ ok: false });
+  if (!want) return c.json({ ok: null, engine: false, error: 'evaluation_unavailable' });
+  if (!alt) return c.json({ ok: false });
   if (alt.isCheckmate()) return c.json({ ok: true });
-  if (want.isCheckmate() || alt.isGameOver()) return c.json({ ok: false });
+  if (want.isCheckmate()) return c.json({ ok: false });
 
   if (checkInflight.has(me.id)) return c.json({ error: 'already_analyzing' }, 429);
   checkInflight.add(me.id);
-  const engine = createAnalysisEngine();
+  let engine: AnalysisEngine | undefined;
   try {
-    await engine.start();
-    await engine.setOption('Threads', '2');
-    await engine.setOption('Hash', '64');
     const mover = new Chess(fen).turn();
     // Win chance for the side that moved, from the engine's view of the
     // position after the move (where the other side is to move).
     const winFor = async (chess: Chess) => {
+      // Board-proven terminal results need no engine evidence. Mate zero
+      // from an engine in a nonterminal position is not a valid score.
+      if (chess.isCheckmate()) return 100;
+      if (chess.isDraw()) return 50;
+      if (!engine) {
+        engine = createAnalysisEngine();
+        await engine.start();
+        await engine.setOption('Threads', '2');
+        await engine.setOption('Hash', '64');
+      }
       const e = await engine.evaluateMulti(chess.fen(), CHECK_DEPTH, 1);
+      const valid = e && (
+        (e.mate === null && typeof e.cp === 'number' && Number.isFinite(e.cp))
+        || (e.cp === null && Number.isSafeInteger(e.mate) && e.mate !== 0)
+      );
+      if (!valid) throw new Error('evaluation_unavailable');
       const white = normalizeEval(e.cp, e.mate, chess.turn());
       return cpToWinPct(mover === 'w' ? white : -white);
     };
@@ -415,11 +428,13 @@ router.post('/check', async (c) => {
     if (!current || !matchesSnapshot(current.game, parsed.data)) return c.json({ error: 'stale_puzzle' }, 409);
     return c.json({ ok: wantWin - altWin < ALT_MAX_DROP });
   } catch {
-    // No engine: the line's move is the only one we can vouch for.
-    return c.json({ ok: false, engine: false });
+    const current = loadPuzzleMove(me.id, game_id, ply);
+    if (!current || !matchesSnapshot(current.game, parsed.data)) return c.json({ error: 'stale_puzzle' }, 409);
+    // Missing evidence is neither a successful nor a failed attempt.
+    return c.json({ ok: null, engine: false, error: 'evaluation_unavailable' });
   } finally {
     checkInflight.delete(me.id);
-    await engine.quit().catch(() => {});
+    await engine?.quit().catch(() => {});
   }
 });
 
