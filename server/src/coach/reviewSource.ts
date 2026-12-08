@@ -23,6 +23,7 @@ export interface ReviewEvidenceAnalysis {
   source_hash?: string | null;
   source_revision?: number | null;
   analysis_generation?: number | null;
+  engine_provenance_json?: string | null;
   depth: number;
   scoring_version: number;
   moves_json: string;
@@ -101,5 +102,9 @@ export function reviewSourceDigest(
     source.performance_white, source.performance_black,
     source.opening_eco, source.opening_name,
   ];
+  // Preserve existing v2 report digests for SQL NULL legacy provenance.
+  // Non-null descriptors bind the original bytes, including their presence,
+  // so an edit without a generation increment cannot reuse earlier prose.
+  if (source.engine_provenance_json != null) evidence.push('engine-provenance-v1', source.engine_provenance_json);
   return createHash('sha256').update(JSON.stringify(evidence)).digest('hex');
 }

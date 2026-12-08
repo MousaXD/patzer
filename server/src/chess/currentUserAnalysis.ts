@@ -11,7 +11,8 @@ export const USER_ANALYSIS_COLUMNS = `
   a.source_revision, a.source_hash, a.analysis_generation, a.scoring_version,
   a.depth, a.accuracy_white, a.accuracy_black,
   a.estimated_elo_white, a.estimated_elo_black, a.performance_white, a.performance_black,
-  a.opening_eco, a.opening_name, a.moves_json, a.key_moments_json, a.phase_split_json
+  a.opening_eco, a.opening_name, a.moves_json, a.key_moments_json, a.phase_split_json,
+  a.engine_provenance_json
 `;
 
 export interface UserAnalysisRow extends StoredAnalysisRow, Omit<AnalysisGameSource, 'source_revision'> {

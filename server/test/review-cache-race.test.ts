@@ -14,7 +14,7 @@ db.exec(`
     game_id INTEGER PRIMARY KEY, depth INTEGER NOT NULL, scoring_version INTEGER NOT NULL,
     created_at TEXT,
     source_hash TEXT, source_revision INTEGER, analysis_generation INTEGER NOT NULL DEFAULT 0,
-    moves_json TEXT NOT NULL, key_moments_json TEXT, phase_split_json TEXT,
+    moves_json TEXT NOT NULL, key_moments_json TEXT, phase_split_json TEXT, engine_provenance_json TEXT,
     accuracy_white REAL, accuracy_black REAL,
     estimated_elo_white REAL, estimated_elo_black REAL,
     performance_white REAL, performance_black REAL,
@@ -90,6 +90,7 @@ describe('written Game Review atomic compare-and-swap cache', () => {
     ['source_hash', 'other-synthetic-analysis'],
     ['source_revision', 1],
     ['analysis_generation', 2],
+    ['engine_provenance_json', '{"version":1}'],
   ] as const)('refuses a stale report if %s changed while it was generated', (column, newValue) => {
     // Column names are static test-controlled input, never user data.
     db.prepare(`UPDATE analyses SET ${column} = ? WHERE game_id = 1`).run(newValue);

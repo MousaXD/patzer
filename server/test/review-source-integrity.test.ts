@@ -60,6 +60,8 @@ describe('AI report source evidence', () => {
     expect(reviewSourceDigest({ ...game, current_source_revision: 2 }, original)).not.toBe(digest);
     expect(reviewSourceDigest(game, { ...original, source_revision: 2 })).not.toBe(digest);
     expect(reviewSourceDigest(game, { ...original, analysis_generation: 2 })).not.toBe(digest);
+    expect(reviewSourceDigest(game, { ...original, engine_provenance_json: null })).toBe(digest);
+    expect(reviewSourceDigest(game, { ...original, engine_provenance_json: '{"version":1}' })).not.toBe(digest);
     expect(reviewSourceDigest(game, { ...original, prose_json: '{"other":"review"}' })).toBe(digest);
   });
   it('does not bind unrelated bookmark/notes metadata', () => {

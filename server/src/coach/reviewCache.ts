@@ -11,6 +11,7 @@ export interface ReviewCacheSource {
   source_hash?: string | null;
   source_revision?: number | null;
   analysis_generation?: number | null;
+  engine_provenance_json?: string | null;
   depth: number;
   scoring_version: number;
   moves_json: string;
@@ -110,6 +111,7 @@ export function saveReviewIfFresh(
        AND scoring_version = ? AND depth = ? AND moves_json = ?
        AND source_hash IS ? AND source_revision IS ? AND analysis_generation = ?
        AND key_moments_json IS ? AND phase_split_json IS ?
+       AND engine_provenance_json IS ?
        AND accuracy_white IS ? AND accuracy_black IS ?
        AND estimated_elo_white IS ? AND estimated_elo_black IS ?
        AND performance_white IS ? AND performance_black IS ?
@@ -134,6 +136,7 @@ export function saveReviewIfFresh(
     gameId, source.scoring_version, source.depth, source.moves_json,
     source.source_hash, source.source_revision, source.analysis_generation,
     source.key_moments_json, source.phase_split_json,
+    source.engine_provenance_json ?? null,
     source.accuracy_white, source.accuracy_black,
     source.estimated_elo_white, source.estimated_elo_black,
     source.performance_white, source.performance_black,

@@ -1,9 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { AnalysisEngine } from '../src/chess/engine.js';
 import type { EngineMultiEval } from '../src/chess/stockfish.js';
+import { Chess } from 'chess.js';
 
 // No live authentication, settings, disk, game database, or network access.
-const mocks = vi.hoisted(() => ({ createAnalysisEngine: vi.fn() }));
+const mocks = vi.hoisted(() => ({ createAnalysisEngine: vi.fn(), digest: 'a'.repeat(64), backend: 'local' as 'local' | 'chessapi' }));
+vi.mock('../src/chess/stockfish.js', () => ({ configuredLocalBinaryDigest: () => mocks.digest }));
 vi.mock('../src/db.js', () => ({
   db: { prepare: vi.fn(() => { throw new Error('unexpected database access'); }) },
   getSetting: () => null,
@@ -19,7 +21,7 @@ vi.mock('../src/auth/middleware.js', () => ({
 }));
 vi.mock('../src/chess/engine.js', () => ({
   createAnalysisEngine: mocks.createAnalysisEngine,
-  engineBackend: () => 'local',
+  engineBackend: () => mocks.backend,
 }));
 
 import router from '../src/routes/analyze.js';
@@ -64,8 +66,73 @@ describe('isolated ad-hoc position engine score contract', () => {
 
     const cachedResponse = await request();
     expect(cachedResponse.status).toBe(200);
-    expect(mocks.createAnalysisEngine).toHaveBeenCalledTimes(2);
-    expect(evaluateMulti).toHaveBeenCalledTimes(2);
-    expect(quit).toHaveBeenCalledTimes(2);
+    // Unknown provenance is never cacheable, even for a valid terminal result.
+    expect(mocks.createAnalysisEngine).toHaveBeenCalledTimes(3);
+    expect(evaluateMulti).toHaveBeenCalledTimes(3);
+    expect(quit).toHaveBeenCalledTimes(3);
+  });
+
+  it.each(['/position', '/variation-move'])('binds %s to observed local binary and options; unknown or hosted results cannot poison the cache', async path => {
+    mocks.createAnalysisEngine.mockReset();
+    mocks.digest = 'a'.repeat(64);
+    mocks.backend = 'local';
+    let actualDigest = mocks.digest;
+    let threads = 2;
+    let known = true;
+    let shallow = false;
+    let searches = 0;
+    mocks.createAnalysisEngine.mockImplementation((): AnalysisEngine => ({
+      kind: mocks.backend, start: async () => {}, quit: async () => {},
+      setOption: async () => {}, newGame: async () => {},
+      evaluateMulti: async (fen): Promise<EngineMultiEval> => {
+        searches++;
+        const uci = new Chess(fen).turn() === 'w' ? 'e2e4' : 'e7e5';
+        return { cp: 20, mate: null, bestMoveUci: uci, pv: [uci], depth: shallow ? 7 : 8,
+          candidates: [{ cp: 20, mate: null, pv: [uci], multipv: 1 }],
+          ...(known ? { local_identity: { uci_name: 'Fake Stockfish', binary_sha256: actualDigest,
+            options_sent: { threads, hash_mb: 64, skill_level: null } } } : {}) };
+      },
+    }));
+    const fen = new Chess().fen();
+    const request = async () => {
+      const response = await router.request(path, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(path === '/position' ? { fen, depth: 8, lines: 2 } : { fen_before: fen, move_uci: 'e2e4', depth: 8 }),
+      });
+      expect(response.status).toBe(200);
+      const body = await response.json() as any;
+      return body.quality?.engine_provenance ?? body.engine_provenance;
+    };
+    const count = path === '/position' ? 1 : 2;
+    expect(await request()).toMatchObject({ actual_backend: 'local', local: { binary_sha256: actualDigest } });
+    await request();
+    expect(searches).toBe(count);
+    mocks.digest = 'b'.repeat(64); // replacement after cache population
+    await request(); // actual mismatches current configured file
+    await request();
+    expect(searches).toBe(3 * count);
+    actualDigest = mocks.digest;
+    threads = 1;
+    await request(); await request();
+    expect(searches).toBe(5 * count);
+    threads = 2; shallow = true;
+    await request(); await request();
+    expect(searches).toBe(7 * count);
+    shallow = false; known = false;
+    expect(await request()).toMatchObject({ actual_backend: 'unknown', local: null });
+    await request();
+    expect(searches).toBe(9 * count);
+    known = true;
+    await request(); await request();
+    expect(searches).toBe(10 * count);
+    mocks.backend = 'chessapi';
+    expect(await request()).toMatchObject({ configured_backend: 'chessapi', actual_backend: 'local' });
+    await request();
+    expect(searches).toBe(12 * count);
+    known = false;
+    expect(await request()).toMatchObject({ configured_backend: 'chessapi', actual_backend: 'unknown', local: null });
+    await request();
+    expect(searches).toBe(14 * count);
+    mocks.backend = 'local';
   });
 });

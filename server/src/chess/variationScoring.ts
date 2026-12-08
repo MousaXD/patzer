@@ -6,6 +6,7 @@ import {
 import type { AnalysisEngine } from './engine.js';
 import type { EngineMultiEval } from './stockfish.js';
 import type { Classification } from '../types.js';
+import { AD_HOC_OPTIONS, adHocProvenance, type AdHocProvenance } from './adHocProvenance.js';
 
 export interface VariationMoveRequest {
   fen_before: string;
@@ -41,6 +42,7 @@ export interface VariationMoveQuality {
   depth_after: number | null;
   candidate_count: number;
   terminal: 'checkmate' | 'draw' | null;
+  engine_provenance: AdHocProvenance;
 }
 
 export type VariationErrorCode =
@@ -133,8 +135,8 @@ export async function scoreVariationMove(
   let timer: ReturnType<typeof setTimeout> | undefined;
   const work = (async (): Promise<VariationMoveQuality> => {
     await engine.start();
-    await engine.setOption('Threads', '2');
-    await engine.setOption('Hash', '64');
+    await engine.setOption('Threads', String(AD_HOC_OPTIONS.threads));
+    await engine.setOption('Hash', String(AD_HOC_OPTIONS.hash_mb));
     await engine.newGame();
     const pre = await engine.evaluateMulti(fenBefore, request.depth, 3);
     if (!validScore(pre) || !pre.bestMoveUci || !UCI.test(pre.bestMoveUci)) {
@@ -221,6 +223,10 @@ export async function scoreVariationMove(
       depth_after: terminal ? null : post.depth,
       candidate_count: candidates.length,
       terminal,
+      engine_provenance: adHocProvenance(engine.kind, 'white', request.depth, [
+        { requested_multipv: 3, evaluation: pre },
+        { requested_multipv: 1, evaluation: terminal ? null : post },
+      ]),
     };
   })();
 

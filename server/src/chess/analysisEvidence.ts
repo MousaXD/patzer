@@ -7,6 +7,7 @@ import { recalculateAnalysisFromMoves } from './accuracyBackfill.js';
 import type { AnalysisResult, AnalyzedMove, EngineProvenance, KeyMomentSummary, PhaseSplit } from '../types.js';
 
 export const MAX_ANALYSIS_JSON = 4_000_000;
+export const MAX_ENGINE_PROVENANCE_JSON = 256_000;
 const MAX_PLIES = 2048;
 const classes = new Set<string>(CLASSIFICATION_ORDER);
 const momentClasses = new Set<string>(['brilliant', 'great', 'miss', 'blunder', 'mistake', 'inaccuracy']);
@@ -48,6 +49,15 @@ export function parseAnalysisPayload(row: AnalysisPayloadRow): unknown {
     return JSON.parse(value) as unknown;
   };
   if (typeof row.moves_json !== 'string') throw new Error('invalid_analysis_json');
+  let provenance: unknown;
+  if (row.engine_provenance_json != null) {
+    if (typeof row.engine_provenance_json !== 'string' || row.engine_provenance_json.length > MAX_ENGINE_PROVENANCE_JSON)
+      throw new Error('invalid_analysis_json');
+    provenance = JSON.parse(row.engine_provenance_json);
+    // SQL NULL means absent. A non-null column must contain a descriptor,
+    // not JSON null (or any other scalar).
+    if (!record(provenance)) throw new Error('invalid_analysis_json');
+  }
   return {
     depth: row.depth,
     accuracy_white: row.accuracy_white, accuracy_black: row.accuracy_black,
@@ -57,7 +67,7 @@ export function parseAnalysisPayload(row: AnalysisPayloadRow): unknown {
     moves: parse(row.moves_json, null),
     key_moments: parse(row.key_moments_json, []),
     phase_split: parse(row.phase_split_json, null),
-    ...(row.engine_provenance_json == null ? {} : { engine_provenance: parse(row.engine_provenance_json, null) }),
+    ...(row.engine_provenance_json == null ? {} : { engine_provenance: provenance }),
   };
 }
 

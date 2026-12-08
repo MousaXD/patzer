@@ -173,6 +173,25 @@ describe('authenticated Review source consistency (actual Hono + SQLite)', () =>
     expect((await get()).body).toMatchObject({ review: null, stale: true });
   });
 
+  it('binds report provenance bytes and distinguishes SQL NULL from JSON null', async () => {
+    expect((await generate()).body).toContain('event: done');
+    const original = (await get()).body.review;
+    expect(original).toBeTruthy();
+    const update = db.prepare('UPDATE analyses SET engine_provenance_json = ? WHERE game_id = 1');
+    const descriptor = { version: 1, configured_backend: 'local', actual_backend: 'unknown', local: null,
+      score_perspective: 'white', requested_depth: 8, requested_multipv: 3,
+      positions: Array.from({ length: 5 }, (_, i) => i === 4
+        ? { kind: 'terminal', depth: 0, candidate_count: 0 }
+        : { kind: 'search', depth: 8, candidate_count: 1 }) };
+    update.run(JSON.stringify(descriptor));
+    expect((await get()).body).toMatchObject({ review: null, stale: true, reason: 'unverifiable_or_changed_source' });
+    expect((await generate()).body).toContain('event: done');
+    expect((await get()).body.review).toBeTruthy();
+    update.run('null');
+    expect((await get()).body).toMatchObject({ review: null, stale: true, reason: 'analysis_malformed' });
+    expect((await generate()).status).toBe(409);
+  });
+
   it('rejects changed engine evidence, equal-ply PGNs, scoring and settings', async () => {
     expect((await generate()).body).toContain('event: done');
     db.prepare('UPDATE analyses SET accuracy_white = 90 WHERE game_id = 1').run();

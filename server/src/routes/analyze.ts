@@ -5,6 +5,7 @@ import { db } from '../db.js';
 import { requireAuth } from '../auth/middleware.js';
 import { createAnalysisEngine, engineBackend } from '../chess/engine.js';
 import { configuredLocalBinaryDigest, type EngineMultiEval } from '../chess/stockfish.js';
+import { AD_HOC_OPTIONS, adHocProvenance, reusableAdHoc, type AdHocProvenance } from '../chess/adHocProvenance.js';
 import { AnalysisAdmission, AnalysisResultCache, stopEngineOnAbort } from '../chess/analysisAgentWork.js';
 import { scoreVariationMove, VariationScoringError, type VariationMoveQuality } from '../chess/variationScoring.js';
 import {
@@ -47,10 +48,11 @@ interface PositionResult {
   fen: string;
   depth: number;
   score_perspective: 'side_to_move';
+  engine_provenance: AdHocProvenance;
   lines: Array<{ uci: string; san: string; pv_san: string[]; cp: number | null; mate: number | null; multipv: number }>;
 }
-// Cache only successful ad-hoc results. Keys include user, backend, depth and
-// MultiPV count; never reuse a shallower or differently ranked evaluation.
+// Cache only observed matching local results. The fingerprint contains the
+// executable bytes, sent option policy, scoring version and search shape.
 const positionCache = new AnalysisResultCache<PositionResult>(128, 60_000);
 const variationCache = new AnalysisResultCache<VariationMoveQuality>(128, 60_000);
 const MAX_PGN_LENGTH = 256_000;
@@ -189,23 +191,25 @@ router.post('/position', async (c) => {
     return c.json({ error: 'invalid_fen' }, 400);
   }
 
-  const cacheKey = `${engineBackend()}|${user.id}|${depth}|${lines}|${fen}`;
-  const cached = positionCache.get(cacheKey);
+  const backend = engineBackend();
+  const digest = backend === 'local' ? configuredLocalBinaryDigest() : null;
+  const cacheKey = digest ? JSON.stringify([digest, AD_HOC_OPTIONS, SCORING_VERSION, user.id, depth, lines, fen]) : null;
+  const cached = cacheKey ? positionCache.get(cacheKey) : undefined;
   if (cached) return c.json(cached);
   if (positionInflight.has(user.id)) return c.json({ error: 'already_analyzing' }, 429);
   const release = engineSlots.tryAcquire();
   if (!release) return c.json({ error: 'engine_busy' }, 429);
 
   const work = (async () => {
-    const engine = createAnalysisEngine();
+    const engine = createAnalysisEngine(backend);
     const signal = c.req.raw.signal;
     const onAbort = () => { void engine.quit().catch(() => undefined); };
     signal.addEventListener('abort', onAbort, { once: true });
     try {
       if (signal.aborted) throw new Error('analysis_cancelled');
       await engine.start();
-      await engine.setOption('Threads', '2');
-      await engine.setOption('Hash', '64');
+      await engine.setOption('Threads', String(AD_HOC_OPTIONS.threads));
+      await engine.setOption('Hash', String(AD_HOC_OPTIONS.hash_mb));
       const result = await engine.evaluateMulti(fen, depth, lines);
       // Terminal checkmates/stalemates must carry mate 0 / cp 0, not a blank
       // score that the client could mistake for an evaluated 0.00 position.
@@ -240,6 +244,9 @@ router.post('/position', async (c) => {
         fen,
         depth: result.depth,
         score_perspective: 'side_to_move',
+        engine_provenance: adHocProvenance(engine.kind, 'side_to_move', depth, [
+          { requested_multipv: lines, evaluation: result },
+        ]),
         lines: linesOut,
       } satisfies PositionResult;
     } finally {
@@ -251,7 +258,8 @@ router.post('/position', async (c) => {
   positionInflight.set(user.id, work);
   try {
     const result = await work;
-    if (!c.req.raw.signal.aborted) positionCache.set(cacheKey, result);
+    if (cacheKey && !c.req.raw.signal.aborted && reusableAdHoc(result.engine_provenance, digest))
+      positionCache.set(cacheKey, result);
     return c.json(result);
   } catch {
     // Never send local binary paths or process diagnostics to the browser.
@@ -270,8 +278,10 @@ router.post('/variation-move', async (c) => {
   const parsed = variationSchema.safeParse(body);
   if (!parsed.success) return c.json({ error: 'invalid_input' }, 400);
   const r = parsed.data;
-  const cacheKey = `${engineBackend()}|${user.id}|${r.fen_before}|${r.move_uci}|${r.depth}|${r.ply ?? ''}`;
-  const cached = variationCache.get(cacheKey);
+  const backend = engineBackend();
+  const digest = backend === 'local' ? configuredLocalBinaryDigest() : null;
+  const cacheKey = digest ? JSON.stringify([digest, AD_HOC_OPTIONS, SCORING_VERSION, user.id, r.fen_before, r.move_uci, r.depth, r.ply ?? null, 3, 1]) : null;
+  const cached = cacheKey ? variationCache.get(cacheKey) : undefined;
   if (cached) return c.json({ quality: { ...cached, score_perspective: 'white' } });
   if (positionInflight.has(user.id)) return c.json({ error: 'already_analyzing' }, 429);
   const signal = c.req.raw.signal;
@@ -280,7 +290,7 @@ router.post('/variation-move', async (c) => {
   if (!release) return c.json({ error: 'engine_busy' }, 429);
   let removeAbort: () => void = () => {};
   const work = scoreVariationMove(parsed.data, () => {
-    const engine = createAnalysisEngine();
+    const engine = createAnalysisEngine(backend);
     // The scorer still owns the final quit and the 30-second timeout. This
     // listener releases local Stockfish promptly after abandoned navigation.
     removeAbort = stopEngineOnAbort(signal, engine);
@@ -289,7 +299,8 @@ router.post('/variation-move', async (c) => {
   positionInflight.set(user.id, work);
   try {
     const quality = await work;
-    if (!signal.aborted) variationCache.set(cacheKey, quality);
+    if (cacheKey && !signal.aborted && reusableAdHoc(quality.engine_provenance, digest))
+      variationCache.set(cacheKey, quality);
     return c.json({ quality: { ...quality, score_perspective: 'white' } });
   } catch (error) {
     if (error instanceof VariationScoringError) {

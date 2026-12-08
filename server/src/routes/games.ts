@@ -316,7 +316,7 @@ router.get('/:id', (c) => {
       // only; do not mutate stored evidence or its report-cache digest.
       key_moments_json: admitted.legacyActorCorrected ? JSON.stringify(admitted.analysis.key_moments) : analysis.key_moments_json,
       legacy_key_moment_actor_corrected: admitted.legacyActorCorrected,
-      score_perspective: 'white', engine_provenance: null,
+      score_perspective: 'white', engine_provenance: admitted.analysis.engine_provenance ?? null,
     } : null,
     analysis_stale: stale,
     analysis_unverified: admitted.status === 'unverified',

@@ -160,6 +160,20 @@ describe('current owned personal evidence', () => {
     expect(await get('/trainer/repertoire')).toMatchObject({ black: { games: 1, moves: [] } });
   });
 
+  it('does not admit non-null invalid provenance into cached memory or openings', async () => {
+    insert(1, trap, 'black', 1, true);
+    expect(memory.playerMemory(1).gamesReviewed).toBe(1);
+    const update = db.prepare('UPDATE analyses SET engine_provenance_json = ? WHERE game_id = 1');
+    for (const raw of ['null', '{}', '{', ' '.repeat(256001)]) {
+      update.run(raw);
+      expect(memory.playerMemory(1).gamesReviewed).toBe(0);
+      expect(await get('/tree')).toMatchObject({ total_games: 0 });
+    }
+    update.run(null);
+    expect(memory.playerMemory(1).gamesReviewed).toBe(1);
+    expect(await get('/tree')).toMatchObject({ total_games: 1 });
+  });
+
   it('admits only exact current standard-start rows for the tree and repertoire, never imputing an unknown color', async () => {
     insert(1, trap, 'black', 1, true);
     insert(2, trap, 'black', 1, true);

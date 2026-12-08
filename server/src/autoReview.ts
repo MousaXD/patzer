@@ -71,7 +71,7 @@ async function sweep(): Promise<void> {
            a.estimated_elo_white, a.estimated_elo_black,
            a.performance_white, a.performance_black,
            a.opening_eco, a.opening_name,
-           a.key_moments_json, a.phase_split_json, a.moves_json,
+           a.key_moments_json, a.phase_split_json, a.moves_json, a.engine_provenance_json,
            a.scoring_version, a.created_at, a.source_hash,
            a.source_revision, a.analysis_generation, a.prose_json,
            a.prose_version, a.prose_lang, a.prose_audience

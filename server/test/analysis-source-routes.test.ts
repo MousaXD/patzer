@@ -97,7 +97,7 @@ suite('actual authenticated Hono engine-source cache, bounded Stockfish depth 8'
     expect(cached.status).toBe(200);
     expect(await cached.json()).toMatchObject({ cached: true, analysis: freshBody.analysis });
     const game = await games('/1', { headers: { Cookie: cookie } });
-    expect((await game.json() as { analysis_stale: boolean }).analysis_stale).toBe(false);
+    expect(await game.json()).toMatchObject({ analysis_stale: false, analysis: { engine_provenance: provenance } });
   }, 60_000);
 
   it('keeps legacy provenance visible but does not reuse unknown, wrong-build, shallow or corrupt evidence', async () => {
@@ -116,6 +116,10 @@ suite('actual authenticated Hono engine-source cache, bounded Stockfish depth 8'
     };
     update.run(null);
     expect(await (await games('/5', { headers: { Cookie: cookie } })).json()).toMatchObject({ analysis_status: 'valid', analysis: { engine_provenance: null } });
+    for (const raw of ['null', '[]', '{', ' '.repeat(256001)]) {
+      update.run(raw);
+      expect(await (await games('/5', { headers: { Cookie: cookie } })).json()).toMatchObject({ analysis_status: 'invalid', analysis: null });
+    }
     await rerun();
     const wrongBuild = structuredClone(body.analysis.engine_provenance);
     wrongBuild.local!.binary_sha256 = '0'.repeat(64);
@@ -137,6 +141,44 @@ suite('actual authenticated Hono engine-source cache, bounded Stockfish depth 8'
       else process.env.STOCKFISH_THREADS = oldThreads;
     }
     db.prepare('DELETE FROM analyses WHERE game_id = 5').run();
+  }, 60_000);
+
+  it('returns observed local provenance for both ad-hoc score perspectives and reuses only a matching search', async () => {
+    const fen = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
+    const spy = vi.spyOn(stockfish.prototype, 'evaluateMulti');
+    const request = async (path: string, body: object) => {
+      const response = await analyze(path, {
+        method: 'POST', headers: { Cookie: cookie, 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      expect(response.status).toBe(200);
+      return response.json();
+    };
+    try {
+      const digest = createHash('sha256').update(readFileSync(enginePath!)).digest('hex');
+      const positionBody = { fen, depth: 8, lines: 2 };
+      const position = await request('/position', positionBody);
+      expect(position).toMatchObject({
+        score_perspective: 'side_to_move',
+        engine_provenance: {
+          actual_backend: 'local', configured_backend: 'local', score_perspective: 'side_to_move',
+          local: { binary_sha256: digest, uci_name: expect.stringMatching(/Stockfish/i), options_sent: { threads: 2, hash_mb: 64, skill_level: null } },
+          searches: [{ requested_multipv: 2, depth: 8, candidate_count: 2, kind: 'search' }],
+        },
+      });
+      expect(await request('/position', positionBody)).toEqual(position);
+      expect(spy).toHaveBeenCalledTimes(1);
+      const variationBody = { fen_before: fen, move_uci: 'e2e4', depth: 8 };
+      const variation = await request('/variation-move', variationBody);
+      expect(variation).toMatchObject({ quality: { score_perspective: 'white', engine_provenance: {
+        score_perspective: 'white', actual_backend: 'local',
+        local: { binary_sha256: digest },
+        searches: [{ requested_multipv: 3, depth: 8, candidate_count: 3, kind: 'search' },
+          { requested_multipv: 1, depth: 8, candidate_count: 1, kind: 'search' }],
+      } } });
+      expect(await request('/variation-move', variationBody)).toEqual(variation);
+      expect(spy).toHaveBeenCalledTimes(3);
+    } finally { spy.mockRestore(); }
   }, 60_000);
 
   it('same game, different PGN rejects the old cache and persists new evidence', async () => {
