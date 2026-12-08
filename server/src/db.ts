@@ -239,6 +239,17 @@ db.exec(`
   END;
 `);
 
+// Ownership is an authority boundary even when chess/scoring inputs remain
+// unchanged. An ownership transfer (including A -> B -> A) must fence an
+// in-flight result. Keep the existing source digest format and trigger.
+db.exec(`
+  CREATE TRIGGER IF NOT EXISTS trg_games_owner_revision
+  AFTER UPDATE OF user_id ON games WHEN OLD.user_id IS NOT NEW.user_id
+  BEGIN
+    UPDATE games SET source_revision = source_revision + 1 WHERE id = NEW.id;
+  END;
+`);
+
 // A rematch is a durable one-time successor of an exact finished pair.
 // Do not cascade successor deletion into the receipt: a lost acknowledgement
 // must never manufacture a second rematch of the same original pair.

@@ -21,7 +21,7 @@ import { lookupOpeningByEpd, fenToEpd, lookupOpeningFromPgn } from '../chess/ope
 import { startFenOf } from '../chess/startFen.js';
 import {
   admitStoredAnalysis, loadAnalysisSnapshot, persistAnalysisIfFresh, persistAnalysisSnapshotIfFresh,
-  type AnalysisGameSource,
+  type OwnedAnalysisGameSource,
 } from '../chess/analysisSource.js';
 import { canonicalAnalysis, parseAnalysisPayload, type AnalysisPayloadRow } from '../chess/analysisEvidence.js';
 import type { AnalysisResult, AnalyzedMove, Color, EngineProvenance, EngineSearchCoverage, KeyMomentSummary, LocalEngineIdentity, PhaseSplit } from '../types.js';
@@ -702,7 +702,7 @@ function medianDepth(depths: number[]): number {
 /** Upsert a full analysis row for a game, and backfill the game's opening so
  *  list endpoints can show it without joining `analyses`. */
 export function saveAnalysis(
-  gameId: number, result: AnalysisResult, source: AnalysisGameSource,
+  gameId: number, result: AnalysisResult, source: OwnedAnalysisGameSource,
 ): boolean {
   return persistAnalysisIfFresh(db, gameId, result, source, SCORING_VERSION);
 }

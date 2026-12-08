@@ -5,7 +5,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PersonalSummaryCache, evidenceDigest } from '../src/chess/personalAnalysisSummary.js';
 import { USER_ANALYSIS_COLUMNS, type UserAnalysisRow } from '../src/chess/currentUserAnalysis.js';
-import { saveFixtureAnalysis } from './fixtures/admittedAnalysis.js';
+import { loadAnalysisGameSource, persistAnalysisSnapshotIfFresh } from '../src/chess/analysisSource.js';
+import { SCORING_VERSION } from '../src/chess/classifier.js';
+import { fixtureAnalysis, saveFixtureAnalysis } from './fixtures/admittedAnalysis.js';
 
 const scratch=mkdtempSync(join(tmpdir(),'patzer-summary-cache-'));
 process.env.DB_PATH=join(scratch,'test.db');
@@ -59,6 +61,20 @@ describe('exact compact personal evidence cache',()=>{
     const cache=new PersonalSummaryCache(2);
     expect(cache.get(nullRow)).not.toBeNull();
     expect(cache.get(infinite)).toBeNull();
+  });
+  it('fences analysis commits across an owner transfer and ownership ABA',()=>{
+    const snapshot=loadAnalysisGameSource(db,1)!;
+    const result=fixtureAnalysis(snapshot.pgn);
+    const revision=snapshot.source_revision;
+    writer.prepare('UPDATE games SET user_id=2 WHERE id=1').run();
+    expect(loadAnalysisGameSource(db,1)).toMatchObject({user_id:2,source_revision:revision+1});
+    expect(persistAnalysisSnapshotIfFresh(db,1,result,snapshot,SCORING_VERSION).status).toBe('stale');
+    writer.prepare('UPDATE games SET user_id=1 WHERE id=1').run();
+    expect(loadAnalysisGameSource(db,1)).toMatchObject({user_id:1,source_revision:revision+2});
+    expect(persistAnalysisSnapshotIfFresh(db,1,result,snapshot,SCORING_VERSION).status).toBe('stale');
+    expect(new PersonalSummaryCache(1).get(read())).toBeNull();
+    saveFixtureAnalysis(db,1);
+    expect(new PersonalSummaryCache(1).get(read())?.accuracy).toBe(100);
   });
   it('revalidates cross-connection payload changes and refreshes non-evidence metadata',async()=>{
     expect(await insights()).toMatchObject({games_analyzed:1,time_class_stats:{rapid:{accuracy_games:1,avg_accuracy:100}}});

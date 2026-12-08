@@ -22,6 +22,10 @@ export interface AnalysisGameSource {
   source_revision: number;
 }
 
+export interface OwnedAnalysisGameSource extends AnalysisGameSource {
+  user_id: number;
+}
+
 export interface AnalysisProvenance {
   source_hash: string | null;
   source_revision: number | null;
@@ -189,10 +193,10 @@ export function loadAnalysisSnapshot(database: Database.Database, gameId: number
   })();
 }
 
-export function loadAnalysisGameSource(database: Database.Database, gameId: number): AnalysisGameSource | undefined {
-  return database.prepare(`SELECT pgn, start_fen, user_color, result,
+export function loadAnalysisGameSource(database: Database.Database, gameId: number): OwnedAnalysisGameSource | undefined {
+  return database.prepare(`SELECT user_id, pgn, start_fen, user_color, result,
     opponent_rating_before, user_rd_before, source_revision FROM games WHERE id = ?`)
-    .get(gameId) as AnalysisGameSource | undefined;
+    .get(gameId) as OwnedAnalysisGameSource | undefined;
 }
 
 /** One atomic SQLite INSERT..SELECT/UPSERT; never persist an engine result if
@@ -203,7 +207,7 @@ export function persistAnalysisIfFresh(
   database: Database.Database,
   gameId: number,
   result: AnalysisResult,
-  source: AnalysisGameSource,
+  source: OwnedAnalysisGameSource,
   scoringVersion: number,
 ): boolean {
   return persistAnalysisSnapshotIfFresh(database, gameId, result, source, scoringVersion).status === 'saved';
@@ -215,7 +219,7 @@ export function persistAnalysisSnapshotIfFresh(
   database: Database.Database,
   gameId: number,
   result: AnalysisResult,
-  source: AnalysisGameSource,
+  source: OwnedAnalysisGameSource,
   scoringVersion: number,
 ): AnalysisPersistence {
   let trajectory: Trajectory | null;
@@ -225,7 +229,8 @@ export function persistAnalysisSnapshotIfFresh(
     hash = trajectory ? trajectoryHash(source, trajectory) : null;
   } catch { return { status: 'invalid' }; }
   const validated = validateAnalysisPayload(result, scoringVersion);
-  if (!Number.isSafeInteger(scoringVersion) || scoringVersion < 1
+  if (!Number.isSafeInteger(source.user_id) || source.user_id < 1
+    || !Number.isSafeInteger(scoringVersion) || scoringVersion < 1
     || !trajectory || !hash || !validated || !matchesTrajectory(trajectory, validated.moves)
     || !provenanceMatchesSource(source.pgn, validated)) return { status: 'invalid' };
   return database.transaction(() => {
@@ -237,7 +242,7 @@ export function persistAnalysisSnapshotIfFresh(
         source_hash, source_revision, engine_provenance_json, analysis_generation)
       SELECT g.id, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1
         FROM games g
-       WHERE g.id = ? AND g.source_revision = ?
+       WHERE g.id = ? AND g.user_id = ? AND g.source_revision = ?
          AND g.pgn IS ? AND g.start_fen IS ? AND g.user_color IS ?
          AND g.result IS ? AND g.opponent_rating_before IS ? AND g.user_rd_before IS ?
       ON CONFLICT(game_id) DO UPDATE SET
@@ -263,7 +268,7 @@ export function persistAnalysisSnapshotIfFresh(
       validated.phase_split ? JSON.stringify(validated.phase_split) : null,
       JSON.stringify(validated.moves), scoringVersion, hash, source.source_revision,
       validated.engine_provenance ? JSON.stringify(validated.engine_provenance) : null,
-      gameId, source.source_revision, source.pgn, source.start_fen,
+      gameId, source.user_id, source.source_revision, source.pgn, source.start_fen,
       source.user_color, source.result, source.opponent_rating_before, source.user_rd_before,
     ) as AnalysisStamp | undefined;
     if (!updated) return { status: 'stale' } as const;
