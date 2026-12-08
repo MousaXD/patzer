@@ -2,6 +2,8 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Chess } from 'chess.js';
+import { analysisSourceHash, loadAnalysisGameSource } from '../src/chess/analysisSource.js';
 
 // This test intentionally uses disposable analysis rows to prove the category
 // is governed by detected chess phases, not by a fixed move number.
@@ -20,18 +22,22 @@ beforeAll(async () => {
   db.prepare("INSERT INTO profiles(user_id,display_name) VALUES (1,'Me'),(2,'Other')").run();
   cookie = `${SESSION_COOKIE_NAME}=${encodeURIComponent(createSession(1))}`;
 
+  const board = new Chess();
+  for (let i = 0; i < 7; i++) for (const san of ['Nf3', 'Nf6', 'Ng1', 'Ng8']) board.move(san);
+  const fen_before = board.fen();
+  board.move('e4');
+  const fen_after = board.fen();
   const addGame = db.prepare(`INSERT INTO games
     (id,user_id,source,pgn,white,black,result,end_time,user_color)
-    VALUES (?,?,'played','fixture','Me','Bot','loss','2026-11-12T12:00:00Z','white')`);
-  addGame.run(1, 1);
-  addGame.run(2, 1);
-  addGame.run(3, 2);
+    VALUES (?,?,'played',?,'Me','Bot','loss','2026-11-12T12:00:00Z','white')`);
+  addGame.run(1, 1, board.pgn());
+  addGame.run(2, 1, board.pgn());
+  addGame.run(3, 2, board.pgn());
 
   const lateMove = {
     ply: 29, san: 'e4', uci: 'e2e4', classification: 'mistake', centipawn_loss: 90,
     eval_before_cp: 10, eval_after_cp: -80,
-    fen_before: '8/8/8/8/8/8/8/8 w - - 0 1',
-    fen_after: '8/8/8/8/8/8/8/8 b - - 0 1',
+    fen_before, fen_after,
   };
   const longOpening = JSON.stringify({
     opening: { from_ply: 1, to_ply: 31, accuracy_white: 76, accuracy_black: 75 },
@@ -39,10 +45,10 @@ beforeAll(async () => {
   });
   const addAnalysis = db.prepare(`INSERT INTO analyses
     (game_id,depth,moves_json,scoring_version,phase_split_json,source_hash,source_revision,analysis_generation)
-    VALUES (?,16,?,?,?,'current-fixture',0,1)`);
-  addAnalysis.run(1, JSON.stringify([lateMove]), SCORING_VERSION, longOpening);
-  addAnalysis.run(2, JSON.stringify([lateMove]), SCORING_VERSION, null);
-  addAnalysis.run(3, JSON.stringify([lateMove]), SCORING_VERSION, longOpening);
+    VALUES (?,16,?,?,?,?,0,1)`);
+  addAnalysis.run(1, JSON.stringify([lateMove]), SCORING_VERSION, longOpening, analysisSourceHash(loadAnalysisGameSource(db, 1)!));
+  addAnalysis.run(2, JSON.stringify([lateMove]), SCORING_VERSION, null, analysisSourceHash(loadAnalysisGameSource(db, 2)!));
+  addAnalysis.run(3, JSON.stringify([lateMove]), SCORING_VERSION, longOpening, analysisSourceHash(loadAnalysisGameSource(db, 3)!));
 });
 
 afterAll(() => {

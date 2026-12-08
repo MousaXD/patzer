@@ -8,7 +8,7 @@ import EvalBar from '../components/EvalBar';
 import EvalGraph from '../components/EvalGraph';
 import { visibleEngineLines, bestMoveForDisplayedBoard, reviewVariationScoringRequest, reviewVariationScoringKey, verifiedPositionEngineLines, verifiedBestAlternative, verifiedSavedBestMove, verifiedSavedBestContinuation, reviewTerminalPosition } from '../components/review/reviewPosition';
 import { postReviewAnalysis } from '../components/review/reviewAnalysisRequest';
-import { moveSideForPly } from '../components/review/moveHistoryModel';
+import { moveActorFromFen, moveSideForPly } from '../components/review/moveHistoryModel';
 import { decodeStoredReviewJson, needsFreshReviewAnalysis } from '../components/review/storedReview';
 import { parseReviewGamePositions } from '../components/review/reviewGamePositions';
 import { buildSavedReviewTimeline } from '../components/review/reviewTimeline';
@@ -686,8 +686,8 @@ function GameAnalyzerView() {
   const eligiblePractice = !data.analysis_stale && !cachedAnalysisInvalid
     && data.game.result && data.game.result !== '*' && data.game.result !== 'ongoing'
     ? practiceCandidates(positions, analysis?.moves) : [];
-  const reviewedMoveSide = moveSideForPly(ply, startFen);
-  const userColor = data.game.user_color ?? 'white';
+  const reviewedMoveSide = moveActorFromFen(positions[ply - 1]?.fen);
+  const userColor = data.game.user_color;
   // "Play from here" (in the move card): the position on the board, at any
   // move — you keep your colour and Patzer takes the other side. To redo a
   // slip, you pick the move before it. Not once the game is over.
@@ -695,9 +695,11 @@ function GameAnalyzerView() {
   const playOnColor = data.game.user_color ?? undefined;
   const playOn = playOnFrom && parseFromPosition(playOnFrom.fen, playOnFrom.moves.join(','), playOnColor ?? null)
     ? playFromUrl(playOnFrom, playOnColor) : null;
+  // White is a board-display default only, not an inferred player identity.
+  const baseOrientation = userColor ?? 'white';
   const orientation: 'white' | 'black' = flipped
-    ? (userColor === 'white' ? 'black' : 'white')
-    : userColor;
+    ? (baseOrientation === 'white' ? 'black' : 'white')
+    : baseOrientation;
   // Never claim a drawn (0.00) position when a variation has not been scored.
   const currentEvalCp = isVariation ? (variationQuality?.eval_after_cp ?? null) : (move?.eval_after_cp ?? null);
   // Saved and source-matched exploratory reports use White-perspective mate
@@ -717,7 +719,7 @@ function GameAnalyzerView() {
       : t('review.evalBarScoreWhite', { score: currentScoreLabel });
 
   const historySoFar = analysis?.moves.slice(0, ply - 1).map((m) => m.san) ?? [];
-  const coachReq = move ? () => ({
+  const coachReq = move && reviewedMoveSide && move.fen_before === positions[ply - 1]?.fen ? () => ({
     url: '/api/coach/explain',
     body: {
       fen: move.fen_before,
@@ -773,9 +775,14 @@ function GameAnalyzerView() {
   }] : [];
   const arrow = [...baseArrow, ...hoverArrow];
 
+  const matchesPick = (m: AnalyzedMove, selection: MovePick) => {
+    if (m.classification !== selection.classification) return false;
+    const actor = moveActorFromFen(m.fen_before);
+    return actor !== null && (selection.side === 'both' || actor === selection.side);
+  };
   const pickedPlies = pick && analysis
     ? analysis.moves
-      .filter((m) => m.classification === pick.classification && (pick.side === 'both' || moveSideForPly(m.ply, startFen) === pick.side))
+      .filter((m) => matchesPick(m, pick))
       .map((m) => m.ply)
     : [];
   const pickedSet = pick ? new Set(pickedPlies) : null;
@@ -792,7 +799,7 @@ function GameAnalyzerView() {
     if (pick && pick.classification === p.classification && pick.side === p.side) { setPick(null); return; }
     setPick(p);
     setTab('moves');
-    const first = analysis?.moves.find((m) => m.classification === p.classification && (p.side === 'both' || moveSideForPly(m.ply, startFen) === p.side));
+    const first = analysis?.moves.find((m) => matchesPick(m, p));
     if (first) setPly(first.ply);
     // Bring the move list into view inside the right rail.
     requestAnimationFrame(() => {
@@ -1011,7 +1018,7 @@ function GameAnalyzerView() {
                 </>
               ) : ply > 0 && pos?.san ? (
                 <>
-                  <span className="font-medium text-chesscom-900 dark:text-chesscom-100">{reviewedMoveSide === 'white' ? t('review.sideShort.white') : t('review.sideShort.black')}: {pos.san}</span>
+                  <span className="font-medium text-chesscom-900 dark:text-chesscom-100">{reviewedMoveSide && `${t(`review.sideShort.${reviewedMoveSide}`)}: `}{pos.san}</span>
                   {currentSavedBest && currentSavedBest.san !== pos.san && (
                     <span className="ml-2 text-xs text-chesscom-400">{t('review.best', { san: currentSavedBest.san })}</span>
                   )}
@@ -1276,7 +1283,6 @@ function GameAnalyzerView() {
                         move.classification, move.eval_before_cp, move.eval_after_cp,
                         move.best_move_uci, move.best_move_san, move.best_pv], move.ply])}
                       move={move}
-                      startFen={startFen}
                       userColor={data.game.user_color}
                       coachConfigured={coachConfigured}
                       coachRequest={coachReq}
@@ -1419,7 +1425,6 @@ function GameAnalyzerView() {
                 moves={analysis.moves}
                 phaseSplit={analysis.phase_split}
                 userColor={userColor}
-                startFen={startFen}
                 onPick={onPick}
                 picked={pick}
               />

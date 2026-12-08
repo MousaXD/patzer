@@ -239,7 +239,7 @@ export default function GameReportPanel({ gameId, initial, sourceReady = true, s
           <div className="text-[11px] uppercase tracking-wide text-chesscom-500">{t('review.keyMoments')}</div>
           {review.key_moments.map((m) => {
             const side = moveSideForPly(m.ply, startFen);
-            const mine = userColor ? side === userColor : (m.by_user ?? true);
+            const mine = userColor ? side === userColor : null;
             return (
             <button key={m.ply}
               onClick={() => onMomentJump?.(m.ply)}
@@ -247,9 +247,9 @@ export default function GameReportPanel({ gameId, initial, sourceReady = true, s
               <div className="flex items-baseline gap-2">
                 <span className="font-mono text-[11px] tabular-nums text-chesscom-500">#{moveNumberForPly(m.ply, startFen)}{side === 'black' ? '…' : '.'}</span>
                 <span className="font-semibold">{m.title}</span>
-                <span className={`ml-auto shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${mine ? 'bg-gold-500/15 text-gold-700 dark:text-gold-300' : 'bg-chesscom-100 text-chesscom-500 dark:bg-chesscom-700 dark:text-chesscom-300'}`}>
+                {mine !== null && <span className={`ml-auto shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${mine ? 'bg-gold-500/15 text-gold-700 dark:text-gold-300' : 'bg-chesscom-100 text-chesscom-500 dark:bg-chesscom-700 dark:text-chesscom-300'}`}>
                   {mine ? t('review.why.yourMove') : t('review.why.opponentMove')}
-                </span>
+                </span>}
               </div>
               <div className="mt-0.5 leading-relaxed text-chesscom-700 dark:text-chesscom-200">{m.prose}</div>
             </button>

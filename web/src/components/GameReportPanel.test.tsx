@@ -47,4 +47,14 @@ describe('Game Review AI report for a Black-first PGN', () => {
     expect(html).toContain('#1.');
     expect(html).toContain('review.why.yourMove');
   });
+
+  it('does not label an unknown user color as either player', () => {
+    const html = renderToStaticMarkup(createElement(GameReportPanel, {
+      gameId: 1, initial: review, userColor: null,
+      startFen: '8/8/8/8/8/8/8/K6k b - - 0 12',
+    }));
+    expect(html).toContain('#12…');
+    expect(html).not.toContain('review.why.yourMove');
+    expect(html).not.toContain('review.why.opponentMove');
+  });
 });

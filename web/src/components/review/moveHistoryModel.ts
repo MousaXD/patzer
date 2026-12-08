@@ -1,3 +1,12 @@
+import { validateFen } from 'chess.js';
+
+/** Actual mover for a recorded pre-move position; never guess from ply. */
+export function moveActorFromFen(fen: unknown): 'white' | 'black' | null {
+  if (typeof fen !== 'string' || fen.split(/\s+/).length !== 6 || !validateFen(fen).ok) return null;
+  const turn = fen.split(/\s+/)[1];
+  return turn === 'w' ? 'white' : turn === 'b' ? 'black' : null;
+}
+
 /** Display-only move grouping. Ply remains relative to this imported game,
  * while FEN controls the real move number and starting side. */
 export interface ReviewMove { ply: number; san: string; classification?: string }

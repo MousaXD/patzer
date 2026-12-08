@@ -2,6 +2,8 @@ import { beforeAll, afterAll, describe, it, expect } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Chess } from 'chess.js';
+import { analysisSourceHash, loadAnalysisGameSource } from '../src/chess/analysisSource.js';
 
 const tmp = mkdtempSync(join(tmpdir(), 'patzer-full-stats-'));
 process.env.DB_PATH = join(tmp, 'stats.db');
@@ -20,15 +22,19 @@ beforeAll(async () => {
   db.prepare("INSERT INTO profiles (user_id,display_name) VALUES (1,'Stats')").run();
   cookie = `${SESSION_COOKIE_NAME}=${encodeURIComponent(createSession(1))}`;
   const game = db.prepare(`INSERT INTO games (id,user_id,source,external_id,pgn,white,black,result,end_time,user_color,time_class,eco,opening_name,rated)
-    VALUES (?,1,'chesscom',?,'PGN','stats','other','win',?,'white','rapid','C20','Kings Pawn',0)`);
+    VALUES (?,1,'chesscom',?,'1. e4 *','stats','other','win',?,'white','rapid','C20','Kings Pawn',0)`);
   const analysis = db.prepare(`INSERT INTO analyses
     (game_id, depth, moves_json, scoring_version, accuracy_white, source_hash, source_revision, analysis_generation)
-    VALUES (?,16,?,?,88,'synthetic-history-provenance',0,1)`);
+    VALUES (?,16,?,?,88,?,0,1)`);
+  const board = new Chess();
+  const fen_before = board.fen();
+  board.move('e4');
+  const fen_after = board.fen();
   const writeAll = db.transaction(() => {
     for (let i = 1; i <= 260; i++) {
       game.run(i,`https://www.chess.com/game/live/${i}`, new Date(Date.UTC(2026,0,1,0,i)).toISOString());
       // Oldest move was brilliant. The old 200-game limit would exclude it.
-      if (i <= 230) analysis.run(i, JSON.stringify([{ ply: 1, classification: i===1?'brilliant':'good', san:'e4', fen_after:'8/8/8/8/8/8/8/8 w - - 0 1', centipawn_loss:0 }]),SCORING_VERSION);
+      if (i <= 230) analysis.run(i, JSON.stringify([{ ply: 1, classification: i===1?'brilliant':'good', san:'e4', uci:'e2e4', fen_before, fen_after, centipawn_loss:0 }]),SCORING_VERSION,analysisSourceHash(loadAnalysisGameSource(db,i)!));
     }
   });
   writeAll();

@@ -2,6 +2,7 @@ import { useTranslation } from 'react-i18next';
 import { CLASSIFICATIONS, type Classification, type AnalyzedMove } from '../types';
 import { CLASS_STYLE } from '../lib/classification';
 import ClassificationIcon from './ClassificationIcon';
+import { moveActorFromFen } from './review/moveHistoryModel';
 
 interface Props {
   moves: AnalyzedMove[];
@@ -18,7 +19,9 @@ export default function ClassificationStats({ moves, whiteName, blackName, onCli
   const w = Object.fromEntries(CLASSIFICATIONS.map((c) => [c, 0])) as Record<Classification, number>;
   const b = Object.fromEntries(CLASSIFICATIONS.map((c) => [c, 0])) as Record<Classification, number>;
   for (const m of moves) {
-    const tgt = m.ply % 2 === 1 ? w : b;
+    const actor = moveActorFromFen(m.fen_before);
+    if (actor === null) continue;
+    const tgt = actor === 'white' ? w : b;
     tgt[m.classification] += 1;
   }
 

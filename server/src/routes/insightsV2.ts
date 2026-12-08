@@ -22,6 +22,7 @@ import { SCORING_VERSION } from '../chess/classifier.js';
 import { isPuzzleMove, puzzleLine } from '../chess/gamePuzzles.js';
 import type { Classification, GamePhase, Color } from '../types.js';
 import { phaseFor, hasBackRankSignature } from '../chess/phases.js';
+import { moveActor } from '../chess/moveActor.js';
 
 const router = new Hono();
 router.use('*', requireAuth);
@@ -224,7 +225,9 @@ router.get('/', (c) => {
     // Per-move taxonomy
     let userBlundersThisGame = 0;
     for (const m of moves) {
-      const side: Color = m.ply % 2 === 1 ? 'white' : 'black';
+      // A relative ply index is not an actor (e.g. a Black-first PGN
+      // whose start_fen metadata is absent). Invalid/missing FEN is unknown.
+      const side = moveActor(m.fen_before);
       if (side !== userColor) continue;
       if (!personalPuzzlePositions && isPuzzleMove(m, userColor) && typeof m.fen_before === 'string') {
         try {

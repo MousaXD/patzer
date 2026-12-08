@@ -10,7 +10,7 @@ import AccuracyDonut from './AccuracyDonut';
 import { CLASS_STYLE } from '../lib/classification';
 import ClassificationIcon from './ClassificationIcon';
 import type { AnalyzedMove, Classification, PhaseSplit } from '../types';
-import { moveSideForPly } from './review/moveHistoryModel';
+import { moveActorFromFen } from './review/moveHistoryModel';
 
 interface Props {
   whiteName: string;
@@ -24,7 +24,6 @@ interface Props {
   moves: AnalyzedMove[];
   phaseSplit?: PhaseSplit | null;
   userColor?: 'white' | 'black' | null;
-  startFen?: string;
   /** Clicking a count picks those moves (the move list then walks them). */
   onPick?: (pick: MovePick) => void;
   picked?: MovePick | null;
@@ -35,11 +34,11 @@ export interface MovePick { classification: Classification; side: 'white' | 'bla
 
 export default function GameReportCard({
   whiteName, blackName, accuracyW, accuracyB,
-  eloW, eloB, perfW, perfB, moves, phaseSplit, userColor, startFen, onPick, picked,
+  eloW, eloB, perfW, perfB, moves, phaseSplit, userColor, onPick, picked,
 }: Props) {
   const { t } = useTranslation();
-  const w = countByCls(moves, 'white', startFen);
-  const b = countByCls(moves, 'black', startFen);
+  const w = countByCls(moves, 'white');
+  const b = countByCls(moves, 'black');
   const isPicked = (c: Classification, side: MovePick['side']) => picked?.classification === c && picked.side === side;
   const cell = (c: Classification, side: 'white' | 'black', n: number) => {
     const base = 'mx-auto flex h-11 w-11 items-center justify-center rounded-md font-mono tabular-nums';
@@ -146,11 +145,21 @@ function PlayerColumn({ name, accuracy, elo, perf, side, highlighted }: { name: 
 }
 
 function PhaseTile({ label, phase, userColor }: { label: string; phase: PhaseSplit['opening'] | PhaseSplit['middlegame'] | PhaseSplit['endgame']; userColor?: 'white' | 'black' | null }) {
+  const { t } = useTranslation();
   if (!phase) {
     return (
       <div className="rounded-md bg-chesscom-100/50 p-2 text-center dark:bg-chesscom-800/50">
         <div className="text-[11px] font-semibold uppercase tracking-wide text-chesscom-500">{label}</div>
         <div className="mt-1 font-mono text-sm text-chesscom-400">—</div>
+      </div>
+    );
+  }
+  if (!userColor) {
+    return (
+      <div className="rounded-md bg-white p-2 text-center shadow-soft dark:bg-chesscom-800">
+        <div className="text-[11px] font-semibold uppercase tracking-wide text-chesscom-500">{label}</div>
+        <div className="mt-1 font-mono text-xs tabular-nums">{t('review.sideShort.white')}: {phase.accuracy_white.toFixed(1)}%</div>
+        <div className="font-mono text-xs tabular-nums">{t('review.sideShort.black')}: {phase.accuracy_black.toFixed(1)}%</div>
       </div>
     );
   }
@@ -165,10 +174,10 @@ function PhaseTile({ label, phase, userColor }: { label: string; phase: PhaseSpl
   );
 }
 
-export function countByCls(moves: AnalyzedMove[], side: 'white' | 'black', startFen?: string): Record<Classification, number> {
+export function countByCls(moves: AnalyzedMove[], side: 'white' | 'black'): Record<Classification, number> {
   const out = Object.fromEntries(Object.keys(CLASS_STYLE).map((k) => [k, 0])) as Record<Classification, number>;
   for (const m of moves) {
-    if (moveSideForPly(m.ply, startFen) !== side) continue;
+    if (moveActorFromFen(m.fen_before) !== side) continue;
     out[m.classification] = (out[m.classification] ?? 0) + 1;
   }
   return out;

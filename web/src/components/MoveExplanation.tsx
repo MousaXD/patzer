@@ -11,7 +11,7 @@ import { ArrowUpRight, Info, Swords } from 'lucide-react';
 import { CLASS_STYLE } from '../lib/classification';
 import ClassificationIcon from './ClassificationIcon';
 import CoachPanel from './CoachPanel';
-import { moveNumberForPly, moveSideForPly } from './review/moveHistoryModel';
+import { moveActorFromFen } from './review/moveHistoryModel';
 import { verifiedSavedBestMove, verifiedSavedBestContinuation } from './review/reviewPosition';
 import type { AnalyzedMove } from '../types';
 
@@ -24,11 +24,12 @@ export function whiteWinPct(cp: number): number {
 }
 
 /** Win chance before and after the move, for the side that played it. */
-export function moverWinPct(move: Pick<AnalyzedMove, 'ply' | 'eval_before_cp' | 'eval_after_cp'>, startFen?: string) {
+export function moverWinPct(move: Pick<AnalyzedMove, 'fen_before' | 'eval_before_cp' | 'eval_after_cp'>) {
   if (move.eval_before_cp == null || move.eval_after_cp == null
     || !Number.isFinite(move.eval_before_cp) || !Number.isFinite(move.eval_after_cp)) return null;
-  const white = moveSideForPly(move.ply, startFen) === 'white';
-  const pov = (cp: number) => (white ? whiteWinPct(cp) : 100 - whiteWinPct(cp));
+  const side = moveActorFromFen(move.fen_before);
+  if (!side) return null;
+  const pov = (cp: number) => (side === 'white' ? whiteWinPct(cp) : 100 - whiteWinPct(cp));
   const before = Math.round(pov(move.eval_before_cp));
   const after = Math.round(pov(move.eval_after_cp));
   return { before, after, drop: Math.max(0, before - after) };
@@ -40,8 +41,6 @@ interface Props {
   userColor: 'white' | 'black' | null;
   coachConfigured: boolean;
   coachRequest: (() => { url: string; body: Record<string, unknown> }) | null;
-  /** Initial position for correct move numbering and mover POV in FEN games. */
-  startFen?: string;
   /** "Play from here" link for the position after this move (the one on the
    *  board): play on against Patzer. Absent once the game is over. */
   playFrom?: string;
@@ -49,14 +48,14 @@ interface Props {
   onShowBestMove?: () => void;
 }
 
-export default function MoveExplanation({ move, userColor, coachConfigured, coachRequest, playFrom, startFen, onShowBestMove }: Props) {
+export default function MoveExplanation({ move, userColor, coachConfigured, coachRequest, playFrom, onShowBestMove }: Props) {
   const { t } = useTranslation();
   const s = CLASS_STYLE[move.classification];
-  const side = moveSideForPly(move.ply, startFen);
-  const who = userColor == null
+  const side = moveActorFromFen(move.fen_before);
+  const who = side === null ? null : userColor == null
     ? t(side === 'white' ? 'review.why.whiteMove' : 'review.why.blackMove')
     : t(side === userColor ? 'review.why.yourMove' : 'review.why.opponentMove');
-  const wp = moverWinPct(move, startFen);
+  const wp = moverWinPct(move);
   const pawns = (move.centipawn_loss / 100).toFixed(1);
   // Book, forced and best descriptions are independent of win-chance numbers.
   // Other labels' detailed explanations explicitly require measured odds.
@@ -66,14 +65,14 @@ export default function MoveExplanation({ move, userColor, coachConfigured, coac
   const checkedBest = verifiedSavedBestMove(move, move.fen_before);
   const showBest = !!checkedBest && checkedBest.san !== move.san;
   const line = showBest ? verifiedSavedBestContinuation(move, move.fen_before).slice(0, 6).join(' ') : '';
-  const num = `${moveNumberForPly(move.ply, startFen)}${side === 'white' ? '.' : '…'}`;
+  const num = side ? `${move.fen_before.split(/\s+/)[5]}${side === 'white' ? '.' : '…'}` : '';
 
   return (
     <div data-review-move-explanation className="mb-3 rounded-lg border border-chesscom-200 bg-chesscom-50/60 p-3 dark:border-chesscom-700 dark:bg-chesscom-900/40">
       <div className="flex items-center gap-2">
         <ClassificationIcon classification={move.classification} size={28} />
         <div className="min-w-0 flex-1">
-          <div className="text-[11px] uppercase tracking-wide text-chesscom-500 dark:text-chesscom-300">{who}</div>
+          {who && <div className="text-[11px] uppercase tracking-wide text-chesscom-500 dark:text-chesscom-300">{who}</div>}
           <div className="truncate text-sm font-semibold">
             <span className="font-mono">{num}{move.san}</span>
             <span className={`ml-2 ${s.textClass}`}>{t(`classification.${s.labelKey}`)}</span>
