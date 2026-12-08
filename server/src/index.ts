@@ -13,6 +13,7 @@ import mcpRoutes from './routes/mcp.js';
 import mcpGrantRoutes from './routes/mcpGrants.js';
 import mcpReadRoutes from './routes/mcpReads.js';
 import { grantRouteBoundary } from './auth/middleware.js';
+import { legacyMcpBoundary } from './mcp/legacyPolicy.js';
 import localUpdatesRoutes from './routes/localUpdates.js';
 import gamesRoutes from './routes/games.js';
 import analyzeRoutes from './routes/analyze.js';
@@ -40,6 +41,7 @@ import { prepareSsoOnlyFirstRun, warnIfNoPublicBaseUrl } from './auth/oidc.js';
 const app = new Hono();
 app.use('*', logger());
 app.use('*', grantRouteBoundary);
+app.use('*', legacyMcpBoundary);
 
 // Defense-in-depth headers. The 3.0.0 release fixed the link-scheme XSS in the
 // coach renderer; if a future regression brings dangerouslySetInnerHTML back

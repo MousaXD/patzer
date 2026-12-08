@@ -27,7 +27,7 @@ function launch(cmd,args,opts){const p=spawn(cmd,args,{...opts,stdio:['ignore','
 async function rpc(mcp,method,params={}){const r=await fetch(mcp,{method:'POST',headers:{authorization:'Bearer '+key,'content-type':'application/json','accept':'application/json,text/event-stream'},body:JSON.stringify({jsonrpc:'2.0',id:1,method,params}),signal:AbortSignal.timeout(120000)}); assert.equal(r.status,200,`MCP status ${r.status}`);return r.json();}
 try {
   const appPort=await port(),mcpPort=await port();
-  const app=launch(join(source,'node_modules/.bin/tsx'),['server/src/index.ts'],{cwd:source,env:{...process.env,DB_PATH:dbPath,STOCKFISH_PATH:join(source,'bin/stockfish'),PORT:String(appPort),HOST:'127.0.0.1',SESSION_SECRET:'AuditOnly_NotProduction_OnlyTest_2026'}});
+  const app=launch(join(source,'node_modules/.bin/tsx'),['server/src/index.ts'],{cwd:source,env:{...process.env,DB_PATH:dbPath,STOCKFISH_PATH:process.env.STOCKFISH_PATH || join(source,'bin/stockfish'),PORT:String(appPort),HOST:'127.0.0.1',ENGINE_BACKEND:'local',PATZER_LOCAL_MCP_LEGACY:'true',SESSION_SECRET:'AuditOnly_NotProduction_OnlyTest_2026'}});
   const api=`http://127.0.0.1:${appPort}`;
   try{await wait(api+'/api/health');}catch(e){throw Error(e.message+'; Patzer stderr '+app._err);}
   const setup=await fetch(api+'/api/setup/init',{method:'POST',headers:{'Content-Type':'application/json','X-Requested-With':'patzer'},body:JSON.stringify({username,password,display_name:'Audit User',language:'en'})});
@@ -57,7 +57,7 @@ try {
   assert.equal(JSON.parse(cached.result.content[0].text).review,null);
   const prose=await rpc(mcp,'tools/call',{name:'generate_game_review',arguments:{game_id:id}});
   assert.equal(prose.result.isError,true);
-  assert.match(prose.result.content[0].text,/503|llm_not_configured/);
-  console.log('PASS: cached review & honest LLM-unconfigured error');
+  assert.match(prose.result.content[0].text,/legacy_mcp_review_generation_unavailable/);
+  console.log('PASS: cached review & fail-closed legacy prose guard');
 } catch(e) {console.error('FAIL:',e.message);process.exitCode=1;}
 finally {for(const p of processes.reverse())p.kill('SIGTERM');await sleep(250);rmSync(tmp,{recursive:true,force:true});}

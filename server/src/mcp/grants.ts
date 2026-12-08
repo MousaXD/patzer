@@ -15,7 +15,11 @@ export const MAX_GRANT_SECONDS = 86400;
  * Missing socket metadata, proxy mode or an advertised remote URL fails closed.
  * Operators must not put this local-only installation behind a tunnel/proxy. */
 export function localGrantRequest(c: Context): boolean {
-  if (process.env.PATZER_LOCAL_MCP_GRANTS !== 'true' || !loopback.has(config.host) || config.trustProxy) return false;
+  return process.env.PATZER_LOCAL_MCP_GRANTS === 'true' && directLocalMcpRequest(c);
+}
+
+export function directLocalMcpRequest(c: Context): boolean {
+  if (!loopback.has(config.host) || config.trustProxy) return false;
   try {
     const host = c.req.header('Host');
     if (!host || !/^(?:127\.0\.0\.1|localhost|\[::1\])(?::[0-9]{1,5})?$/i.test(host)

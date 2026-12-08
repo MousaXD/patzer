@@ -21,6 +21,8 @@ let grantScope='cached_game_reads';
 let grantExpired=false;
 const mock=http.createServer(async(req,res)=>{
   calls.push(req.url);
+  if(req.url.startsWith('/api/mcp-read/') && req.headers['x-patzer-mcp']) {res.writeHead(400);res.end('{}');return;}
+  if(req.method==='POST' && req.url!=='/api/auth/login' && req.headers['x-patzer-mcp']!=='legacy-v1') {res.writeHead(403);res.end('{}');return;}
   if(req.url===redirectPath) {res.writeHead(307,{location:'/redirect-target'});res.end();return;}
   if(req.url==='/api/auth/login') {res.writeHead(200,{'content-type':'application/json','set-cookie':'patzer_session=testsession; HttpOnly'});res.end(JSON.stringify({user:loginUser}));return;}
   if(req.headers.authorization) {

@@ -51,6 +51,7 @@ beforeAll(async () => {
   const reviews = (await import('../src/routes/review.js')).default;
   app = new Hono();
   app.use('*', grantRouteBoundary);
+  app.use('*', (await import('../src/mcp/legacyPolicy.js')).legacyMcpBoundary);
   app.route('/api/mcp-grants', grantRoutes);
   app.route('/api/games', games);
   app.route('/api/games', reviews);
@@ -58,6 +59,7 @@ beforeAll(async () => {
   // Negative controls for routes that otherwise bypass requireAuth or use
   // admin-cookie authentication. Any execution is a test failure.
   app.post('/api/analyze', (c) => { effects++; return c.json({ ok: true }); });
+  app.post('/api/analyze/position', (c) => { effects++; return c.json({ ok: true }); });
   app.post('/api/auth/logout', (c) => { effects++; return c.json({ ok: true }); });
   app.get('/api/admin/test', requireAdmin, (c) => { effects++; return c.json({ ok: true }); });
   app.get('/ws/play', (c) => { effects++; return c.json({ ok: true }); });
@@ -235,11 +237,75 @@ describe('local revocable MCP read grant', () => {
       db.prepare("UPDATE analyses SET moves_json='null' WHERE game_id=31").run();
       expect(await (await req('/api/mcp-read/games/31', 'GET', headers)).json())
         .toMatchObject({ evidence_status: 'invalid', analysis: null });
+      db.prepare("UPDATE analyses SET moves_json=? WHERE game_id=31").run(' '.repeat(4_000_001));
+      expect(await (await req('/api/mcp-read/games/31', 'GET', headers)).json())
+        .toMatchObject({ evidence_status: 'invalid', analysis: null });
+      db.prepare("UPDATE analyses SET moves_json=? WHERE game_id=31").run(JSON.stringify(moves));
       db.prepare("UPDATE games SET pgn='1. d4 d5 1-0' WHERE id=31").run();
       expect(await (await req('/api/mcp-read/games/31', 'GET', headers)).json())
         .toMatchObject({ evidence_status: 'stale', analysis: null });
     } finally {
       db.prepare('DELETE FROM games WHERE id BETWEEN 31 AND 34').run();
+    }
+  });
+});
+
+describe('legacy MCP server boundary', () => {
+  it('requires separate opt-in, pinned local backend, direct peer and authenticated owner, then admits completed game only', async () => {
+    const oldFlag = process.env.PATZER_LOCAL_MCP_LEGACY;
+    const oldBackend = process.env.ENGINE_BACKEND;
+    const headers = { Cookie: ownerCookie, 'X-Patzer-MCP': 'legacy-v1', 'Content-Length': '14' };
+    const game = (id: number, h = headers, env: unknown = local) =>
+      req('/api/analyze', 'POST', h, { game_id: id }, env);
+    const before = effects;
+    try {
+      delete process.env.PATZER_LOCAL_MCP_LEGACY;
+      expect((await game(11)).status).toBe(403);
+      process.env.PATZER_LOCAL_MCP_LEGACY = 'true';
+      process.env.ENGINE_BACKEND = 'chessapi';
+      expect((await game(11)).status).toBe(403);
+      process.env.ENGINE_BACKEND = 'local';
+      expect((await game(11, headers, { incoming: { socket: { remoteAddress: '192.0.2.1' } } })).status).toBe(403);
+      expect((await game(11, { ...headers, 'X-Forwarded-For': '127.0.0.1' } as typeof headers)).status).toBe(403);
+      expect((await game(11, { ...headers, Cookie: '' })).status).toBe(401);
+      const grant = await issue();
+      expect((await game(11, { ...headers, ...bearer(grant) })).status).toBe(403);
+      expect((await game(22)).status).toBe(404);
+      expect((await req('/api/auth/logout', 'POST', headers, {})).status).toBe(403);
+      expect((await req('/api/games/11/review', 'POST', headers, {})).status).toBe(403);
+      expect(effects).toBe(before);
+      expect((await game(11)).status).toBe(200);
+      expect(effects).toBe(before + 1);
+      // Browser requests remain ordinary cookie requests, without the marker.
+      delete process.env.PATZER_LOCAL_MCP_LEGACY;
+      expect((await req('/api/analyze', 'POST', { Cookie: ownerCookie }, { game_id: 11 })).status).toBe(200);
+      expect(effects).toBe(before + 2);
+    } finally {
+      if (oldFlag === undefined) delete process.env.PATZER_LOCAL_MCP_LEGACY; else process.env.PATZER_LOCAL_MCP_LEGACY = oldFlag;
+      if (oldBackend === undefined) delete process.env.ENGINE_BACKEND; else process.env.ENGINE_BACKEND = oldBackend;
+    }
+  });
+  it('blocks compute during an unfinished rated PvP game and never forwards unfinished game analysis', async () => {
+    const oldFlag = process.env.PATZER_LOCAL_MCP_LEGACY;
+    const oldBackend = process.env.ENGINE_BACKEND;
+    process.env.PATZER_LOCAL_MCP_LEGACY = 'true';
+    process.env.ENGINE_BACKEND = 'local';
+    const headers = { Cookie: ownerCookie, 'X-Patzer-MCP': 'legacy-v1', 'Content-Length': '14' };
+    const before = effects;
+    db.prepare("INSERT INTO games(id,user_id,source,pgn,result,user_color,rated) VALUES(41,1,'pvp','1. e4 *',NULL,'white',1)").run();
+    try {
+      expect((await req('/api/analyze/position', 'POST', headers, {})).status).toBe(403);
+      expect((await req('/api/analyze', 'POST', headers, { game_id: 11 })).status).toBe(403);
+      db.prepare('UPDATE games SET rated=0 WHERE id=41').run();
+      expect((await req('/api/analyze', 'POST', headers, { game_id: 41 })).status).toBe(404);
+      expect((await req('/api/mcp-read/games/41', 'GET', { Cookie: ownerCookie })).status).toBe(404);
+      expect(effects).toBe(before);
+      expect((await req('/api/analyze/position', 'POST', headers, {})).status).toBe(200);
+      expect(effects).toBe(before + 1);
+    } finally {
+      db.prepare('DELETE FROM games WHERE id=41').run();
+      if (oldFlag === undefined) delete process.env.PATZER_LOCAL_MCP_LEGACY; else process.env.PATZER_LOCAL_MCP_LEGACY = oldFlag;
+      if (oldBackend === undefined) delete process.env.ENGINE_BACKEND; else process.env.ENGINE_BACKEND = oldBackend;
     }
   });
 });

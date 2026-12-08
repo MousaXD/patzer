@@ -1,9 +1,11 @@
 import { Hono } from 'hono';
-import { Chess } from 'chess.js';
 import { db } from '../db.js';
 import { requireAuth } from '../auth/middleware.js';
-import { admitStoredAnalysis, loadAnalysisSnapshot } from '../chess/analysisSource.js';
+import { admitStoredAnalysis } from '../chess/analysisSource.js';
+import type { StoredAnalysisRow } from '../chess/analysisSource.js';
 import type { AnalysisGameSource } from '../chess/analysisSource.js';
+import { completedReplay as replay, loadBoundedGame } from '../mcp/completedGame.js';
+import { MAX_ANALYSIS_JSON } from '../chess/analysisEvidence.js';
 
 const router = new Hono();
 router.use('*', requireAuth);
@@ -12,30 +14,7 @@ router.use('*', async (c, next) => {
   await next();
 });
 const envelope = { schema_version: 1, scope: 'completed_saved_games', score_perspective: 'white' };
-const completed = (result: unknown) => result === 'win' || result === 'loss' || result === 'draw';
 const safeId = (s: string) => /^[1-9]\d*$/.test(s) && Number.isSafeInteger(Number(s)) ? Number(s) : null;
-
-// Return only replay-derived chess data, never PGN comments, headers, notes,
-// player names, raw SQL rows, or cached prose. Require an explicit final
-// result consistent with the stored result when the player color is known.
-function replay(game: AnalysisGameSource) {
-  if (!completed(game.result) || typeof game.pgn !== 'string' || game.pgn.length > 256_000) return null;
-  try {
-    const board = new Chess();
-    board.loadPgn(game.pgn);
-    const result = board.getHeaders().Result;
-    if (!result || !['1-0', '0-1', '1/2-1/2'].includes(result)) return null;
-    if ((result === '1/2-1/2') !== (game.result === 'draw')) return null;
-    const color = game.user_color === 'white' || game.user_color === 'black' ? game.user_color : null;
-    if (color && game.result !== 'draw' && ((result === '1-0') === (color === 'white')) !== (game.result === 'win')) return null;
-    const history = board.history({ verbose: true });
-    if (history.length > 2048) return null;
-    const initial = history[0]?.before ?? board.fen();
-    if (game.start_fen !== null && new Chess(game.start_fen).fen() !== initial) return null;
-    return { result, player_color: color, start_fen: initial, total_plies: history.length,
-      moves: history.slice(0, 256).map(m => m.lan), moves_truncated: history.length > 256 };
-  } catch { return null; }
-}
 
 router.get('/games', (c) => {
   const raw = c.req.query('limit') ?? '20';
@@ -44,10 +23,12 @@ router.get('/games', (c) => {
   // Bound replay work as well as output. Invalid rows within the scan window
   // are omitted, not replaced with unverified game metadata.
   const rows = db.prepare(`SELECT id, pgn, start_fen, user_color, result, source_revision,
-      opponent_rating_before, user_rd_before FROM games
+      opponent_rating_before, user_rd_before, source, end_time IS NOT NULL AS finalized FROM games
       WHERE user_id = ? AND result IN ('win','loss','draw')
-        AND length(pgn) <= 256000 ORDER BY id DESC LIMIT ?`)
-    .all(c.get('user').id, limit + 1) as (AnalysisGameSource & { id: number })[];
+        AND length(CAST(pgn AS BLOB)) <= 256000
+        AND (start_fen IS NULL OR length(CAST(start_fen AS BLOB)) <= 128)
+        ORDER BY id DESC LIMIT ?`)
+    .all(c.get('user').id, limit + 1) as (AnalysisGameSource & { id: number; source: string; finalized: number })[];
   const games = rows.slice(0, limit).flatMap(row => {
     const game = replay(row);
     return game ? [{ id: row.id, result: row.result, player_color: game.player_color,
@@ -58,11 +39,31 @@ router.get('/games', (c) => {
 });
 
 function project(id: number, owner: number) {
-  const snapshot = loadAnalysisSnapshot(db, id, owner);
+  const snapshot = db.transaction(() => {
+    const game = loadBoundedGame(id, owner);
+    if (!game) return null;
+    // Explicit columns and SQL byte limits prevent large prose/notes or
+    // oversized JSON from crossing into JS. Distinguish oversized from absent.
+    const analysis = db.prepare(`SELECT depth, accuracy_white, accuracy_black,
+      estimated_elo_white, estimated_elo_black, performance_white, performance_black,
+      opening_eco, opening_name,
+      moves_json, key_moments_json, phase_split_json, source_hash, source_revision,
+      analysis_generation, scoring_version FROM analyses WHERE game_id = ?
+      AND length(CAST(moves_json AS BLOB)) <= ?
+      AND COALESCE(length(CAST(key_moments_json AS BLOB)),0) <= ?
+      AND COALESCE(length(CAST(phase_split_json AS BLOB)),0) <= ?
+      AND COALESCE(length(CAST(opening_eco AS BLOB)),0) <= 32
+      AND COALESCE(length(CAST(opening_name AS BLOB)),0) <= 256
+      AND COALESCE(length(CAST(source_hash AS BLOB)),0) <= 64`)
+      .get(id, MAX_ANALYSIS_JSON, MAX_ANALYSIS_JSON, MAX_ANALYSIS_JSON) as StoredAnalysisRow | undefined;
+    const oversized = !analysis && !!db.prepare('SELECT 1 FROM analyses WHERE game_id=?').get(id);
+    return { game, analysis, oversized };
+  })();
   if (!snapshot) return null;
   const game = replay(snapshot.game);
   if (!game) return null;
-  const evidence = admitStoredAnalysis(snapshot.game, snapshot.analysis);
+  const evidence = snapshot.oversized ? { status: 'invalid' as const, reason: 'analysis_malformed' as const }
+    : admitStoredAnalysis(snapshot.game, snapshot.analysis);
   const analysis = evidence.status === 'valid' ? evidence.analysis : null;
   const moments = analysis?.key_moments.slice(0, 10).flatMap(moment => {
     const move = analysis.moves[moment.ply - 1];

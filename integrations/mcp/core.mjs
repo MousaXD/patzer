@@ -79,7 +79,7 @@ for (const d of defs) {
 }
 const byName = new Map(defs.map(d => [d.name, d]));
 const cachedReads = new Set(['list_games', 'get_game', 'get_game_review']);
-const enabled = n => cachedReads.has(n) || (legacyTools && byName.has(n));
+const enabled = n => cachedReads.has(n) || (legacyTools && isLoopback && byName.has(n));
 function fail(message) { throw new Error(message); }
 function integer(v, name, min, max, fallback) {
   if (v === undefined && fallback !== undefined) return fallback;
@@ -146,7 +146,7 @@ async function request(path, method='GET', data) {
   checkActive();
   if (grantMode && account?.scope !== 'cached_game_reads') revoke('Patzer read grant scope mismatch; reconnect explicitly');
   verifyOwner(account?.user);
-  const response=await fetch(new URL(path,apiBase),{method,redirect:'error',headers:{...authHeaders,'X-Requested-With':'patzer',...(data!==undefined?{'Content-Type':'application/json'}:{})},body:data===undefined?undefined:JSON.stringify(data),signal:AbortSignal.timeout(180000)});
+  const response=await fetch(new URL(path,apiBase),{method,redirect:'error',headers:{...authHeaders,'X-Requested-With':'patzer',...(method!=='GET'?{'X-Patzer-MCP':'legacy-v1'}:{}),...(data!==undefined?{'Content-Type':'application/json'}:{})},body:data===undefined?undefined:JSON.stringify(data),signal:AbortSignal.timeout(180000)});
   if(response.status===401) revoke('Patzer session expired; reconnect explicitly');
   checkActive();
   if(!response.ok) {
