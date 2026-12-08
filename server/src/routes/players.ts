@@ -11,7 +11,8 @@ import { db } from '../db.js';
 import { requireAuth } from '../auth/middleware.js';
 import { onlineUserIds } from '../ws/lobby.js';
 import { GLICKO_DEFAULTS, PROVISIONAL_RD_THRESHOLD, PROVISIONAL_GAMES } from '../chess/glicko.js';
-import { SCORING_VERSION } from '../chess/classifier.js';
+import { USER_ANALYSIS_COLUMNS, CURRENT_USER_EVIDENCE_SQL, type UserAnalysisRow } from '../chess/currentUserAnalysis.js';
+import { personalAnalysisSummary } from '../chess/personalAnalysisSummary.js';
 import type { TimeClass } from '../chess/timeClass.js';
 
 const router = new Hono();
@@ -101,7 +102,6 @@ router.get('/', (c) => {
 });
 
 interface ResultRow { result: string }
-interface AccRow { accuracy_white: number | null; accuracy_black: number | null; user_color: 'white' | 'black' | null }
 
 // GET /api/players/:id — one player's public profile + my head-to-head vs them.
 router.get('/:id', (c) => {
@@ -126,15 +126,13 @@ router.get('/:id', (c) => {
 
   // Average accuracy across analyzed games (this player's side only).
   const accs = db.prepare(`
-    SELECT g.user_color, a.accuracy_white, a.accuracy_black
+    SELECT ${USER_ANALYSIS_COLUMNS}
     FROM analyses a JOIN games g ON g.id = a.game_id
-    WHERE g.user_id = ? AND a.scoring_version >= ?
-      AND a.source_hash IS NOT NULL AND a.source_revision = g.source_revision
-      AND a.analysis_generation > 0
-  `).all(id, SCORING_VERSION) as AccRow[];
+    WHERE g.user_id = ? AND g.user_color IN ('white','black') AND (${CURRENT_USER_EVIDENCE_SQL})
+  `).iterate(id) as Iterable<UserAnalysisRow>;
   let accSum = 0; let accN = 0;
   for (const r of accs) {
-    const v = r.user_color === 'white' ? r.accuracy_white : r.accuracy_black;
+    const v = personalAnalysisSummary(r, db)?.accuracy;
     if (typeof v === 'number') { accSum += v; accN++; }
   }
   const avg_accuracy = accN > 0 ? Math.round((accSum / accN) * 10) / 10 : null;

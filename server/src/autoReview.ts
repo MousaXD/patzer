@@ -77,7 +77,7 @@ async function sweep(): Promise<void> {
            a.prose_version, a.prose_lang, a.prose_audience
       FROM analyses a
       JOIN games g ON g.id = a.game_id
-     WHERE a.prose_json IS NULL AND g.id > ?
+     WHERE a.prose_json IS NULL AND g.id > ? AND g.user_color IN ('white','black')
      ORDER BY g.id ASC
      LIMIT 1
   `);
@@ -93,7 +93,10 @@ async function sweep(): Promise<void> {
       | undefined;
     const language = profile?.language ?? 'en';
     const audience = profile?.audience ?? 'intermediate';
-    const userColor = row.user_color ?? 'white';
+    const userColor = row.user_color;
+    if (userColor !== 'white' && userColor !== 'black') continue;
+    const analysis = rowToAnalysis(row);
+    if (!analysis.moves.every(m => m.eval_before_cp !== null && m.eval_after_cp !== null)) continue;
     const controller = new AbortController();
     const stillCurrent = () => {
       if (!isReviewSourceUnchanged(db, row.game_id, row, row, language, audience)) {
@@ -109,7 +112,7 @@ async function sweep(): Promise<void> {
     try {
       const review = await buildGameReview({
         pgn: row.pgn,
-        analysis: rowToAnalysis(row),
+        analysis,
         language,
         audience,
         userColor,

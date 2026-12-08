@@ -1270,8 +1270,8 @@ async function endPvpGame(session: PvpSession, result: '1-0' | '0-1' | '1/2-1/2'
         const primary = eligible[0]!.row;
         // Analyze the shared PGN once instead of running Stockfish twice.
         const analysis = await analyzePgnFull(pgn, 14, {
-          score: scoreFor(result, primary.user_color ?? 'white'),
-          userColor: primary.user_color ?? 'white',
+          score: primary.user_color ? scoreFor(result, primary.user_color) : null,
+          userColor: primary.user_color,
           opponentRating: primary.opponent_rating_before,
           opponentRd: primary.user_rd_before,
         });

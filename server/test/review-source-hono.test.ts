@@ -132,6 +132,23 @@ describe('authenticated Review source consistency (actual Hono + SQLite)', () =>
     expect((await get()).body.review).toEqual(initial.body.review);
   });
 
+  it('does not serve or generate a personal report with unknown ownership', async () => {
+    expect((await generate()).body).toContain('event: done');
+    db.prepare('UPDATE games SET user_color=NULL WHERE id=1').run();
+    expect((await get()).body).toMatchObject({review:null,reason:'player_color_unknown'});
+    expect(await generate()).toMatchObject({status:409,body:expect.stringContaining('player_color_unknown')});
+    expect(analysisRow()?.prose_json).not.toBeNull();
+  });
+
+  it('does not generate a report with incomplete score coverage', async () => {
+    const moves=evidence(fool);
+    moves[0]!.eval_before_cp=null;
+    db.prepare('UPDATE analyses SET moves_json=? WHERE game_id=1').run(JSON.stringify(moves));
+    expect((await get()).body).toMatchObject({review:null,reason:'incomplete_score_coverage'});
+    expect(await generate()).toMatchObject({status:409,body:expect.stringContaining('incomplete_score_coverage')});
+    expect(analysisRow()?.prose_json).toBeNull();
+  });
+
   it('never admits Fool analysis for Scholar PGN, including changes made before generation', async () => {
     db.prepare('UPDATE games SET pgn = ?, result = ? WHERE id = 1').run(scholar, 'win');
     const result = await generate();

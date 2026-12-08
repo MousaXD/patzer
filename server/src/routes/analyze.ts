@@ -71,11 +71,23 @@ function gameOptions() {
   };
 }
 
-function reusableGameProvenance(p: EngineProvenance | null | undefined, depth: number): boolean {
+function reusableGameProvenance(analysis: AnalysisResult, depth: number): boolean {
+  const p = analysis.engine_provenance;
   if (!p || engineBackend() !== 'local' || p.configured_backend !== 'local'
     || p.actual_backend !== 'local' || !p.local?.uci_name || !p.local.binary_sha256
     || p.requested_depth < depth
-    || !p.positions.every(position => position.kind !== 'search' || (position.depth >= depth && position.candidate_count > 0))) return false;
+    || !analysis.moves.length || !analysis.moves.every(m => m.eval_before_cp !== null && m.eval_after_cp !== null)
+    || !p.positions.some(position => position.kind === 'search')) return false;
+  // All searched roots must supply the requested number of legal candidates,
+  // capped at actual legal moves (e.g. a forced reply has only one).
+  try {
+    if (!p.positions.every((position, i) => {
+      if (position.kind !== 'search') return true;
+      const fen = i === analysis.moves.length ? analysis.moves[i-1]!.fen_after : analysis.moves[i]!.fen_before;
+      const legal = new Chess(fen).moves().length;
+      return legal > 0 && position.depth >= depth && position.candidate_count >= Math.min(p.requested_multipv, legal);
+    })) return false;
+  } catch { return false; }
   return reusableLocalIdentity(p.local, configuredLocalFingerprint(), gameOptions(), 3);
 }
 
@@ -121,7 +133,7 @@ router.post('/', async (c) => {
 
   if (!force && existing && existing.depth >= depth) {
     const admitted = admitStoredAnalysis(game, existing);
-    if (admitted.status === 'valid' && reusableGameProvenance(admitted.analysis.engine_provenance, depth)) {
+    if (admitted.status === 'valid' && reusableGameProvenance(admitted.analysis, depth)) {
       const issue = guard.check();
       if (issue) return c.json({ error: issue }, mcpComputeStatus(issue));
       return c.json({ analysis: { ...admitted.analysis, ...admitted.stamp,
@@ -137,8 +149,8 @@ router.post('/', async (c) => {
   const work = (async () => {
     guard.assert();
     const result = await analyzePgnFull(game.pgn, depth, {
-      score: scoreFromResultForUser(game.result, game.user_color ?? 'white'),
-      userColor: game.user_color ?? 'white',
+      score: scoreFromResultForUser(game.result, game.user_color),
+      userColor: game.user_color,
       opponentRating: game.opponent_rating_before,
       // Opponent RD is not stored on the games row. Passing our own RD would
       // silently corrupt the performance-blend confidence weighting. Use null;
@@ -344,8 +356,8 @@ router.post('/variation-move', async (c) => {
   }
 });
 
-export function scoreFromResultForUser(result: string | null, color: 'white' | 'black'): 0 | 0.5 | 1 | null {
-  if (!result) return null;
+export function scoreFromResultForUser(result: string | null, color: 'white' | 'black' | null): 0 | 0.5 | 1 | null {
+  if (!result || !color) return null;
   if (result === 'win') return 1;
   if (result === 'loss') return 0;
   if (result === 'draw') return 0.5;
@@ -358,7 +370,7 @@ export function scoreFromResultForUser(result: string | null, color: 'white' | '
 
 interface PerformanceContext {
   score: 0 | 0.5 | 1 | null;
-  userColor: 'white' | 'black';
+  userColor: 'white' | 'black' | null;
   opponentRating: number | null;
   opponentRd: number | null;
 }
@@ -367,7 +379,7 @@ interface PerformanceContext {
 export async function analyzePgn(pgn: string, depth: number): Promise<AnalysisResult> {
   return analyzePgnFull(pgn, depth, {
     score: null,
-    userColor: 'white',
+    userColor: null,
     opponentRating: null,
     opponentRd: null,
   });
@@ -616,7 +628,7 @@ export async function analyzePgnFull(
   // Only computed on the user's side when we know the score + opponent rating.
   let performance_white: number | null = null;
   let performance_black: number | null = null;
-  if (perf.score !== null && (perf.userColor === 'white' ? whiteCplN : blackCplN)) {
+  if (perf.userColor !== null && perf.score !== null && (perf.userColor === 'white' ? whiteCplN : blackCplN)) {
     const userPerf = estimateGamePerformance({
       accuracy: perf.userColor === 'white' ? accuracy_white : accuracy_black,
       acpl: perf.userColor === 'white' ? acplWhite : acplBlack,

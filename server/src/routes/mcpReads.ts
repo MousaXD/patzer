@@ -87,7 +87,7 @@ function project(id: number, owner: number) {
   } : null;
   const moments = analysis?.key_moments.slice(0, 10).flatMap(moment => {
     const move = analysis.moves[moment.ply - 1];
-    if (!move) return [];
+    if (!move || move.eval_before_cp === null || move.eval_after_cp === null) return [];
     return [{ ply: move.ply, side: moment.side, move_number: Number(move.fen_before.split(' ')[5]),
       san: move.san, uci: move.uci, fen_before: move.fen_before, fen_after: move.fen_after,
       classification: move.classification, centipawn_loss: move.centipawn_loss,
@@ -100,7 +100,9 @@ function project(id: number, owner: number) {
     game, evidence_status: evidence.status === 'valid' ? 'current' : evidence.status,
     evidence_reason: 'reason' in evidence ? evidence.reason : null,
     analysis: evidence.status === 'valid' ? { ...evidence.stamp, depth: evidence.analysis.depth,
-      engine_provenance: engine, evaluated_plies: evidence.analysis.moves.length, key_moments: moments } : null };
+      engine_provenance: engine, total_plies: evidence.analysis.moves.length,
+      evaluated_plies: evidence.analysis.moves.filter(m=>m.eval_before_cp!==null&&m.eval_after_cp!==null).length,
+      score_coverage: evidence.analysis.moves.every(m=>m.eval_before_cp!==null&&m.eval_after_cp!==null) ? 'complete' : 'partial', key_moments: moments } : null };
 }
 
 router.get('/games/:id', (c) => {

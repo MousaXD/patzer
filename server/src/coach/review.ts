@@ -43,6 +43,7 @@ import { explainCoaching } from './coaching.js';
 import { contradiction } from './coaching.js';
 import { momentEvidence, screenCoachProse, screenUnanchoredProse } from './claims.js';
 import { Chess } from 'chess.js';
+import { moveActor } from '../chess/moveActor.js';
 import { cpToWinPct } from '../chess/classifier.js';
 import type { AnalysisResult, AnalyzedMove, Audience, Classification, GamePhase, KeyMomentSummary, Language } from '../types.js';
 
@@ -57,7 +58,8 @@ import type { AnalysisResult, AnalyzedMove, Audience, Classification, GamePhase,
 //      Never reuse cached v6 prose screened by the less restrictive gate.
 // v8 = reject explicit reversed mover claims in every supported prose language.
 // v9 = reject fabricated quiet pawn recommendations while allowing square descriptions.
-export const REVIEW_PROSE_VERSION = 9;
+// v10 = absolute FEN move numbers and no inferred actor from ply parity.
+export const REVIEW_PROSE_VERSION = 10;
 
 // JSON-mode rule append-on. R10 in the consolidated 10-rule scheme. We use
 // "R10:" numbering to extend prompts.ts's existing rule block cleanly.
@@ -397,20 +399,24 @@ export function unsupportedMateClaim(text: string, moment: KeyMomentSummary, mov
   return true;
 }
 
-const sideOf = (ply: number): 'white' | 'black' => (ply % 2 === 1 ? 'white' : 'black');
-/** A custom-FEN game can begin with Black. Use the recorded board, not ply parity. */
-function moverOf(m: Pick<AnalyzedMove, 'ply' | 'fen_before'>): 'white' | 'black' {
-  const turn = m.fen_before?.split(' ')[1];
-  return turn === 'w' ? 'white' : turn === 'b' ? 'black' : sideOf(m.ply);
+/** Invalid historical positions have no attributable actor or move number. */
+function moverOf(m: Pick<AnalyzedMove, 'fen_before'>): 'white' | 'black' | null {
+  return moveActor(m.fen_before);
 }
-const moveNumber = (ply: number) => Math.ceil(ply / 2);
+function moveNumber(fen: string): number | null {
+  if (!moveActor(fen)) return null;
+  const n = Number(fen.trim().split(/\s+/)[5]);
+  return Number.isSafeInteger(n) && n > 0 ? n : null;
+}
 
 /** Win chance (0-100) before and after a move, for the side that played it. */
 function moverWinPct(m: Pick<AnalyzedMove, 'ply' | 'fen_before' | 'eval_before_cp' | 'eval_after_cp'>): { before: number; after: number } | null {
   // Unknown engine evaluation is not a 50% win chance. In particular, a
   // missing score must never become an invented turning point in prose.
   if (!Number.isFinite(m.eval_before_cp) || !Number.isFinite(m.eval_after_cp)) return null;
-  const white = moverOf(m) === 'white';
+  const actor = moverOf(m);
+  if (!actor) return null;
+  const white = actor === 'white';
   const pov = (cp: number) => (white ? cpToWinPct(cp) : 100 - cpToWinPct(cp));
   return { before: Math.round(pov(m.eval_before_cp!)), after: Math.round(pov(m.eval_after_cp!)) };
 }
@@ -423,8 +429,8 @@ function describeMove(m: AnalyzedMove, userColor: 'white' | 'black', language: L
   const text = reviewText(language);
   const better = m.best_move_san && m.best_move_san !== m.san ? sanToNatural(m.best_move_san, m.fen_before, language, audience) : null;
   return {
-    move_number: moveNumber(m.ply),
-    by: moverOf(m) === userColor ? text.you : text.opponent,
+    move_number: moveNumber(m.fen_before),
+    by: moverOf(m) === null ? null : moverOf(m) === userColor ? text.you : text.opponent,
     played: sanToNatural(m.san, m.fen_before, language, audience),
     verdict: verdictPhrase(m.classification, language),
     ...(better && BAD.includes(m.classification) ? { better_move: better } : {}),
@@ -463,7 +469,7 @@ async function callPhase(
   const notable = (m: AnalyzedMove) => moverOf(m) === userColor
     ? ['brilliant', 'great', ...BAD].includes(m.classification)
     : COSTLY.includes(m.classification);
-  const interesting = slice.filter(notable).slice(0, 8).map((m) => describeMove(m, userColor, language, audience));
+  const interesting = slice.filter(m => moverOf(m) !== null && notable(m)).slice(0, 8).map((m) => describeMove(m, userColor, language, audience));
 
   const facts = {
     lang: language,
@@ -510,7 +516,7 @@ export async function keyMomentFacts(
 ) {
   const text = reviewText(language);
   const evidence = momentEvidence(moment.fen_before, moment.san, moment.best_san, moment.best_pv);
-  const byUser = (evidence.actor ?? moment.side) === userColor;
+  const byUser = evidence.actor === userColor;
   const played = sanToNatural(moment.san, moment.fen_before, language, audience);
   const best = evidence.legal_best_san && evidence.legal_best_san !== moment.san
     ? sanToNatural(evidence.legal_best_san, moment.fen_before, language, audience) : null;
@@ -550,8 +556,8 @@ export async function keyMomentFacts(
     audience,
     perspective: text.perspective,
     moment: {
-      move_number: moveNumber(moment.ply),
-      who_moved: byUser ? text.you : text.opponent,
+      move_number: moveNumber(moment.fen_before),
+      who_moved: evidence.actor === null ? null : byUser ? text.you : text.opponent,
       tone: (c.tone as string | undefined) ?? null,
       played,
       verdict: verdictPhrase(moment.classification, language),
@@ -585,7 +591,7 @@ async function callKeyMoment(
   const { language, audience, userColor, signal } = args;
   const text = reviewText(language);
   const evidence = momentEvidence(moment.fen_before, moment.san, moment.best_san, moment.best_pv);
-  const byUser = (evidence.actor ?? moment.side) === userColor;
+  const byUser = evidence.actor === userColor;
   const safe = () => ({ ...moment, title: text.keyMoment, prose: fallbackMoment(moment, byUser, language, audience), by_user: byUser });
   if (args.llmEnabled === false || evidence.status !== 'verified' || evidence.actor !== moment.side) return safe();
   try {
@@ -622,8 +628,8 @@ function fallbackMoment(m: KeyMomentSummary, byUser: boolean, language: Language
   const text = reviewText(language);
   const evidence = momentEvidence(m.fen_before, m.san, m.best_san, m.best_pv);
   if (evidence.status !== 'verified' || evidence.actor !== m.side) return text.fallbackUnverified;
-  const recordedMoveNumber = Number(m.fen_before.split(' ')[5]);
-  const number = Number.isSafeInteger(recordedMoveNumber) && recordedMoveNumber > 0 ? recordedMoveNumber : moveNumber(m.ply);
+  const number = moveNumber(m.fen_before);
+  if (number === null) return text.fallbackUnverified;
   const parts = [byUser ? text.fallbackMoment(number, cls, m.cp_loss) : text.fallbackMomentOpponent(number, cls)];
   const after = new Chess(m.fen_before);
   after.move(m.san);
@@ -652,7 +658,7 @@ export function summaryFacts(
     forced: 0, inaccuracy: 0, mistake: 0, blunder: 0, miss: 0,
   };
   const mine = analysis.moves.filter((m) => moverOf(m) === userColor);
-  const theirs = analysis.moves.filter((m) => moverOf(m) !== userColor);
+  const theirs = analysis.moves.filter((m) => moverOf(m) !== null && moverOf(m) !== userColor);
   for (const m of mine) counts[m.classification]++;
 
   const swing = (m: AnalyzedMove) => { const w = moverWinPct(m); return w ? w.before - w.after : null; };
@@ -666,7 +672,7 @@ export function summaryFacts(
     .map((m) => ({ ...describe(m), win_pct_before: moverWinPct(m)!.before, win_pct_after: moverWinPct(m)!.after }));
   const bestFinds = mine.filter((m) => m.classification === 'brilliant' || m.classification === 'great').slice(0, 2).map(describe);
   const gifts = theirs.filter((m) => COSTLY.includes(m.classification) && swing(m) != null && swing(m)! > 0).sort(byEvidence).slice(0, 2).map((m) => {
-    const answer = analysis.moves.find((x) => x.ply === m.ply + 1);
+    const answer = analysis.moves.find((x) => x.ply === m.ply + 1 && moverOf(x) === userColor && x.fen_before === m.fen_after);
     return { ...describe(m), your_answer: answer ? describe(answer) : null };
   });
 

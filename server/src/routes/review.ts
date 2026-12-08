@@ -59,10 +59,12 @@ router.get('/:id/review', (c) => {
   const id = Number(c.req.param('id'));
   const game = loadReviewRow(id, user.id);
   if (!game) return c.json({ error: 'not_found' }, 404);
+  if (game.user_color !== 'white' && game.user_color !== 'black') return c.json({ review: null, reason: 'player_color_unknown' });
   if (game.game_id === null) return c.json({ review: null });
   const row = game as JoinedRow;
   const issue = checkReviewAnalysisSource(game, row);
   if (issue) return c.json(staleProse(issue, 'reanalyze_game'));
+  if (!rowToAnalysis(row).moves.every(m => m.eval_before_cp !== null && m.eval_after_cp !== null)) return c.json(staleProse('incomplete_score_coverage', 'reanalyze_game'));
   if (!row.prose_json) return c.json({ review: null });
   // Validate the cached prose was generated for the same lang+audience+version.
   const wantKey = reviewCacheKey({ language: user.profile.language, audience: user.profile.audience });
@@ -89,6 +91,7 @@ router.post('/:id/review', async (c) => {
   const id = Number(c.req.param('id'));
   const game = loadReviewRow(id, user.id);
   if (!game) return c.json({ error: 'not_found' }, 404);
+  if (game.user_color !== 'white' && game.user_color !== 'black') return c.json({ error: 'player_color_unknown' }, 409);
   if (game.game_id === null) return c.json({ error: 'analysis_required', action: 'analyze_game' }, 409);
   const row = game as JoinedRow;
   const issue = checkReviewAnalysisSource(game, row);
@@ -98,7 +101,8 @@ router.post('/:id/review', async (c) => {
   }
 
   const analysis = rowToAnalysis(row);
-  const userColor = game.user_color ?? 'white';
+  if (!analysis.moves.every(m => m.eval_before_cp !== null && m.eval_after_cp !== null)) return c.json({ error: 'analysis_source_stale', reason: 'incomplete_score_coverage', action: 'reanalyze_game' }, 409);
+  const userColor = game.user_color;
   const language = user.profile.language;
   const audience = user.profile.audience;
 

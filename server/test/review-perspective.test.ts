@@ -137,6 +137,18 @@ describe('Game Review: whose move', () => {
     expect(player.moment.win_pct_after).toBeLessThan(player.moment.win_pct_before!);
   });
 
+  it('uses absolute FEN move numbers and leaves malformed actors unknown', async () => {
+    const board = new Chess('rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR b KQkq - 0 42');
+    const before=board.fen(); board.move('e5');
+    const m={...buildMoves()[1]!,ply:1,fen_before:before,fen_after:board.fen(),classification:'blunder' as const,eval_before_cp:0,eval_after_cp:500};
+    const summary=review.summaryFacts(analysisOf([m]),'*','black','en','beginner');
+    expect(summary.facts.turning_point).toMatchObject({move_number:42,by:'you'});
+    const moment={...momentOf(m),side:'black' as const};
+    expect((await review.keyMomentFacts(moment,[m],'black','en','beginner')).moment).toMatchObject({move_number:42,who_moved:'you'});
+    const invalid={...m,fen_before:'invalid'};
+    expect(review.summaryFacts(analysisOf([invalid]),'*','black','en','beginner').facts.turning_point).toBeNull();
+  });
+
   it('generates a usable review with no LLM configured and without model calls', async () => {
     const moves = buildMoves();
     const progress: string[] = [];

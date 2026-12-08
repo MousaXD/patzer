@@ -7,6 +7,7 @@ const scratch=mkdtempSync(join(tmpdir(),'patzer-aggregate-evidence-'));
 process.env.DB_PATH=join(scratch,'test.db');
 const {db}=await import('../src/db.js');
 const stats=(await import('../src/routes/stats.js')).default;
+const players=(await import('../src/routes/players.js')).default;
 const achievements=(await import('../src/routes/achievements.js')).default;
 const {createSession,SESSION_COOKIE_NAME}=await import('../src/auth/sessions.js');
 let cookie:string;
@@ -23,6 +24,7 @@ const stat=async()=> {
   const r=await stats.request('/me',{headers:{Cookie:cookie}});
   expect(r.status).toBe(200);return r.json();
 };
+const profile=async(id:number)=>{const r=await players.request('/'+id,{headers:{Cookie:cookie}});expect(r.status).toBe(200);return (await r.json() as {stats:unknown}).stats;};
 const badges=async()=>{
   const r=await achievements.request('/',{headers:{Cookie:cookie}});
   expect(r.status).toBe(200);
@@ -35,16 +37,20 @@ describe('measured profile and achievement evidence',()=>{
     db.prepare('UPDATE analyses SET accuracy_white=92 WHERE game_id=1').run();
     db.prepare('UPDATE analyses SET engine_provenance_json=? WHERE game_id=4').run('null');
     expect(await stat()).toMatchObject({avg_accuracy:null,accuracy_games:0});
+    expect(await profile(1)).toMatchObject({avg_accuracy:null});
     let a=await badges();
     expect(a.accurate_player).toMatchObject({progress:0,unlocked:false});
     expect(a.analyst).toMatchObject({progress:1,unlocked:false}); // valid completed analysis, unknown personal side
     saveFixtureAnalysis(db,4);
     expect(await stat()).toMatchObject({avg_accuracy:100,accuracy_games:1});
+    expect(await profile(1)).toMatchObject({avg_accuracy:100});
+    expect(await profile(2)).toMatchObject({avg_accuracy:100});
     a=await badges();
     expect(a.accurate_player).toMatchObject({progress:1,unlocked:true});
     db.prepare("UPDATE games SET pgn='1. d4 d5 *' WHERE id=4").run();
     db.prepare("UPDATE games SET pgn='1. e4 e5 *' WHERE id=4").run();
     expect(await stat()).toMatchObject({avg_accuracy:null,accuracy_games:0});
+    expect(await profile(1)).toMatchObject({avg_accuracy:null});
     expect((await badges()).accurate_player).toMatchObject({unlocked:true});
   });
   it('does not treat all-book or missing-score records as measured accuracy',async()=>{
@@ -55,5 +61,6 @@ describe('measured profile and achievement evidence',()=>{
     for(const m of moves){m.eval_before_cp=null;m.eval_after_cp=null;}
     db.prepare('UPDATE analyses SET moves_json=? WHERE game_id=6').run(JSON.stringify(moves));
     expect(await stat()).toMatchObject({avg_accuracy:null,accuracy_games:0});
+    expect(await profile(1)).toMatchObject({avg_accuracy:null});
   });
 });
