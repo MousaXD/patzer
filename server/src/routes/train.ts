@@ -262,7 +262,10 @@ function sameEvidence(a: PuzzleCandidate, b: PuzzleCandidate): boolean {
   const { white: _aw, black: _ab, end_time: _at, ...before } = a;
   const { white: _bw, black: _bb, end_time: _bt, ...after } = b;
   return Object.keys(before).length === Object.keys(after).length
-    && Object.entries(before).every(([key, value]) => Object.is(value, after[key as keyof typeof after]));
+    && Object.entries(before).every(([key, value]) => {
+      const other=after[key as keyof typeof after];
+      return Buffer.isBuffer(value) ? Buffer.isBuffer(other)&&value.equals(other) : Object.is(value,other);
+    });
 }
 
 // POST /api/train/attempt — the first try at a puzzle: solved or not. The

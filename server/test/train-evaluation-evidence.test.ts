@@ -136,6 +136,25 @@ describe('personal puzzle alternative evidence', () => {
     }
   });
 
+  it('compares actual SQLite text bytes during async puzzle checks even with identical decoded text',async()=>{
+    const old=db.prepare('SELECT opening_name FROM analyses WHERE game_id=1').get() as {opening_name:string|null};
+    db.exec("UPDATE analyses SET opening_name=CAST(X'80' AS TEXT) WHERE game_id=1");
+    const captured=currentStamp();
+    const decode=()=>db.prepare('SELECT opening_name FROM analyses WHERE game_id=1').get();
+    const before=decode();
+    mocks.evaluate.mockResolvedValue(score(0,null));
+    try{
+      expect(await check()).toEqual({status:200,body:{ok:true}});
+      mocks.quit.mockImplementationOnce(async()=>{
+        db.exec("UPDATE analyses SET opening_name=CAST(X'81' AS TEXT) WHERE game_id=1");
+        expect(decode()).toEqual(before);
+        // Controlled fixture holds the epoch fixed solely to isolate byte comparison.
+        db.prepare('UPDATE games SET analysis_epoch=? WHERE id=1').run(captured.analysis_epoch);
+      });
+      expect(await check()).toEqual({status:409,body:{error:'stale_puzzle'}});
+    }finally{db.prepare('UPDATE analyses SET opening_name=? WHERE game_id=1').run(old.opening_name);}
+  });
+
   it('rejects byte-identical evidence ABA during engine shutdown and stale submission', async () => {
     const captured = currentStamp();
     const original = db.prepare('SELECT moves_json FROM analyses WHERE game_id=1').get() as { moves_json: string };
