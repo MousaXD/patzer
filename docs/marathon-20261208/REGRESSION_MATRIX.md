@@ -45,3 +45,11 @@ Exact tested application commit `0b67d9e7f0fc3d1d423adab925af5c7a11ab05cf`: diff
 - Prior grant-scope upgrade on disposable synthetic DB: preserve existing grant as cached_game_reads on two separate process reopenings, integrity/FK checks PASS.
 - Complete legal synthetic Insights diagnostic 30 games/1200 plies: 845,792,853 ms; exact same-stamp corruption omitted PASS. Not a latency target or lifetime-scale pass. Original aggregate-only benchmark oracle no longer matches intentionally stricter evidence semantics.
 - Real external NNUE-file engine proof, lifetime performance, full browser/Node20/Docker/cloud, and independent certification remain open. No phase acceptance claimed.
+
+## Phase 1e partial integration
+
+- ab71800fc4343edbbf65b7cb183ffba0a837e564: typecheck, build, MCP mock 19/19, real local read/compute stdio and legacy integration ten checkpoints PASS. First pinned-engine full test: 1644/1646, two test and two teardown timeouts (four failed files, 173.65s). Four affected files rerun with one worker, unchanged timeouts: 106/106 PASS. This establishes isolated recovery, not by itself a clean integrated run.
+- 10e8fd2824eea24826499e76620d0c3d9bd41802: synthetic legacy migration fixture corrected for the additive owner-revision trigger; full fresh/legacy upgrade, backup/restore, idempotence, malformed input and interrupted rollback/retry rehearsal PASS. No application code change. Initial fixture failure retained in logs.
+- Complete legal synthetic Insights workloads: 30 games/1200 plies 727 ms cold, 7/6 ms warm; 300 games/12000 plies 5666 ms cold, 97/30 ms warm; exact same-stamp corruption excluded. Bounded process-local memo, not durable or lifetime-scale certification. No browser, Docker/Node20, external-game detection, cloud or independent certification proof added.
+- Logs /tmp/patzer-phase1e-final.nAJH8M and /tmp/patzer-phase1e-target.Prx3Vd.
+- Final pinned-engine serial suite at 10e8fd2824eea24826499e76620d0c3d9bd41802: 1646/1646 tests, 168/168 files PASS (220.78s); no timeout changes. Application code identical to ab71800. Phase 1 acceptance still incomplete.
