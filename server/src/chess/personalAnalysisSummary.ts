@@ -39,7 +39,7 @@ export interface PersonalSummary {
 // cached; each response uses current owner-filtered SQL for those fields.
 const fields = [
   'evidence_owner_id','game_id','pgn','start_fen','user_color','result',
-  'opponent_rating_before','user_rd_before','current_source_revision',
+  'opponent_rating_before','user_rd_before','current_source_revision','current_analysis_epoch',
   'source_revision','source_hash','analysis_generation','scoring_version',
   'depth','accuracy_white','accuracy_black','estimated_elo_white','estimated_elo_black',
   'performance_white','performance_black','opening_eco','opening_name',
@@ -48,21 +48,22 @@ const fields = [
 
 export type PersonalEvidenceInput=UserAnalysisRow;
 export function evidenceDigest(row: PersonalEvidenceInput): string | null {
-  const values: (string|number|null|{number:string})[] = [];
+  const hash=createHash('sha256').update('patzer-exact-evidence-v4\0');
   let chars=0;
   for (const field of fields) {
     const value=row[field];
     if (typeof value==='string') {
       chars+=value.length;
       if(chars>13_000_000) return null;
-      values.push(value);
+      // SQLite text is UTF-8; use UTF-16LE to distinguish even malformed JS
+      // surrogate strings at this boundary. Length prefix separates fields.
+      hash.update('s'+value.length+':').update(value,'utf16le');
     } else if(typeof value==='number') {
-      // JSON's NaN/Infinity -> null conversion cannot alias a valid absence.
-      values.push(Number.isFinite(value)&&!Object.is(value,-0)?value:{number:Object.is(value,-0)?'-0':String(value)});
-    } else if(value===null) values.push(null);
-    else return null; // unexpected SQL BLOB, undefined, or object: no memo hit
+      hash.update('n'+(Object.is(value,-0)?'-0':String(value))+';');
+    } else if(value===null) hash.update('z;');
+    else return null;
   }
-  return createHash('sha256').update(JSON.stringify(values)).digest('hex');
+  return hash.digest('hex');
 }
 
 function derive(row: UserAnalysisRow): PersonalSummary | null {
@@ -130,10 +131,11 @@ function deriveValidated(row:PersonalEvidenceInput,analysis:AnalysisResult):Pers
 // database-only edit cannot bless arbitrary evidence or a forged summary:
 // the signature uses the installation's separately stored session secret,
 // domain-separated from session/grant signatures. Rotation causes cold misses.
-export const PERSONAL_SUMMARY_DOMAIN='patzer-personal-evidence-v3';
-const registered=new WeakMap<Database.Database,string>();
+export const PERSONAL_SUMMARY_DOMAIN='patzer-personal-evidence-v4';
+const registered=new WeakMap<Database.Database,{secret:string}>();
+const signedReaders=new WeakMap<Database.Database,Database.Statement>();
 export function registerPersonalSummaryDatabase(db:Database.Database,secret:string) {
-  if(typeof secret==='string'&&secret.length>=16) registered.set(db,secret);
+  if(typeof secret==='string'&&secret.length>=16) registered.set(db,{secret});
 }
 const signature=(secret:string,digest:string,json:string)=>createHmac('sha256',secret)
   .update(JSON.stringify([PERSONAL_SUMMARY_DOMAIN,SCORING_VERSION,digest,json])).digest('hex');
@@ -149,11 +151,13 @@ function signedSummary(db:Database.Database,row:PersonalEvidenceInput,digest:str
   const key=registered.get(db);
   if(!key) return null;
   try {
-    const cached=db.prepare(`SELECT summary_json,signature FROM analysis_personal_summaries
+    let reader=signedReaders.get(db);
+    if(!reader){reader=db.prepare(`SELECT summary_json,signature FROM analysis_personal_summaries
       WHERE game_id=? AND evidence_digest=? AND length(CAST(summary_json AS BLOB))<=8192
-      AND length(signature)=64`).get(row.game_id,digest) as {summary_json:string;signature:string}|undefined;
+      AND length(signature)=64`);signedReaders.set(db,reader);}
+    const cached=reader.get(row.game_id,digest) as {summary_json:string;signature:string}|undefined;
     if(!cached||typeof cached.summary_json!=='string'||!/^([0-9a-f]{64})$/.test(cached.signature)) return null;
-    if(!timingSafeEqual(Buffer.from(cached.signature,'hex'),Buffer.from(signature(key,digest,cached.summary_json),'hex'))) return null;
+    if(!timingSafeEqual(Buffer.from(cached.signature,'hex'),Buffer.from(signature(key.secret,digest,cached.summary_json),'hex'))) return null;
     return freezeSummary(JSON.parse(cached.summary_json) as PersonalSummary);
   } catch {return null;}
 }
@@ -165,7 +169,7 @@ function writeSigned(db:Database.Database,row:PersonalEvidenceInput,digest:strin
   db.prepare(`INSERT INTO analysis_personal_summaries(game_id,evidence_digest,summary_json,signature)
     VALUES(?,?,?,?) ON CONFLICT(game_id) DO UPDATE SET
     evidence_digest=excluded.evidence_digest,summary_json=excluded.summary_json,signature=excluded.signature`)
-    .run(row.game_id,digest,json,signature(key,digest,json));
+    .run(row.game_id,digest,json,signature(key.secret,digest,json));
   return true;
 }
 /** Only call with an already validated canonical result and the exact
@@ -186,7 +190,7 @@ export function persistPersonalSummary(db:Database.Database,row:PersonalEvidence
 // names or full analysis. Cross-account scope is part of the digest/key.
 // Eviction only causes revalidation; a cold start never assumes validity.
 export class PersonalSummaryCache {
-  private entries = new Map<string,{digest:string;value:PersonalSummary|null}>();
+  private entries = new Map<string,{digest:string;registration:object|undefined;database:Database.Database|undefined;value:PersonalSummary|null}>();
   constructor(private readonly limit=12_000) {
     if(!Number.isSafeInteger(limit)||limit<1) throw new RangeError('invalid evidence cache limit');
   }
@@ -195,12 +199,13 @@ export class PersonalSummaryCache {
     if(!digest) return derive(row);
     const key=JSON.stringify([row.evidence_owner_id,row.game_id]);
     const existing=this.entries.get(key);
-    if(existing?.digest===digest) {
+    const registration=db?registered.get(db):undefined;
+    if(existing?.digest===digest&&existing.database===db&&existing.registration===registration) {
       this.entries.delete(key);this.entries.set(key,existing);
       return existing.value;
     }
     const value=(db?signedSummary(db,row,digest):null)??derive(row);
-    this.entries.delete(key);this.entries.set(key,{digest,value});
+    this.entries.delete(key);this.entries.set(key,{digest,registration,database:db,value});
     if(this.entries.size>this.limit) this.entries.delete(this.entries.keys().next().value!);
     return value;
   }

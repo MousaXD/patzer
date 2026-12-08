@@ -48,7 +48,7 @@ function samePuzzle(attempt: AttemptRow, move: AnalyzedMove): boolean {
 const todayOf = (v: unknown) => dayOf(typeof v === 'string' ? v : null);
 
 const GAME_SQL = `
-  SELECT ${USER_ANALYSIS_COLUMNS}, g.analysis_epoch AS current_analysis_epoch, g.end_time, g.white, g.black
+  SELECT ${USER_ANALYSIS_COLUMNS}, g.end_time, g.white, g.black
   FROM analyses a JOIN games g ON g.id = a.game_id
   WHERE g.user_id = ? AND g.user_color IN ('white', 'black') AND (${CURRENT_USER_EVIDENCE_SQL})`;
 

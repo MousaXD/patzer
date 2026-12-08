@@ -63,6 +63,23 @@ describe('exact compact personal evidence cache',()=>{
     expect(cache.get(nullRow)).not.toBeNull();
     expect(cache.get(infinite)).toBeNull();
   });
+  it('rejects signed and in-memory reuse across exact-byte ABA even with the same generation',async()=>{
+    saveFixtureAnalysis(db,1);
+    const original=read(), cache=new PersonalSummaryCache(2);
+    const first=cache.get(original,db);
+    const admission=await import('../src/chess/currentUserAnalysis.js');
+    const spy=vi.spyOn(admission,'admitUserAnalysis');
+    try {
+      writer.prepare("UPDATE analyses SET moves_json='[]' WHERE game_id=1").run();
+      writer.prepare('UPDATE analyses SET moves_json=? WHERE game_id=1').run(original.moves_json);
+      const current=read();
+      expect(current.analysis_generation).toBe(original.analysis_generation);
+      expect(current.current_analysis_epoch).toBeGreaterThan(original.current_analysis_epoch);
+      expect(evidenceDigest(current)).not.toBe(evidenceDigest(original));
+      expect(cache.get(current,db)).not.toBe(first);
+      expect(spy).toHaveBeenCalledTimes(1);
+    } finally {spy.mockRestore();saveFixtureAnalysis(db,1);}
+  });
   it('fences analysis commits across an owner transfer and ownership ABA',()=>{
     const snapshot=loadAnalysisGameSource(db,1)!;
     const result=fixtureAnalysis(snapshot.pgn);

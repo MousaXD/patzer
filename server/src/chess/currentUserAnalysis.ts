@@ -9,7 +9,7 @@ import type { AnalyzedMove, Color } from '../types.js';
 export const USER_ANALYSIS_COLUMNS = `
   g.id AS game_id, g.user_id AS evidence_owner_id, g.pgn, g.start_fen, g.user_color, g.result,
   g.opponent_rating_before, g.user_rd_before,
-  g.source_revision AS current_source_revision,
+  g.source_revision AS current_source_revision, g.analysis_epoch AS current_analysis_epoch,
   a.source_revision, a.source_hash, a.analysis_generation, a.scoring_version,
   a.depth, a.accuracy_white, a.accuracy_black,
   a.estimated_elo_white, a.estimated_elo_black, a.performance_white, a.performance_black,
@@ -21,6 +21,7 @@ export interface UserAnalysisRow extends StoredAnalysisRow, Omit<AnalysisGameSou
   game_id: number;
   evidence_owner_id: number;
   current_source_revision: number;
+  current_analysis_epoch: number;
 }
 
 export function admitUserAnalysis(row: UserAnalysisRow) {

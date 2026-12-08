@@ -286,7 +286,8 @@ export function persistAnalysisSnapshotIfFresh(
     const expected:PersonalEvidenceInput={
       game_id:gameId,evidence_owner_id:source.user_id,pgn:source.pgn,start_fen:source.start_fen,
       user_color:source.user_color,result:source.result,opponent_rating_before:source.opponent_rating_before,
-      user_rd_before:source.user_rd_before,current_source_revision:source.source_revision,...updated,
+      user_rd_before:source.user_rd_before,current_source_revision:source.source_revision,
+      current_analysis_epoch:Math.max(source.analysis_epoch+1,updated.analysis_generation),...updated,
       depth:validated.depth,accuracy_white:validated.accuracy_white,accuracy_black:validated.accuracy_black,
       estimated_elo_white:validated.estimated_elo_white,estimated_elo_black:validated.estimated_elo_black,
       performance_white:validated.performance_white,performance_black:validated.performance_black,
