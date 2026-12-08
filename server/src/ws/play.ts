@@ -2,7 +2,7 @@ import { bindSocketSession, socketAuthorized } from './sessionGuard.js';
 import { WebSocketServer, type WebSocket } from 'ws';
 import type { Server, IncomingMessage } from 'node:http';
 import { Chess } from 'chess.js';
-import { createPvpGamePair } from '../chess/pvpGames.js';
+import { applyPvpRematch } from '../chess/pvpRematch.js';
 import { resolveTimeControl } from '../chess/timeClass.js';
 import { applyTakeback } from '../chess/takeback.js';
 import { persistLiveBotGame, loadLiveBotGame, updateLiveBotGame, finalizeLiveBotGame, isLiveBotController, type LiveBotLease, type LiveBotRow } from '../chess/liveBotGames.js';
@@ -118,9 +118,6 @@ interface PvpSession {
   // offer or takeback request only stands until the position changes).
   drawOffer: 'white' | 'black' | null;
   takebackRequest: 'white' | 'black' | null;
-  // After game over: who has asked for a rematch. Both → new game pair.
-  rematchOffer: 'white' | 'black' | null;
-  rematchGame: { whiteGameId: number; blackGameId: number } | null;
 }
 
 // Both authenticated perspectives resolve to the exact White game row.
@@ -937,8 +934,6 @@ async function handlePvpConnection(ws: WebSocket, user: AuthedUser, gameId: numb
       analysisQueue: Promise.resolve(),
       drawOffer: null,
       takebackRequest: null,
-      rematchOffer: null,
-      rematchGame: null,
     };
     pvpSessions.set(whiteGameId, session);
   }
@@ -1126,37 +1121,24 @@ async function handlePvpConnection(ws: WebSocket, user: AuthedUser, gameId: numb
         if (opp.ws) send(opp.ws, 'takeback_declined', { by: myColor });
 
       // ---- Rematch (only once the game is over) ------------------------------
-      } else if (type === 'offer_rematch' || type === 'accept_rematch') {
+      } else if (type === 'offer_rematch' || type === 'accept_rematch' || type === 'decline_rematch') {
         if (!session.saved) return;
-        if (session.rematchGame) {
-          send(ws, 'rematch_start', { game_id: myColor === 'white' ? session.rematchGame.blackGameId : session.rematchGame.whiteGameId });
-          return;
+        const origin = {whiteGameId:session.whiteGameId,blackGameId:session.blackGameId,
+          whiteUserId:session.white.user_id,blackUserId:session.black.user_id};
+        const action = type==='offer_rematch'?'offer':type==='accept_rematch'?'accept':'decline';
+        const receipt=applyPvpRematch(db,origin,user.id,action);
+        if (receipt.kind==='accepted') {
+          if (receipt.newlyCommitted) {
+            if (session.white.ws) send(session.white.ws,'rematch_start',{game_id:receipt.blackGameId});
+            if (session.black.ws) send(session.black.ws,'rematch_start',{game_id:receipt.whiteGameId});
+          } else if (action!=='decline') {
+            send(ws,'rematch_start',{game_id:myColor==='white'?receipt.blackGameId:receipt.whiteGameId});
+          }
+        } else if (receipt.kind==='offered' || receipt.kind==='declined') {
+          const event=receipt.kind==='offered'?'rematch_offered':'rematch_declined';
+          send(ws,event,{by:receipt.by});
+          if (opp.ws) send(opp.ws,event,{by:receipt.by});
         }
-        if (session.rematchOffer === opp.color) {
-          // Colours swap: last game's white plays black.
-          const pair = createPvpGamePair({
-            externalId: `pvp-r${session.game_id}-${Date.now()}`,
-            whiteUserId: session.black.user_id,
-            blackUserId: session.white.user_id,
-            whiteName: session.black.display_name,
-            blackName: session.white.display_name,
-            timeControl: session.timeControl ? `${session.timeControl.initial / 1000}+${session.timeControl.increment / 1000}` : 'untimed',
-          });
-          session.rematchGame = pair;
-          // Old white is the new black, and vice versa.
-          if (session.white.ws) send(session.white.ws, 'rematch_start', { game_id: pair.blackGameId });
-          if (session.black.ws) send(session.black.ws, 'rematch_start', { game_id: pair.whiteGameId });
-          return;
-        }
-        if (type === 'accept_rematch') return; // nothing to accept
-        session.rematchOffer = myColor;
-        send(ws, 'rematch_offered', { by: myColor });
-        if (opp.ws) send(opp.ws, 'rematch_offered', { by: myColor });
-      } else if (type === 'decline_rematch') {
-        if (session.rematchOffer !== opp.color) return;
-        session.rematchOffer = null;
-        send(ws, 'rematch_declined', { by: myColor });
-        if (opp.ws) send(opp.ws, 'rematch_declined', { by: myColor });
 
       } else if (type === 'request_hint') {
         if (session.saved) return;
@@ -1190,7 +1172,15 @@ async function handlePvpConnection(ws: WebSocket, user: AuthedUser, gameId: numb
     // If neither side connected and game not saved, keep session for reconnect (ephemeral)
     // GC: drop after a while if both gone — left simple for v1.
   });
-  if (!session.saved && session.chess.isGameOver()) {
+  if (session.saved) {
+    const finalResult=row.result==='draw'?'1/2-1/2':(row.result==='win')===(myColor==='white')?'1-0':'0-1';
+    // Historical resignation/agreement reason was not stored; do not invent it.
+    send(ws,'game_over',{result:finalResult,reason:'',fen:session.chess.fen(),game_id:gameId});
+    try {
+      const receipt=applyPvpRematch(db,{whiteGameId,blackGameId,whiteUserId:session.white.user_id,blackUserId:session.black.user_id},user.id,'read');
+      if (receipt.kind==='offered') send(ws,'rematch_offered',{by:receipt.by});
+    } catch { /* existing result remains readable even if a historical rematch is unavailable */ }
+  } else if (session.chess.isGameOver()) {
     try { await checkPvpGameOver(session); }
     catch { send(ws,'error',{message:'game_finalization_pending'}); }
   }

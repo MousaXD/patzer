@@ -238,6 +238,18 @@ db.exec(`
   END;
 `);
 
+// A rematch is a durable one-time successor of an exact finished pair.
+// Do not cascade successor deletion into the receipt: a lost acknowledgement
+// must never manufacture a second rematch of the same original pair.
+db.exec(`CREATE TABLE IF NOT EXISTS pvp_rematch_receipts (
+  origin_white_id INTEGER PRIMARY KEY REFERENCES games(id) ON DELETE CASCADE,
+  origin_black_id INTEGER NOT NULL UNIQUE REFERENCES games(id) ON DELETE CASCADE,
+  offered_by TEXT CHECK(offered_by IN ('white','black')),
+  next_white_id INTEGER,
+  next_black_id INTEGER,
+  CHECK((next_white_id IS NULL) = (next_black_id IS NULL))
+)`);
+
 // Lichess username for the game importer, next to the Chess.com one.
 ensureColumn('profiles', 'lichess_username', 'TEXT');
 

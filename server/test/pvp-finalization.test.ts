@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { WebSocket } from 'ws';
+import Database from 'better-sqlite3';
 
 const scratch=mkdtempSync(join(tmpdir(),'patzer-pvp-final-'));
 process.env.DB_PATH=join(scratch,'fixture.db');
@@ -142,5 +143,85 @@ describe('durable PvP finalization',()=>{
     const response=await games.request('/'+p.whiteGameId,{method:'DELETE',headers:{Cookie:cookies[0],'X-Requested-With':'patzer'}});
     expect(response.status).toBe(409);
     expect(results([p.whiteGameId,p.blackGameId])).toHaveLength(2);
+  });
+});
+
+describe('durable rematch offers and receipts',()=>{
+  const origin = (p:ReturnType<typeof pair>)=>({whiteGameId:p.whiteGameId,blackGameId:p.blackGameId,whiteUserId:1,blackUserId:2});
+  async function finish(externalId:string) {
+    const p=pair(externalId);
+    const a=await connect(p.whiteGameId,1),b=await connect(p.blackGameId,2);
+    await wait(()=>a.messages.some(m=>m.type==='pvp_hello')&&b.messages.some(m=>m.type==='pvp_hello'));
+    a.ws.send(JSON.stringify({type:'resign'}));
+    await wait(()=>a.messages.some(m=>m.type==='game_saved')&&b.messages.some(m=>m.type==='game_saved'));
+    return {p,a,b};
+  }
+  it('rolls back both new games and keeps the original offer when receipt write fails',async()=>{
+    const {p,a,b}=await finish('rematch-fault');
+    a.ws.send(JSON.stringify({type:'offer_rematch'}));
+    await wait(()=>b.messages.some(m=>m.type==='rematch_offered'));
+    db.exec("CREATE TRIGGER fail_rematch BEFORE UPDATE OF next_white_id ON pvp_rematch_receipts BEGIN SELECT RAISE(ABORT,'injected receipt fault'); END");
+    try {
+      b.ws.send(JSON.stringify({type:'accept_rematch'}));
+      await wait(()=>b.messages.some(m=>m.type==='error'));
+      expect(a.messages.some(m=>m.type==='rematch_start')).toBe(false);
+      expect(b.messages.some(m=>m.type==='rematch_start')).toBe(false);
+      expect(db.prepare('SELECT id FROM games WHERE external_id=?').all('pvp-rematch-'+p.whiteGameId+'-'+p.blackGameId)).toEqual([]);
+      expect(db.prepare('SELECT offered_by,next_white_id,next_black_id FROM pvp_rematch_receipts WHERE origin_white_id=?').get(p.whiteGameId))
+        .toEqual({offered_by:'white',next_white_id:null,next_black_id:null});
+    } finally {db.exec('DROP TRIGGER fail_rematch');}
+    b.ws.send(JSON.stringify({type:'accept_rematch'}));
+    await wait(()=>a.messages.some(m=>m.type==='rematch_start')&&b.messages.some(m=>m.type==='rematch_start'));
+    const newBlackId=a.messages.find(m=>m.type==='rematch_start')?.game_id;
+    const newWhiteId=b.messages.find(m=>m.type==='rematch_start')?.game_id;
+    expect(db.prepare('SELECT user_id,user_color,opponent_user_id,time_control FROM games WHERE id=?').get(newBlackId))
+      .toEqual({user_id:1,user_color:'black',opponent_user_id:2,time_control:'600+0'});
+    expect(db.prepare('SELECT user_id,user_color,opponent_user_id,time_control FROM games WHERE id=?').get(newWhiteId))
+      .toEqual({user_id:2,user_color:'white',opponent_user_id:1,time_control:'600+0'});
+    a.ws.close();b.ws.close();
+  });
+  it('restores the offer on a new socket and returns the same accepted IDs from a fresh SQLite connection',async()=>{
+    const {p,a,b}=await finish('rematch-reopen');
+    const {applyPvpRematch}=await import('../src/chess/pvpRematch.js');
+    a.ws.send(JSON.stringify({type:'offer_rematch'}));
+    await wait(()=>b.messages.some(m=>m.type==='rematch_offered'));
+    a.ws.close();b.ws.close();
+    const reopened=new Database(process.env.DB_PATH!);
+    reopened.pragma('foreign_keys=ON');
+    try {
+      expect(applyPvpRematch(reopened,origin(p),2,'read')).toEqual({kind:'offered',by:'white'});
+      expect(()=>applyPvpRematch(reopened,origin(p),3,'accept')).toThrow('rematch_origin_unavailable');
+      const result=applyPvpRematch(reopened,origin(p),2,'accept');
+      expect(result.kind).toBe('accepted');
+      if(result.kind!=='accepted')throw Error('expected receipt');
+      expect(result.newlyCommitted).toBe(true);
+      expect(applyPvpRematch(db,origin(p),1,'offer')).toEqual({...result,newlyCommitted:false});
+      const c=await connect(p.whiteGameId,1);
+      await wait(()=>c.messages.some(m=>m.type==='game_over'));
+      expect(c.messages.find(m=>m.type==='game_over')).toMatchObject({result:'0-1',game_id:p.whiteGameId});
+      c.ws.send(JSON.stringify({type:'offer_rematch'}));
+      await wait(()=>c.messages.some(m=>m.type==='rematch_start'));
+      expect(c.messages.find(m=>m.type==='rematch_start')?.game_id).toBe(result.blackGameId);
+      expect(reopened.prepare('SELECT COUNT(*) n FROM games WHERE external_id=?').get('pvp-rematch-'+p.whiteGameId+'-'+p.blackGameId)).toEqual({n:2});
+      // A missing historical successor must not authorize another rematch.
+      reopened.prepare('DELETE FROM games WHERE id=?').run(result.blackGameId);
+      expect(()=>applyPvpRematch(reopened,origin(p),1,'offer')).toThrow('rematch_unavailable');
+      expect(reopened.prepare('SELECT COUNT(*) n FROM games WHERE external_id=?').get('pvp-rematch-'+p.whiteGameId+'-'+p.blackGameId)).toEqual({n:1});
+      c.ws.close();
+    } finally {reopened.close();}
+  });
+  it('durably declines an offer and rejects a stale accept',async()=>{
+    const {p,a,b}=await finish('rematch-decline');
+    const {applyPvpRematch}=await import('../src/chess/pvpRematch.js');
+    a.ws.send(JSON.stringify({type:'offer_rematch'}));
+    await wait(()=>b.messages.some(m=>m.type==='rematch_offered'));
+    b.ws.send(JSON.stringify({type:'decline_rematch'}));
+    await wait(()=>a.messages.some(m=>m.type==='rematch_declined'));
+    const reopened=new Database(process.env.DB_PATH!);
+    try {
+      expect(applyPvpRematch(reopened,origin(p),2,'accept')).toEqual({kind:'none'});
+      expect(applyPvpRematch(reopened,origin(p),1,'read')).toEqual({kind:'none'});
+    } finally {reopened.close();}
+    a.ws.close();b.ws.close();
   });
 });
