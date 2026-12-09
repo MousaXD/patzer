@@ -51,7 +51,7 @@ try {
     if (legacy) {
       const db = new Database(file);
       db.pragma('foreign_keys=OFF');
-      db.exec('DROP TABLE personal_practice_events; DROP TABLE personal_practice_legacy_snapshots');
+      db.exec('DROP TABLE personal_practice_events; DROP TABLE personal_practice_legacy_snapshots; DROP TABLE tactics_daily_completions; DROP TABLE tactics_daily_assignments; DROP TABLE tactics_study_calendar; DROP TABLE tactics_practice_receipts; ALTER TABLE mcp_read_grants DROP COLUMN learning_reads');
       db.exec('DROP TRIGGER trg_games_notes_revision; DROP TRIGGER trg_games_notes_delete; DROP TRIGGER trg_games_notes_insert; DROP TABLE deleted_game_note_floors; ALTER TABLE games DROP COLUMN notes_revision');
       db.exec('DROP TRIGGER trg_games_identity_insert; DROP TRIGGER trg_games_identity_delete; DROP TRIGGER trg_games_source_kind_revision; DROP TABLE deleted_game_identity_floors; DROP TRIGGER trg_games_source_revision; DROP TRIGGER trg_games_owner_revision; DROP TRIGGER trg_games_pair_identity_revision; DROP TABLE finished_analysis_jobs; DROP TRIGGER trg_analysis_epoch_insert; DROP TRIGGER trg_analysis_epoch_update; DROP TRIGGER trg_analysis_epoch_delete; DROP TRIGGER trg_profile_link_floor_delete; DROP TRIGGER trg_profile_link_floor_insert; DROP TABLE profile_link_floors; DROP TABLE history_import_lichess_receipts; DROP TABLE history_import_lichess_ranges; DROP TABLE provider_import_waiters; DROP TABLE provider_import_dispatch; DROP TABLE durable_analysis_owner_backoff; DROP TABLE history_import_months; DROP TABLE provider_import_turns; DROP TABLE provider_import_owner_service; DROP TABLE history_import_jobs; DROP TABLE automatic_import_jobs; DROP TABLE provider_import_leases; DROP TRIGGER trg_profiles_mcp_import_delete; DROP TRIGGER trg_profiles_mcp_import_link_revision; DROP TABLE analysis_personal_summaries; DROP TABLE mcp_import_grants');
       for (const [table, column] of [['profiles', 'mcp_import_link_revision'], ['games', 'analysis_epoch'], ['games', 'source_revision'], ['analyses', 'source_hash'],
@@ -123,6 +123,20 @@ try {
   assert.deepEqual(practiceDb.prepare('SELECT * FROM personal_practice_events').all(),retainedEvents);
   assert.deepEqual(practiceDb.prepare('SELECT * FROM puzzle_attempts ORDER BY id').all(),oldPractice);practiceDb.close();
   console.log('PASS: practice-event migration retains legacy rows without inventing events; new observations survive restart');
+  const dailyFile=join(scratch,'daily-upgrade.db');seed(dailyFile);
+  let dailyDb=new Database(dailyFile);
+  dailyDb.exec('DROP TABLE tactics_daily_completions; DROP TABLE tactics_daily_assignments; DROP TABLE tactics_study_calendar; DROP TABLE tactics_practice_receipts; ALTER TABLE mcp_read_grants DROP COLUMN learning_reads');
+  dailyDb.prepare("INSERT INTO tactics_attempts(user_id,puzzle_id,solved,rating_before,rating_after,daily_on) VALUES(1,'legacy',1,1200,1210,'2026-12-08')").run();
+  const legacyDaily=dailyDb.prepare('SELECT * FROM tactics_attempts').all();dailyDb.close();
+  const dailyBoot=()=>run(['--input-type=module','-e',"const {db}=await import('./server/dist/db.js');db.close();"],{DB_PATH:dailyFile});
+  dailyBoot();dailyDb=new Database(dailyFile);
+  assert.deepEqual(dailyDb.prepare('SELECT * FROM tactics_attempts').all(),legacyDaily);
+  assert.equal(dailyDb.prepare('SELECT COUNT(*) AS n FROM tactics_daily_completions').get().n,0);
+  dailyDb.prepare("INSERT INTO tactics_study_calendar(user_id,timezone) VALUES(1,'Asia/Dubai')").run();dailyDb.close();
+  dailyBoot();dailyDb=new Database(dailyFile);
+  assert.deepEqual(dailyDb.prepare('SELECT * FROM tactics_attempts').all(),legacyDaily);
+  assert.equal(dailyDb.prepare('SELECT timezone FROM tactics_study_calendar WHERE user_id=1').get().timezone,'Asia/Dubai');dailyDb.close();
+  console.log('PASS: legacy rated daily history remains unchanged; new calendar survives restart');
   const malformed = join(scratch, 'malformed.db');
   seed(malformed);
   let db = new Database(malformed);

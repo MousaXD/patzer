@@ -1,5 +1,5 @@
 import { searchHistoryPrefixDigests } from './searchHistory.js';
-import { Chess } from 'chess.js';
+import { Chess, type Square } from 'chess.js';
 import {
   BOOK_PLIES, CLASSIFICATION_ORDER, SCORING_VERSION, classifyByWpDrop,
   cpLossForPly, cpToWinPct, normalizeEval, refineClassification, winDropForPly,
@@ -80,13 +80,27 @@ export function parseAnalysisPayload(row: AnalysisPayloadRow): unknown {
 // Bounded by the admitted move array and retained only for this validation.
 // Cache immutable facts, never a board mutated by PV replay. Preserve the
 // same chess.js legal move and terminal semantics, including legacy rules.
+/** Legacy classification needs only zero, one or more-than-one legal
+ * moves, not SAN for every legal move. Prefer the recorded mover's square,
+ * then scan other own pieces until the distinction is established. Public
+ * chess.js legal move generation is still used; no pseudo-legal shortcut. */
+export function legalMultiplicity(board:Chess,hint?:Square):0|1|2 {
+  let count=hint?board.moves({square:hint}).length:0;
+  if(count>=2)return 2;
+  for(const rank of board.board())for(const piece of rank){
+    if(!piece||piece.color!==board.turn()||piece.square===hint)continue;
+    count+=board.moves({square:piece.square}).length;
+    if(count>=2)return 2;
+  }
+  return count===1?1:0;
+}
 function positionFacts(includeLegal:boolean){
   const seen=new Map<string,PositionFacts>();
-  return (fen:string):PositionFacts=>{
+  return (fen:string,hint?:Square):PositionFacts=>{
     const existing=seen.get(fen);if(existing)return existing;
     const board=new Chess(fen);
     const legal=includeLegal?new Set(board.moves({verbose:true}).map(m=>m.lan)):undefined;
-    const legalCount=legal?.size??board.moves().length;
+    const legalCount=legal?.size??legalMultiplicity(board,hint);
     const checkmate=legalCount===0&&board.isCheck();
     const stalemate=legalCount===0&&!checkmate;
     const insufficient=board.isInsufficientMaterial();
@@ -97,7 +111,7 @@ function positionFacts(includeLegal:boolean){
 type PositionFacts=Pick<Chess,'isCheckmate'|'isStalemate'|'isInsufficientMaterial'>&{
   legal?:Set<string>;legalCount:number;turn:'w'|'b';
 };
-type FactsFor=(fen:string)=>PositionFacts;
+type FactsFor=(fen:string,hint?:Square)=>PositionFacts;
 
 /** A nullable legacy descriptor is not a claim about a historical engine.
  * New descriptors are bounded and consistent with the recorded timeline. */
@@ -420,7 +434,9 @@ export function validateAnalysisPayload(value: unknown, scoringVersion: number):
     const facts=positionFacts(archived);
     for (let i = 0; i < moves.length; i++) {
       const m = moves[i]!;
-      const legalCount = facts(m.fen_before).legalCount;
+      // Exact FEN/trajectory admission still checks the played move; hint
+      // only affects the order of legal enumeration, never the result.
+      const legalCount = facts(m.fen_before,m.uci.slice(0,2) as Square).legalCount;
       if (!legalLine(m) || !validMate(m.eval_before_cp, m.mate_before, m.fen_before, currentModel,facts)
         || !validMate(m.eval_after_cp, m.mate_after, m.fen_after, currentModel,facts)) return null;
       const previous = moves[i - 1];

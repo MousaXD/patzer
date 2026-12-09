@@ -17,6 +17,9 @@ import { useAuth } from '../state/auth';
 import { soundForMove, inferMoveFlagsFromSan } from '../lib/sounds';
 import { isRightMove, playerOf, positionAt, sanAt, type TacticsPuzzle } from '../lib/tactics';
 import { localDay } from '../lib/openingTrainer';
+import { browserStudyTimezone } from '../lib/tactics';
+import { operationId } from '../lib/operationId';
+import { Chess } from 'chess.js';
 
 interface Stats {
   rating: number;
@@ -27,8 +30,8 @@ interface Stats {
   recent: { solved: boolean; rating: number }[];
   total: number;
 }
-interface Attempt { rated: boolean; rating_before: number; rating_after: number; streak?: number }
-interface Daily { day: string; puzzle: TacticsPuzzle | null; done: { solved: boolean } | null; streak: number }
+interface Attempt { rated: boolean; rating_before: number; rating_after: number; streak?: number; operation_id:string; verification:'canonical_line'|'terminal_mate'|'self_reported'; day?:string;daily_counted?:boolean }
+interface Daily { day: string; timezone?:string; puzzle: TacticsPuzzle | null; done: { solved: boolean } | null; streak: number }
 
 const THEMES = ['mate', 'fork', 'pin', 'discovered', 'sacrifice', 'hanging', 'defence', 'endgame'] as const;
 const STATS_KEY = ['tactics-stats'];
@@ -39,7 +42,7 @@ const DAILY_KEY = ['tactics-daily'];
 // line is done; 'shown': "show me" played the rest for you.
 type Status = 'play' | 'wrong' | 'solved' | 'shown';
 type AttemptSaveState = 'idle' | 'pending' | 'saved' | 'error';
-interface AttemptBody { id: string; solved: boolean; daily?: string }
+interface AttemptBody { id: string; solved: boolean; daily?: string;owner_id:number;operation_id:string;played_line?:string[] }
 
 export default function TacticsPuzzles({ daily = false, onLeaveDaily }: { daily?: boolean; onLeaveDaily?: () => void }) {
   const { t } = useTranslation();
@@ -60,7 +63,9 @@ export default function TacticsPuzzles({ daily = false, onLeaveDaily }: { daily?
     });
   }
   useEffect(() => { setAttemptBusy(false); }, [user?.id, daily, theme, run]);
-  const todayKey = localDay();
+  // Keep the currently displayed assignment while a tab crosses midnight.
+  // A return to the daily page fetches the account's new study day.
+  const [todayKey] = useState(localDay);
   const { data: stats } = useQuery({
     queryKey: [...STATS_KEY, user?.id],
     enabled: user?.id != null,
@@ -68,7 +73,7 @@ export default function TacticsPuzzles({ daily = false, onLeaveDaily }: { daily?
   });
   const { data: today, isLoading: dailyLoading, isError: dailyError, refetch: retryDaily } = useQuery({
     queryKey: ['tactics-daily-play', user?.id, todayKey, run],
-    queryFn: () => api.get<Daily>(`/api/tactics/daily?today=${todayKey}`),
+    queryFn: () => api.get<Daily>(`/api/tactics/daily?today=${todayKey}&timezone=${encodeURIComponent(browserStudyTimezone())}`),
     enabled: daily && user?.id != null,
     staleTime: Infinity,
     gcTime: 0,
@@ -107,6 +112,7 @@ export default function TacticsPuzzles({ daily = false, onLeaveDaily }: { daily?
             <button onClick={onLeaveDaily} className="underline-offset-2 hover:underline">{t('train.puzzles.daily.more')}</button>
           </div>
         </div>
+        {today.timezone&&<p className="px-1 text-xs text-chesscom-500">{t('train.puzzles.studyCalendar',{defaultValue:'Study day {{day}} · {{zone}} (fixed account timezone)',day:today.day,zone:today.timezone})}</p>}
         {today.done && <div className="px-1 text-xs text-chesscom-500">{t('train.puzzles.daily.already')}</div>}
         {!today.puzzle && (
           <div className="card flex flex-col items-center gap-2 p-10 text-center">
@@ -115,7 +121,7 @@ export default function TacticsPuzzles({ daily = false, onLeaveDaily }: { daily?
           </div>
         )}
         {today.puzzle && (
-          <Puzzle key={`${user?.id}:${today.puzzle.id}-${run}`} puzzle={today.puzzle} stats={stats ?? null} daily={today.day}
+          <Puzzle key={`${user?.id}:${today.day}:${today.puzzle.id}-${run}`} puzzle={today.puzzle} stats={stats ?? null} daily={today.day}
             onNext={() => onLeaveDaily?.()} onLeaveUnsaved={() => { skipUnsaved(today.puzzle!.id); onLeaveDaily?.(); }}
             onBusyChange={setAttemptBusy} />
         )}
@@ -205,6 +211,7 @@ function Puzzle({ puzzle, stats, daily, onNext, onLeaveUnsaved, onBusyChange }: 
   const [clean, setClean] = useState(true);
   const [hint, setHint] = useState<'none' | 'piece' | 'move'>('none');
   const [result, setResult] = useState<Attempt | null>(null);
+  const [alternate,setAlternate]=useState<{fen:string;lastMove:[string,string];turn:'white'|'black'}|null>(null);
   const [boardKey, setBoardKey] = useState(0);
   const [saveState, setSaveState] = useState<AttemptSaveState>('idle');
   const attemptRef = useRef<AttemptBody | null>(null);
@@ -234,29 +241,33 @@ function Puzzle({ puzzle, stats, daily, onNext, onLeaveUnsaved, onBusyChange }: 
     return () => window.removeEventListener('beforeunload', warn);
   }, [unsaved]);
 
-  const pos = useMemo(() => positionAt(puzzle, n), [puzzle, n]);
-  const done = n >= puzzle.moves.length;
+  const canonicalPos = useMemo(() => positionAt(puzzle, n), [puzzle, n]);
+  const pos=alternate??canonicalPos;
+  const done = n >= puzzle.moves.length||alternate!==null;
   const yourTurn = !done && n % 2 === 1 && (status === 'play' || status === 'wrong');
 
   function persist(body: AttemptBody) {
+    if(!mountedRef.current||useAuth.getState().user?.id!==body.owner_id)return;
     setSaveState('pending');
     onBusyChange(true);
     void api.post<Attempt>('/api/tactics/attempt', body)
       .then((r) => {
-        if (!mountedRef.current) return;
+        if (!mountedRef.current||useAuth.getState().user?.id!==body.owner_id) return;
+        if(r?.operation_id!==body.operation_id||typeof r.rated!=='boolean'||!Number.isFinite(r.rating_before)||!Number.isFinite(r.rating_after)||!['canonical_line','terminal_mate','self_reported'].includes(r.verification)||(body.daily!==undefined&&(r.day!==body.daily||typeof r.daily_counted!=='boolean')))throw Error('missing_acknowledgement');
         setResult(r);
         setSaveState('saved');
         onBusyChange(false);
         void qc.invalidateQueries({ queryKey: STATS_KEY });
         if (daily) void qc.invalidateQueries({ queryKey: DAILY_KEY });
+        void qc.invalidateQueries({queryKey:['plan',body.owner_id]});
       })
-      .catch(() => { if (mountedRef.current) setSaveState('error'); });
+      .catch(() => { if (mountedRef.current&&useAuth.getState().user?.id===body.owner_id) setSaveState('error'); });
   }
-  function send(solved: boolean) {
+  function send(solved: boolean,played_line?:string[]) {
     // The first try is the only rated one. Retry must resend that *same*
     // result, even if the player found the full line after a failed request.
-    if (attemptRef.current) return;
-    const body: AttemptBody = { id: puzzle.id, solved, ...(daily ? { daily } : {}) };
+    if (attemptRef.current||!user||useAuth.getState().user?.id!==user.id) return;
+    const body: AttemptBody = { id: puzzle.id, solved, owner_id:user.id,operation_id:operationId(),...(played_line?{played_line}:{}), ...(daily ? { daily } : {}) };
     attemptRef.current = body;
     persist(body);
   }
@@ -297,13 +308,22 @@ function Puzzle({ puzzle, stats, daily, onNext, onLeaveUnsaved, onBusyChange }: 
   function onMove(uci: string) {
     if (!yourTurn) { setBoardKey((k) => k + 1); return; }
     if (isRightMove(puzzle, n, uci)) {
+      const board=new Chess(pos.fen);
+      const want=puzzle.moves[n]!;
+      const played=board.move({from:uci.slice(0,2),to:uci.slice(2,4),promotion:uci.slice(4)|| (want.length===5&&uci===want.slice(0,4)&&want.endsWith('q')?'q':undefined)});
+      if(played.lan!==want){
+        setAlternate({fen:board.fen(),lastMove:[played.from,played.to],turn:board.turn()==='w'?'white':'black'});
+        soundForMove(inferMoveFlagsFromSan(played.san));setHint('none');setStatus('solved');
+        if(clean)send(true,[...puzzle.moves.slice(0,n),played.lan]);
+        return;
+      }
       soundForMove(inferMoveFlagsFromSan(sanAt(puzzle, n)));
       setHint('none');
       setStatus('play');
       if (n + 1 >= puzzle.moves.length) {
         setN(puzzle.moves.length);
         setStatus('solved');
-        if (clean) send(true);
+        if (clean) send(true,[...puzzle.moves]);
       } else {
         setN(n + 1);
       }
@@ -387,6 +407,8 @@ function Puzzle({ puzzle, stats, daily, onNext, onLeaveUnsaved, onBusyChange }: 
               <Check className="mt-0.5 h-4 w-4 shrink-0 text-board-dark" /> {clean || saveState !== 'saved' ? t('train.puzzles.solved') : t('train.puzzles.solvedLate')}
             </div>
           )}
+          {alternate&&<p role="status" className="mt-1 text-xs text-chesscom-500">{t('train.puzzles.alternateMate',{defaultValue:'You found another checkmate. Your actual ending position is shown.'})}</p>}
+          {daily&&result&&result.daily_counted===false&&<p role="status" className="mt-1 text-xs text-chesscom-500">{t('train.puzzles.dailyAlreadyCounted',{defaultValue:'This study day already has a recorded result.'})}</p>}
           {status === 'shown' && (
             <div className="flex items-start gap-2 text-sm text-chesscom-700 dark:text-chesscom-200">
               <Eye className="mt-0.5 h-4 w-4 shrink-0 text-gold-600" /> {done ? t('train.puzzles.shownDone') : t('train.puzzles.showing')}

@@ -33,15 +33,14 @@ export function playerOf(p: TacticsPuzzle): 'white' | 'black' {
   return new Chess(p.fen).turn() === 'w' ? 'black' : 'white';
 }
 
-/** Is `uci` right as move `n` of the line? The line's move is, and — like on
- *  Lichess — on the last move any checkmate counts too. */
+/** A legal terminal mate is a distinct success, not a canonical continuation. */
 export function isRightMove(p: TacticsPuzzle, n: number, uci: string): boolean {
   const want = p.moves[n];
   if (!want) return false;
   if (uci === want) return true;
   // The board sends a promotion with its piece; a missing one means a queen.
   if (want.length === 5 && uci.length === 4 && want.endsWith('q') && uci === want.slice(0, 4)) return true;
-  if (n !== p.moves.length - 1) return false;
+  if (n % 2 !== 1) return false;
   const chess = new Chess(positionAt(p, n).fen);
   try {
     play(chess, uci);
@@ -49,6 +48,10 @@ export function isRightMove(p: TacticsPuzzle, n: number, uci: string): boolean {
     return false;
   }
   return chess.isCheckmate();
+}
+
+export function browserStudyTimezone():string {
+  return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
 }
 
 /** SAN of move `n` of the line, for "the solution was …". */

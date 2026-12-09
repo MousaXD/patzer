@@ -1,5 +1,9 @@
 import { accuracyCoverage } from '../chess/currentUserAnalysis.js';
 import { Hono } from 'hono';
+import { readGrantUser } from '../mcp/grants.js';
+import { lifetimeInsights } from './insightsV2.js';
+import { personalPracticeStats } from './train.js';
+import { studyDay,studyTimezone,dailyDone,dailyStreak,statsOf } from '../chess/tactics.js';
 import { db } from '../db.js';
 import { requireAuth } from '../auth/middleware.js';
 import { admitStoredAnalysis } from '../chess/analysisSource.js';
@@ -16,6 +20,37 @@ router.use('*', async (c, next) => {
 });
 const envelope = { schema_version: 1, scope: 'completed_saved_games', score_perspective: 'white' };
 const safeId = (s: string) => /^[1-9]\d*$/.test(s) && Number.isSafeInteger(Number(s)) ? Number(s) : null;
+
+// Explicitly consented, bounded aggregate read. Never assign a daily puzzle,
+// seed goals, run an engine, or return private notes / game positions.
+router.get('/learning',c=>{
+  return db.transaction(()=>{
+    const grant=readGrantUser(c);
+    if(!grant?.learning_reads||grant.user.id!==c.get('user').id)return c.json({error:'unauthorized'},401);
+    if(Object.keys(c.req.query()).length)return c.json({error:'invalid_input'},400);
+    const owner=grant.user.id;
+    const size=db.prepare(`SELECT COUNT(*) AS games,COUNT(a.game_id) AS analyses,
+      COALESCE(SUM(length(CAST(g.pgn AS BLOB))+COALESCE(length(CAST(a.moves_json AS BLOB)),0)+
+      COALESCE(length(CAST(a.key_moments_json AS BLOB)),0)+COALESCE(length(CAST(a.phase_split_json AS BLOB)),0)+
+      COALESCE(length(CAST(a.engine_provenance_json AS BLOB)),0)),0) AS bytes
+      FROM games g LEFT JOIN analyses a ON a.game_id=g.id WHERE g.user_id=?`).get(owner) as {games:number;analyses:number;bytes:number};
+    if(size.games>2000||size.analyses>300||size.bytes>32*1024*1024)return c.json({error:'learning_scope_limit'},413);
+    for(const table of ['rating_history','puzzle_attempts','personal_practice_events','personal_practice_legacy_snapshots','tactics_attempts','tactics_daily_completions'] as const){
+      const row=db.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE user_id=?`).get(owner) as {n:number};
+      if(row.n>5000)return c.json({error:'learning_scope_limit'},413);
+    }
+    const timezone=studyTimezone(owner),day=studyDay(timezone??'UTC');
+    const insights=lifetimeInsights(owner),practice=personalPracticeStats(owner,day),tactics=statsOf(owner);
+    const payload={schema_version:1,scope:'owner_learning_aggregates',study_day:day,study_timezone:timezone,
+      insights:{games_total:insights.games_total,games_eligible:insights.games_eligible,games_analyzed:insights.games_analyzed,
+        time_class_stats:insights.time_class_stats,opening_repertoire:insights.opening_repertoire.map(({name,...row})=>row),
+        phase_accuracy:insights.phase_accuracy,phase_samples:insights.phase_samples,move_quality:insights.move_quality.counts,mistake_taxonomy:insights.mistake_taxonomy},
+      personal_practice:{current_total:practice.current_total,current_solved:practice.current_solved,current_accuracy:practice.current_accuracy,due:practice.due,outdated_attempts:practice.outdated_attempts,practice_events:practice.practice_events,legacy_practice_snapshots:practice.legacy_practice_snapshots},
+      tactics:{rating:tactics.rating,provisional:tactics.provisional,played:tactics.played,solved:tactics.solved,daily_done:dailyDone(owner,day),daily_streak:dailyStreak(owner,day)}};
+    if(Buffer.byteLength(JSON.stringify(payload))>65536)return c.json({error:'learning_scope_limit'},413);
+    return c.json(payload);
+  })();
+});
 
 router.get('/games', (c) => {
   const raw = c.req.query('limit') ?? '20';

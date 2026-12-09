@@ -12,7 +12,9 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { requireAuth } from '../auth/middleware.js';
-import { THEME_FILTERS, dailyDone, dailyPuzzle, dailyStreak, nextPuzzle, recordAttempt, statsOf } from '../chess/tactics.js';
+import { sessionBelongsTo } from '../auth/sessions.js';
+import { db } from '../db.js';
+import { THEME_FILTERS, dailyDone, dailyPuzzle, dailyStreak, nextPuzzle, recordAttempt, statsOf, studyTimezone, studyDay, recordTacticsCommand } from '../chess/tactics.js';
 import { dayOf } from '../chess/openingTrainer.js';
 
 const router = new Hono();
@@ -42,13 +44,32 @@ const attemptSchema = z.object({
   solved: z.boolean(),
   /** The browser's calendar day, when this is the puzzle of the day. */
   daily: z.string().max(10).optional(),
+  owner_id:z.number().int().positive().safe().optional(),
+  operation_id:z.string().uuid().optional(),
+  played_line:z.array(z.string().regex(/^[a-h][1-8][a-h][1-8][qrbn]?$/)).min(2).max(64).optional(),
 });
 
 router.post('/attempt', async (c) => {
   const me = c.get('user');
   const parsed = attemptSchema.safeParse(await c.req.json().catch(() => ({})));
   if (!parsed.success) return c.json({ error: 'invalid_input' }, 400);
-  const day = parsed.data.daily !== undefined ? dayOf(parsed.data.daily) : null;
+  const {owner_id,operation_id,...input}=parsed.data;
+  if(owner_id!==undefined&&owner_id!==me.id)return c.json({error:'account_changed'},409);
+  if(input.daily!==undefined&&!/^\d{4}-\d{2}-\d{2}$/.test(input.daily))return c.json({error:'invalid_input'},400);
+  return db.transaction(()=>{
+  const cookie=c.get('authenticatedCookie');
+  if(!cookie||!sessionBelongsTo(cookie,me.id))return c.json({error:'unauthorized'},401);
+  if(operation_id){
+    if(owner_id===undefined)return c.json({error:'invalid_input'},400);
+    const result=recordTacticsCommand(me.id,{...input,owner_id,operation_id});
+    return c.json(result.body,result.status as 200|400|404|409);
+  }
+  if(input.played_line||owner_id!==undefined)return c.json({error:'invalid_input'},400);
+  // Old clients retain ordinary rating behavior, but must reload to submit
+  // daily credit once the account has adopted a fixed study calendar.
+  if(input.daily!==undefined&&studyTimezone(me.id))return c.json({error:'daily_client_update_required'},409);
+  const day = input.daily !== undefined ? dayOf(input.daily) : null;
+  if(day!==null&&day!==input.daily)return c.json({error:'daily_assignment_stale'},409);
   const result = recordAttempt(me.id, parsed.data.id, parsed.data.solved, day);
   if (!result) return c.json({ error: 'not_found' }, 404);
   return c.json({
@@ -57,12 +78,21 @@ router.post('/attempt', async (c) => {
     rating_after: Math.round(result.rating_after),
     ...(day ? { streak: dailyStreak(me.id, day) } : {}),
   });
+  }).immediate();
 });
 
 router.get('/daily', (c) => {
   const me = c.get('user');
-  const day = dayOf(c.req.query('today') ?? null);
-  return c.json({ day, puzzle: dailyPuzzle(me.id, day), done: dailyDone(me.id, day), streak: dailyStreak(me.id, day) });
+  const requested=c.req.query('timezone');
+  if(requested!==undefined&&(!requested||requested.length>128))return c.json({error:'invalid_timezone'},400);
+  return db.transaction(()=>{
+    const cookie=c.get('authenticatedCookie');
+    if(!cookie||!sessionBelongsTo(cookie,me.id))return c.json({error:'unauthorized'},401);
+    let timezone:string|null;
+    try{timezone=studyTimezone(me.id,requested);}catch{return c.json({error:'invalid_timezone'},400);}
+    const day = timezone?studyDay(timezone):dayOf(c.req.query('today') ?? null);
+    return c.json({ day, timezone:timezone??'UTC', puzzle: dailyPuzzle(me.id, day,timezone??'UTC'), done: dailyDone(me.id, day), streak: dailyStreak(me.id, day) });
+  }).immediate();
 });
 
 router.get('/stats', (c) => {

@@ -18,7 +18,7 @@ router.get('/identity', (c) => {
   const grant=readGrantUser(c);
   if(!grant)return c.json({error:'unauthorized'},401);
   const {id,username}=grant.user;
-  return c.json({user:{id,username},scope:grant.scope,...(grant.provider?{provider:grant.provider}:{})});
+  return c.json({user:{id,username},scope:grant.scope,...(grant.learning_reads?{learning_reads:true}:{}),...(grant.provider?{provider:grant.provider}:{})});
 });
 
 const issueSchema = z.object({
@@ -26,6 +26,7 @@ const issueSchema = z.object({
   scope: z.enum(['cached_game_reads', 'local_analysis','local_public_imports']).default('cached_game_reads'),
   provider:z.enum(['chesscom','lichess']).optional(),
   confirm_imports:z.literal(true).optional(),
+  include_learning:z.literal(true).optional(),
 }).strict();
 
 router.post('/', async (c) => {
@@ -34,6 +35,7 @@ router.post('/', async (c) => {
   if (origin && origin !== new URL(c.req.url).origin) return c.json({ error: 'origin_not_allowed' }, 403);
   const parsed = issueSchema.safeParse(await c.req.json().catch(() => null));
   if (!parsed.success) return c.json({ error: 'invalid_input' }, 400);
+  if(parsed.data.include_learning&&parsed.data.scope!=='cached_game_reads')return c.json({error:'invalid_input'},400);
   if (parsed.data.scope === 'local_analysis' && !localComputeEnabled()) return c.json({ error: 'local_mcp_compute_unavailable' }, 403);
   if(parsed.data.scope==='local_public_imports') {
     if(!localImportEnabled()) return c.json({error:'local_mcp_imports_unavailable'},403);
@@ -42,7 +44,7 @@ router.post('/', async (c) => {
     return grant?c.json(grant,201):c.json({error:'import_grant_unavailable'},409);
   }
   if(parsed.data.provider!==undefined || parsed.data.confirm_imports!==undefined) return c.json({error:'invalid_input'},400);
-  const grant = issueReadGrant(getCookie(c, SESSION_COOKIE_NAME), c.get('user').id, parsed.data.expires_in, parsed.data.scope);
+  const grant = issueReadGrant(getCookie(c, SESSION_COOKIE_NAME), c.get('user').id, parsed.data.expires_in, parsed.data.scope,parsed.data.include_learning===true);
   if (!grant) return c.json({ error: 'unauthorized' }, 401);
   // Only this response contains the raw credential.
   return c.json(grant, 201);

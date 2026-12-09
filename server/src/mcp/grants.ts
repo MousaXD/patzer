@@ -59,7 +59,7 @@ export function directLocalMcpRequest(c: Context): boolean {
 }
 
 export function isGrantReadRoute(method: string, path: string): boolean {
-  return method === 'GET' && (path === '/api/mcp-read/games' || path === '/api/mcp-grants/identity'
+  return method === 'GET' && (path === '/api/mcp-read/games' || path === '/api/mcp-read/learning' || path === '/api/mcp-grants/identity'
     || /^\/api\/mcp-read\/games\/[1-9]\d*(?:\/review)?$/.test(path));
 }
 export function isGrantComputeRoute(method: string, path: string): boolean {
@@ -72,7 +72,8 @@ function digest(raw: string): string {
   return createHmac('sha256', config.sessionSecret).update('mcp-read-grant\0').update(raw).digest('hex');
 }
 
-export function issueReadGrant(signedSession: string | undefined, ownerId: number, seconds: number, scope: GrantScope = 'cached_game_reads') {
+export function issueReadGrant(signedSession: string | undefined, ownerId: number, seconds: number, scope: GrantScope = 'cached_game_reads', includeLearning=false) {
+  if(includeLearning&&scope!=='cached_game_reads')return null;
   if (scope !== 'cached_game_reads' && (scope !== 'local_analysis' || !localComputeEnabled())) return null;
   if (!Number.isSafeInteger(seconds) || seconds < 1 || seconds > MAX_GRANT_SECONDS) return null;
   // Verify the signed cookie through the normal session authority before
@@ -89,9 +90,9 @@ export function issueReadGrant(signedSession: string | undefined, ownerId: numbe
     if (!Number.isFinite(expires.getTime())) return null;
     const raw = 'patzer_mcp_' + randomBytes(32).toString('hex');
     const expires_at = expires.toISOString();
-    const id = Number(db.prepare(`INSERT INTO mcp_read_grants (token_hash, owner_id, session_token, expires_at, scope)
-      VALUES (?, ?, ?, ?, ?)`).run(digest(raw), ownerId, sessionToken, expires_at, scope).lastInsertRowid);
-    return { id, grant: raw, owner_id: ownerId, expires_at, scope };
+    const id = Number(db.prepare(`INSERT INTO mcp_read_grants (token_hash, owner_id, session_token, expires_at, scope, learning_reads)
+      VALUES (?, ?, ?, ?, ?, ?)`).run(digest(raw), ownerId, sessionToken, expires_at, scope, Number(includeLearning)).lastInsertRowid);
+    return { id, grant: raw, owner_id: ownerId, expires_at, scope, ...(includeLearning?{learning_reads:true}:{}) };
   })();
 }
 
@@ -123,7 +124,7 @@ export function revokeReadGrant(ownerId: number, id: number): boolean {
 
 /** Validate without refreshing the browser's idle lifetime. The grant is
  * usable only while the original browser session remains valid. */
-export function readGrantUser(c: Context): { user: AuthedUser; scope: GrantScope; provider?: ImportProvider } | null {
+export function readGrantUser(c: Context): { user: AuthedUser; scope: GrantScope; provider?: ImportProvider; learning_reads?:true } | null {
   const read = isGrantReadRoute(c.req.method, c.req.path);
   const compute = isGrantComputeRoute(c.req.method, c.req.path);
   const importing=isGrantImportRoute(c.req.method,c.req.path);
@@ -146,7 +147,7 @@ export function readGrantUser(c: Context): { user: AuthedUser; scope: GrantScope
     return profile?{user:{...account,role:'user' as const,profile},scope:'local_public_imports' as const,provider}:null;
   })();
   if (!raw || !tokenPattern.test(raw)) return null;
-  const user = db.prepare(`SELECT u.id, u.username, u.role, u.created_at, g.scope
+  const user = db.prepare(`SELECT u.id, u.username, u.role, u.created_at, g.scope,g.learning_reads
     FROM mcp_read_grants g
     JOIN sessions s ON s.token = g.session_token AND s.user_id = g.owner_id
     JOIN users u ON u.id = g.owner_id
@@ -154,13 +155,14 @@ export function readGrantUser(c: Context): { user: AuthedUser; scope: GrantScope
       AND datetime(g.expires_at) > datetime('now')
       AND datetime(s.expires_at) > datetime('now')
       AND datetime(s.last_active_at) > datetime('now','-7 days')`)
-    .get(digest(raw)) as (User & { scope: GrantScope }) | undefined;
+    .get(digest(raw)) as (User & { scope: GrantScope; learning_reads:number }) | undefined;
   if (!user) return null;
-  const { scope, ...account } = user;
+  const { scope, learning_reads, ...account } = user;
+  if(c.req.path==='/api/mcp-read/learning'&&(scope!=='cached_game_reads'||learning_reads!==1))return null;
   if (scope !== 'cached_game_reads' && scope !== 'local_analysis') return null;
   const identity = c.req.method === 'GET' && c.req.path === '/api/mcp-grants/identity';
   if (scope === 'local_analysis' && (!localComputeEnabled() || (!compute && !identity))) return null;
   if (scope === 'cached_game_reads' && !read) return null;
   const profile = db.prepare('SELECT * FROM profiles WHERE user_id = ?').get(user.id) as Profile | undefined;
-  return profile ? { user: { ...account, role: 'user', profile }, scope } : null;
+  return profile ? { user: { ...account, role: 'user', profile }, scope,...(learning_reads===1&&scope==='cached_game_reads'?{learning_reads:true as const}:{}) } : null;
 }

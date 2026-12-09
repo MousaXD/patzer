@@ -136,6 +136,7 @@ function ensureColumn(table: string, col: string, def: string) {
   return false;
 }
 ensureColumn('mcp_read_grants', 'scope', "TEXT NOT NULL DEFAULT 'cached_game_reads' CHECK(scope IN ('cached_game_reads','local_analysis'))");
+ensureColumn('mcp_read_grants','learning_reads','INTEGER NOT NULL DEFAULT 0 CHECK(learning_reads IN (0,1))');
 ensureColumn('analyses', 'estimated_elo_white', 'INTEGER');
 ensureColumn('analyses', 'estimated_elo_black', 'INTEGER');
 // scoring_version lets us silently re-run analyses when the classifier or
@@ -429,6 +430,10 @@ db.exec(`CREATE TABLE IF NOT EXISTS personal_practice_events (
 )`);
 db.exec(`CREATE INDEX IF NOT EXISTS idx_personal_practice_events_user ON personal_practice_events(user_id,created_at,id)`);
 db.exec(`CREATE INDEX IF NOT EXISTS idx_personal_practice_events_identity ON personal_practice_events(user_id,game_id,ply,id DESC)`);
+// Preserve the previous verification column for old rows; the optional
+// alternative proof distinguishes a checked position from a full solution.
+ensureColumn('personal_practice_events','alternative_kind','TEXT');
+ensureColumn('personal_practice_events','alternative_evidence_json','TEXT');
 // Preserve displaced pre-ledger queue states without inventing historical
 // analysis stamps or claiming that they were individually verified events.
 db.exec(`CREATE TABLE IF NOT EXISTS personal_practice_legacy_snapshots (
@@ -515,6 +520,47 @@ db.exec(`CREATE INDEX IF NOT EXISTS idx_tactics_attempts_user ON tactics_attempt
 // The puzzle of the day (Home card): the calendar day an attempt was the
 // daily puzzle on. Days in a row with one make the streak.
 ensureColumn('tactics_attempts', 'daily_on', 'TEXT');
+// The first explicitly supplied study timezone is retained across travel.
+// Assignment and completion are separate from the immutable first-rated try.
+db.exec(`CREATE TABLE IF NOT EXISTS tactics_study_calendar (
+  user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  timezone TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS tactics_daily_assignments (
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  day TEXT NOT NULL,
+  timezone TEXT NOT NULL,
+  cutoff_utc TEXT NOT NULL,
+  selection_rating REAL NOT NULL,
+  eligible_count INTEGER NOT NULL,
+  puzzle_json TEXT,
+  assigned_at TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY(user_id,day)
+);
+CREATE TABLE IF NOT EXISTS tactics_daily_completions (
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  day TEXT NOT NULL,
+  puzzle_id TEXT NOT NULL,
+  solved INTEGER NOT NULL CHECK(solved IN (0,1)),
+  verification TEXT NOT NULL,
+  operation_id TEXT NOT NULL,
+  completed_at TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY(user_id,day),
+  FOREIGN KEY(user_id,day) REFERENCES tactics_daily_assignments(user_id,day) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS tactics_practice_receipts (
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  operation_id TEXT NOT NULL,
+  request_hash TEXT NOT NULL,
+  puzzle_id TEXT NOT NULL,
+  day TEXT,
+  solved INTEGER NOT NULL CHECK(solved IN (0,1)),
+  played_line_json TEXT,
+  verification TEXT NOT NULL,
+  result_json TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY(user_id,operation_id)
+);`);
 db.exec(`CREATE TABLE IF NOT EXISTS tactics_ratings (
   user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
   rating REAL NOT NULL,

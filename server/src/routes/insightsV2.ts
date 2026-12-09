@@ -36,15 +36,14 @@ interface AnalysisRow extends UserAnalysisRow {
 /** How many of your brilliant moves the page lists. */
 const BRILLIANT_LIST = 10;
 
-router.get('/', (c) => {
-  const me = c.get('user');
-  const payload = db.transaction(() => {
+export function lifetimeInsights(userId:number) {
+  return db.transaction(() => {
 
     const gamesTotal = db.prepare(`
       SELECT COUNT(*) AS total,
              COALESCE(SUM(CASE WHEN start_fen IS NULL THEN 1 ELSE 0 END), 0) AS eligible
       FROM games WHERE user_id = ?
-    `).get(me.id) as { total: number; eligible: number };
+    `).get(userId) as { total: number; eligible: number };
 
     // Activity heatmap — last 365 days. Aggregated server-side so the wire
     // payload is at most ~365 rows even on heavy users.
@@ -58,7 +57,7 @@ router.get('/', (c) => {
         AND substr(end_time, 1, 10) BETWEEN date('now','-364 days') AND date('now')
       GROUP BY day
       ORDER BY day ASC
-    `).all(me.id) as DayRow[];
+    `).all(userId) as DayRow[];
 
     // Bound the wire and Node heap, without dropping the real first/last
     // rating, global extrema or lifetime count. Each consecutive index
@@ -86,7 +85,7 @@ router.get('/', (c) => {
       )
       SELECT time_class,strftime('%Y-%m-%dT%H:%M:%fZ',created_at) AS created_at,rating_after,n FROM ranked
       WHERE lo=1 OR hi=1 ORDER BY time_class,rn
-    `).iterate(me.id) as IterableIterator<{time_class:string;created_at:string;rating_after:number;n:number}>;
+    `).iterate(userId) as IterableIterator<{time_class:string;created_at:string;rating_after:number;n:number}>;
     for (const r of rowsForRating) {
       trajectory[r.time_class]!.push({t:r.created_at,r:Math.round(r.rating_after)});
       rating_trajectory_counts[r.time_class]=r.n;
@@ -106,7 +105,7 @@ router.get('/', (c) => {
       FROM games g
       WHERE g.user_id = ? AND g.start_fen IS NULL
       GROUP BY COALESCE(NULLIF(g.time_class, ''), 'other')
-    `).all(me.id) as TcRow[];
+    `).all(userId) as TcRow[];
     const time_class_stats: Record<string, { games: number; results_known:number; other_results:number; analyzed_games: number; accuracy_games: number; wins: number; draws: number; losses: number; avg_accuracy: number | null }> = Object.create(null);
     const timeAccuracySums = new Map<string,number>();
     for (const r of tcRows) {
@@ -133,7 +132,7 @@ router.get('/', (c) => {
       FROM analyses a JOIN games g ON g.id = a.game_id
       WHERE g.user_id = ? AND (${CURRENT_USER_EVIDENCE_SQL}) AND g.start_fen IS NULL
       ORDER BY g.end_time DESC, g.id DESC
-    `).iterate(me.id) as IterableIterator<AnalysisRow>;
+    `).iterate(userId) as IterableIterator<AnalysisRow>;
     let analyzedCount = 0;
     // An analyzed game does not imply a playable *personal* puzzle. A next-step
     // link to personal practice needs an attributable mistake with an actual
@@ -158,7 +157,7 @@ router.get('/', (c) => {
       GROUP BY g.eco, g.user_color
       ORDER BY played DESC, g.eco ASC
       LIMIT 10
-    `).all(me.id) as {
+    `).all(userId) as {
       eco: string; name: string; color: Color; played: number;
       wins: number; draws: number; losses: number;
     }[];
@@ -252,7 +251,7 @@ router.get('/', (c) => {
       move_quality: { counts: quality, brilliant },
     };
   })();
-  return c.json(payload);
-});
+}
+router.get('/',c=>c.json(lifetimeInsights(c.get('user').id)));
 
 export default router;

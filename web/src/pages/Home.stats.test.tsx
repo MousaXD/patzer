@@ -479,9 +479,10 @@ describe('Home statistics failure', () => {
       return Promise.resolve({});
     });
     mount();
-    await waitFor(() => expect(mocks.get.mock.calls.some(([url]) => String(url).endsWith('today=2026-11-10'))).toBe(true));
+    const requestedDay=(url:unknown,day:string)=>{const u=new URL(String(url),'http://fixture');return u.pathname==='/api/tactics/daily'&&u.searchParams.get('today')===day&&!!u.searchParams.get('timezone');};
+    await waitFor(() => expect(mocks.get.mock.calls.some(([url]) => requestedDay(url,'2026-11-10'))).toBe(true));
     mocks.today = '2026-11-11';
     act(() => { window.dispatchEvent(new Event('focus')); });
-    await waitFor(() => expect(mocks.get.mock.calls.some(([url]) => String(url).endsWith('today=2026-11-11'))).toBe(true));
+    await waitFor(() => expect(mocks.get.mock.calls.some(([url]) => requestedDay(url,'2026-11-11'))).toBe(true));
   });
 });

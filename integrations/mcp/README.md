@@ -152,3 +152,7 @@ this tunnel directly from Patzer **Admin → ChatGPT / MCP**. The wizard stores
 runtime credentials once in a mode-600 local file, manages a persistent user
 service, and polls real control-plane tunnel readiness. See
 [`docs/MCP_CONNECTION_WIZARD.md`](../../docs/MCP_CONNECTION_WIZARD.md).
+
+### Optional learning aggregates
+
+For local stdio, explicitly request `include_learning: true` when issuing a new `cached_game_reads` grant, then set `PATZER_MCP_LEARNING_READS=true` in that connection. `get_learning_summary` returns owner-only aggregate Insights and practice statistics, not names, notes, positions or raw attempts. Existing grants cannot access this endpoint; password and HTTP tool discovery remain unchanged. The read refuses histories beyond 2,000 games, 300 analysis rows, 32 MiB of stored evidence, 5,000 rows per checked activity table or 64 KiB of output rather than returning partial lifetime numbers. It does not assign a daily puzzle, modify learning state or start analysis.

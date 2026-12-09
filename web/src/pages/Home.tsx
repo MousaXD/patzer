@@ -366,7 +366,8 @@ function DailyPuzzleTile() {
   const { data, isPending, isError, refetch } = useQuery({
     queryKey: ['tactics-daily', user?.id, today],
     enabled: user?.id != null,
-    queryFn: () => api.get<DailyPuzzle>(`/api/tactics/daily?today=${today}`),
+    queryFn: () => api.get<DailyPuzzle>(`/api/tactics/daily?today=${today}&timezone=${encodeURIComponent(Intl.DateTimeFormat().resolvedOptions().timeZone||'UTC')}`),
+    refetchInterval:60_000,
   });
   if ((isPending || isError) && !data) {
     return <ActivityStatusTile label={t('home.todayPuzzle')} loading={isPending} retry={() => void refetch()} Icon={Target} />;

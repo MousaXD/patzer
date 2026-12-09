@@ -24,7 +24,7 @@ vi.mock('../components/ChessBoard', () => ({ default: ({ onMove, fen, movable }:
 import Train from './Train';
 
 const puzzle = {
-  game_id: 101, ply: 1, source_revision: 0, analysis_generation: 1,
+  game_id: 101, ply: 1, source_revision: 0, analysis_generation: 1, analysis_epoch:1,
   fen: 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1',
   side_to_move: 'white', played_san: 'd4', played_uci: 'd2d4',
   best_san: 'e4', best_uci: 'e2e4', best_pv: ['e4'],
@@ -142,8 +142,8 @@ describe('personal puzzle attempt persistence', () => {
   ])('keeps the first attempt clean and retryable after $label', async ({ response, error }) => {
     if (error) mocks.post.mockRejectedValueOnce(error);
     else mocks.post.mockResolvedValueOnce(response);
-    mocks.post.mockResolvedValueOnce({ ok: true })
-      .mockImplementationOnce((_url,body)=>Promise.resolve({counted:true,done:true,due_on:null,operation_id:body.operation_id,verification:body.played_line?'canonical_line':'self_reported'}));
+    mocks.post.mockImplementationOnce((_url,body)=>Promise.resolve({ok:true,operation_id:body.operation_id,alternative_receipt:'fixture-receipt',alternative_kind:'engine_estimate'}))
+      .mockImplementationOnce((_url,body)=>Promise.resolve({counted:true,done:true,due_on:null,operation_id:body.operation_id,verification:body.alternative_receipt?'verified_alternative':body.played_line?'canonical_line':'self_reported',...(body.alternative_receipt?{alternative_kind:'engine_estimate'}:{})}));
     mount();
     fireEvent.click(await screen.findByRole('button', { name: 'Play Nf3' }));
     await screen.findByText(/Move check unavailable/);
@@ -159,20 +159,20 @@ describe('personal puzzle attempt persistence', () => {
     expect(mocks.post).toHaveBeenCalledTimes(3);
     expect(mocks.post.mock.calls[1]).toEqual(mocks.post.mock.calls[0]);
     expect(mocks.post.mock.calls[2]).toEqual(['/api/train/attempt', expect.objectContaining({
-      game_id: 101, ply: 1, solved: true, attempted_uci: 'g1f3',
+      game_id: 101, ply: 1, solved: true, attempted_uci: 'g1f3',played_line:['g1f3'],alternative_receipt:'fixture-receipt',
       source_revision: 0, analysis_generation: 1,
     })]);
   });
 
   it('retries the receipt for an accepted alternative with the actual attempted move', async () => {
-    mocks.post.mockResolvedValueOnce({ ok: true })
+    mocks.post.mockImplementationOnce((_url,body)=>Promise.resolve({ok:true,operation_id:body.operation_id,alternative_receipt:'fixture-receipt',alternative_kind:'engine_estimate'}))
       .mockRejectedValueOnce(new Error('offline'))
-      .mockImplementationOnce((_url,body)=>Promise.resolve({counted:true,done:true,due_on:null,operation_id:body.operation_id,verification:body.played_line?'canonical_line':'self_reported'}));
+      .mockImplementationOnce((_url,body)=>Promise.resolve({counted:true,done:true,due_on:null,operation_id:body.operation_id,verification:body.alternative_receipt?'verified_alternative':body.played_line?'canonical_line':'self_reported',...(body.alternative_receipt?{alternative_kind:'engine_estimate'}:{})}));
     mount();
     fireEvent.click(await screen.findByRole('button', { name: 'Play Nf3' }));
     await screen.findByRole('alert');
     expect(mocks.post.mock.calls[1]).toEqual(['/api/train/attempt', expect.objectContaining({
-      solved: true, attempted_uci: 'g1f3',
+      solved: true, attempted_uci: 'g1f3',played_line:['g1f3'],alternative_receipt:'fixture-receipt',
     })]);
     fireEvent.click(screen.getByRole('button', { name: 'Retry saving' }));
     await screen.findByText('train.mine.learned');

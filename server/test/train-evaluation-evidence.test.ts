@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Chess } from 'chess.js';
+import { randomUUID } from 'node:crypto';
 import { saveFixtureAnalysis } from './fixtures/admittedAnalysis.js';
 
 const mocks = vi.hoisted(() => ({ create: vi.fn(), start: vi.fn(), evaluate: vi.fn(), quit: vi.fn() }));
@@ -85,6 +86,11 @@ describe('personal puzzle alternative evidence', () => {
     expect(await check()).toEqual({ status: 200, body: { ok: false } });
     mocks.evaluate.mockResolvedValueOnce(score(null, -2)).mockResolvedValueOnce(score(null, -3));
     expect(await check()).toEqual({ status: 200, body: { ok: true } });
+  });
+
+  it('does not substitute a saturated centipawn estimate for a winning mate search', async()=>{
+    mocks.evaluate.mockResolvedValueOnce(score(null,-3)).mockResolvedValueOnce(score(-10000,null));
+    expect(await check()).toEqual({status:200,body:unavailable});
   });
 
   it('uses board-proven mate and stalemate without requesting an engine score', async () => {
@@ -226,4 +232,29 @@ describe('personal puzzle alternative evidence', () => {
     expect(await check()).toEqual({ status: 409, body: { error: 'stale_puzzle' } });
     expect(db.prepare('SELECT COUNT(*) AS n FROM puzzle_attempts').get()).toEqual({ n: 0 });
   });
+  it('records an actual alternative mating line, with an owner and operation bound receipt',async()=>{
+    const operation_id=randomUUID();
+    const snapshot={game_id:2,ply:1,owner_id:1,...currentStamp(2),operation_id};
+    const post=async(path:string,body:object)=>{
+      const r=await router.request(path,{method:'POST',headers:{Cookie:cookie,'Content-Type':'application/json'},body:JSON.stringify(body)});
+      return {status:r.status,body:await r.json()};
+    };
+    const proof=await post('/check',{...snapshot,step:0,uci:'f7g7'});
+    expect(proof.status).toBe(200);
+    expect(proof.body).toMatchObject({ok:true,operation_id,alternative_kind:'terminal_mate'});
+    expect(mocks.create).not.toHaveBeenCalled();
+    const attempt={...snapshot,solved:true,attempted_uci:'f7g7',played_line:['f7g7'],alternative_receipt:(proof.body as {alternative_receipt:string}).alternative_receipt};
+    expect((await post('/attempt',{...attempt,operation_id:randomUUID()})).status).toBe(409);
+    expect((await post('/attempt',{...attempt,played_line:['f7e8']})).status).toBe(409);
+    const saved=await post('/attempt',attempt);
+    expect(saved.status).toBe(200);
+    expect(saved.body).toMatchObject({counted:true,done:true,verification:'verified_alternative',alternative_kind:'terminal_mate',operation_id});
+    expect(await post('/attempt',attempt)).toEqual(saved);
+    const event=db.prepare('SELECT played_line_json,alternative_kind,event_version FROM personal_practice_events WHERE operation_id=?').get(operation_id);
+    expect(event).toEqual({played_line_json:'["f7g7"]',alternative_kind:'terminal_mate',event_version:2});
+    db.prepare('DELETE FROM puzzle_attempts WHERE game_id=2').run();
+    db.prepare('UPDATE games SET analysis_epoch=analysis_epoch+1 WHERE id=2').run();
+    expect((await post('/attempt',{...attempt,...currentStamp(2),operation_id:randomUUID()})).status).toBe(409);
+  });
+
 });

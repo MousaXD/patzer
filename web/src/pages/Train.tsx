@@ -27,7 +27,7 @@ import { operationId } from '../lib/operationId';
 interface Stats {
   total: number; solved: number; failed: number; accuracy: number; due: number;
   current_total?: number; current_solved?: number; current_accuracy?: number | null; outdated_attempts?: number;
-  practice_events?: {total:number;solved:number;canonical:number;self_reported:number};
+  practice_events?: {total:number;solved:number;canonical:number;alternatives?:number;self_reported:number};
 }
 
 export default function Train() {
@@ -128,6 +128,7 @@ function FromYourGames({ onPuzzles }: { onPuzzles: () => void }) {
           )}
           {!!stats.practice_events?.total && <p className="text-[11px] text-chesscom-500" role="status">
             {t('train.mine.retainedPractice',{defaultValue:'Recorded practice: {{solved}} / {{total}} reported solves · {{canonical}} checked solution lines',...stats.practice_events})}
+            {!!stats.practice_events.alternatives&&<span> · {t('train.mine.checkedAlternatives',{defaultValue:'{{count}} checked alternative positions',count:stats.practice_events.alternatives})}</span>}
           </p>}
         </div>
       )}
@@ -220,11 +221,13 @@ function FromYourGames({ onPuzzles }: { onPuzzles: () => void }) {
 // 'shown': "show me" plays the rest of the line.
 type Status = 'play' | 'checking' | 'unavailable' | 'wrong' | 'solved' | 'shown';
 
-interface AttemptResult { counted: boolean; done: boolean; due_on: string | null; operation_id:string; verification:'canonical_line'|'self_reported' }
+type AlternativeKind='terminal_mate'|'terminal_draw'|'engine_estimate';
+interface AlternativeReceipt {operation_id:string;alternative_receipt:string;alternative_kind:AlternativeKind}
+interface AttemptResult { counted: boolean; done: boolean; due_on: string | null; operation_id:string; verification:'canonical_line'|'self_reported'|'verified_alternative';alternative_kind?:AlternativeKind }
 interface AttemptPayload {
   game_id: number; ply: number; source_revision: number; analysis_generation: number; analysis_epoch?: number;
   solved: boolean; attempted_uci?: string; today: string;
-  owner_id:number;operation_id:string;played_line?:string[];
+  owner_id:number;operation_id:string;played_line?:string[];alternative_receipt?:string;
 }
 type AttemptSaveState = 'idle' | 'pending' | 'saved' | 'error' | 'stale';
 
@@ -248,7 +251,7 @@ function OwnPuzzle({ puzzle, onNext, onLeaveUnsaved }: { puzzle: Puzzle; onNext:
   const [hint, setHint] = useState<'none' | 'piece' | 'move'>('none');
   const [boardKey, setBoardKey] = useState(0);
   // A different move the engine found just as good: where it left the board.
-  const [alt, setAlt] = useState<{ san: string; fen: string; lastMove: [string, string] } | null>(null);
+  const [alt, setAlt] = useState<{ san: string; fen: string; lastMove: [string, string];kind:AlternativeKind } | null>(null);
   // The move the engine is looking at stays on the board meanwhile.
   const [trying, setTrying] = useState<{ fen: string; lastMove: [string, string] } | null>(null);
   const [saveState, setSaveState] = useState<AttemptSaveState>('idle');
@@ -259,6 +262,7 @@ function OwnPuzzle({ puzzle, onNext, onLeaveUnsaved }: { puzzle: Puzzle; onNext:
   // The first try is authoritative. A retry must resend that same attempt,
   // not overwrite a failed first move with a later corrected move.
   const attemptRef = useRef<AttemptPayload | null>(null);
+  const checkRef=useRef<{step:number;uci:string;operation_id:string}|null>(null);
 
   function persist(body: AttemptPayload) {
     if(!currentOwner()||body.owner_id!==user?.id)return;
@@ -267,7 +271,8 @@ function OwnPuzzle({ puzzle, onNext, onLeaveUnsaved }: { puzzle: Puzzle; onNext:
       .then(result => {
         if(!currentOwner())return;
         if(result?.operation_id!==body.operation_id||typeof result.counted!=='boolean'||typeof result.done!=='boolean'||
-          !['canonical_line','self_reported'].includes(result.verification)||!(result.due_on===null||typeof result.due_on==='string'))throw Error('missing_acknowledgement');
+          !['canonical_line','self_reported','verified_alternative'].includes(result.verification)||!(result.due_on===null||typeof result.due_on==='string')||
+          (body.alternative_receipt!==undefined&&(result.verification!=='verified_alternative'||!['terminal_mate','terminal_draw','engine_estimate'].includes(result.alternative_kind??''))))throw Error('missing_acknowledgement');
         setReceipt(result);
         setSaveState('saved');
         void qc.invalidateQueries({ queryKey: ['train-stats', user?.id] });
@@ -309,12 +314,12 @@ function OwnPuzzle({ puzzle, onNext, onLeaveUnsaved }: { puzzle: Puzzle; onNext:
   const done = n >= puzzle.line.length;
   const yourTurn = !done && saveState !== 'stale' && n % 2 === 0 && (status === 'play' || status === 'wrong' || status === 'unavailable');
 
-  function send(solved: boolean, attempted?: string, played_line?:string[]) {
+  function send(solved: boolean, attempted?: string, played_line?:string[],alternative?:AlternativeReceipt) {
     if (attemptRef.current || !user || !currentOwner()) return;
     const body: AttemptPayload = {
       game_id: puzzle.game_id, ply: puzzle.ply,
       source_revision: puzzle.source_revision, analysis_generation: puzzle.analysis_generation, analysis_epoch: puzzle.analysis_epoch,
-      solved, attempted_uci: attempted, today: localDay(),owner_id:user.id,operation_id:operationId(),played_line,
+      solved, attempted_uci: attempted, today: localDay(),owner_id:user.id,operation_id:alternative?.operation_id??operationId(),played_line,alternative_receipt:alternative?.alternative_receipt,
     };
     attemptRef.current = body;
     persist(body);
@@ -324,9 +329,9 @@ function OwnPuzzle({ puzzle, onNext, onLeaveUnsaved }: { puzzle: Puzzle; onNext:
     setClean(false);
     send(false, attempted);
   }
-  function solve(attempted: string, played_line?:string[]) {
+  function solve(attempted: string, played_line?:string[],alternative?:AlternativeReceipt) {
     setStatus('solved');
-    if (clean) send(true, attempted,played_line);
+    if (clean) send(true, attempted,played_line,alternative);
   }
 
   // The opponent's replies after a short pause — and, after "show me", yours.
@@ -390,22 +395,25 @@ function OwnPuzzle({ puzzle, onNext, onLeaveUnsaved }: { puzzle: Puzzle; onNext:
       return;
     }
     const tried = { san: m.san, fen: chess.fen(), lastMove: [m.from, m.to] as [string, string] };
+    if(!checkRef.current||checkRef.current.step!==n||checkRef.current.uci!==uci)checkRef.current={step:n,uci,operation_id:operationId()};
+    const checkOperation=checkRef.current.operation_id;
     setTrying(tried);
     setStatus('checking');
-    api.post<{ ok: boolean | null; engine?: boolean }>('/api/train/check', {
+    api.post<{ ok: boolean | null; engine?: boolean }&Partial<AlternativeReceipt>>('/api/train/check', {
       game_id: puzzle.game_id, ply: puzzle.ply,
       source_revision: puzzle.source_revision, analysis_generation: puzzle.analysis_generation, analysis_epoch: puzzle.analysis_epoch,
-      step: n, uci,owner_id:user?.id,
+      step: n, uci,owner_id:user?.id,operation_id:checkOperation,
     })
       .then((r) => {
         if(!currentOwner())return;
         if (r?.engine === false || (r?.ok !== true && r?.ok !== false)) { unavailable(); return; }
         if (r.ok === false) { wrong(uci); return; }
+        if(r.operation_id!==checkOperation||!r.alternative_receipt||!r.alternative_kind||!['terminal_mate','terminal_draw','engine_estimate'].includes(r.alternative_kind)){unavailable();return;}
         soundForMove(inferMoveFlagsFromSan(tried.san));
         setTrying(null);
-        setAlt(tried);
+        setAlt({...tried,kind:r.alternative_kind});
         setHint('none');
-        solve(m.lan);
+        solve(m.lan,[...puzzle.line.slice(0,n),m.lan],{operation_id:checkOperation,alternative_receipt:r.alternative_receipt,alternative_kind:r.alternative_kind});
       })
       .catch((error: unknown) => {
         if(!currentOwner())return;
@@ -468,7 +476,7 @@ function OwnPuzzle({ puzzle, onNext, onLeaveUnsaved }: { puzzle: Puzzle; onNext:
         <ChessBoard
           fen={boardFen}
           orientation={puzzle.side_to_move}
-          turnColor={pos.turn}
+          turnColor={shown?new Chess(shown.fen).turn()==='w'?'white':'black':pos.turn}
           movable={yourTurn}
           onMove={onMove}
           lastMove={lastMove as never}
@@ -523,8 +531,9 @@ function OwnPuzzle({ puzzle, onNext, onLeaveUnsaved }: { puzzle: Puzzle; onNext:
             <div className="space-y-1">
               <div className="flex items-start gap-2 text-sm font-semibold">
                 <Check className="mt-0.5 h-4 w-4 shrink-0 text-board-dark" />
-                {alt ? t('train.mine.alsoGood', { best: puzzle.line_san[n] ?? puzzle.best_san }) : t('train.correct', { defaultValue: 'Correct!' })}
+                {alt ? t('train.mine.alternativePosition', { defaultValue:'Alternative position accepted — canonical continuation not completed.' }) : t('train.correct', { defaultValue: 'Correct!' })}
               </div>
+              {alt&&<p className="text-xs text-chesscom-500">{alt.kind==='engine_estimate'?t('train.mine.alternativeEstimate',{defaultValue:'Accepted by a bounded engine comparison, not proof of equal optimal value.'}):alt.kind==='terminal_mate'?t('train.mine.alternativeMate',{defaultValue:'Your move delivers checkmate.'}):t('train.mine.alternativeDraw',{defaultValue:'Both positions have a board-proven draw.'})}</p>}
               {clean && puzzle.review && saveState === 'saved' && receipt?.done && receipt.counted && <div className="text-xs text-chesscom-500">{t('train.mine.learned')}</div>}
             </div>
           )}

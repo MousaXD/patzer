@@ -27,6 +27,7 @@ const grantFile = process.env.PATZER_MCP_GRANT_FILE;
 const grantMode = grantFile !== undefined;
 const grantScope = process.env.PATZER_MCP_GRANT_SCOPE ?? 'cached_game_reads';
 if (grantMode && !['cached_game_reads','local_analysis','local_public_imports'].includes(grantScope)) throw Error('Invalid MCP grant scope');
+const learningReads=grantMode&&grantScope==='cached_game_reads'&&process.env.PATZER_MCP_LEARNING_READS==='true';
 const importProvider=process.env.PATZER_MCP_IMPORT_PROVIDER;
 if(grantMode&&grantScope==='local_public_imports'&&!['chesscom','lichess'].includes(importProvider)) throw Error('Select PATZER_MCP_IMPORT_PROVIDER');
 const legacyTools = !grantMode && process.env.PATZER_ALLOW_LEGACY_TOOLS === 'true';
@@ -67,6 +68,7 @@ let ownerId;
 let revoked = false;
 
 const defs = [
+  { name: 'get_learning_summary', description: 'Read bounded owner learning aggregates and current admitted evidence. Requires explicit learning grant consent; no game positions, notes or new analysis.', inputSchema: { type: 'object', properties: {}, additionalProperties: false } },
   { name: 'list_games', description: 'List a bounded recent window of your completed saved games. Read only; invalid records may be omitted.', inputSchema: { type: 'object', properties: { limit: { type: 'integer', minimum: 1, maximum: 100, description: 'Maximum recent candidates to scan' } }, additionalProperties: false } },
   { name: 'get_game', description: 'Retrieve bounded replay and current validated evidence for a completed saved game. No notes or PGN comments.', inputSchema: { type: 'object', properties: { game_id: { type: 'integer', minimum: 1 } }, required: ['game_id'], additionalProperties: false } },
   { name: 'analyze_game', description: 'Run or retrieve Stockfish analysis for a saved game. Can use significant CPU. Legacy forced refresh requires separate explicit confirmation.', inputSchema: { type: 'object', properties: { game_id: { type: 'integer', minimum: 1 }, depth: { type: 'integer', minimum: 8, maximum: 22, default: 16 }, force: { type: 'boolean', default: false }, confirm_force: { type: 'boolean', description: 'Explicit confirmation of a legacy forced refresh; not available to scoped grants' } }, required: ['game_id'], additionalProperties: false } },
@@ -78,12 +80,12 @@ const defs = [
 ];
 // Advertise correct read/write semantics in MCP tool discovery.
 for (const d of defs) {
-  const readOnly = ['list_games','get_game','get_game_review','analyze_position'].includes(d.name);
+  const readOnly = ['get_learning_summary','list_games','get_game','get_game_review','analyze_position'].includes(d.name);
   d.annotations = { readOnlyHint: readOnly, destructiveHint: false, openWorldHint: d.name.startsWith('import_'), idempotentHint: !d.name.startsWith('import_') && !['generate_game_review','analyze_game'].includes(d.name) };
 }
 const byName = new Map(defs.map(d => [d.name, d]));
 const cachedReads = new Set(['list_games', 'get_game', 'get_game_review']);
-const enabled = n => grantMode && grantScope === 'local_analysis'
+const enabled = n => n==='get_learning_summary'?learningReads:grantMode && grantScope === 'local_analysis'
   ? ['analyze_game','analyze_position'].includes(n)
   : grantMode && grantScope==='local_public_imports' ? n===('import_'+importProvider+'_games')
   : cachedReads.has(n) || (legacyTools && isLoopback && byName.has(n));
@@ -154,6 +156,7 @@ async function request(path, method='GET', data) {
   if (grantMode && account?.scope !== grantScope) revoke('Patzer grant scope mismatch; reconnect explicitly');
   if(grantMode && grantScope==='local_public_imports' && account?.provider!==importProvider) revoke('Patzer grant provider mismatch; reconnect explicitly');
   verifyOwner(account?.user);
+  if(path==='/api/mcp-read/learning'&&account?.learning_reads!==true)fail('Learning read consent required');
   const response=await fetch(new URL(path,apiBase),{method,redirect:'error',headers:{...authHeaders,'X-Requested-With':'patzer',...(!grantMode&&method!=='GET'?{'X-Patzer-MCP':'legacy-v1'}:{}),...(data!==undefined?{'Content-Type':'application/json'}:{})},body:data===undefined?undefined:JSON.stringify(data),signal:AbortSignal.timeout(180000)});
   if(response.status===401) revoke('Patzer session expired; reconnect explicitly');
   checkActive();
@@ -175,6 +178,7 @@ async function callTool(n,a) {
   checkArgs(n,a);
   if (grantMode && a.force === true) fail('Forced refresh is unavailable for scoped grants');
   switch(n) {
+    case 'get_learning_summary': return request('/api/mcp-read/learning');
     case 'list_games': { const p=new URLSearchParams();if(a.limit!==undefined)p.set('limit',String(a.limit));return request(`/api/mcp-read/games${p.size?'?'+p:''}`); }
     case 'get_game': return request(`/api/mcp-read/games/${gameId(a)}`);
     case 'get_game_review': return request(`/api/mcp-read/games/${gameId(a)}/review`);

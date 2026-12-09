@@ -7,7 +7,7 @@ import { createMemoryRouter, Link, RouterProvider, useSearchParams } from 'react
 
 const mocks = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn() }));
 vi.mock('../api', () => ({ api: { get: mocks.get, post: mocks.post } }));
-vi.mock('../state/auth', () => ({ useAuth: () => ({ user: { id: 17, profile: { board_theme: 'green' } } }) }));
+vi.mock('../state/auth', () => ({ useAuth: Object.assign(() => ({ user: { id: 17, profile: { board_theme: 'green' } } }),{getState:()=>({user:{id:17}})}) }));
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string, options?: { defaultValue?: string }) => options?.defaultValue ?? key }) }));
 vi.mock('../lib/sounds', () => ({ soundForMove: vi.fn(), inferMoveFlagsFromSan: vi.fn() }));
 vi.mock('./ChessBoard', () => ({ default: ({ onMove }: { onMove: (uci: string) => void }) => (
@@ -75,12 +75,12 @@ describe('Lichess tactic puzzle attempt persistence', () => {
   });
 
   it('retains the first failed attempt for retry and unlocks the theme picker only after acknowledgment', async () => {
-    mocks.post.mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce({ rated: true, rating_before: 1200, rating_after: 1142 });
+    mocks.post.mockRejectedValueOnce(new Error('offline')).mockImplementationOnce((_url,body)=>Promise.resolve({rated:true,rating_before:1200,rating_after:1142,operation_id:body.operation_id,verification:'self_reported'}));
     mount();
     fireEvent.click(await screen.findByRole('button', { name: 'train.puzzles.solution' }));
     const warning = await screen.findByRole('alert');
     expect(warning.textContent).toContain('Your first puzzle attempt was not confirmed');
-    expect(mocks.post).toHaveBeenCalledWith('/api/tactics/attempt', { id: puzzle.id, solved: false });
+    expect(mocks.post).toHaveBeenCalledWith('/api/tactics/attempt', expect.objectContaining({ id: puzzle.id, solved: false,owner_id:17,operation_id:expect.any(String) }));
     expect((screen.getByRole('button', { name: 'train.puzzles.themes.fork' }) as HTMLButtonElement).disabled).toBe(true);
     expect(screen.queryByText('train.puzzles.notRated')).toBeNull();
 
@@ -93,7 +93,7 @@ describe('Lichess tactic puzzle attempt persistence', () => {
 
   it('suspends global navigation during a pending save until the server acknowledges the first result', async () => {
     let accept!: (result: unknown) => void;
-    mocks.post.mockImplementation(() => new Promise((resolve) => { accept = resolve; }));
+    mocks.post.mockImplementation((_url,body) => new Promise((resolve) => { accept = result=>resolve({...result as object,operation_id:body.operation_id,verification:'self_reported'}); }));
     const router = mount();
     fireEvent.click(await screen.findByRole('button', { name: 'train.puzzles.hint' }));
     expect(await screen.findByRole('status')).toBeTruthy();
@@ -114,7 +114,7 @@ describe('Lichess tactic puzzle attempt persistence', () => {
     await screen.findByText('train.puzzles.shownDone');
     const more = screen.getAllByRole('button', { name: 'train.puzzles.daily.more' });
     expect((more.at(-1) as HTMLButtonElement).disabled).toBe(true);
-    expect(mocks.post.mock.calls[0]?.[1]).toEqual({ id: puzzle.id, solved: false, daily: '2026-11-12' });
+    expect(mocks.post.mock.calls[0]?.[1]).toMatchObject({ id: puzzle.id, solved: false, daily: '2026-11-12',owner_id:17,operation_id:expect.any(String) });
     fireEvent.click(more[0]!);
     const dialog = screen.getByRole('alertdialog', { name: 'Your puzzle attempt is not saved yet' });
     fireEvent.keyDown(dialog, { key: 'Escape' });

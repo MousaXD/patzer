@@ -19,6 +19,7 @@ let denyGame=false;
 let redirectPath='';
 let grantScope='cached_game_reads';
 let grantExpired=false;
+let learningConsent=false;
 const mock=http.createServer(async(req,res)=>{
   calls.push(req.url);
   if(req.url.startsWith('/api/mcp-read/') && req.headers['x-patzer-mcp']) {res.writeHead(400);res.end('{}');return;}
@@ -28,8 +29,9 @@ const mock=http.createServer(async(req,res)=>{
   if(req.headers.authorization) {
     if(req.headers.authorization!=='Bearer '+syntheticGrant || req.headers.cookie || grantExpired) {res.writeHead(401);res.end('{}');return;}
     if(req.method==='POST' && (grantScope!=='local_analysis' || req.headers['x-patzer-mcp'] || !['/api/analyze','/api/analyze/position'].includes(req.url))) {res.writeHead(403);res.end('{}');return;}
-    if(req.url==='/api/mcp-grants/identity') {res.setHeader('content-type','application/json');res.end(JSON.stringify({user:sessionUser,scope:grantScope}));return;}
+    if(req.url==='/api/mcp-grants/identity') {res.setHeader('content-type','application/json');res.end(JSON.stringify({user:sessionUser,scope:grantScope,...(learningConsent?{learning_reads:true}:{})}));return;}
   } else if(req.headers.cookie !== 'patzer_session=testsession') {res.writeHead(401);res.end('{}');return;}
+  if(req.url==='/api/mcp-read/learning'&&learningConsent&&req.headers.authorization){res.setHeader('content-type','application/json');res.end('{"scope":"owner_learning_aggregates"}');return;}
   if(req.url==='/api/auth/me') {res.setHeader('content-type','application/json');res.end(JSON.stringify({user:sessionUser}));return;}
   if(req.url==='/api/mcp-read/games?limit=2') {res.setHeader('content-type','application/json');res.end('{"games":[{"id":42}]}');return;}
   if(req.url==='/api/mcp-read/games/42') {if(denyGame){res.writeHead(401);res.end('{}');return;}res.setHeader('content-type','application/json');res.end('{"id":42,"pgn":"1. e4 e5"}');return;}
@@ -141,6 +143,23 @@ try {
     }
   });
   const grantEnv={PATZER_MCP_GRANT_FILE:grantFile,PATZER_PASSWORD_FILE:join(grantScratch,'missing-password'),PATZER_ALLOW_LEGACY_TOOLS:'true'};
+  await test('learning aggregates require connection opt-in and separately consented grant',async()=>{
+    const request=tool('get_learning_summary',{});
+    const before=calls.length;
+    const [denied]=await run([request],grantEnv);
+    assert.equal(denied.isError,true);assert.equal(calls.length,before);
+    const learningEnv={...grantEnv,PATZER_MCP_LEARNING_READS:'true'};
+    const [noConsent]=await run([request],learningEnv);
+    assert.equal(noConsent.isError,true);
+    assert.deepEqual(calls.slice(before),['/api/mcp-grants/identity']);
+    learningConsent=true;
+    try{
+      const [list,result]=await run([{method:'tools/list'},request],learningEnv);
+      assert.equal(list.tools.find(t=>t.name==='get_learning_summary').annotations.readOnlyHint,true);
+      assert.equal(JSON.parse(result.content[0].text).scope,'owner_learning_aggregates');
+      assert.deepEqual(calls.slice(before+1),['/api/mcp-grants/identity','/api/mcp-read/learning']);
+    }finally{learningConsent=false;}
+  });
   await test('exclusive compute grant discovers and dispatches only analysis, never logs in',async()=>{
     grantScope='local_analysis';
     const before=calls.length;

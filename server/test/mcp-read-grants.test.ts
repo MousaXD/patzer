@@ -73,6 +73,31 @@ beforeAll(async () => {
   otherCookie = sessions.SESSION_COOKIE_NAME + '=' + sessions.createSession(2);
 });
 
+describe('explicit learning aggregates',()=>{
+  it('does not widen existing grants and returns only consented owner aggregates without assigning puzzles',async()=>{
+    const ordinary=await issue();
+    expect((await req('/api/mcp-read/learning','GET',bearer(ordinary))).status).toBe(401);
+    expect((await req('/api/mcp-read/learning','GET',{Cookie:ownerCookie})).status).toBe(401);
+    const response=await req('/api/mcp-grants','POST',{Cookie:ownerCookie},{include_learning:true});
+    expect(response.status).toBe(201);
+    const grant=await response.json() as Grant;
+    expect(grant).toMatchObject({learning_reads:true,owner_id:1});
+    const before=db.prepare('SELECT COUNT(*) AS n FROM tactics_daily_assignments').get();
+    const actual=await req('/api/mcp-read/learning','GET',bearer(grant));
+    expect(actual.status).toBe(200);
+    const result=await actual.json();
+    expect(result).toMatchObject({scope:'owner_learning_aggregates',insights:{games_total:1},tactics:{played:0,solved:0},personal_practice:{current_total:0}});
+    const {lifetimeInsights}=await import('../src/routes/insightsV2.js');
+    expect(result).toMatchObject({insights:{time_class_stats:lifetimeInsights(1).time_class_stats}});
+    expect(JSON.stringify(result)).not.toContain('Opponent');
+    expect(db.prepare('SELECT COUNT(*) AS n FROM tactics_daily_assignments').get()).toEqual(before);
+    expect((await req('/api/mcp-read/learning?owner_id=2','GET',bearer(grant))).status).toBe(400);
+    expect((await req('/api/mcp-read/learning','POST',bearer(grant),{})).status).toBe(403);
+    expect((await req('/api/mcp-grants/'+grant.id,'DELETE',{Cookie:ownerCookie})).status).toBe(200);
+    expect((await req('/api/mcp-read/learning','GET',bearer(grant))).status).toBe(401);
+  });
+});
+
 describe('exclusive local analysis grant', () => {
   it('requires explicit issuance, confines scope, rechecks owner, revocation and local engine', async () => {
     const oldFlag = process.env.PATZER_LOCAL_MCP_COMPUTE;

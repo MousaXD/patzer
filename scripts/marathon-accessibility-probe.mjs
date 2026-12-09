@@ -241,6 +241,18 @@ try{
   const stored=db.prepare('SELECT game_id,played_line_json,operation_id,counted,verification FROM personal_practice_events WHERE user_id=?').all(user.id);
   assert.deepEqual(stored,[{game_id:coachId,played_line_json:'["e2e4"]',operation_id:receipt.operation_id,counted:1,verification:'canonical_line'}]);
   observe('retained-personal-practice',{actualSession:true,actualBoard:true,canonicalReceipt:true,postSolveCoach:true,retainedEvent:true});
+  await page.goto(base+'/train?tab=puzzles&daily=1');
+  await page.getByRole('button',{name:'Hint',exact:true}).waitFor({state:'visible'});
+  const dailyResponse=page.waitForResponse(r=>r.url().endsWith('/api/tactics/attempt')&&r.request().method()==='POST');
+  await page.getByRole('button',{name:'Hint',exact:true}).click();
+  const dailyReceipt=await (await dailyResponse).json();
+  assert.equal(dailyReceipt.daily_counted,true);
+  assert.equal(dailyReceipt.rated,true);
+  const pinned=db.prepare('SELECT timezone FROM tactics_study_calendar WHERE user_id=?').get(user.id);
+  assert(pinned.timezone);
+  const savedDaily=db.prepare('SELECT day,solved FROM tactics_daily_completions WHERE user_id=?').get(user.id);
+  assert.deepEqual(savedDaily,{day:dailyReceipt.day,solved:0});
+  observe('daily-practice-receipt',{actualSession:true,actualHint:true,retainedDaily:true,separateRated:true,timezone:pinned.timezone});
   console.log(JSON.stringify({status:'COMPLETE',observations,scope:'selected keyboard/ARIA contracts only; no assistive-technology or WCAG certification'}));
 }catch(e){console.error(e);exit=1;}
 finally{await browser?.close();rmSync(dir,{recursive:true,force:true});process.exit(exit);}

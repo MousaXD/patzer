@@ -24,6 +24,8 @@ import { createAnalysisEngine, type AnalysisEngine } from '../chess/engine.js';
 import { dayOf } from '../chess/openingTrainer.js';
 import { afterTry, isDue, isPuzzleMove, positionAfter, puzzleLine, type QueueState } from '../chess/gamePuzzles.js';
 import { USER_ANALYSIS_COLUMNS, CURRENT_USER_EVIDENCE_SQL, admitUserAnalysis, scoredChoice, type UserAnalysisRow } from '../chess/currentUserAnalysis.js';
+import { evidenceDigest } from '../chess/personalAnalysisSummary.js';
+import { signAlternative,readAlternative,type AlternativeEvidence,type AlternativeKind } from '../chess/practiceAlternative.js';
 import type { AnalyzedMove } from '../types.js';
 
 const router = new Hono();
@@ -287,6 +289,7 @@ const attemptSchema = z.object({
   owner_id: z.number().int().positive().safe().optional(),
   operation_id: z.string().uuid().optional(),
   played_line: z.array(uciSchema).min(1).max(5).optional(),
+  alternative_receipt:z.string().max(4096).optional(),
 });
 
 router.post('/attempt', async (c) => {
@@ -310,17 +313,24 @@ router.post('/attempt', async (c) => {
     const { game, move } = found;
     if (!matchesSnapshot(game, parsed.data)) return c.json({ error: 'stale_puzzle' }, 409);
     if(operation_id){
-      const receipt=db.prepare('SELECT request_hash,counted,done,due_on,verification FROM personal_practice_events WHERE user_id=? AND operation_id=?').get(me.id,operation_id) as {request_hash:string;counted:number;done:number;due_on:string|null;verification:string}|undefined;
+      const receipt=db.prepare('SELECT request_hash,counted,done,due_on,verification,alternative_kind FROM personal_practice_events WHERE user_id=? AND operation_id=?').get(me.id,operation_id) as {request_hash:string;counted:number;done:number;due_on:string|null;verification:string;alternative_kind:AlternativeKind|null}|undefined;
       if(receipt){
         if(receipt.request_hash!==requestHash)return c.json({error:'operation_conflict'},409);
-        return c.json({counted:!!receipt.counted,done:!!receipt.done,due_on:receipt.due_on,verification:receipt.verification,operation_id});
+        return c.json({counted:!!receipt.counted,done:!!receipt.done,due_on:receipt.due_on,verification:receipt.alternative_kind?'verified_alternative':receipt.verification,...(receipt.alternative_kind?{alternative_kind:receipt.alternative_kind}:{}),operation_id});
       }
     }
     // A canonical replay is checked against the admitted current line. This
     // proves only the submitted sequence, not unaided human recall.
     const canonical=safePuzzleLine(move)!.uci;
-    const verified=played_line!==undefined&&solved&&played_line.length===canonical.length&&played_line.every((u,i)=>u.toLowerCase()===canonical[i]);
-    if(played_line!==undefined&&!verified)return c.json({error:'invalid_practice_line'},400);
+    let alternative:AlternativeEvidence|null=null;
+    if(parsed.data.alternative_receipt){
+      const proof=readAlternative(parsed.data.alternative_receipt);
+      const digest=evidenceDigest(game,true);
+      if(!proof||!digest||!solved||!operation_id||!played_line||proof.owner_id!==me.id||proof.game_id!==game_id||proof.ply!==ply||proof.operation_id!==operation_id||proof.source_digest!==digest||JSON.stringify(proof.line)!==JSON.stringify(played_line.map(u=>u.toLowerCase()))||proof.line.at(-1)!==attempted_uci?.toLowerCase())return c.json({error:'invalid_alternative_receipt'},409);
+      alternative=proof;
+    }
+    const verified=!alternative&&played_line!==undefined&&solved&&played_line.length===canonical.length&&played_line.every((u,i)=>u.toLowerCase()===canonical[i]);
+    if(played_line!==undefined&&!verified&&!alternative)return c.json({error:'invalid_practice_line'},400);
     const verification=verified?'canonical_line':'self_reported';
 
     const before = db.prepare(`
@@ -365,10 +375,10 @@ router.post('/attempt', async (c) => {
     }
 
     if(next.counts||operation_id){
-      db.prepare(`INSERT INTO personal_practice_events(user_id,game_id,ply,source_revision,analysis_generation,analysis_epoch,fen,solution_uci,attempted_uci,study_day,played_line_json,reported_solved,verification,counted,done,due_on,operation_id,request_hash)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(me.id,game_id,ply,game.source_revision,game.analysis_generation,game.current_analysis_epoch,move.fen_before,move.best_move_uci!.toLowerCase(),attempted_uci?.toLowerCase()??null,today,verified?JSON.stringify(canonical):null,Number(solved),verification,Number(next.counts),next.solved,next.due_on,operation_id??null,operation_id?requestHash:null);
+      db.prepare(`INSERT INTO personal_practice_events(user_id,game_id,ply,source_revision,analysis_generation,analysis_epoch,fen,solution_uci,attempted_uci,study_day,played_line_json,reported_solved,verification,counted,done,due_on,operation_id,request_hash,alternative_kind,alternative_evidence_json,event_version)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(me.id,game_id,ply,game.source_revision,game.analysis_generation,game.current_analysis_epoch,move.fen_before,move.best_move_uci!.toLowerCase(),attempted_uci?.toLowerCase()??null,today,alternative?JSON.stringify(alternative.line):verified?JSON.stringify(canonical):null,Number(solved),verification,Number(next.counts),next.solved,next.due_on,operation_id??null,operation_id?requestHash:null,alternative?.kind??null,alternative?JSON.stringify(alternative):null,alternative?2:1);
     }
-    return c.json({ counted: next.counts, done: next.solved === 1, due_on: next.due_on, ...(operation_id?{verification,operation_id}:{}) });
+    return c.json({ counted: next.counts, done: next.solved === 1, due_on: next.due_on, ...(operation_id?{verification:alternative?'verified_alternative':verification,...(alternative?{alternative_kind:alternative.kind}:{}),operation_id}:{}) });
   }).immediate();
 });
 
@@ -388,6 +398,7 @@ const checkSchema = z.object({
   step: z.number().int().min(0).max(8),
   uci: uciSchema,
   owner_id: z.number().int().positive().safe().optional(),
+  operation_id:z.string().uuid().optional(),
 });
 
 router.post('/check', async (c) => {
@@ -397,6 +408,7 @@ router.post('/check', async (c) => {
   if(!guard.check())return c.json({error:'analysis_session_revoked'},403);
   if (!parsed.success) return c.json({ error: 'invalid_input' }, 400);
   if(parsed.data.owner_id!==undefined&&parsed.data.owner_id!==me.id)return c.json({error:'account_changed'},409);
+  if(parsed.data.operation_id!==undefined&&(parsed.data.owner_id===undefined||parsed.data.analysis_epoch===undefined))return c.json({error:'invalid_input'},400);
   const { game_id, ply, step } = parsed.data;
   const uci = parsed.data.uci.toLowerCase();
 
@@ -426,12 +438,29 @@ router.post('/check', async (c) => {
   const want = after(expected);
   if (!want) return c.json({ ok: null, engine: false, error: 'evaluation_unavailable' });
   if (!alt) return c.json({ ok: false });
-  if (alt.isCheckmate()) return c.json({ ok: true });
+  function accepted(kind:AlternativeKind,observed?:{expected_cp:number|null;alternate_cp:number|null;expected_mate:number|null;alternate_mate:number|null}){
+    if(!parsed.success||!parsed.data.operation_id)return c.json({ok:true});
+    // The exact source and original authorization are checked again within
+    // one read snapshot before minting a receipt for the accepted branch.
+    return db.transaction(()=>{
+      if(!guard.check())return c.json({error:'analysis_session_revoked'},403);
+      const current=loadPuzzleMove(me.id,game_id,ply);
+      if(!current||!matchesSnapshot(current.game,parsed.data)||!sameEvidence(game,current.game))return c.json({error:'stale_puzzle'},409);
+      const digest=evidenceDigest(current.game,true);
+      if(!digest)return c.json({ok:null,engine:false,error:'evaluation_unavailable'});
+      const proof:AlternativeEvidence={kind,owner_id:me.id,game_id,ply,operation_id:parsed.data.operation_id!,source_digest:digest,line:[...line.slice(0,step),uci],depth:kind==='engine_estimate'?CHECK_DEPTH:null,expected_cp:null,alternate_cp:null,expected_mate:null,alternate_mate:null,...observed};
+      return c.json({ok:true,operation_id:proof.operation_id,alternative_kind:kind,alternative_receipt:signAlternative(proof)});
+    })();
+  }
+  if (alt.isCheckmate()) return accepted('terminal_mate');
   if (want.isCheckmate()) return c.json({ ok: false });
+  const terminalDraw=(board:Chess)=>board.isStalemate()||board.isInsufficientMaterial()||Number(board.fen().split(' ')[4])>=150;
+  if(terminalDraw(want)&&terminalDraw(alt))return accepted('terminal_draw');
 
   if (checkInflight.has(me.id)) return c.json({ error: 'already_analyzing' }, 429);
   checkInflight.add(me.id);
   let verdict: boolean | null = null;
+  let observed:{expected_cp:number|null;alternate_cp:number|null;expected_mate:number|null;alternate_mate:number|null}|undefined;
   try {
     guard.start();
     verdict=await runOwnerAnalysis(db.name,me.id,async()=>{
@@ -448,8 +477,8 @@ router.post('/check', async (c) => {
         const winFor = async (chess: Chess) => {
           // Board-proven terminal results need no engine evidence. Mate zero
           // from an engine in a nonterminal position is not a valid score.
-          if (chess.isCheckmate()) return 100;
-          if (chess.isStalemate()||chess.isInsufficientMaterial()||Number(chess.fen().split(' ')[4])>=150) return 50;
+          if (chess.isCheckmate()) return {wp:100,cp:null,mate:0};
+          if (terminalDraw(chess)) return {wp:50,cp:0,mate:null};
           signal.throwIfAborted();
           if (!engine) {
             engine = createAnalysisEngine();
@@ -464,11 +493,16 @@ router.post('/check', async (c) => {
           const valid = e && validRawScore(e);
           if (!valid) throw new Error('evaluation_unavailable');
           const white = normalizeEval(e.cp, e.mate, chess.turn());
-          return cpToWinPct(mover === 'w' ? white : -white);
+          const sign=mover===chess.turn()?1:-1;
+          return {wp:cpToWinPct(mover === 'w' ? white : -white),cp:e.cp===null?null:sign*e.cp,mate:e.mate===null?null:sign*e.mate};
         };
         const wantWin = await winFor(want);
         const altWin = await winFor(alt);
-        return wantWin - altWin < ALT_MAX_DROP;
+        observed={expected_cp:wantWin.cp,alternate_cp:altWin.cp,expected_mate:wantWin.mate,alternate_mate:altWin.mate};
+        // A saturated centipawn estimate cannot establish preservation of
+        // a winning mate search. Abstain rather than giving false credit.
+        if(wantWin.mate!==null&&wantWin.mate>0&&altWin.mate===null)return null;
+        return wantWin.wp - altWin.wp < ALT_MAX_DROP;
       } finally {
         stop?.();
         await engine?.quit();
@@ -488,31 +522,31 @@ router.post('/check', async (c) => {
     return c.json({ error: 'stale_puzzle' }, 409);
   return verdict === null
     ? c.json({ ok: null, engine: false, error: 'evaluation_unavailable' })
-    : c.json({ ok: verdict });
+    : verdict?accepted('engine_estimate',observed):c.json({ ok: false });
 });
 
-router.get('/stats', (c) => {
-  const me = c.get('user');
-  const today = todayOf(c.req.query('today'));
+export function personalPracticeStats(userId:number,today:string) {
+  return db.transaction(()=>{
   const stats = db.prepare(`
     SELECT
       COUNT(*) AS total,
       SUM(CASE WHEN solved = 1 THEN 1 ELSE 0 END) AS solved,
       SUM(CASE WHEN solved = 0 THEN 1 ELSE 0 END) AS failed
     FROM puzzle_attempts WHERE user_id = ?
-  `).get(me.id) as { total: number; solved: number; failed: number };
-  const current = currentAttemptCoverage(me.id, today);
+  `).get(userId) as { total: number; solved: number; failed: number };
+  const current = currentAttemptCoverage(userId, today);
   const events=db.prepare(`SELECT COUNT(*) AS total,COALESCE(SUM(reported_solved),0) AS solved,
-    COALESCE(SUM(CASE WHEN verification='canonical_line' THEN 1 ELSE 0 END),0) AS canonical
-    FROM personal_practice_events WHERE user_id=? AND counted=1`).get(me.id) as {total:number;solved:number;canonical:number};
-  const legacy=db.prepare('SELECT COUNT(*) AS total FROM personal_practice_legacy_snapshots WHERE user_id=?').get(me.id) as {total:number};
+    COALESCE(SUM(CASE WHEN verification='canonical_line' THEN 1 ELSE 0 END),0) AS canonical,
+    COALESCE(SUM(CASE WHEN alternative_kind IS NOT NULL THEN 1 ELSE 0 END),0) AS alternatives
+    FROM personal_practice_events WHERE user_id=? AND counted=1`).get(userId) as {total:number;solved:number;canonical:number;alternatives:number};
+  const legacy=db.prepare('SELECT COUNT(*) AS total FROM personal_practice_legacy_snapshots WHERE user_id=?').get(userId) as {total:number};
   // Recent attempt stream
   const recent = db.prepare(`
     SELECT game_id, ply, solved, attempted_uci, solution_uci, created_at
     FROM puzzle_attempts
     WHERE user_id = ? ORDER BY created_at DESC LIMIT 20
-  `).all(me.id);
-  return c.json({
+  `).all(userId);
+  return {
     total: stats.total ?? 0,
     solved: stats.solved ?? 0,
     failed: stats.failed ?? 0,
@@ -524,10 +558,12 @@ router.get('/stats', (c) => {
     current_accuracy: current.total > 0 ? Math.round(((current.solved ?? 0) / current.total) * 100) : null,
     outdated_attempts: (stats.total ?? 0) - current.total,
     due: current.due,
-    practice_events: {...events,self_reported:events.total-events.canonical},
+    practice_events: {...events,self_reported:events.total-events.canonical-events.alternatives},
     legacy_practice_snapshots:legacy.total,
     recent,
-  });
-});
+  };
+  })();
+}
+router.get('/stats',c=>c.json(personalPracticeStats(c.get('user').id,todayOf(c.req.query('today')))));
 
 export default router;
