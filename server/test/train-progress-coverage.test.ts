@@ -81,6 +81,32 @@ describe('personal training progress and analysis coverage', () => {
     expect(next).toMatchObject({ puzzle: null, due: 0, awaiting_analysis: 2 });
   });
 
+  it('keeps the same account-wide coverage for filtered and unfiltered exhaustion', async () => {
+    // A completed game without known player identity and unfinished games
+    // must not change the denominator, regardless of analysis availability.
+    const insert = db.prepare(`INSERT INTO games
+      (id,user_id,source,pgn,white,black,result,end_time,user_color)
+      VALUES (?,1,'chesscom','1. e4 e5','Me','Opponent',?,'2026-11-12',?)`);
+    insert.run(70,'*','white');
+    insert.run(71,null,'white');
+    insert.run(72,'loss',null);
+    try {
+      saveFixtureAnalysis(db,70);
+      expect(await get('/next?today=2026-11-12')).toMatchObject({puzzle:null,awaiting_analysis:2});
+      expect(await get('/next?today=2026-11-12&game_id=3')).toMatchObject({puzzle:null,awaiting_analysis:2});
+      expect(await get('/next?today=2026-11-12&game_id=4')).toMatchObject({puzzle:null,awaiting_analysis:2});
+      // Fresh analysis changes coverage within the same owner immediately.
+      saveFixtureAnalysis(db,2);
+      expect(await get('/next?today=2026-11-12')).toMatchObject({puzzle:null,awaiting_analysis:1});
+      expect(await get('/next?today=2026-11-12&game_id=3')).toMatchObject({puzzle:null,awaiting_analysis:1});
+      // Replacing the source makes that analysis obsolete again.
+      db.prepare("UPDATE games SET pgn='1. d4 Nf6' WHERE id=2").run();
+      expect(await get('/next?today=2026-11-12')).toMatchObject({puzzle:null,awaiting_analysis:2});
+    } finally {
+      db.prepare('DELETE FROM games WHERE id IN (70,71,72)').run();
+    }
+  });
+
   it('serves and counts Black-first puzzles only for their actual player', async () => {
     const board = new Chess('rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR b KQkq - 0 42');
     const fen = board.fen();

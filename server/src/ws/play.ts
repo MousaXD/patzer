@@ -177,8 +177,8 @@ function stopLiveAnalysis(holder: LiveAnalysisHolder): void {
   void holder.analysisEngine?.quit().catch(() => {});
 }
 
-// FIFO per session, bounded including the running request. With a shared
-// ledger, each analysis request owns its ticket and child through shutdown.
+// FIFO per session, bounded including the running request. Each analysis
+// request owns its application ticket and child through shutdown in both modes.
 // A PvP session may alternate requesting owners; never reuse a child
 // charged to the preceding owner. Ordinary bot play retains its own reserve.
 type AnalysisFollowup = (signal: AbortSignal) => Promise<void>;
@@ -192,7 +192,6 @@ function runOnAnalysisEngine(holder: LiveAnalysisHolder, owner: number, ws: WebS
   const check=()=>{if(!socketAuthorized(ws))controller.abort();};
   check();
   const watcher=setInterval(check,200);watcher.unref();
-  const shared = process.env.STOCKFISH_SHARED_BUDGET_DB !== undefined;
   const work = holder.analysisQueue.tryRun(async () => {
     signal.throwIfAborted();
     const evaluate = async () => {
@@ -203,12 +202,10 @@ function runOnAnalysisEngine(holder: LiveAnalysisHolder, owner: number, ws: WebS
         return await fn();
       } finally {
         signal.removeEventListener('abort', stop);
-        if (shared) await holder.analysisEngine?.quit();
+        await holder.analysisEngine?.quit();
       }
     };
-    const followup = shared
-      ? await runOwnerAnalysis(db.name, owner, evaluate, signal)
-      : await evaluate();
+    const followup = await runOwnerAnalysis(db.name, owner, evaluate, signal);
     // Coaching can acquire its own ticket only AFTER classification has
     // retired its child. Keep the followup inside the bounded session queue.
     signal.throwIfAborted();
@@ -224,8 +221,6 @@ function runOnAnalysisEngine(holder: LiveAnalysisHolder, owner: number, ws: WebS
     .finally(() => {
       clearInterval(watcher);
       ws.off('close', onClose);
-      if (!shared && holder.analysisQueue.inUse === 0)
-        void holder.analysisEngine?.quit().catch(() => {});
     });
 }
 

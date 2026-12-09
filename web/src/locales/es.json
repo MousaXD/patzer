@@ -886,6 +886,11 @@
     "share": "Copiar enlace a la posición"
   },
   "learn": {
+    "receiptHistoryCheck": "Consultar historial de lección guardado (solo lectura)",
+    "receiptHistoryTitle": "Guardados confirmados de la lección (hasta 20)",
+    "receiptHistoryEmpty": "No hay guardados confirmados de esta lección en el historial mostrado.",
+    "receiptHistoryRevision": "Revisión {{revision}} · paso guardado {{step}} · pasos con errores {{flawed}}",
+    "receiptHistoryStars": "Mejor número de estrellas al guardar: {{best}} · estrellas añadidas entonces: {{gain}}",
     "recoveredCommand": "Un guardado enviado de esta lección aún no está confirmado. Reintenta exactamente ese guardado o carga el progreso actual. Los pasos aún no enviados pueden perderse.",
     "recoveryConfirmed": "Guardado anterior confirmado. Se cargó el progreso actual de la lección.",
     "recoveryVolatile": "El almacenamiento del navegador no está disponible; el reintento solo se conserva mientras la lección esté abierta.",
@@ -1005,6 +1010,7 @@
     }
   },
   "insights": {
+    "phaseOpportunityGames": "{{games}} partidas con {{moves}} jugadas del jugador medidas en esta fase.",
     "ratingSource": "Historial local de PvP clasificatorio · fechas en UTC",
     "cohort": {
       "openRepertoire": "Explorar el repertorio de estas partidas",
@@ -1079,6 +1085,31 @@
     }
   },
   "openings": {
+    "trainer": {
+      "receiptHistoryRegion": "Historial confirmado de práctica de aperturas",
+      "receiptHistoryCheck": "Consultar intentos guardados de aperturas (solo lectura)",
+      "receiptHistoryError": "No se pudo consultar el historial. No se enviaron ni cambiaron intentos.",
+      "receiptHistoryResults": "Comprobantes confirmados de aperturas",
+      "receiptHistoryTitle": "Últimos intentos confirmados de aperturas (hasta 20)",
+      "receiptHistoryExplain": "Solo comprobantes existentes del servidor. Se muestra el día original si se registró un evento; no se cuenta práctica nueva.",
+      "receiptHistoryUnavailable": "No se pudieron mostrar de forma segura {{count}} comprobantes. No se enviaron ni cambiaron intentos.",
+      "receiptHistoryEmpty": "No hay comprobantes confirmados en este historial.",
+      "receiptDrill": "Fallo de práctica guardado",
+      "receiptFirstWrong": "Primer intento incorrecto de repaso",
+      "receiptCorrect": "Repaso respondido correctamente",
+      "receiptIncorrect": "Repaso incorrecto o revelado",
+      "receiptStudyDay": "Día de estudio original: {{day}}",
+      "receiptDayUnknown": "Día original no disponible (sin evento registrado)",
+      "receiptCounted": "Repaso contabilizado",
+      "receiptNotCounted": "Sin repaso contabilizado",
+      "receiptCard": "Tarjeta {{id}}",
+      "receiptChecking": "Comprobando el comprobante original…",
+      "receiptCheck": "Consultar comprobante original del servidor (solo lectura)",
+      "receiptMissing": "No hay comprobante confirmado de esta operación. No se envió nada; sigue disponible el reintento original.",
+      "receiptMismatch": "Este identificador corresponde a otro comando guardado. No se envió ni contabilizó nada; no repitas este comando incompatible.",
+      "receiptUnavailable": "La comparación segura no está disponible. Sigue disponible el reintento original exacto.",
+      "receiptError": "No se pudo verificar el comprobante confirmado. No se envió nada; sigue disponible el reintento original."
+    },
     "branchExplore": "Explorar continuaciones tras {{name}}",
     "branchPrevious": "Página anterior de variantes",
     "branchNext": "Página siguiente de variantes",

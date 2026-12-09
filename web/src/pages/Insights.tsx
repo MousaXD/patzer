@@ -33,7 +33,7 @@ type Color = 'white' | 'black';
 interface OpeningRow { eco: string; name: string; color: Color; played: number; wins: number; draws: number; losses: number; analyzed_games?: number; accuracy_games?: number; avg_accuracy: number | null }
 type PatternExample={game_id:number;ply:number;san:string;source_revision:number;analysis_generation:number;analysis_epoch:number;practice_available:boolean};
 interface InsightsV2 {
-  pattern_evidence?:{version:number;denominator:string;categories:Record<string,{affected_games:number;eligible_games:number;tagged_moves:number;eligible_user_moves:number;opportunity_moves?:number|null;examples:PatternExample[];practice_example:PatternExample|null}>};
+  pattern_evidence?:{version:number;denominator:string;categories:Record<string,{affected_games:number;eligible_games:number;tagged_moves:number;eligible_user_moves:number;opportunity_moves?:number|null;opportunity_games?:number|null;examples:PatternExample[];practice_example:PatternExample|null}>};
   retention?:{scope:string;study_day:string|null;timezone:string|null;
     activity?:{scope:'counted_study_day_receipts';since:string;through:string;window_days:number;days:{day:string;personal:number;openings:number;tactics_daily:number;tactics_recall:number}[]};
     personal:{counted:number;checked_lines:number;checked_alternatives:number;first_failures?:{move:number;hint:number;reveal:number;unknown:number}};tactics:{scheduled:number;due:number;events:{counted:number;verified_solves:number}};openings:{scheduled:number;events:{counted:number;first_answer_correct:number;corrected_after_retry:number}}};
@@ -240,7 +240,7 @@ function NextStepCard({ data }: { data: InsightsV2 }) {
                 })}
               </p>
               {support&&<p className="text-sm">{t('insights.patternCoverage',{defaultValue:'{{affected}} of {{eligible}} measured games · {{moves}} of {{total}} measured player moves tagged.',affected:support.affected_games,eligible:support.eligible_games,moves:support.tagged_moves,total:support.eligible_user_moves})}</p>}
-              {support?.opportunity_moves!=null&&<p className="text-xs">{t('insights.phaseOpportunity',{defaultValue:'{{count}} measured player moves in this phase.',count:support.opportunity_moves})}</p>}
+              {support?.opportunity_moves!=null&&<p className="text-xs">{support.opportunity_games!=null?t('insights.phaseOpportunityGames',{defaultValue:'{{games}} games with {{moves}} measured player moves in this phase.',games:support.opportunity_games,moves:support.opportunity_moves}):t('insights.phaseOpportunity',{defaultValue:'{{count}} measured player moves in this phase.',count:support.opportunity_moves})}</p>}
               {support&&<p className="text-xs">{recurring?t('insights.recurringEvidence',{defaultValue:'Repeated across separate games; worth focused practice.'}):t('insights.insufficientRecurrence',{defaultValue:'Worth investigating; not enough evidence for a focused recurring-weakness recommendation.'})}</p>}
               {support&&support.examples.length>0&&<div className="flex flex-wrap gap-2">{support.examples.slice(0,3).map(example=><Link key={example.game_id} to={`/review/${example.game_id}?ply=${example.ply}`} className="underline text-xs">{t('insights.patternExample',{defaultValue:'Review game {{game}}, ply {{ply}}',game:example.game_id,ply:example.ply})}</Link>)}</div>}
               <p className="text-xs text-chesscom-500">{t('insights.nextPatternCaveat', { defaultValue: 'Categories are based on move analysis and can overlap; this does not automatically mean a recurring habit.' })}</p>
@@ -793,6 +793,7 @@ function MistakeTaxonomyCard({ data,evidence }: { data: InsightsV2['mistake_taxo
                 </div>
                 <div className="mt-0.5 break-words text-[11px] leading-relaxed text-chesscom-600 dark:text-chesscom-300">{b.desc}</div>
                 {v>0&&support&&<p className="mt-1 text-[11px] text-chesscom-500">{t('insights.taxonomyCoverage',{defaultValue:'{{games}} / {{eligible}} measured games · {{moves}} tagged moves',games:support.affected_games,eligible:support.eligible_games,moves:support.tagged_moves})}</p>}
+                {support?.opportunity_games!=null&&support.opportunity_moves!=null&&<p className="mt-1 text-[11px] text-chesscom-500">{t('insights.phaseOpportunityGames',{defaultValue:'{{games}} games with {{moves}} measured player moves in this phase.',games:support.opportunity_games,moves:support.opportunity_moves})}</p>}
                 {v>0&&(exercise||first)&&<div className="mt-1 flex flex-wrap gap-3 text-xs">
                   {exercise&&<Link to={exercise} className="text-board-dark underline underline-offset-2">{t('insights.practiceTaggedExample',{defaultValue:'Practice a saved example'})}</Link>}
                   {first&&<Link to={`/review/${first.game_id}?ply=${first.ply}`} className="text-chesscom-600 underline underline-offset-2 dark:text-chesscom-300">{t('insights.reviewTaggedExample',{defaultValue:'Review supporting game'})}</Link>}

@@ -13,6 +13,7 @@ import { api } from '../api';
 import { operationId } from '../lib/operationId';
 import { clearOpeningPending, openingRecoveryScope, restoreOpeningPending, retainOpeningPending,
   type OpeningMissBody, type OpeningReviewBody, type OpeningPending, type OpeningRecoveryScope } from '../lib/openingSaveRecovery';
+import { openingReceiptHash,openingReceiptMatches,validOpeningReceipt,type OpeningCommittedReceipt } from '../lib/openingReceiptReconcile';
 import { invalidateLearningProjections } from '../lib/learningQueries';
 import { useAuth } from '../state/auth';
 import { soundForMove, inferMoveFlagsFromSan } from '../lib/sounds';
@@ -174,6 +175,7 @@ function OpeningTrainerSession({ repertoirePrefix,repertoireScope='', onClearRep
   return (
     <>
     {recoveredAck&&<p role="status" className="mb-3 text-sm text-chesscom-500">{t('openings.trainer.recoveryConfirmed',{defaultValue:'Previous opening save acknowledged. The current review queue is available below.'})}</p>}
+    {recoveryScope&&<OpeningReceiptHistory scope={recoveryScope}/>}
     <Picker
       info={info}
       repertoirePrefix={repertoirePrefix}
@@ -186,6 +188,55 @@ function OpeningTrainerSession({ repertoirePrefix,repertoireScope='', onClearRep
   );
 }
 
+/** The historical list is fetched only on request; other devices have no
+ * dispatched command to replay. A history GET must never post or award credit. */
+function OpeningReceiptHistory({scope}:{scope:OpeningRecoveryScope}){
+  const {t}=useTranslation();
+  const [state,setState]=useState<'idle'|'loading'|'ready'|'error'>('idle');
+  const [receipts,setReceipts]=useState<OpeningCommittedReceipt[]>([]);
+  const [unavailable,setUnavailable]=useState(0);
+  const inFlight=useRef<AbortController|null>(null);
+  const mounted=useMounted();
+  useEffect(()=>()=>{inFlight.current?.abort();inFlight.current=null;},[]);
+  async function check(){
+    if(inFlight.current||!sameOwner(scope.owner,scope.incarnation))return;
+    const controller=new AbortController();inFlight.current=controller;setState('loading');setReceipts([]);setUnavailable(0);
+    try{
+      const result=await api.get<{receipts:unknown[];limit:number;unavailable_count:number}>('/api/openings/trainer/receipts?'+new URLSearchParams({
+        owner_id:String(scope.owner),account_created_at:scope.incarnation,
+      }),{signal:controller.signal});
+      if(controller.signal.aborted||!mounted.current||!sameOwner(scope.owner,scope.incarnation))return;
+      if(result.limit!==20||!Number.isSafeInteger(result.unavailable_count)||result.unavailable_count<0||
+        result.unavailable_count>20||!Array.isArray(result.receipts)||result.receipts.length+result.unavailable_count>20||
+        !result.receipts.every(validOpeningReceipt)||new Set(result.receipts.map(r=>r.operation_id)).size!==result.receipts.length)throw Error('invalid_receipts');
+      setReceipts(result.receipts as OpeningCommittedReceipt[]);setUnavailable(result.unavailable_count);setState('ready');
+    }catch{if(!controller.signal.aborted&&mounted.current&&sameOwner(scope.owner,scope.incarnation))setState('error');}
+    finally{if(inFlight.current===controller)inFlight.current=null;}
+  }
+  return <section className="mb-4 space-y-2 text-xs" aria-label={t('openings.trainer.receiptHistoryRegion',{defaultValue:'Confirmed opening practice history'})}>
+    <button type="button" className="btn-secondary min-h-11" disabled={state==='loading'} onClick={()=>void check()}>
+      {state==='loading'?t('common.loading',{defaultValue:'Loading…'}):t('openings.trainer.receiptHistoryCheck',{defaultValue:'Check saved opening attempts (read only)'})}
+    </button>
+    {state==='error'&&<p role="alert">{t('openings.trainer.receiptHistoryError',{defaultValue:'Could not check opening history. No attempts were sent or changed.'})}</p>}
+    {state==='ready'&&<div role="region" aria-label={t('openings.trainer.receiptHistoryResults',{defaultValue:'Committed opening receipts'})} className="card max-w-xl space-y-2 p-3">
+      <p className="font-semibold">{t('openings.trainer.receiptHistoryTitle',{defaultValue:'Most recent committed opening attempts (up to 20)'})}</p>
+      <p className="text-chesscom-500">{t('openings.trainer.receiptHistoryExplain',{defaultValue:'Existing server receipts only. The original study day is shown where an event was recorded; no new practice is counted.'})}</p>
+      {unavailable>0&&<p role="status">{t('openings.trainer.receiptHistoryUnavailable',{defaultValue:'{{count}} stored receipts could not be displayed safely. No attempts were sent or changed.',count:unavailable})}</p>}
+      {receipts.length===0?(unavailable===0?<p role="status">{t('openings.trainer.receiptHistoryEmpty',{defaultValue:'No committed opening receipts in this history window.'})}</p>:null):
+      <ul className="space-y-2">{receipts.map(r=><li key={r.operation_id} className="border-t border-chesscom-200 pt-2 dark:border-chesscom-700">
+        <p>{r.kind==='drill_miss'?t('openings.trainer.receiptDrill',{defaultValue:'Drill miss saved'}):
+          r.kind==='review_first_try'?t('openings.trainer.receiptFirstWrong',{defaultValue:'Review first wrong try'}):
+          r.result==='correct'?t('openings.trainer.receiptCorrect',{defaultValue:'Review answered correctly'}):
+          t('openings.trainer.receiptIncorrect',{defaultValue:'Review answered incorrectly or revealed'})}</p>
+        <p>{r.study_day?t('openings.trainer.receiptStudyDay',{defaultValue:'Original study day: {{day}}',day:r.study_day}):
+          t('openings.trainer.receiptDayUnknown',{defaultValue:'Original study day unavailable (no recorded event)'})}
+          {' · '}{r.counted?t('openings.trainer.receiptCounted',{defaultValue:'Counted review'}):t('openings.trainer.receiptNotCounted',{defaultValue:'No counted review'})}
+          {r.card_id!==null?' · '+t('openings.trainer.receiptCard',{defaultValue:'Card {{id}}',id:r.card_id}):''}</p>
+      </li>)}</ul>}
+    </div>}
+  </section>;
+}
+
 /** Closed-tab recovery for dispatched writes only. Every retry replays the
  * original owner, day, revision and operation ID; no fresh practice credit is
  * inferred from an old acknowledgement, and nothing posts on mount. */
@@ -196,11 +247,13 @@ function OpeningRecoveryPanel({scope,commands,onResolved}:{scope:OpeningRecovery
   const inFlight=useRef(false);
   const [busy,setBusy]=useState<string|null>(null);
   const [error,setError]=useState<string|null>(null);
+  const [receiptChecks,setReceiptChecks]=useState<Record<string,'checking'|'missing'|'mismatch'|'unavailable'|'error'>>({});
   const guard=useSaveGuard(busy!==null,scope.owner);
   const current=()=>sameOwner(scope.owner,scope.incarnation);
   async function retry(pending:OpeningPending){
-    if(inFlight.current||!current())return;
+    if(inFlight.current||!current()||receiptChecks[pending.body.operation_id]==='mismatch')return;
     inFlight.current=true;setBusy(pending.body.operation_id);setError(null);
+    setReceiptChecks(previous=>{const next={...previous};delete next[pending.body.operation_id];return next;});
     try{
       if(pending.kind==='miss'){
         const result=await api.post<{ok:boolean}>('/api/openings/trainer/miss',pending.body);
@@ -225,6 +278,35 @@ function OpeningRecoveryPanel({scope,commands,onResolved}:{scope:OpeningRecovery
       if(mounted.current&&current())setBusy(null);
     }
   }
+  async function checkCommitted(pending:OpeningPending){
+    if(inFlight.current||!current())return;
+    inFlight.current=true;setBusy(pending.body.operation_id);setError(null);
+    setReceiptChecks(previous=>({...previous,[pending.body.operation_id]:'checking'}));
+    try{
+      const requestHash=await openingReceiptHash(pending);
+      if(!mounted.current||!current())return;
+      const result=await api.get<{state:string;receipt:unknown}>('/api/openings/trainer/receipts?'+new URLSearchParams({
+        owner_id:String(scope.owner),account_created_at:scope.incarnation,
+        operation_id:pending.body.operation_id,request_hash:requestHash,
+      }));
+      if(!mounted.current||!current())return;
+      if(result.state!=='confirmed'||!openingReceiptMatches(pending,result.receipt))throw Error('invalid_receipt');
+      // An exact committed receipt resolves only the local pending retry.
+      // This GET never sends a command or credits another opening attempt.
+      clearOpeningPending(scope,pending);
+      void qc.invalidateQueries({queryKey:[...TRAINER_QUERY_KEY,scope.owner]});
+      void qc.invalidateQueries({queryKey:['opening-trainer-review',scope.owner]});
+      void invalidateLearningProjections(qc,scope.owner);
+      setReceiptChecks(previous=>{const next={...previous};delete next[pending.body.operation_id];return next;});
+      onResolved(true);
+    }catch(failure){
+      if(mounted.current&&current()){
+        const status=(failure as {status?:unknown})?.status;
+        setReceiptChecks(previous=>({...previous,[pending.body.operation_id]:status===404?'missing':status===409?'mismatch':
+          failure instanceof Error&&failure.message==='secure_hash_unavailable'?'unavailable':'error'}));
+      }
+    }finally{inFlight.current=false;if(mounted.current&&current())setBusy(null);}
+  }
   function dismiss(pending:OpeningPending){
     if(inFlight.current||!current())return;
     clearOpeningPending(scope,pending);
@@ -239,13 +321,23 @@ function OpeningRecoveryPanel({scope,commands,onResolved}:{scope:OpeningRecovery
         ?t('openings.trainer.recoveryMiss',{defaultValue:'Missed move in {{name}} · original study day {{day}}',name:pending.body.line_name||'—',day:pending.body.today})
         :t('openings.trainer.recoveryReview',{defaultValue:'Review item {{id}} · original study day {{day}} · revision {{revision}}',id:pending.id,day:pending.body.study_day??pending.body.today,revision:pending.body.revision})}</p>
       <div className="flex flex-wrap gap-2">
+        <button type="button" disabled={busy!==null} onClick={()=>void checkCommitted(pending)} className="btn-secondary min-h-11 text-sm">
+          {busy===pending.body.operation_id&&receiptChecks[pending.body.operation_id]==='checking'?
+            t('openings.trainer.receiptChecking',{defaultValue:'Checking original receipt…'}):
+            t('openings.trainer.receiptCheck',{defaultValue:'Check original server receipt (read only)'})}
+        </button>
+        {receiptChecks[pending.body.operation_id]!=='mismatch'&&
         <button type="button" disabled={busy!==null} onClick={()=>void retry(pending)} className="btn-primary min-h-11 text-sm">
           {busy===pending.body.operation_id?t('openings.trainer.recoverySaving',{defaultValue:'Checking original save…'}):t('openings.trainer.recoveryRetry',{defaultValue:'Retry original save'})}
-        </button>
+        </button>}
         <button type="button" disabled={busy!==null} onClick={()=>dismiss(pending)} className="btn-secondary min-h-11 text-sm">
           {t('openings.trainer.recoveryDismiss',{defaultValue:'Continue without confirmation'})}
         </button>
       </div>
+      {receiptChecks[pending.body.operation_id]==='missing'&&<p role="status">{t('openings.trainer.receiptMissing',{defaultValue:'No committed receipt for this operation. Nothing was sent; the original retry is still available.'})}</p>}
+      {receiptChecks[pending.body.operation_id]==='mismatch'&&<p role="alert">{t('openings.trainer.receiptMismatch',{defaultValue:'This operation ID has a different saved command. Nothing was sent or counted; do not retry this conflicting command.'})}</p>}
+      {receiptChecks[pending.body.operation_id]==='unavailable'&&<p role="status">{t('openings.trainer.receiptUnavailable',{defaultValue:'Secure receipt comparison is unavailable. The exact original retry remains available.'})}</p>}
+      {receiptChecks[pending.body.operation_id]==='error'&&<p role="alert">{t('openings.trainer.receiptError',{defaultValue:'Could not verify the committed receipt. Nothing was sent; the original retry remains available.'})}</p>}
     </div>)}
     {error&&<p role="alert" className="text-sm text-move-mistake">{t('openings.trainer.recoveryError',{defaultValue:'The original save is still unconfirmed ({{reason}}). Retry or continue without confirmation.',reason:error})}</p>}
     <p className="text-xs text-chesscom-500">{t('openings.trainer.recoveryHistory',{defaultValue:'Continuing removes only this browser retry. It never deletes server history or reopens a completed attempt.'})}</p>

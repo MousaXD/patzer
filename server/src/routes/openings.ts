@@ -1,5 +1,5 @@
 import { studyCalendar,previousStudyDay,validStudyOffer } from '../chess/studyCalendar.js';
-import { openingReceipt } from '../chess/openingReceipts.js';
+import { openingReceipt,reconcileOpeningReceipt,recentOpeningReceipts } from '../chess/openingReceipts.js';
 // Opening tree — a trie built from replayable standard-start games in the user's history,
 // keyed by (ply, san-sequence). Each node tells the user "this is how often
 // you reach this position, and how you score from it". Used by the frontend
@@ -16,6 +16,7 @@ import { z } from 'zod';
 import { OpeningReplayMemo,OPENING_SOURCE_SQL,STANDARD_OPENING_FEN,type OpeningSource } from '../chess/openingExposure.js';
 import { db } from '../db.js';
 import { requireAuth } from '../auth/middleware.js';
+import { sessionBelongsTo } from '../auth/sessions.js';
 import { admitUserAnalysis, scoredChoice, USER_ANALYSIS_COLUMNS, CURRENT_USER_EVIDENCE_SQL, type UserAnalysisRow } from '../chess/currentUserAnalysis.js';
 import { personalAnalysisSummary } from '../chess/personalAnalysisSummary.js';
 import { lookupOpeningByEpd, fenToEpd } from '../chess/openings.js';
@@ -304,6 +305,35 @@ router.get('/trainer', (c) => {
   const expectedOwner = c.req.query('owner_id');
   if (expectedOwner !== undefined && expectedOwner !== String(me.id)) return c.json({error:'account_changed'},409);
   return c.json({ lines: TRAINER_LINES, learned_after: LEARNED_AFTER, ...queueSummary(me.id, todayOf(me.id,c.req.query('today'))),practice:openingPracticeSummary(me.id) });
+});
+
+// Read only the existing immutable command ledger. A browser can inspect
+// recent sanitized receipts across devices, or verify a locally retained
+// dispatched command by its UUID and exact canonical request hash.
+const receiptQuery=z.object({
+  owner_id:z.coerce.number().int().positive().safe(),
+  account_created_at:z.string().min(1).max(128),
+  operation_id:z.string().uuid().optional(),
+  request_hash:z.string().regex(/^[a-f0-9]{64}$/).optional(),
+}).strict();
+router.get('/trainer/receipts',c=>{
+  c.header('Cache-Control','private, no-store');
+  const params=new URL(c.req.url).searchParams;
+  if([...new Set(params.keys())].some(k=>params.getAll(k).length!==1))return c.json({error:'invalid_input'},400);
+  const parsed=receiptQuery.safeParse(Object.fromEntries(params));
+  if(!parsed.success)return c.json({error:'invalid_input'},400);
+  const me=c.get('user'),{owner_id,account_created_at,operation_id,request_hash}=parsed.data;
+  if(owner_id!==me.id||account_created_at!==me.created_at)return c.json({error:'account_changed'},409);
+  if((operation_id===undefined)!==(request_hash===undefined))return c.json({error:'invalid_input'},400);
+  return db.transaction(()=>{
+    const cookie=c.get('authenticatedCookie');
+    if(!cookie||!sessionBelongsTo(cookie,me.id))return c.json({error:'unauthorized'},401);
+    if(operation_id&&request_hash){
+      const result=reconcileOpeningReceipt(me.id,operation_id,request_hash);
+      return c.json(result,result.state==='confirmed'?200:result.state==='not_found'?404:result.state==='payload_mismatch'?409:422);
+    }
+    return c.json({...recentOpeningReceipts(me.id),limit:20});
+  })();
 });
 
 // A line from your own repertoire: the moves up to a tree node, continued the

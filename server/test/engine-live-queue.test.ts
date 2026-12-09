@@ -84,7 +84,7 @@ afterAll(async () => {
 
 const unix = process.platform === 'win32' ? describe.skip : describe;
 unix('live analysis queue at the WebSocket boundary', () => {
-  it('fails excess hints promptly, recovers once after a crash and reaps the idle child', async () => {
+  it('fails excess hints promptly, recovers after a crash and retires each admitted child', async () => {
     const ws = new WebSocket('ws://127.0.0.1:' + port + '/ws/play?game=' + gameId, { headers: { Cookie: cookie } });
     sockets.push(ws);
     const messages: Record<string, unknown>[] = [];
@@ -98,8 +98,12 @@ unix('live analysis queue at the WebSocket boundary', () => {
     const hints = messages.filter(m => m.type === 'hint');
     expect(hints.filter(m => m.error === 'engine_terminated')).toHaveLength(1);
     expect(hints.filter(m => m.best_uci === 'e2e4')).toHaveLength(2);
-    expect(starts()).toHaveLength(2);
-    expect(events().filter(e => e.startsWith('go '))).toHaveLength(3);
+    // Each accepted request owns a fresh child through teardown. The first
+    // search crashes; neither later success can reuse another work ticket.
+    expect(starts()).toHaveLength(3);
+    const searches=events().filter(e => e.startsWith('go '));
+    expect(searches).toHaveLength(3);
+    expect(searches.map(e=>e.split(' ')[1])).toEqual(starts().map(e=>e.split(' ')[1]));
     await until(() => engineProcessBudgetSnapshot().active.processes === 0);
     for (const event of starts()) expect(() => process.kill(Number(event.split(' ')[1]), 0)).toThrow(/ESRCH/);
 
@@ -111,7 +115,7 @@ unix('live analysis queue at the WebSocket boundary', () => {
     ws.close();
     await once(ws, 'close');
     await until(() => engineProcessBudgetSnapshot().active.processes === 0);
-    expect(starts()).toHaveLength(3);
+    expect(starts()).toHaveLength(4);
     expect(events().filter(e => e.startsWith('go '))).toHaveLength(4);
   }, 10_000);
 });

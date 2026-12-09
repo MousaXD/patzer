@@ -197,6 +197,18 @@ describe('Insights data states', () => {
     else expect(cta?.getAttribute('href')).toBe('/train?game_id=12&ply=3&source_revision=2&analysis_generation=4&analysis_epoch=5');
   });
 
+  it('distinguishes phase opportunities from the all-game denominator, including no endgame opportunities',async()=>{
+    const pattern={affected_games:1,eligible_games:4,tagged_moves:2,eligible_user_moves:50,opportunity_games:2,opportunity_moves:8,examples:[],practice_example:null};
+    mocks.get.mockImplementation((url:string)=>Promise.resolve(url==='/api/achievements'?{achievements:[]}:{
+      games_total:4,games_analyzed:4,activity_heatmap:[],rating_trajectory:{},time_class_stats:{},opening_repertoire:[],accuracy_trend:[],phase_accuracy:{opening:0,middlegame:0,endgame:0},
+      mistake_taxonomy:{hung_pieces:0,one_move_blunders:0,back_rank:0,missed_mate:0,opening_pitfalls:2,endgame_drift:0,promising_to_losing:0},
+      pattern_evidence:{version:1,categories:{opening_pitfalls:pattern,endgame_drift:{...pattern,affected_games:0,tagged_moves:0,opportunity_games:0,opportunity_moves:0}}}
+    }));
+    mount();expect(await screen.findByText('1 of 4 measured games · 2 of 50 measured player moves tagged.')).toBeTruthy();
+    expect(screen.getAllByText('2 games with 8 measured player moves in this phase.')).toHaveLength(2);
+    expect(screen.getByText('0 games with 0 measured player moves in this phase.')).toBeTruthy();
+  });
+
   it('does not disguise a failed statistics request as no games', async () => {
     let offline = true;
     mocks.get.mockImplementation((url: string) => {

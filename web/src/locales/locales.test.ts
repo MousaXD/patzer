@@ -24,6 +24,19 @@ function flatten(tree: Tree, prefix = ''): Record<string, string> {
 
 const placeholders = (s: string) => (s.match(/{{\s*\w+\s*}}/g) ?? []).sort();
 
+describe.each([['de',de],['es',es],['ru',ru],['bg',bg]] as const)('%s opening receipt and phase opportunity labels',(lang,locale)=>{
+  it('localizes every opening receipt control and the phase denominator with matching placeholders',()=>{
+    const english=flatten(en.openings.trainer),translated=flatten(locale.openings.trainer);
+    for(const [key,value] of Object.entries(english).filter(([key])=>key.startsWith('receipt'))){
+      expect(translated[key]?.trim().length,lang+':'+key).toBeGreaterThan(0);
+      expect(translated[key],key).not.toEqual(value);
+      expect(placeholders(translated[key]),key).toEqual(placeholders(value));
+    }
+    expect(locale.insights.phaseOpportunityGames).not.toEqual(en.insights.phaseOpportunityGames);
+    expect(placeholders(locale.insights.phaseOpportunityGames)).toEqual(placeholders(en.insights.phaseOpportunityGames));
+  });
+});
+
 describe.each([['de',de],['es',es],['ru',ru],['bg',bg]] as const)('%s exact cohort labels',(lang,locale)=>{
   it('localizes coverage, dates, selection and metric explanations with matching placeholders',()=>{
     const english=flatten(en.insights.cohort),translated=flatten(locale.insights.cohort);
@@ -58,6 +71,13 @@ describe.each([['de',de],['es',es],['ru',ru],['bg',bg]] as const)('%s lesson rec
     for(const key of ['progressConflict','reloadProgress','starsSnapshot','selfReportedResult','recoveredCommand','recoveryConfirmed','recoveryVolatile'] as const){
       expect(locale.learn[key].trim().length,lang+':'+key).toBeGreaterThan(0);
       expect(locale.learn[key]).not.toEqual(en.learn[key]);
+    }
+  });
+  it('localizes committed lesson history and preserves receipt placeholders',()=>{
+    for(const key of ['receiptHistoryCheck','receiptHistoryTitle','receiptHistoryEmpty','receiptHistoryRevision','receiptHistoryStars'] as const){
+      expect(locale.learn[key].trim().length,lang+':'+key).toBeGreaterThan(0);
+      expect(locale.learn[key]).not.toEqual(en.learn[key]);
+      expect(placeholders(locale.learn[key])).toEqual(placeholders(en.learn[key]));
     }
   });
 });

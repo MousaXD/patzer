@@ -84,6 +84,21 @@ async function main() {
   await A.wait('hello');
   A.send('new_game', { difficulty: 'kid', color: 'white', time_control: 'rapid' });
   await A.wait('game_started');
+  // Live advice competes for the same application admission as saved-game
+  // analysis. The normal bot move path retains its distinct reserve.
+  const {ownerAnalysisAdmission}=await import('../../src/chess/analysisAgentWork.js');
+  const owner=(db.prepare("SELECT id FROM users WHERE username='alice'").get() as {id:number}).id;
+  const release=ownerAnalysisAdmission.tryAcquire(owner);
+  if(!release)throw Error('fixture could not acquire owner analysis admission');
+  try {
+    A.send('request_hint');
+    const busy=await A.wait('hint');
+    check(busy.best_uci===null&&busy.error==='engine_busy','live hint cannot bypass another analysis for the same owner');
+  } finally { release(); }
+  A.send('request_hint');
+  const hint=await A.wait('hint');
+  check(typeof hint.best_uci==='string'&&/^[a-h][1-8][a-h][1-8][qrbn]?$/.test(hint.best_uci),'live hint recovers after admission is released');
+  check(!ownerAnalysisAdmission.hasOwner(owner),'live hint releases application admission before publishing its result');
   db.exec(`CREATE TRIGGER reject_bot_move BEFORE UPDATE ON live_bot_games
     BEGIN SELECT RAISE(ABORT,'injected bot move failure'); END`);
   try {

@@ -25,16 +25,24 @@ describe('distinct game evidence and blind practice',()=>{
     expect(p.examples).toHaveLength(1);
     expect(p.practice_example).toMatchObject({game_id:1,ply:1,side:'white',practice_available:true});
     expect(p.tagged_moves).toBe(x.mistake_taxonomy.hung_pieces);
+    expect(p.opportunity_games).toBeNull();
+    expect(p.opportunity_moves).toBeNull();
+    // Two White plies in one admitted standard-start game; other owner
+    // and unknown actor contribute no measured phase opportunities.
+    expect(x.pattern_evidence.categories.opening_pitfalls).toMatchObject({opportunity_games:1,opportunity_moves:2});
+    expect(x.pattern_evidence.categories.endgame_drift).toMatchObject({opportunity_games:0,opportunity_moves:0});
   });
   it('counts independently admitted games once, removes stale or malformed evidence and binds example stamps',()=>{
     add(4,1,'white');add(5,1,'white');
     const first=lifetimeInsights(1).pattern_evidence.categories.hung_pieces;
     expect(first).toMatchObject({affected_games:3,eligible_games:3,tagged_moves:6,eligible_user_moves:6});
     expect(new Set(first.examples.map(x=>x.game_id)).size).toBe(3);
+    expect(lifetimeInsights(1).pattern_evidence.categories.opening_pitfalls).toMatchObject({opportunity_games:3,opportunity_moves:6});
     db.prepare("UPDATE analyses SET moves_json='[]' WHERE game_id=4").run();
     db.prepare("UPDATE games SET pgn='1. e4 e5 0-1' WHERE id=5").run();
     expect(lifetimeInsights(1).pattern_evidence.categories.hung_pieces).toMatchObject({affected_games:1,eligible_games:1,tagged_moves:2});
     expect(lifetimeInsights(2).pattern_evidence.categories.hung_pieces.affected_games).toBe(1);
+    expect(lifetimeInsights(1).pattern_evidence.categories.opening_pitfalls).toMatchObject({opportunity_games:1,opportunity_moves:2});
   });
   it('projects no answer, checks actor and owner, and rotates the reference after reanalysis without writing attempts',()=>{
     const before=db.prepare('SELECT COUNT(*) n FROM personal_practice_events').get();

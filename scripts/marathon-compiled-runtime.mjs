@@ -102,6 +102,28 @@ try{
   const receiptQuery=new URLSearchParams({owner_id:String(identity.id),account_created_at:identity.created_at,lesson_id:'board',operation_id:lessonCommand.operation_id,request_hash:receiptHash});
   const receipt=await request('/api/learn/receipts?'+receiptQuery,{headers:{Cookie:cookie}});
   assert.equal(receipt.status,200);assert.deepEqual(await receipt.json(),lessonAck);
+  const lessonHistoryQuery=new URLSearchParams({owner_id:String(identity.id),account_created_at:identity.created_at,lesson_id:'board'});
+  const openingCommand={operation_id:randomUUID(),owner_id:identity.id,moves:['e4'],color:'white',line_name:'fixture-opening-'+marker,today:new Date().toISOString().slice(0,10)};
+  const openingHash=createHash('sha256').update(JSON.stringify(['miss',openingCommand])).digest('hex');
+  const openingSave=await request('/api/openings/trainer/miss',{method:'POST',headers:{...json,Cookie:cookie},body:JSON.stringify(openingCommand)});
+  assert.equal(openingSave.status,200);assert.deepEqual(await openingSave.json(),{ok:true});
+  const openingHistoryQuery=new URLSearchParams({owner_id:String(identity.id),account_created_at:identity.created_at});
+  const openingExactQuery=new URLSearchParams({...Object.fromEntries(openingHistoryQuery),operation_id:openingCommand.operation_id,request_hash:openingHash});
+  const readHistory=async(path,query,cookie)=>{
+    const response=await request(path+'?'+query,{headers:{Cookie:cookie}});
+    assert.equal(response.status,200);assert.equal(response.headers.get('cache-control'),'private, no-store');
+    return response.json();
+  };
+  const lessonHistory=await readHistory('/api/learn/receipt-history',lessonHistoryQuery,cookie);
+  assert.equal(lessonHistory.receipts.length,1);
+  assert.equal(lessonHistory.receipts[0].operation_id,lessonCommand.operation_id);
+  assert.equal(lessonHistory.receipts[0].verification,'self_reported');
+  const openingHistory=await readHistory('/api/openings/trainer/receipts',openingHistoryQuery,cookie);
+  assert.equal(openingHistory.receipts.length,1);assert.equal(openingHistory.unavailable_count,0);
+  assert.equal(openingHistory.receipts[0].operation_id,openingCommand.operation_id);
+  assert.equal(openingHistory.receipts[0].counted,false);
+  const openingExact=await readHistory('/api/openings/trainer/receipts',openingExactQuery,cookie);
+  assert.deepEqual(openingExact,{state:'confirmed',receipt:openingHistory.receipts[0]});
   const backupPath=join(scratch,'backup.db'),restorePath=join(scratch,'restored.db');
   assert.equal((await databaseSnapshot('backup',dbPath,backupPath)).verified,true);
   const snapshot=await databaseSnapshot('restore',backupPath,restorePath);
@@ -141,18 +163,25 @@ try{
   const oldSession=await request('/api/auth/me',{headers:{Cookie:cookie}});
   assert.deepEqual(await oldSession.json(),{user:null});
   assert.equal((await request('/api/learn/receipts?'+receiptQuery,{headers:{Cookie:cookie}})).status,401);
+  assert.equal((await request('/api/learn/receipt-history?'+lessonHistoryQuery,{headers:{Cookie:cookie}})).status,401);
+  assert.equal((await request('/api/openings/trainer/receipts?'+openingHistoryQuery,{headers:{Cookie:cookie}})).status,401);
   const fresh=await request('/api/auth/login',{method:'POST',headers:json,body:JSON.stringify({username,password})});
   assert.equal(fresh.status,200);
   const freshCookie=fresh.headers.getSetCookie().find(x=>x.startsWith('chess_session='))?.split(';')[0];
   assert(freshCookie);cookieValues.push(freshCookie.slice(freshCookie.indexOf('=')+1));
   const confirmed=await request('/api/learn/receipts?'+receiptQuery,{headers:{Cookie:freshCookie}});
   assert.equal(confirmed.status,200);assert.deepEqual(await confirmed.json(),lessonAck);
+  assert.deepEqual(await readHistory('/api/learn/receipt-history',lessonHistoryQuery,freshCookie),lessonHistory);
+  assert.deepEqual(await readHistory('/api/openings/trainer/receipts',openingHistoryQuery,freshCookie),openingHistory);
+  assert.deepEqual(await readHistory('/api/openings/trainer/receipts',openingExactQuery,freshCookie),openingExact);
   const replay=await request('/api/learn/board',{method:'POST',headers:{...json,Cookie:freshCookie},body:JSON.stringify(lessonCommand)});
   assert.equal(replay.status,200);assert.deepEqual(await replay.json(),lessonAck);
   const restoredLive=new Database(restorePath,{readonly:true});
   try{
     assert.deepEqual(restoredLive.prepare('SELECT revision,stars FROM learn_progress WHERE user_id=? AND lesson_id=?').get(identity.id,'board'),{revision:1,stars:2});
     assert.equal(restoredLive.prepare('SELECT count(*) AS n FROM learn_save_receipts WHERE user_id=?').get(identity.id).n,1);
+    assert.equal(restoredLive.prepare('SELECT count(*) AS n FROM opening_save_receipts WHERE user_id=?').get(identity.id).n,1);
+    assert.equal(restoredLive.prepare('SELECT count(*) AS n FROM opening_practice_events WHERE user_id=?').get(identity.id).n,1);
     assert.deepEqual(restoredLive.pragma('foreign_key_check'),[]);
     assert.equal(restoredLive.pragma('integrity_check',{simple:true}),'ok');
   }finally{restoredLive.close();}
@@ -162,12 +191,12 @@ try{
   assert(output.includes('[auth] login_ok user_id='));
   assert(/\[http\] GET \/api\/games 200 \d+ms/.test(output),"game search audit absent");
   assert(/\[http\] POST \/api\/\* 403 \d+ms/.test(output),"CSRF rejection log absent");
-  for(const value of [username,password,deniedName,query,fallback,authHeader,sentCookie,sessionSecret,lessonCommand.operation_id,receiptHash,...cookieValues]){
+  for(const value of [username,password,deniedName,query,fallback,authHeader,sentCookie,sessionSecret,lessonCommand.operation_id,receiptHash,openingCommand.operation_id,openingHash,openingCommand.line_name,...cookieValues]){
     assert(value&&!output.includes(value),'private synthetic value appeared in application logs');
   }
   console.log(JSON.stringify({status:'PASS',node:process.version,abi:process.versions.modules,sqlite,compiledBoot:true,
     productionMode:true,login:true,logout:true,csrf:true,cors:true,secureCookieAttributes:true,walBackup:true,stagedRestore:true,restoredSessionsRevoked:true,restoredLessonReceiptPreserved:true,restoredBoot:true,receiptReplayIdempotent:true,
-    applicationLogPrivacy:true,capturedBytes:Buffer.byteLength(output),syntheticValuesChecked:10+cookieValues.length,
+    restoredReceiptHistoriesPreserved:true,restoredOpeningReceiptConfirmed:true,applicationLogPrivacy:true,capturedBytes:Buffer.byteLength(output),syntheticValuesChecked:13+cookieValues.length,
     scope:'sequential disposable loopback compiled processes; no real TLS proxy, external provider, Docker or drain certification'}));
 }finally{
   db?.close();

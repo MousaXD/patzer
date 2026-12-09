@@ -15,6 +15,7 @@ import {
   ArrowLeft, ArrowRight, BookMarked, BookOpen, Check, Lightbulb, RotateCcw, SkipForward, Star, Volume2, X, Eye, Trophy, List,
 } from 'lucide-react';
 import LessonBoard, { type Flash } from './LessonBoard';
+import LessonReceiptHistory from './LessonReceiptHistory';
 import { LogoMark } from '../Logo';
 import LessonIcon, { PieceIcon } from './LessonIcon';
 import { api } from '../../api';
@@ -522,6 +523,7 @@ export default function LessonPlayer({ refInfo, resume, revision=0, totalStars, 
   const recoveryFeedback=<>
     {confirmed&&<p role="status" className="mx-auto mb-3 max-w-[980px] text-sm">{t('learn.recoveryConfirmed',{defaultValue:'Previous save confirmed. Current lesson progress loaded.'})}</p>}
     {volatile&&saveStatus!=='idle'&&<p className="mx-auto mb-3 max-w-[980px] text-sm">{t('learn.recoveryVolatile',{defaultValue:'Browser storage is unavailable; this retry is retained only while the lesson remains open.'})}</p>}
+    {scope&&<LessonReceiptHistory key={JSON.stringify([scope.owner,scope.incarnation,scope.lesson])} scope={scope}/>}
   </>;
   // The router may publish its new location before React has committed its
   // blocker transition. Once the exact save is acknowledged, there is no

@@ -256,6 +256,9 @@ describe('explicit learning aggregates',()=>{
       const summary=await (await req('/api/mcp-read/learning','GET',bearer(grant))).json() as {insights:{pattern_evidence:{categories:Record<string,{examples:Record<string,unknown>[]}>}}};
       const examples=summary.insights.pattern_evidence.categories.hung_pieces!.examples;
       expect(examples).toHaveLength(1);expect(examples[0]).toMatchObject({game_id:61,ply:3});expect(examples[0]).not.toHaveProperty('san');
+      const {lifetimeInsights}=await import('../src/routes/insightsV2.js');
+      const phase=lifetimeInsights(1).pattern_evidence.categories.opening_pitfalls;
+      expect(summary.insights.pattern_evidence.categories.opening_pitfalls).toMatchObject({opportunity_games:phase.opportunity_games,opportunity_moves:phase.opportunity_moves});
       saveFixtureAnalysis(db,61,{scores:[0,0,0,-700],best:{3:'d4'}});
       expect((await req(path(61),'GET',bearer(grant))).status).toBe(409);
       expect((await req(reveal(),'GET',bearer(grant))).status).toBe(409);

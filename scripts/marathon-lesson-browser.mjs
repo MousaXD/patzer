@@ -117,7 +117,28 @@ try{
   await cdp.detach();
   const achievement=await page.request.get(base+'/api/achievements');
   assert.equal(achievement.status(),200);assert.equal((await achievement.json()).achievements.find(x=>x.id==='star_collector').progress,2);
+  // A separate browser context has no original command or retained draft.
+  // It may inspect committed historical snapshots, but cannot gain stars.
+  const device=await browser.newContext({viewport:{width:390,height:844},reducedMotion:'reduce'});
+  try{
+    const fresh=await device.newPage();
+    await fresh.goto(base+'/login');
+    await fresh.getByLabel('Username',{exact:true}).fill('lesson-fixture');
+    const freshPassword=fresh.getByLabel('Password',{exact:true});
+    await freshPassword.fill('fixture-password-1');await freshPassword.press('Enter');
+    await fresh.waitForURL(url=>url.pathname!=='/login');
+    await fresh.goto(base+'/learn?lesson=bishop');
+    const history=fresh.getByRole('button',{name:'Check saved lesson history (read only)',exact:true});
+    await history.waitFor();
+    const attempts=[];fresh.on('request',r=>{if(r.url().includes('/api/learn/')&&r.method()==='POST')attempts.push(r.url());});
+    const response=fresh.waitForResponse(r=>r.url().includes('/api/learn/receipt-history?')&&r.status()===200);
+    await history.focus();await history.press('Enter');
+    const saved=(await (await response).json()).receipts;
+    assert(saved.some(r=>r.operation_id===final[0].body.operation_id&&r.stars_gained===2&&r.verification==='self_reported'));
+    await fresh.getByText('Best stars at save: 2 · stars added then: 2',{exact:false}).waitFor();
+    assert.equal(attempts.length,0);assert.equal(receipts(),count);assert.equal(row('bishop').completed_at,completedAt);
+  }finally{await device.close();}
   console.log(JSON.stringify({status:'PASS',viewport:390,keyboard:true,retry_target_height:bounds.height,real_commit_lost_ack:true,exact_step_retry:true,document_reload_recovery:true,no_automatic_resubmit:true,stale_conflict:true,explicit_reload:true,
-    actual_quiz_wrong_then_right:true,self_reported_stars:2,exact_finish_retry:true,receipt_count:count,first_completion_preserved:true,achievement_stars:2,ax_label:true}));
+    actual_quiz_wrong_then_right:true,self_reported_stars:2,exact_finish_retry:true,receipt_count:count,first_completion_preserved:true,achievement_stars:2,ax_label:true,cross_device_read_only_history:true}));
 }catch(e){console.error(e);status=1;}
 finally{await browser?.close();rmSync(dir,{recursive:true,force:true});process.exit(status);}

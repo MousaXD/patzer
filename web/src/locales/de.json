@@ -1228,6 +1228,11 @@
     }
   },
   "learn": {
+    "receiptHistoryCheck": "Gespeicherten Lektionsverlauf prüfen (nur lesen)",
+    "receiptHistoryTitle": "Bestätigte Lektionsspeicherungen (bis zu 20)",
+    "receiptHistoryEmpty": "Keine bestätigten Speicherungen für diese Lektion im Verlaufsfenster.",
+    "receiptHistoryRevision": "Revision {{revision}} · gespeicherter Schritt {{step}} · Schritte mit Fehlern {{flawed}}",
+    "receiptHistoryStars": "Beste Sterne beim Speichern: {{best}} · damals hinzugekommen: {{gain}}",
     "recoveredCommand": "Eine gesendete Speicherung dieser Lektion ist unbestätigt. Wiederhole genau diese Speicherung oder lade den aktuellen Fortschritt. Noch nicht gesendete Schritte können verloren gehen.",
     "recoveryConfirmed": "Vorherige Speicherung bestätigt. Aktueller Lernfortschritt geladen.",
     "recoveryVolatile": "Der Browserspeicher ist nicht verfügbar. Der erneute Versuch bleibt nur bei geöffneter Lektion erhalten.",
@@ -1355,6 +1360,7 @@
     }
   },
   "insights": {
+    "phaseOpportunityGames": "{{games}} Partien mit {{moves}} gemessenen Spielerzügen in dieser Phase.",
     "ratingSource": "Lokale gewertete PvP-Partien · Datumsangaben in UTC",
     "cohort": {
       "openRepertoire": "Repertoire dieser Partien ansehen",
@@ -1506,6 +1512,29 @@
       "trainer": "Trainer"
     },
     "trainer": {
+      "receiptHistoryRegion": "Bestätigter Verlauf des Eröffnungstrainings",
+      "receiptHistoryCheck": "Gespeicherte Eröffnungsversuche prüfen (nur lesen)",
+      "receiptHistoryError": "Eröffnungsverlauf konnte nicht geprüft werden. Keine Versuche wurden gesendet oder geändert.",
+      "receiptHistoryResults": "Bestätigte Eröffnungsbelege",
+      "receiptHistoryTitle": "Letzte bestätigte Eröffnungsversuche (bis zu 20)",
+      "receiptHistoryExplain": "Nur vorhandene Serverbelege. Der ursprüngliche Lerntag wird angezeigt, wenn ein Ereignis gespeichert wurde; es wird keine neue Übung angerechnet.",
+      "receiptHistoryUnavailable": "{{count}} gespeicherte Belege konnten nicht sicher angezeigt werden. Keine Versuche wurden gesendet oder geändert.",
+      "receiptHistoryEmpty": "Keine bestätigten Eröffnungsbelege in diesem Zeitraum.",
+      "receiptDrill": "Fehlversuch gespeichert",
+      "receiptFirstWrong": "Erster falscher Wiederholungsversuch",
+      "receiptCorrect": "Wiederholung richtig beantwortet",
+      "receiptIncorrect": "Wiederholung falsch beantwortet oder aufgedeckt",
+      "receiptStudyDay": "Ursprünglicher Lerntag: {{day}}",
+      "receiptDayUnknown": "Ursprünglicher Lerntag unbekannt (kein Ereignis gespeichert)",
+      "receiptCounted": "Angerechnete Wiederholung",
+      "receiptNotCounted": "Keine angerechnete Wiederholung",
+      "receiptCard": "Karte {{id}}",
+      "receiptChecking": "Ursprünglichen Beleg prüfen…",
+      "receiptCheck": "Ursprünglichen Serverbeleg prüfen (nur lesen)",
+      "receiptMissing": "Kein bestätigter Beleg für diesen Vorgang. Nichts wurde gesendet; die ursprüngliche Wiederholung bleibt verfügbar.",
+      "receiptMismatch": "Diese Vorgangs-ID gehört zu einem anderen gespeicherten Befehl. Nichts wurde gesendet oder angerechnet; diesen widersprüchlichen Befehl nicht erneut senden.",
+      "receiptUnavailable": "Sicherer Belegvergleich nicht verfügbar. Der unveränderte ursprüngliche Wiederholungsversuch bleibt verfügbar.",
+      "receiptError": "Bestätigter Beleg konnte nicht geprüft werden. Nichts wurde gesendet; die ursprüngliche Wiederholung bleibt verfügbar.",
       "intro": "Wähle eine Linie. Patzer spielt die Gegenseite, du findest deine Züge. Es zählt nur der Zug der Linie – jeder Zug, den du nicht findest, kommt in deiner täglichen Wiederholung wieder.",
       "loadError": "Der Eröffnungstrainer konnte nicht geladen werden.",
       "reviewTitle": "Tägliche Wiederholung",

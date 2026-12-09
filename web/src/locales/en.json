@@ -1228,6 +1228,11 @@
     }
   },
   "learn": {
+    "receiptHistoryCheck": "Check saved lesson history (read only)",
+    "receiptHistoryTitle": "Committed lesson saves (up to 20)",
+    "receiptHistoryEmpty": "No committed saves for this lesson in the history window.",
+    "receiptHistoryRevision": "Revision {{revision}} · saved step {{step}} · steps with mistakes {{flawed}}",
+    "receiptHistoryStars": "Best stars at save: {{best}} · stars added then: {{gain}}",
     "recoveredCommand": "A dispatched save from this lesson is unconfirmed. Retry that exact save or load current progress. Steps not yet sent may be lost.",
     "recoveryConfirmed": "Previous save confirmed. Current lesson progress loaded.",
     "recoveryVolatile": "Browser storage is unavailable; this retry is retained only while the lesson remains open.",
@@ -1355,6 +1360,7 @@
     }
   },
   "insights": {
+    "phaseOpportunityGames": "{{games}} games with {{moves}} measured player moves in this phase.",
     "ratingSource": "Local rated PvP history · dates in UTC",
     "cohort": {
       "openRepertoire": "Explore this cohort’s repertoire",
@@ -1506,6 +1512,29 @@
       "trainer": "Trainer"
     },
     "trainer": {
+      "receiptHistoryRegion": "Confirmed opening practice history",
+      "receiptHistoryCheck": "Check saved opening attempts (read only)",
+      "receiptHistoryError": "Could not check opening history. No attempts were sent or changed.",
+      "receiptHistoryResults": "Committed opening receipts",
+      "receiptHistoryTitle": "Most recent committed opening attempts (up to 20)",
+      "receiptHistoryExplain": "Existing server receipts only. The original study day is shown where an event was recorded; no new practice is counted.",
+      "receiptHistoryUnavailable": "{{count}} stored receipts could not be displayed safely. No attempts were sent or changed.",
+      "receiptHistoryEmpty": "No committed opening receipts in this history window.",
+      "receiptDrill": "Drill miss saved",
+      "receiptFirstWrong": "Review first wrong try",
+      "receiptCorrect": "Review answered correctly",
+      "receiptIncorrect": "Review answered incorrectly or revealed",
+      "receiptStudyDay": "Original study day: {{day}}",
+      "receiptDayUnknown": "Original study day unavailable (no recorded event)",
+      "receiptCounted": "Counted review",
+      "receiptNotCounted": "No counted review",
+      "receiptCard": "Card {{id}}",
+      "receiptChecking": "Checking original receipt…",
+      "receiptCheck": "Check original server receipt (read only)",
+      "receiptMissing": "No committed receipt for this operation. Nothing was sent; the original retry is still available.",
+      "receiptMismatch": "This operation ID has a different saved command. Nothing was sent or counted; do not retry this conflicting command.",
+      "receiptUnavailable": "Secure receipt comparison is unavailable. The exact original retry remains available.",
+      "receiptError": "Could not verify the committed receipt. Nothing was sent; the original retry remains available.",
       "intro": "Pick a line. Patzer plays the other side, you find your moves. Only the move of the line counts — every move you don't find comes back in your daily review.",
       "loadError": "Couldn't load the opening trainer.",
       "reviewTitle": "Daily review",

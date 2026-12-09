@@ -4,6 +4,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { afterEach,beforeEach,describe,expect,it,vi } from 'vitest';
 import { QueryClient,QueryClientProvider } from '@tanstack/react-query';
 import { createMemoryRouter, Link, RouterProvider } from 'react-router-dom';
+import { createHash, webcrypto } from 'node:crypto';
 const mocks = vi.hoisted(()=>({get:vi.fn(),post:vi.fn(),del:vi.fn()}));
 vi.mock('../api',()=>({api:mocks}));
 vi.mock('react-i18next',()=>({useTranslation:()=>({t:(key:string,opts?:{defaultValue?:string})=>opts?.defaultValue??key})}));
@@ -13,6 +14,7 @@ vi.mock('./ChessBoard',()=>({default:({onMove,movable}: {onMove:(uci:string)=>vo
   <button disabled={!movable} onClick={()=>onMove('d2d4')}>Play d4</button>
 </>}));
 import OpeningTrainer from './OpeningTrainer';
+import {retainOpeningPending} from '../lib/openingSaveRecovery';
 import { useAuth, type User } from '../state/auth';
 const user=(id:number,incarnation='account-'+id)=>({id,created_at:incarnation,username:'fixture'+id,role:'user',profile:{board_theme:'green'}} as User);
 const line={id:'fixture',eco:'A00',name:'Fixture opening',moves:['e4'],color:'white'};
@@ -31,13 +33,126 @@ beforeEach(()=>{
   throw new Error('unexpected request '+url);
  });
 });
-afterEach(()=>{cleanup();vi.clearAllMocks();localStorage.clear();sessionStorage.clear();useAuth.setState({user:null});});
+afterEach(()=>{cleanup();vi.clearAllMocks();vi.unstubAllGlobals();localStorage.clear();sessionStorage.clear();useAuth.setState({user:null});});
 async function drill(){
  fireEvent.click(await screen.findByRole('button',{name:/openings.trainer.lineNames.fixture|Fixture opening/}));
  fireEvent.click(screen.getByRole('button',{name:/openings.trainer.practiseNow/}));
 }
 async function review(){fireEvent.click(await screen.findByRole('button',{name:'openings.trainer.reviewStart'}));await screen.findByRole('button',{name:'Play e4'});}
 describe('opening save acknowledgements',()=>{
+ it('lists committed opening attempts only after a manual GET, with no new practice or private move payload',async()=>{
+  const receipt={operation_id:'12345678-1234-4234-8234-123456789abc',kind:'review_answer',
+    result:'correct',study_day:'2026-12-08',card_id:42,counted:true,recorded_at:'2026-12-09 09:00:00'};
+  mocks.get.mockImplementation((url:string)=>{
+    if(url.startsWith('/api/openings/trainer/receipts?')){
+      const query=new URL(url,'https://example.test').searchParams;
+      expect(query.get('owner_id')).toBe('1');
+      expect(query.get('account_created_at')).toBe('account-1');
+      expect(query.has('operation_id')).toBe(false);
+      return Promise.resolve({receipts:[receipt],limit:20,unavailable_count:1});
+    }
+    if(url.startsWith('/api/openings/trainer?'))return Promise.resolve({lines:[line],learned_after:3,due:1,learning:1,learned:0});
+    throw Error('unexpected request '+url);
+  });
+  mount();
+  await screen.findByRole('button',{name:'Check saved opening attempts (read only)'});
+  expect(mocks.get.mock.calls.some(([url])=>url.startsWith('/api/openings/trainer/receipts?'))).toBe(false);
+  fireEvent.click(screen.getByRole('button',{name:'Check saved opening attempts (read only)'}));
+  await screen.findByRole('region',{name:'Committed opening receipts'});
+  expect(screen.getByText(/Original study day:/)).toBeTruthy();
+  expect(screen.getByText(/Review answered correctly/)).toBeTruthy();
+  expect(screen.getByText(/Counted review/)).toBeTruthy();
+  expect(screen.getByText(/stored receipts could not be displayed safely/)).toBeTruthy();
+  expect(mocks.post).not.toHaveBeenCalled();
+  expect(screen.queryByText(/e2e4/)).toBeNull();
+ });
+ it('checks a previous dispatched miss by exact canonical hash without another POST',async()=>{
+  vi.stubGlobal('crypto',webcrypto);
+  mocks.post.mockImplementationOnce(()=>new Promise(()=>{}));
+  mount();await drill();
+  fireEvent.click(screen.getByRole('button',{name:'openings.trainer.showMove'}));
+  await waitFor(()=>expect(mocks.post).toHaveBeenCalledTimes(1));
+  const original=mocks.post.mock.calls[0]![1] as {operation_id:string;owner_id:number;moves:string[];color:string;line_name:string;today:string};
+  cleanup();
+  mocks.get.mockImplementation((url:string)=>{
+    if(url.startsWith('/api/openings/trainer/receipts?')){
+      const query=new URL(url,'https://example.test').searchParams;
+      const expected=createHash('sha256').update(JSON.stringify(['miss',{operation_id:original.operation_id,
+        owner_id:original.owner_id,moves:original.moves,color:original.color,line_name:original.line_name,today:original.today}])).digest('hex');
+      expect(query.get('request_hash')).toBe(expected);
+      expect(query.get('operation_id')).toBe(original.operation_id);
+      expect(query.get('account_created_at')).toBe('account-1');
+      return Promise.resolve({state:'confirmed',receipt:{operation_id:original.operation_id,kind:'drill_miss',result:'queued',
+        card_id:42,study_day:original.today,counted:false,recorded_at:'2026-12-09 09:00:00'}});
+    }
+    if(url.startsWith('/api/openings/trainer?'))return Promise.resolve({lines:[line],learned_after:3,due:1,learning:1,learned:0});
+    throw Error(url);
+  });
+  mount();
+  expect(await screen.findByRole('region',{name:'Previous opening saves'})).toBeTruthy();
+  expect(mocks.post).toHaveBeenCalledTimes(1);
+  fireEvent.click(screen.getByRole('button',{name:'Check original server receipt (read only)'}));
+  await screen.findByText(/Previous opening save acknowledged/);
+  expect(mocks.post).toHaveBeenCalledTimes(1);
+  expect(localStorage.length).toBe(0);
+ });
+ it('keeps an original pending command after missing GET and blocks a conflicting hash retry',async()=>{
+  vi.stubGlobal('crypto',webcrypto);
+  mocks.post.mockRejectedValueOnce(new Error('offline'));
+  mount();await drill();
+  fireEvent.click(screen.getByRole('button',{name:'openings.trainer.showMove'}));
+  await screen.findByRole('alert');
+  cleanup();
+  let status=404;
+  mocks.get.mockImplementation((url:string)=>{
+    if(url.startsWith('/api/openings/trainer/receipts?'))return Promise.reject(Object.assign(new Error(status===404?'not_found':'payload_mismatch'),{status}));
+    if(url.startsWith('/api/openings/trainer?'))return Promise.resolve({lines:[line],learned_after:3,due:1,learning:1,learned:0});
+    throw Error(url);
+  });
+  mount();
+  const button=await screen.findByRole('button',{name:'Check original server receipt (read only)'});
+  expect(mocks.post).toHaveBeenCalledTimes(1);
+  fireEvent.click(button);
+  await screen.findByText(/No committed receipt for this operation/);
+  expect(localStorage.length).toBe(1);
+  expect(mocks.post).toHaveBeenCalledTimes(1);
+  status=409;
+  fireEvent.click(button);
+  await screen.findByText(/different saved command/);
+  expect(screen.queryByRole('button',{name:'Retry original save'})).toBeNull();
+  expect(localStorage.length).toBe(1);
+  expect(mocks.post).toHaveBeenCalledTimes(1);
+  fireEvent.click(screen.getByRole('button',{name:'Continue without confirmation'}));
+  expect(localStorage.length).toBe(0);
+ });
+ it('preserves a mismatch for one pending operation while checking a different one',async()=>{
+  vi.stubGlobal('crypto',webcrypto);
+  const scope={owner:1,incarnation:'account-1'};
+  const ids=['12345678-1234-4234-8234-123456789abc','22345678-1234-4234-8234-123456789abc'];
+  for(const operation_id of ids)expect(retainOpeningPending(scope,{kind:'miss',body:{
+    operation_id,owner_id:1,moves:['e4'],color:'white',line_name:'Line',today:'2026-12-09',
+  }})).toBe(true);
+  mocks.get.mockImplementation((url:string)=>{
+    if(url.startsWith('/api/openings/trainer/receipts?')){
+      const uuid=new URL(url,'https://example.test').searchParams.get('operation_id');
+      return Promise.reject(Object.assign(new Error(uuid===ids[0]?'payload_mismatch':'not_found'),
+        {status:uuid===ids[0]?409:404}));
+    }
+    if(url.startsWith('/api/openings/trainer?'))return Promise.resolve({lines:[line],learned_after:3,due:1,learning:1,learned:0});
+    throw Error(url);
+  });
+  mount();
+  const checks=await screen.findAllByRole('button',{name:'Check original server receipt (read only)'});
+  fireEvent.click(checks[0]!);
+  await screen.findByText(/different saved command/);
+  expect(screen.getAllByRole('button',{name:'Retry original save'})).toHaveLength(1);
+  fireEvent.click(checks[1]!);
+  await screen.findByText(/No committed receipt for this operation/);
+  expect(screen.getByText(/different saved command/)).toBeTruthy();
+  expect(screen.getAllByRole('button',{name:'Retry original save'})).toHaveLength(1);
+  expect(mocks.post).not.toHaveBeenCalled();
+  expect(localStorage.length).toBe(2);
+ });
  it('restores a dispatched miss after tab closure, requiring explicit retry of the original command',async()=>{
   mocks.post.mockImplementationOnce(()=>new Promise(()=>{})).mockResolvedValueOnce({ok:true});
   mount();await drill();

@@ -88,6 +88,24 @@ const finishBody={owner_id:17,revision:0,operation_id:expect.any(String),stars:3
 afterEach(() => { cleanup();vi.unstubAllGlobals();sessionStorage.clear();localStorage.clear(); mocks.post.mockReset();mocks.get.mockReset();mocks.owner=17; });
 
 describe('LessonPlayer saved progress', () => {
+  it('shows committed history on a fresh browser only on explicit read, without granting stars or posting',async()=>{
+    const receipt={operation_id:'72f55ee1-c95e-4d31-8cc7-1bde437c4c51',revision:4,step:0,flawed:0,best_stars:3,stars_gained:1,verification:'self_reported',recorded_at:'2026-12-09 10:11:12'};
+    mocks.get.mockResolvedValueOnce({receipts:[receipt]});mount();
+    expect(mocks.get).not.toHaveBeenCalled();
+    fireEvent.click(await screen.findByRole('button',{name:'Check saved lesson history (read only)'}));
+    expect(await screen.findByText(/2026-12-09 10:11:12 UTC/)).toBeTruthy();
+    expect(mocks.get.mock.calls[0]![0]).toBe('/api/learn/receipt-history?owner_id=17&account_created_at=fixture&lesson_id=board');
+    expect(mocks.post).not.toHaveBeenCalled();expect(screen.queryByText('learn.starsGained')).toBeNull();
+    expect(screen.getByRole('button',{name:'learn.finish'})).toBeTruthy();
+  });
+  it('ignores a delayed history read after account switch',async()=>{
+    let respond!:(value:unknown)=>void;
+    mocks.get.mockImplementationOnce(()=>new Promise(resolve=>{respond=resolve;}));
+    mount();fireEvent.click(await screen.findByRole('button',{name:'Check saved lesson history (read only)'}));
+    mocks.owner=18;respond({receipts:[{operation_id:'72f55ee1-c95e-4d31-8cc7-1bde437c4c51',revision:4,step:0,flawed:0,best_stars:3,stars_gained:1,verification:'self_reported',recorded_at:'2026-12-09 10:11:12'}]});
+    await waitFor(()=>expect(screen.queryByText(/2026-12-09 10:11:12 UTC/)).toBeNull());
+    expect(mocks.post).not.toHaveBeenCalled();
+  });
   it('does not acknowledge a mismatched lesson receipt and retries the same owner-bound command', async()=>{
     mocks.post.mockResolvedValueOnce({operation_id:'other',owner_id:17,progress:{lesson_id:'board',revision:1,stars:3}});
     mount();

@@ -233,15 +233,19 @@ function currentAttemptCoverage(userId: number, today: string, dueOnly = false,
   return { total, solved, due,scheduled };
 }
 
-function awaitingAnalysisCount(userId: number): number {
-  const finished = `g.result IS NOT NULL AND g.result <> '*'`;
+const FINISHED_GAME_SQL = `g.result IS NOT NULL AND g.result <> '*'`;
+function awaitingAnalysisCount(userId: number, admittedFromFullScan?: number): number {
   const row = db.prepare(`
     SELECT COUNT(*) AS n FROM games g
     WHERE g.user_id = ? AND g.user_color IN ('white', 'black')
-      AND ${finished}
+      AND ${FINISHED_GAME_SQL}
   `).get(userId) as { n: number };
+  // A completed unfiltered candidate traversal has already examined every
+  // current evidence row in this same transaction. Do not read, decode and
+  // hash the full analysis blobs a second time just to report coverage.
+  if (admittedFromFullScan !== undefined) return Math.max(0, row.n - admittedFromFullScan);
   let admitted = 0;
-  for (const game of db.prepare(`${GAME_SQL} AND ${finished}`).iterate(userId) as Iterable<PuzzleCandidate>) {
+  for (const game of db.prepare(`${GAME_SQL} AND ${FINISHED_GAME_SQL}`).iterate(userId) as Iterable<PuzzleCandidate>) {
     if (Number.isSafeInteger(game.current_analysis_epoch) && game.current_analysis_epoch >= game.analysis_generation &&
         personalAnalysisSummary(game,db)?.completeScores) admitted++;
   }
@@ -325,12 +329,17 @@ router.get('/next', (c) => {
   const findAttempt=db.prepare(`SELECT game_id, ply, fen, solution_uci, solved, due_on, last_day,recall_stage,recall_line_json
     FROM puzzle_attempts WHERE user_id=? AND game_id=? AND ply=?`);
 
+  let admittedFinished = 0;
   for (const r of candidates.iterate(...params) as Iterable<PuzzleCandidate>) {
     // Only an exact, admitted summary can rule out all personal puzzles in
     // this game. A positive hint still requires the full current replay.
     // Legacy, corrupt, changed and unsigned evidence follows admission;
     // neither a scan limit nor a stale summary can report false exhaustion.
-    if(personalAnalysisSummary(r,db)?.hasPuzzle===false)continue;
+    const summary = personalAnalysisSummary(r,db);
+    if (filterGameId === null && r.result !== null && r.result !== '*' &&
+        Number.isSafeInteger(r.current_analysis_epoch) && r.current_analysis_epoch >= r.analysis_generation &&
+        summary?.completeScores) admittedFinished++;
+    if(summary?.hasPuzzle===false)continue;
     const moves = admittedMoves(r);
     if (!moves) continue;
     for (const m of moves) {
@@ -343,7 +352,7 @@ router.get('/next', (c) => {
       if (puzzle) return c.json({ puzzle, due });
     }
   }
-  return c.json({ puzzle: null, due, awaiting_analysis: awaitingAnalysisCount(me.id) });
+  return c.json({ puzzle: null, due, awaiting_analysis: awaitingAnalysisCount(me.id, filterGameId === null ? admittedFinished : undefined) });
   })();
 });
 

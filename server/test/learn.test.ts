@@ -143,6 +143,19 @@ describe('revisioned lesson commands through authenticated routes',()=>{
     q.set('operation_id',randomUUID());expect((await read()).status).toBe(404);
     expect(db.prepare('SELECT * FROM learn_save_receipts WHERE user_id=?').all(owner)).toEqual(before);
 
+    // A second device has no operation ID or request body; history is an
+    // immutable, bounded projection, not a reconstructed lesson attempt.
+    const hq=new URLSearchParams({owner_id:String(owner),account_created_at:incarnation,lesson_id:'lesson-receipt'});
+    const history=()=>route.request('/receipt-history?'+hq,{headers:{Cookie:cookies[1]}});
+    const h=await history();expect(h.status).toBe(200);expect(h.headers.get('Cache-Control')).toBe('private, no-store');
+    const expectedReceipt={operation_id:finish.operation_id,revision:2,step:0,flawed:0,best_stars:2,stars_gained:2,verification:'self_reported',recorded_at:expect.any(String)};
+    expect(await h.json()).toEqual({receipts:[{...expectedReceipt,operation_id:next.operation_id,revision:3,step:3,stars_gained:0},expectedReceipt,{...expectedReceipt,operation_id:first.operation_id,revision:1,step:2,flawed:1,best_stars:0,stars_gained:0}]});
+    expect((await route.request('/receipt-history?'+hq,{headers:{Cookie:cookies[2]}})).status).toBe(409);
+    expect((await route.request('/receipt-history?'+hq)).status).toBe(401);
+    hq.set('account_created_at','different');expect((await history()).status).toBe(409);
+    hq.set('account_created_at',incarnation);hq.set('lesson_id','unrelated');expect(await (await history()).json()).toEqual({receipts:[]});
+    expect(db.prepare('SELECT * FROM learn_save_receipts WHERE user_id=?').all(owner)).toEqual(before);
+
     expect((await send({...finish,stars:3})).status).toBe(409);
     expect((await send(command(1,{step:1,flawed:0}))).status).toBe(409);
     expect((await send(command(3,{stars:3}),2)).status).toBe(409);
@@ -151,6 +164,26 @@ describe('revisioned lesson commands through authenticated routes',()=>{
     const row=learn.listProgress(ME).find(r=>r.lesson_id==='lesson-receipt');
     expect(row).toMatchObject({revision:3,step:3,flawed:0,stars:2,completed_at:receipt.progress.completed_at});
     expect(learn.listProgress(OTHER)).not.toContainEqual(expect.objectContaining({lesson_id:'lesson-receipt'}));
+  });
+  it('bounds lesson history and refuses malformed committed envelopes without changing them',async()=>{
+    const {createSession,SESSION_COOKIE_NAME}=await import('../src/auth/sessions.js');
+    const route=(await import('../src/routes/learn.js')).default;
+    const cookie=SESSION_COOKIE_NAME+'='+createSession(ME),lesson='receipt-history-bound';
+    const incarnation=(db.prepare('SELECT created_at FROM users WHERE id=?').get(ME) as {created_at:string}).created_at;
+    const query=new URLSearchParams({owner_id:String(ME),account_created_at:incarnation,lesson_id:lesson});
+    const history=()=>route.request('/receipt-history?'+query,{headers:{Cookie:cookie}});
+    for(let revision=0;revision<22;revision++){
+      const res=await route.request('/'+lesson,{method:'POST',headers:{Cookie:cookie,'Content-Type':'application/json'},body:JSON.stringify({owner_id:ME,revision,operation_id:randomUUID(),step:revision,flawed:0})});
+      expect(res.status).toBe(200);
+    }
+    const data=await (await history()).json() as {receipts:{revision:number}[]};
+    expect(data.receipts.map(r=>r.revision)).toEqual(Array.from({length:20},(_,i)=>22-i));
+    const update=db.prepare('UPDATE learn_save_receipts SET response_json=? WHERE rowid=(SELECT MAX(rowid) FROM learn_save_receipts WHERE user_id=? AND lesson_id=?)');
+    update.run('not json',ME,lesson);
+    expect((await history()).status).toBe(422);
+    update.run('x'.repeat(2049),ME,lesson);
+    expect((await history()).status).toBe(422);
+    expect(db.prepare('SELECT COUNT(*) n FROM learn_save_receipts WHERE user_id=? AND lesson_id=?').get(ME,lesson)).toEqual({n:22});
   });
   it('does not commit or acknowledge a lesson command when its originating session was revoked during body parsing',async()=>{
     const {createSession,SESSION_COOKIE_NAME}=await import('../src/auth/sessions.js');

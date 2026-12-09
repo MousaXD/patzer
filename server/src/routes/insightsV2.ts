@@ -143,7 +143,10 @@ export function lifetimeInsights(userId:number) {
     // Taxonomy buckets — every bucket counts user-side moves only.
     const tax = emptyTaxonomy();
     type Example=PatternExample&{game_id:number;source_revision:number;analysis_generation:number;analysis_epoch:number};
-    const patterns=Object.fromEntries(Object.keys(tax).map(key=>[key,{affected_games:0,eligible_games:0,tagged_moves:0,eligible_user_moves:0,opportunity_moves:key==='opening_pitfalls'||key==='endgame_drift'?0:null,examples:[] as Example[],practice_example:null as Example|null}])) as Record<PatternKey,{affected_games:number;eligible_games:number;tagged_moves:number;eligible_user_moves:number;opportunity_moves:number|null;examples:Example[];practice_example:Example|null}>;
+    const patterns=Object.fromEntries(Object.keys(tax).map(key=>{
+      const phaseSpecific=key==='opening_pitfalls'||key==='endgame_drift';
+      return [key,{affected_games:0,eligible_games:0,tagged_moves:0,eligible_user_moves:0,opportunity_moves:phaseSpecific?0:null,opportunity_games:phaseSpecific?0:null,examples:[] as Example[],practice_example:null as Example|null}];
+    })) as Record<PatternKey,{affected_games:number;eligible_games:number;tagged_moves:number;eligible_user_moves:number;opportunity_moves:number|null;opportunity_games:number|null;examples:Example[];practice_example:Example|null}>;
 
     // Opening exposure uses the same exact standard-start replay as the
     // tree/trainer. Stored ECO groups are metadata, not verified variations.
@@ -195,9 +198,11 @@ export function lifetimeInsights(userId:number) {
         const n=summary.taxonomy[key],pattern=patterns[key];tax[key]+=n;
         if(measuredMoves>0)pattern.eligible_games++;
         pattern.eligible_user_moves+=measuredMoves;
-        if(pattern.opportunity_moves!==null){
+        if(pattern.opportunity_moves!==null&&pattern.opportunity_games!==null){
           const phase=key==='opening_pitfalls'?'opening':'endgame';
-          pattern.opportunity_moves+=Object.values(summary.phaseQuality[phase]).reduce((a,b)=>a+b,0);
+          const opportunities=Object.values(summary.phaseQuality[phase]).reduce((a,b)=>a+b,0);
+          pattern.opportunity_moves+=opportunities;
+          if(opportunities>0)pattern.opportunity_games++;
         }
         pattern.tagged_moves+=n;
         if(n>0){

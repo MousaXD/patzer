@@ -39,6 +39,39 @@ const receiptQuery=z.object({owner_id:z.coerce.number().int().positive().safe(),
   lesson_id:z.string().max(40).regex(LESSON_ID),operation_id:z.string().uuid(),request_hash:z.string().regex(/^[a-f0-9]{64}$/)}).strict();
 const storedAck=z.object({owner_id:z.number().int().positive(),operation_id:z.string().uuid(),verification:z.literal('self_reported'),stars_gained:z.number().int().min(0).max(3),
   progress:z.object({lesson_id:z.string().regex(LESSON_ID),revision:z.number().int().positive().safe(),step:z.number().int().min(0).max(MAX_STEPS),flawed:z.number().int().min(0).max(MAX_STEPS),stars:z.number().int().min(0).max(3),completed_at:z.string().nullable(),updated_at:z.string()}).strict()}).strict();
+// A fresh device can inspect committed history without possessing the original
+// command. Restrict this to the selected lesson and return no request hashes,
+// commands, or inferred attempts from the mutable progress projection.
+const historyQuery=receiptQuery.pick({owner_id:true,account_created_at:true,lesson_id:true});
+router.get('/receipt-history',c=>{
+  c.header('Cache-Control','private, no-store');
+  const params=new URL(c.req.url).searchParams;
+  if([...new Set(params.keys())].some(k=>params.getAll(k).length!==1))return c.json({error:'invalid_input'},400);
+  const parsed=historyQuery.safeParse(Object.fromEntries(params));
+  if(!parsed.success)return c.json({error:'invalid_input'},400);
+  const me=c.get('user'),q=parsed.data;
+  if(q.owner_id!==me.id||q.account_created_at!==me.created_at)return c.json({error:'account_changed'},409);
+  return db.transaction(()=>{
+    const cookie=c.get('authenticatedCookie');
+    if(!cookie||!sessionBelongsTo(cookie,me.id))return c.json({error:'session_revoked'},409);
+    const rows=db.prepare(`SELECT operation_id,CASE WHEN length(CAST(response_json AS BLOB))<=2048
+      THEN response_json ELSE NULL END AS response_json FROM learn_save_receipts
+      WHERE user_id=? AND lesson_id=? ORDER BY rowid DESC LIMIT 20`).all(me.id,q.lesson_id) as {operation_id:string;response_json:string|null}[];
+    const receipts=[];
+    for(const row of rows){
+      if(row.response_json===null)return c.json({error:'invalid_receipt'},422);
+      let value:unknown;
+      try{value=JSON.parse(row.response_json);}catch{return c.json({error:'invalid_receipt'},422);}
+      const ack=storedAck.safeParse(value);
+      if(!ack.success)return c.json({error:'invalid_receipt'},422);
+      const {progress:p,operation_id,stars_gained,verification}=ack.data;
+      if(ack.data.owner_id!==me.id||operation_id!==row.operation_id||p.lesson_id!==q.lesson_id||
+        p.flawed>p.step||stars_gained>p.stars||!/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(p.updated_at))return c.json({error:'invalid_receipt'},422);
+      receipts.push({operation_id,revision:p.revision,step:p.step,flawed:p.flawed,best_stars:p.stars,stars_gained,verification,recorded_at:p.updated_at});
+    }
+    return c.json({receipts});
+  })();
+});
 router.get('/receipts',c=>{
   c.header('Cache-Control','private, no-store');
   const parsed=receiptQuery.safeParse(Object.fromEntries(new URL(c.req.url).searchParams));
