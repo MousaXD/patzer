@@ -81,6 +81,12 @@ export function installProviderImportJobs(db:Database.Database){
     owner_id INTEGER NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE,
     provider TEXT NOT NULL CHECK(provider IN ('chesscom','lichess')),
     token TEXT NOT NULL UNIQUE,deadline INTEGER NOT NULL
+  );
+  -- Scheduling hints only: a worker's policy does not authorize another
+  -- worker to fetch, grant a lease, or prove that a process is alive.
+  CREATE TABLE IF NOT EXISTS provider_automatic_workers(
+    worker_key TEXT PRIMARY KEY,boot_since INTEGER NOT NULL CHECK(boot_since>=0),
+    boot_only INTEGER NOT NULL CHECK(boot_only IN (0,1)),expires_at INTEGER NOT NULL
   );`);
 }
 
@@ -129,15 +135,17 @@ export function readyManualOwner(db:Database.Database,provider:Provider,now:numb
   if(lane?.last_lane==='manual'&&lane.background_until>now)return undefined;
   return compatibleWaiter(db,provider,now)?.owner_id;
 }
-/** Called with the other lane's admitted-ready owner set under the same
- * writer lock as the claim. Do not defer to a busy/cooling/invalid lane. */
-export function backgroundOwnerEligible(db:Database.Database,link:Pick<ImportLink,'owner'|'provider'>,alternateReady:ReadonlySet<number>,alternateManual:number|undefined){
+/** Check the other lane under the same writer lock as the claim. A bounded
+ * dispatch window is not an exhaustive readiness index. The scheduler can
+ * supply a lazy exact-owner lookup, needed only for an owed opposite turn. */
+export function backgroundOwnerEligible(db:Database.Database,link:Pick<ImportLink,'owner'|'provider'>,alternateReady:ReadonlySet<number>|((owner:number)=>boolean),alternateManual:number|undefined){
   if(!db.inTransaction)throw Error('provider_service_requires_transaction');
   const last=lastOwnerProvider(db,link.owner);
   // A first manual request wins an unknown turn, but a sustained manual
   // caller must not outrun its owner's ready opposite history lane.
   if(alternateManual===link.owner&&(!last||last===link.provider))return false;
-  return !alternateReady.has(link.owner)||last!==link.provider;
+  if(last!==link.provider)return true;
+  return !(typeof alternateReady==='function'?alternateReady(link.owner):alternateReady.has(link.owner));
 }
 function lastOwnerProvider(db:Database.Database,owner:number){
   return (db.prepare('SELECT last_provider FROM provider_import_owner_turns WHERE owner_id=?').get(owner) as {last_provider:Provider}|undefined)?.last_provider;
@@ -254,21 +262,55 @@ export function providerImportPermit(db:Database.Database,claim:ProviderClaim,au
 
 export type AutomaticPolicy={bootSince:number;bootOnly:boolean};
 
+// The production pump runs every five seconds. Advertise configured demand
+// for two pump intervals, never an indefinite reservation after worker exit.
+const AUTOMATIC_POLICY_TTL=10_000;
+export function advertiseAutomaticPolicy(db:Database.Database,worker:string,policy:AutomaticPolicy|null,now:number){
+  if(!db.inTransaction)throw Error('provider_service_requires_transaction');
+  db.prepare('DELETE FROM provider_automatic_workers WHERE expires_at<=?').run(now);
+  if(!policy){
+    db.prepare('DELETE FROM provider_automatic_workers WHERE worker_key=?').run(worker);
+    return;
+  }
+  db.prepare(`INSERT INTO provider_automatic_workers(worker_key,boot_since,boot_only,expires_at) VALUES(?,?,?,?)
+    ON CONFLICT(worker_key) DO UPDATE SET boot_since=excluded.boot_since,boot_only=excluded.boot_only,expires_at=excluded.expires_at`)
+    .run(worker,policy.bootSince,Number(policy.bootOnly),now+AUTOMATIC_POLICY_TTL);
+}
+
+// The union of boot-only policies is represented by the newest boot time.
+// Recurring due time is a separate predicate: boot-only can also catch up a
+// prior successful import before its next regular due time. These are exact
+// owner checks and do not enable automatic work in an unconfigured process.
+export function automaticOwnerReady(db:Database.Database,now:number,owner:number,local:AutomaticPolicy|null){
+  if(!db.inTransaction)throw Error('provider_service_requires_transaction');
+  const active=db.prepare(`SELECT MAX(CASE WHEN boot_only=0 THEN 1 ELSE 0 END) recurring,
+    MAX(CASE WHEN boot_only=1 THEN boot_since END) boot_since
+    FROM provider_automatic_workers WHERE expires_at>?`).get(now) as {recurring:number|null;boot_since:number|null};
+  if((active.recurring===1||local&&!local.bootOnly)&&readyAutomaticImports(db,now,{bootOnly:false,bootSince:0},false,owner).length)return true;
+  const boot=local?.bootOnly?Math.max(active.boot_since??0,local.bootSince):active.boot_since;
+  return boot!==null&&readyAutomaticImports(db,now,{bootOnly:true,bootSince:boot},false,owner).length>0;
+}
+
 // A zero-interval boot sweep may service a profile once per boot, respecting
 // retained failure cooldown. Regular scheduling is based on durable due time.
-export function readyAutomaticImports(db:Database.Database,now:number,policy:AutomaticPolicy,includeBusy=false):ImportLink[]{
+export function readyAutomaticImports(db:Database.Database,now:number,policy:AutomaticPolicy,includeBusy=false,owner?:number):ImportLink[]{
   const rows=db.prepare(`SELECT p.user_id id FROM profiles p
     LEFT JOIN automatic_import_jobs j ON j.owner_id=p.user_id
     LEFT JOIN provider_import_owner_service s ON s.owner_id=p.user_id
     WHERE length(TRIM(p.chesscom_username)) BETWEEN 2 AND 40
       AND TRIM(p.chesscom_username) NOT GLOB '*[^A-Za-z0-9_-]*'
+      AND typeof(p.chesscom_username)='text'
+      AND length(CAST(TRIM(p.chesscom_username) AS BLOB))=length(TRIM(p.chesscom_username))
+      AND typeof(p.mcp_import_link_revision)='integer'
+      AND p.mcp_import_link_revision BETWEEN 0 AND 9007199254740991
       AND (j.owner_id IS NULL OR j.link_revision<>p.mcp_import_link_revision OR
         ((@bootOnly=0 OR j.last_attempt_at<@bootSince OR j.token IS NOT NULL) AND
          (j.next_attempt_at<=@now OR (@bootOnly=1 AND j.failures=0 AND j.token IS NULL))))
       AND (@includeBusy=1 OR NOT EXISTS(SELECT 1 FROM provider_import_leases l WHERE l.lease_until>@now
         AND (l.owner_id=p.user_id OR l.provider='chesscom')))
+      ${owner===undefined?'':'AND p.user_id=@owner'}
     ORDER BY COALESCE(s.served_at,j.last_attempt_at,0),COALESCE(j.last_attempt_at,0),p.user_id
-    LIMIT 64`).all({now,bootSince:policy.bootSince,bootOnly:Number(policy.bootOnly),includeBusy:Number(includeBusy)}) as {id:number}[];
+    LIMIT 64`).all({now,bootSince:policy.bootSince,bootOnly:Number(policy.bootOnly),includeBusy:Number(includeBusy),...(owner===undefined?{}:{owner})}) as {id:number}[];
   return rows.flatMap(row=>{const link=captureImportLink(db,row.id,'chesscom');return link?[link]:[];});
 }
 
