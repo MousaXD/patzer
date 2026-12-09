@@ -128,6 +128,11 @@ describe.each([['en', en], ['de', de], ['es', es], ['ru', ru], ['bg', bg]] as co
         '{{total}}','{{visible}}',
       ]);
       expect(locale.review.libraryUpdating?.trim().length,lang).toBeGreaterThan(0);
+      expect(placeholders(locale.review.libraryLoadedRange ?? ''),lang).toEqual(['{{from}}','{{to}}']);
+      for(const key of ['libraryLoadedNavigation','libraryLoadedNavigationEnd','libraryPreviousLoaded','libraryNextLoaded'] as const){
+        expect(locale.review[key]?.trim().length,`${lang}:${key}`).toBeGreaterThan(0);
+        if(lang!=='en')expect(locale.review[key]).not.toBe(en.review[key]);
+      }
       if (lang !== 'en') {
         expect(locale.review.libraryVisibleCount).not.toBe(en.review.libraryVisibleCount);
         expect(locale.review.libraryUpdating).not.toBe(en.review.libraryUpdating);

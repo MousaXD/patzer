@@ -1,7 +1,7 @@
-import { useState, useEffect, useRef, type Ref } from 'react';
+import { useState, useEffect, useRef, useMemo, type Ref } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link, useLocation, useNavigationType, useSearchParams } from 'react-router-dom';
-import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useInfiniteQuery, useMutation, useMutationState, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Download, Upload, Trophy, Frown, Equal, BookOpen, Inbox, Settings as SettingsIcon, Star, Search, X, RefreshCw, SlidersHorizontal, CalendarDays } from 'lucide-react';
 import { api } from '../api';
 import { useAuth } from '../state/auth';
@@ -28,6 +28,7 @@ type HistoryStatus = {
 // The platform branch supports stable offset pagination; keep the legacy
 // cumulative-limit fallback until its API is integrated into main.
 const PAGE_SIZE = 40;
+const MOUNTED_GAME_LIMIT = 200;
 const LEGACY_MAX_VISIBLE = 200;
 const MAX_SEARCH_LENGTH = 120;
 const MAX_PGN_FILE_BYTES = 4 * 1024 * 1024;
@@ -80,7 +81,7 @@ function isOwnHistoryQuery(queryKey: readonly unknown[], accountId: number | und
     (queryKey[0] === 'games' && queryKey[1] === 'openings' && queryKey[2] === accountId) ||
     (queryKey[0] === 'games' && queryKey[1] === 'opponents' && queryKey[2] === accountId) ||
     (queryKey[0] === 'stats' && queryKey[1] === 'me' && queryKey[2] === accountId) ||
-    (queryKey[0] === 'insights-v2' && queryKey[1] === accountId) ||
+    ((queryKey[0] === 'insights-v2' || queryKey[0] === 'insights-cohort') && queryKey[1] === accountId) ||
     ((queryKey[0] === 'achievements' || queryKey[0] === 'achievements-home' ||
       queryKey[0] === 'plan-home') && queryKey[1] === accountId);
 }
@@ -113,7 +114,10 @@ export default function Review() {
   const loadMoreRef = useRef<HTMLButtonElement | null>(null);
   const retryMoreRef = useRef<HTMLButtonElement | null>(null);
   const firstAppendedGameRef = useRef<HTMLAnchorElement | null>(null);
-  const keyboardPageStartRef = useRef<{start: number; scope: string} | null>(null);
+  const firstVisibleGameRef = useRef<HTMLAnchorElement | null>(null);
+  const nextWindowRef = useRef<HTMLButtonElement | null>(null);
+  const pageRequestRef = useRef<{start: number; scope: string; windowStart: number; keyboard: boolean; trigger: HTMLButtonElement} | null>(null);
+  const windowFocusRef = useRef<{start: number; scope: string} | null>(null);
   const [exploreMode, setExploreMode] = useState<ExploreMode>(searchParams.has('opponent') ? 'opponents' : 'openings');
   const [importMsg, setImportMsg] = useState<{ text: string; error?: boolean; scope: 'provider' | 'pgn' } | null>(null);
   const [bookmarkFailures, setBookmarkFailures] = useState<{id:number; players:string}[]>([]);
@@ -204,7 +208,7 @@ export default function Review() {
     next.delete('to_date');
     setSearchParams(next, {replace:true});
   }, [fromDate, requestedToDate, searchParams, setSearchParams]);
-  const filterSignature = [...Object.values(filters), fromDate, toDate, selectedOpening, selectedOpponent].join('|');
+  const filterSignature = JSON.stringify([...Object.values(filters), fromDate, toDate, selectedOpening, selectedOpponent]);
   const paginationScope = JSON.stringify([user?.id, bookmarkedOnly, q, filterSignature]);
   const activeFilters = !!fromDate || !!toDate || !!selectedOpening || !!selectedOpponent ||
     Object.entries(filters).some(([key, value]) => value && !(key === 'sort' && value === 'newest'));
@@ -590,47 +594,82 @@ export default function Review() {
   const pages = data?.pages ?? [];
   const paginated = typeof pages[0]?.has_more === 'boolean';
   const lastPage = pages[pages.length - 1];
-  const games = paginated
-    ? [...new Map(pages.flatMap((page) => page.games).map((game) => [game.id, game])).values()]
-    : (lastPage?.games ?? []);
+  const games = useMemo(() => {
+    const loaded = data?.pages ?? [];
+    if (typeof loaded[0]?.has_more !== 'boolean') return loaded.at(-1)?.games ?? [];
+    const unique = new Map<number, GameRow>();
+    for (const page of loaded) for (const game of page.games) unique.set(game.id, game);
+    return [...unique.values()];
+  }, [data?.pages]);
+  // History state belongs to the exact account/filter scope. All cached pages
+  // remain reachable without another request, but only one group is mounted.
+  const savedWindow = location.state?.libraryWindow;
+  const lastWindowStart = Math.floor(Math.max(0, games.length - 1) / MOUNTED_GAME_LIMIT) * MOUNTED_GAME_LIMIT;
+  const windowStart = savedWindow?.scope === paginationScope && Number.isSafeInteger(savedWindow.start) &&
+    savedWindow.start >= 0 && savedWindow.start % MOUNTED_GAME_LIMIT === 0
+    ? Math.min(savedWindow.start, lastWindowStart) : 0;
+  const mountedGames = games.slice(windowStart, windowStart + MOUNTED_GAME_LIMIT);
+  const atLastWindow = windowStart === lastWindowStart;
+  const pendingBookmarks = useMutationState({
+    filters: {mutationKey:['library-bookmark', user?.id], status:'pending'},
+    select: mutation => mutation.options.mutationKey?.[2],
+  });
+  const pendingBookmarkIds = new Set(pendingBookmarks);
   const total = lastPage?.total ?? 0;
   const initialError = isError && games.length === 0;
   const firstUseEmpty = !isLoading && !initialError && games.length === 0 &&
     !q && !activeFilters && !bookmarkedOnly;
   const emptyFilteredResults = !isLoading && !initialError && games.length === 0 && !firstUseEmpty;
   const importControlsVisible = firstUseEmpty || importPanelOpen || historyRunning;
-  const hiddenBookmarkFailures = bookmarkFailures.filter(failure => !games.some(game => game.id === failure.id));
+  const hiddenBookmarkFailures = bookmarkFailures.filter(failure => !mountedGames.some(game => game.id === failure.id));
+  function selectWindow(start: number) {
+    windowFocusRef.current = {start, scope:paginationScope};
+    setSearchParams(searchParams, {replace:true, state:{...location.state, libraryWindow:{start, scope:paginationScope}}});
+  }
   useEffect(() => {
-    const requested = keyboardPageStartRef.current;
+    const requested = windowFocusRef.current;
+    if (!requested) return;
+    if (requested.scope !== paginationScope) { windowFocusRef.current = null; return; }
+    if (requested.start !== windowStart) return;
+    windowFocusRef.current = null;
+    firstVisibleGameRef.current?.focus();
+  }, [paginationScope, windowStart]);
+  useEffect(() => {
+    const requested = pageRequestRef.current;
     if (requested == null) return;
     // Once the player changes accounts or any URL-owned filter, an old page's
     // focus request must never affect the newly selected Library query.
-    if (requested.scope !== paginationScope) {
-      keyboardPageStartRef.current = null;
+    if (requested.scope !== paginationScope || requested.windowStart !== windowStart) {
+      pageRequestRef.current = null;
       return;
     }
     if (isFetchingNextPage) return;
     if (isFetchNextPageError) {
-      keyboardPageStartRef.current = null;
-      if (document.activeElement === document.body || document.activeElement === loadMoreRef.current) {
+      pageRequestRef.current = null;
+      if (requested.keyboard && (document.activeElement === document.body || document.activeElement === requested.trigger)) {
         retryMoreRef.current?.focus();
       }
       return;
     }
     const start = requested.start;
     if (games.length < start || (games.length === start && !hasNextPage)) {
-      keyboardPageStartRef.current = null;
+      pageRequestRef.current = null;
       return;
     }
     if (games.length === start) return;
-    keyboardPageStartRef.current = null;
+    pageRequestRef.current = null;
     // A keyboard-activated continuation disables its own button. Restore it
     // for another page, or focus the first new game if the final page removes
     // Load more entirely. Never redirect someone who has focused elsewhere.
-    if (document.activeElement !== document.body && document.activeElement !== loadMoreRef.current) return;
-    if (hasNextPage) loadMoreRef.current?.focus();
-    else firstAppendedGameRef.current?.focus();
-  }, [paginationScope, games.length, hasNextPage, isFetchingNextPage, isFetchNextPageError]);
+    if (document.activeElement !== document.body && document.activeElement !== requested.trigger && document.activeElement !== loadMoreRef.current) return;
+    if (start >= windowStart + MOUNTED_GAME_LIMIT) {
+      selectWindow(windowStart + MOUNTED_GAME_LIMIT);
+    } else if (requested.keyboard) {
+      if (!atLastWindow) nextWindowRef.current?.focus();
+      else if (hasNextPage) loadMoreRef.current?.focus();
+      else firstAppendedGameRef.current?.focus();
+    }
+  }, [paginationScope, windowStart, games.length, hasNextPage, isFetchingNextPage, isFetchNextPageError]);
 
   function toggleBookmarkedOnly() {
     const next = new URLSearchParams(searchParams);
@@ -1167,9 +1206,27 @@ export default function Review() {
       )}
 
       {!isLoading && !initialError && games.length > 0 && (
+        <>
+        {games.length > MOUNTED_GAME_LIMIT && (
+          <div className="flex flex-wrap items-center justify-between gap-2" role="group"
+            aria-label={t('review.libraryLoadedNavigation', {defaultValue:'Loaded game groups'})}>
+            <p className="text-xs text-chesscom-500" role="status" aria-atomic="true">
+              {t('review.libraryLoadedRange', {from:(windowStart+1).toLocaleString(i18n?.language || 'en'),
+                to:(windowStart+mountedGames.length).toLocaleString(i18n?.language || 'en'),
+                defaultValue:`Showing loaded games ${windowStart+1}–${windowStart+mountedGames.length}`})}
+            </p>
+            <div className="flex flex-wrap gap-2">
+              <button type="button" className="btn-secondary min-h-11 text-xs" disabled={windowStart === 0 || isFetchingNextPage}
+                onClick={() => selectWindow(windowStart-MOUNTED_GAME_LIMIT)}>{t('review.libraryPreviousLoaded', {defaultValue:'Previous loaded games'})}</button>
+              <button ref={nextWindowRef} type="button" className="btn-secondary min-h-11 text-xs" disabled={atLastWindow || isFetchingNextPage}
+                onClick={() => selectWindow(windowStart+MOUNTED_GAME_LIMIT)}>{t('review.libraryNextLoaded', {defaultValue:'Next loaded games'})}</button>
+            </div>
+          </div>
+        )}
         <div className="grid min-w-0 grid-cols-1 gap-2" aria-busy={isFetching}>
-          {games.map((g, index) => <GameCard key={g.id} g={g} accountId={user?.id} starredOnly={bookmarkedOnly}
-            focusLinkRef={index === keyboardPageStartRef.current?.start ? firstAppendedGameRef : undefined}
+          {mountedGames.map((g, index) => <GameCard key={`${user?.id}:${g.id}`} g={g} accountId={user?.id} starredOnly={bookmarkedOnly}
+            bookmarkError={bookmarkFailures.some(failure => failure.id === g.id)} bookmarkPending={pendingBookmarkIds.has(g.id)}
+            focusLinkRef={index === 0 ? firstVisibleGameRef : index+windowStart === pageRequestRef.current?.start ? firstAppendedGameRef : undefined}
             restoreKeyboardFocus={() => starredFilterRef.current?.focus()}
             onBookmarkAttempt={(gameId) => setBookmarkFailures(current => current.filter(failure => failure.id !== gameId))}
             onBookmarkFailure={(gameId, players) => {
@@ -1177,26 +1234,34 @@ export default function Review() {
                 current.some(failure => failure.id === gameId) ? current : [...current, {id:gameId, players}]);
             }} />)}
         </div>
+        {games.length > MOUNTED_GAME_LIMIT && (
+          <div className="flex flex-wrap justify-center gap-2" role="group"
+            aria-label={t('review.libraryLoadedNavigationEnd', {defaultValue:'Loaded game groups at end of list'})}>
+            <button type="button" className="btn-secondary min-h-11 text-xs" disabled={windowStart === 0 || isFetchingNextPage}
+              onClick={() => selectWindow(windowStart-MOUNTED_GAME_LIMIT)}>{t('review.libraryPreviousLoaded', {defaultValue:'Previous loaded games'})}</button>
+            <button type="button" className="btn-secondary min-h-11 text-xs" disabled={atLastWindow || isFetchingNextPage}
+              onClick={() => selectWindow(windowStart+MOUNTED_GAME_LIMIT)}>{t('review.libraryNextLoaded', {defaultValue:'Next loaded games'})}</button>
+          </div>
+        )}
+        </>
       )}
-      {!isLoading && !initialError && isFetchNextPageError && (
+      {!isLoading && !initialError && atLastWindow && isFetchNextPageError && (
         <div role="alert" className="card flex flex-wrap items-center justify-center gap-3 border-bad/30 p-3">
           <span className="text-sm text-bad">{t('review.moreFailed', { defaultValue: 'Could not load more games. Your loaded games are still available.' })}</span>
           <button ref={retryMoreRef} type="button" className="btn-secondary min-h-11 shrink-0 text-sm"
             onClick={(event) => {
-              keyboardPageStartRef.current = event.detail === 0
-                ? {start:games.length,scope:paginationScope} : null;
+              pageRequestRef.current = {start:games.length,scope:paginationScope,windowStart,keyboard:event.detail===0,trigger:event.currentTarget};
               void fetchNextPage();
             }}>
             {t('review.retryMore', { defaultValue: 'Retry' })}
           </button>
         </div>
       )}
-      {!isLoading && !initialError && hasNextPage && !isFetchNextPageError && (
+      {!isLoading && !initialError && atLastWindow && hasNextPage && !isFetchNextPageError && (
         <div className="flex justify-center">
           <button ref={loadMoreRef} type="button" className="btn-secondary min-h-11 px-5 text-sm" disabled={isFetchingNextPage}
             onClick={(event) => {
-              keyboardPageStartRef.current = event.detail === 0
-                ? {start:games.length,scope:paginationScope} : null;
+              pageRequestRef.current = {start:games.length,scope:paginationScope,windowStart,keyboard:event.detail===0,trigger:event.currentTarget};
               void fetchNextPage();
             }}>
             {isFetchingNextPage ? t('common.loading', { defaultValue: 'Loading games…' }) : t('review.loadMore', { defaultValue: 'Load more games' })}
@@ -1212,8 +1277,9 @@ export default function Review() {
   );
 }
 
-function GameCard({ g, accountId, starredOnly, focusLinkRef, restoreKeyboardFocus, onBookmarkAttempt, onBookmarkFailure }: {
+function GameCard({ g, accountId, starredOnly, bookmarkError, bookmarkPending, focusLinkRef, restoreKeyboardFocus, onBookmarkAttempt, onBookmarkFailure }: {
   g: GameRow; accountId: number | undefined; starredOnly: boolean;
+  bookmarkError: boolean; bookmarkPending: boolean;
   focusLinkRef?: Ref<HTMLAnchorElement>;
   restoreKeyboardFocus: () => void;
   onBookmarkAttempt: (id: number) => void; onBookmarkFailure: (id: number, players: string) => void;
@@ -1228,11 +1294,10 @@ function GameCard({ g, accountId, starredOnly, focusLinkRef, restoreKeyboardFocu
   const bookmarkButtonRef = useRef<HTMLButtonElement | null>(null);
   const keyboardBookmarkRef = useRef(false);
   const retryKeyboardFocusRef = useRef(false);
-  const [bookmarkError, setBookmarkError] = useState(false);
   const star = useMutation({
+    mutationKey:['library-bookmark', accountId, g.id],
     mutationFn: (next: boolean) => api.patch(`/api/games/${g.id}/bookmark`, { bookmarked: next }),
     onMutate: async (next: boolean) => {
-      setBookmarkError(false);
       onBookmarkAttempt(g.id);
       await qc.cancelQueries({ predicate: ({ queryKey }) => isOwnGameQuery(queryKey, accountId) });
       // A pending removal in Starred only must not display an unstarred card
@@ -1250,7 +1315,6 @@ function GameCard({ g, accountId, starredOnly, focusLinkRef, restoreKeyboardFocu
         qc.setQueriesData({ predicate: ({ queryKey }) => isOwnGameQuery(queryKey, accountId) },
           (old) => updateBookmarkInCache(old, g.id, next ? 0 : 1));
       }
-      setBookmarkError(true);
       onBookmarkFailure(g.id, `${whiteName} ${t('players.vs')} ${blackName}`);
     },
     onSuccess: (_result, next) => {
@@ -1345,7 +1409,7 @@ function GameCard({ g, accountId, starredOnly, focusLinkRef, restoreKeyboardFocu
         title={isStarred ? t('review.removeBookmark', { defaultValue: 'Remove bookmark' }) : t('review.bookmarkGame', { defaultValue: 'Bookmark game' })}
         aria-label={isStarred ? t('review.removeBookmark', { defaultValue: 'Remove bookmark' }) : t('review.bookmarkGame', { defaultValue: 'Bookmark game' })}
         aria-pressed={isStarred}
-        disabled={star.isPending || accountId == null}
+        disabled={star.isPending || bookmarkPending || accountId == null}
         className={cn(
           'min-h-11 min-w-11 shrink-0 rounded-md p-2 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-gold-500',
           isStarred

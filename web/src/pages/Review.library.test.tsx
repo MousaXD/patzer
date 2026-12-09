@@ -542,13 +542,58 @@ describe('Review library with large histories', () => {
       fireEvent.click(screen.getByRole('button', { name: 'Load more games' }));
       await screen.findByText(new RegExp(`${count} of 1,000 games`));
     }
-    expect(document.querySelectorAll('a[href^="/review/"]')).toHaveLength(240);
+    await screen.findByText('Showing loaded games 201–240');
+    expect(document.querySelectorAll('a[href^="/review/"]')).toHaveLength(40);
     expect(document.querySelectorAll('a[href="/review/240"]')).toHaveLength(1);
+    expect(document.activeElement?.getAttribute('href')).toBe('/review/201');
+    fireEvent.click(screen.getAllByRole('button',{name:'Previous loaded games'})[0]!);
+    await screen.findByText('Showing loaded games 1–200');
+    expect([...document.querySelectorAll('a[href^="/review/"]')].map(a=>a.getAttribute('href'))).toEqual(Array.from({length:200},(_,i)=>`/review/${i+1}`));
+    expect(document.activeElement?.getAttribute('href')).toBe('/review/1');
+    fireEvent.click(screen.getAllByRole('button',{name:'Next loaded games'})[0]!);
+    await screen.findByText('Showing loaded games 201–240');
+    expect([...document.querySelectorAll('a[href^="/review/"]')].map(a=>a.getAttribute('href'))).toEqual(Array.from({length:40},(_,i)=>`/review/${i+201}`));
     expect(screen.queryByText(/Search by player, opening, or notes to find older games/)).toBeNull();
     const requests = mocks.get.mock.calls.filter(([url]) => String(url).startsWith('/api/games?'))
       .map(([url]) => new URLSearchParams(String(url).split('?')[1] ?? ''));
     expect(requests.map((params) => Number(params.get('offset') ?? 0))).toEqual([0, 40, 80, 120, 160, 200]);
     expect(requests.every((params) => Number(params.get('limit')) === 40)).toBe(true);
+  });
+
+  it('preserves a pending bookmark and retry feedback across loaded game groups', async () => {
+    let failSave!: (error: Error)=>void;
+    mocks.get.mockImplementation(async (url:string)=>{
+      if(url==='/api/games/openings')return {total:240,classified:0,unclassified:240,openings:[]};
+      const p=new URLSearchParams(url.split('?')[1]??'');
+      const offset=Number(p.get('offset')??0);
+      return {games:Array.from({length:Math.min(40,240-offset)},(_,i)=>makeGame(offset+i+1)),total:240,offset,has_more:offset+40<240};
+    });
+    mocks.patch.mockImplementationOnce(()=>new Promise((_resolve,reject)=>{failSave=reject;}));
+    mount();
+    await screen.findByText('40 of 240 games');
+    for (const count of [80,120,160,200,240]) {
+      const more=screen.getByRole('button',{name:'Load more games'});more.focus();fireEvent.click(more);
+      await screen.findByText(`${count} of 240 games`);
+    }
+    await screen.findByText('Showing loaded games 201–240');
+    const card=()=>document.querySelector('a[href="/review/201"]')?.parentElement?.querySelector('button');
+    fireEvent.click(card()!);
+    await waitFor(()=>expect(mocks.patch).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getAllByRole('button',{name:'Previous loaded games'})[0]!);
+    await screen.findByText('Showing loaded games 1–200');
+    fireEvent.click(screen.getAllByRole('button',{name:'Next loaded games'})[0]!);
+    await screen.findByText('Showing loaded games 201–240');
+    expect(card()?.disabled).toBe(true);
+    await act(async()=>failSave(new Error('offline')));
+    await waitFor(()=>expect(card()?.disabled).toBe(false));
+    expect(screen.getByRole('alert').textContent).toContain('Bookmark could not be saved');
+    fireEvent.click(screen.getAllByRole('button',{name:'Previous loaded games'})[0]!);
+    await screen.findByText('Showing loaded games 1–200');
+    expect(screen.getByRole('link',{name:'Open game to retry'}).getAttribute('href')).toBe('/review/201');
+    fireEvent.click(screen.getAllByRole('button',{name:'Next loaded games'})[0]!);
+    await screen.findByText('Showing loaded games 201–240');
+    expect(screen.getByRole('alert').textContent).toContain('Bookmark could not be saved');
+    expect(card()?.getAttribute('aria-pressed')).toBe('false');
   });
 
   it('uses a stable continuation cursor rather than offset after concurrent library inserts', async () => {
