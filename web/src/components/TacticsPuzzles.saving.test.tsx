@@ -5,13 +5,19 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { createMemoryRouter, Link, RouterProvider, useSearchParams } from 'react-router-dom';
 
-const mocks = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn(), studyDay: '2026-11-12' }));
+const mocks = vi.hoisted(() => ({
+  get: vi.fn(), post: vi.fn(), studyDay: '2026-11-12', owner: 17, incarnation: 'fixture-created-at',
+}));
 vi.mock('../api', () => ({ api: { get: mocks.get, post: mocks.post } }));
 vi.mock('../lib/openingTrainer', async (original) => ({
   ...await original<typeof import('../lib/openingTrainer')>(),
   localDay: () => mocks.studyDay,
 }));
-vi.mock('../state/auth', () => ({ useAuth: Object.assign(() => ({ user: { id: 17, profile: { board_theme: 'green' } } }),{getState:()=>({user:{id:17}})}) }));
+vi.mock('../state/auth', () => {
+  const state = () => ({ user: { id: mocks.owner, created_at: mocks.incarnation,
+    profile: { board_theme: 'green' } } });
+  return { useAuth: Object.assign(state, { getState: state }) };
+});
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string, options?: { defaultValue?: string }) => options?.defaultValue ?? key }) }));
 vi.mock('../lib/sounds', () => ({ soundForMove: vi.fn(), inferMoveFlagsFromSan: vi.fn() }));
 vi.mock('./ChessBoard', () => ({ default: ({ onMove }: { onMove: (uci: string) => void }) => (
@@ -50,6 +56,8 @@ function mount(daily = false) {
 
 beforeEach(() => {
   mocks.studyDay = '2026-11-12';
+  mocks.owner = 17;
+  mocks.incarnation = 'fixture-created-at';
   mocks.get.mockImplementation((url: string) => {
     if (url === '/api/tactics/stats') return Promise.resolve(stats);
     if (url.startsWith('/api/tactics/next')) return Promise.resolve({ puzzle });
@@ -57,9 +65,165 @@ beforeEach(() => {
     throw new Error(`Unexpected API GET: ${url}`);
   });
 });
-afterEach(() => { cleanup(); vi.resetAllMocks(); });
+afterEach(() => { cleanup(); sessionStorage.clear(); vi.resetAllMocks(); });
 
 describe('Lichess tactic puzzle attempt persistence', () => {
+  it('offers manual same-tab reload recovery for the exact dispatched operation, never auto-submits or awards replay mastery', async () => {
+    mocks.post.mockImplementationOnce(() => new Promise(() => {}))
+      .mockImplementationOnce((_url, body) => Promise.resolve({
+        rated: true, rating_before: 1200, rating_after: 1142,
+        operation_id: body.operation_id, verification: 'self_reported',
+      }));
+    mount();
+    fireEvent.click(await screen.findByRole('button', { name: 'train.puzzles.solution' }));
+    await waitFor(() => expect(mocks.post).toHaveBeenCalledTimes(1));
+    const dispatched = mocks.post.mock.calls[0]?.[1] as Record<string, unknown>;
+    expect(dispatched).toMatchObject({ owner_id: 17, solved: false, operation_id: expect.any(String) });
+    expect(sessionStorage.length).toBe(1);
+
+    cleanup(); // browser reload inside the same tab; storage survives
+    mount();
+    expect(await screen.findByRole('region', { name: 'Previous tactic save' })).toBeTruthy();
+    expect(mocks.post).toHaveBeenCalledTimes(1); // never automatically resend
+    expect(screen.queryByRole('button', { name: 'train.puzzles.solution' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Retry previous save' }));
+    await waitFor(() => expect(mocks.post).toHaveBeenCalledTimes(2));
+    expect(mocks.post.mock.calls[1]).toEqual(mocks.post.mock.calls[0]);
+    expect(await screen.findByText(/Previous save confirmed/)).toBeTruthy();
+    expect(screen.queryByText('-58')).toBeNull(); // old receipt is not new mastery
+    expect(sessionStorage.length).toBe(0);
+  });
+
+  it('blocks global navigation during a deliberate recovered retry, then releases it after the receipt', async () => {
+    let accept!: (body: unknown) => void;
+    mocks.post.mockRejectedValueOnce(new Error('offline'))
+      .mockImplementationOnce((_url, body) => new Promise(resolve => {
+        accept = data => resolve({ ...data as object, operation_id: body.operation_id,
+          verification: 'self_reported' });
+      }));
+    mount();
+    fireEvent.click(await screen.findByRole('button', { name: 'train.puzzles.solution' }));
+    await screen.findByRole('alert');
+    cleanup();
+    const router = mount();
+    fireEvent.click(await screen.findByRole('button', { name: 'Retry previous save' }));
+    await waitFor(() => expect(mocks.post).toHaveBeenCalledTimes(2));
+    expect((screen.getByRole('button', { name: 'Continue without confirmation' }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByRole('link', { name: 'Global Home' }));
+    expect(router.state.location.pathname).toBe('/train');
+    expect(screen.getByRole('alertdialog', { name: 'Previous attempt still saving' })).toBeTruthy();
+    accept({ rated: true, rating_before: 1200, rating_after: 1142 });
+    await waitFor(() => expect(router.state.location.pathname).toBe('/'));
+    expect(sessionStorage.length).toBe(0);
+    expect(mocks.post).toHaveBeenCalledTimes(2);
+  });
+
+  it('ignores a late recovered receipt after unmount and account-incarnation change', async () => {
+    let accept!: (body: unknown) => void;
+    mocks.post.mockRejectedValueOnce(new Error('offline'))
+      .mockImplementationOnce((_url, body) => new Promise(resolve => {
+        accept = data => resolve({ ...data as object, operation_id: body.operation_id,
+          verification: 'self_reported' });
+      }));
+    mount();
+    fireEvent.click(await screen.findByRole('button', { name: 'train.puzzles.solution' }));
+    await screen.findByRole('alert');
+    cleanup();
+    mount();
+    fireEvent.click(await screen.findByRole('button', { name: 'Retry previous save' }));
+    await waitFor(() => expect(mocks.post).toHaveBeenCalledTimes(2));
+    cleanup();
+    mocks.incarnation = 'recreated-account-same-id';
+    accept({ rated: true, rating_before: 1200, rating_after: 1142 });
+    mount();
+    expect(await screen.findByRole('button', { name: 'train.puzzles.solution' })).toBeTruthy();
+    expect(screen.queryByText(/Previous save confirmed/)).toBeNull();
+    expect(sessionStorage.length).toBe(1); // older incarnation retains its retry
+    expect(mocks.post).toHaveBeenCalledTimes(2);
+  });
+
+  it('isolates recovery by account incarnation even when a new account reuses the numeric id', async () => {
+    mocks.post.mockRejectedValueOnce(new Error('offline'));
+    mount();
+    fireEvent.click(await screen.findByRole('button', { name: 'train.puzzles.solution' }));
+    await screen.findByRole('alert');
+    expect(sessionStorage.length).toBe(1);
+    cleanup();
+    mocks.incarnation = 'recreated-account-same-id';
+    mount();
+    expect(screen.queryByRole('region', { name: 'Previous tactic save' })).toBeNull();
+    expect(await screen.findByRole('button', { name: 'train.puzzles.solution' })).toBeTruthy();
+    expect(mocks.post).toHaveBeenCalledTimes(1);
+    expect(sessionStorage.length).toBe(1); // do not erase old history
+    cleanup();
+    mocks.incarnation = 'fixture-created-at';
+    mount();
+    expect(await screen.findByRole('region', { name: 'Previous tactic save' })).toBeTruthy();
+    expect(mocks.post).toHaveBeenCalledTimes(1);
+  });
+
+  it('retains the original recall day and signed offer through reload and a definitive stale rejection', async () => {
+    const first = { day: '2026-11-12', cutoff_utc: '2026-11-12 00:00:00',
+      digest: 'a'.repeat(64), offer: 'b'.repeat(64) };
+    const following = { ...first, day: '2026-11-13',
+      cutoff_utc: '2026-11-13 00:00:00', offer: 'c'.repeat(64) };
+    let offer = first;
+    mocks.get.mockImplementation((url: string) => {
+      if (url === '/api/tactics/stats') return Promise.resolve(stats);
+      return Promise.resolve({ puzzle, recall: url.includes('recall=1') ? offer : null, recall_enabled: true });
+    });
+    mocks.post.mockRejectedValueOnce(new Error('offline'))
+      .mockRejectedValueOnce(Object.assign(new Error('recall_stale'), { status: 409 }));
+    mount();
+    fireEvent.click(await screen.findByRole('button', { name: 'Unrated recall' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'train.puzzles.solution' }));
+    await screen.findByRole('alert');
+    const sent = mocks.post.mock.calls[0]?.[1];
+    expect(sent).toMatchObject({ recall: first });
+    cleanup();
+    mocks.studyDay = '2026-11-13';
+    offer = following;
+    mount();
+    expect(await screen.findByText(/Original recall day:/)).toBeTruthy();
+    expect(mocks.post).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole('button', { name: 'Retry previous save' }));
+    await screen.findByRole('alert');
+    expect(mocks.post).toHaveBeenCalledTimes(2);
+    expect(mocks.post.mock.calls[1]).toEqual(mocks.post.mock.calls[0]);
+    expect(screen.queryByText(/Previous save confirmed/)).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Retry previous save' })).toBeNull();
+    expect(sessionStorage.length).toBe(1);
+    fireEvent.click(screen.getByRole('button', { name: 'Continue without confirmation' }));
+    expect(await screen.findByRole('button', { name: 'train.puzzles.solution' })).toBeTruthy();
+    expect(sessionStorage.length).toBe(0);
+    expect(mocks.post).toHaveBeenCalledTimes(2);
+  });
+
+  it('retries a previous-day daily assignment without replacing its saved operation or day', async () => {
+    mocks.post.mockRejectedValueOnce(new Error('offline'))
+      .mockImplementationOnce((_url, body) => Promise.resolve({
+        rated: true, rating_before: 1200, rating_after: 1200,
+        operation_id: body.operation_id, verification: 'self_reported',
+        day: '2026-11-12', daily_counted: false,
+      }));
+    mount(true);
+    fireEvent.click(await screen.findByRole('button', { name: 'train.puzzles.solution' }));
+    await screen.findByRole('alert');
+    const first = mocks.post.mock.calls[0]?.[1];
+    expect(first).toMatchObject({ daily: '2026-11-12', owner_id: 17 });
+    cleanup();
+    mocks.studyDay = '2026-11-13';
+    mount(true);
+    expect(await screen.findByText(/Original study day:/)).toBeTruthy();
+    expect(mocks.post).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole('button', { name: 'Retry previous save' }));
+    await waitFor(() => expect(mocks.post).toHaveBeenCalledTimes(2));
+    expect(mocks.post.mock.calls[1]).toEqual(mocks.post.mock.calls[0]);
+    expect(await screen.findByText(/Previous save confirmed/)).toBeTruthy();
+    expect(sessionStorage.length).toBe(0);
+    expect(mocks.post).toHaveBeenCalledTimes(2);
+  });
+
   it('pins a server recall offer across midnight and a same-puzzle refetch, including an exact failed-save retry', async () => {
     const oldOffer = { day: '2026-11-12', digest: 'a'.repeat(64), offer: 'b'.repeat(64), cutoff_utc: '2026-11-12 00:00:00' };
     const newOffer = { ...oldOffer, day: '2026-11-13', offer: 'c'.repeat(64), cutoff_utc: '2026-11-13 00:00:00' };

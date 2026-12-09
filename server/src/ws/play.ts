@@ -496,8 +496,8 @@ async function handleBotConnection(ws: WebSocket, user: AuthedUser) {
         const chess = new Chess();
         try {
           if (row.pgn.trim()) chess.loadPgn(row.pgn, { strict: false });
-        } catch (err) {
-          console.warn('[live-bot] pgn restore failed', err);
+        } catch {
+          console.warn('[live-bot] pgn restore failed');
           send(ws, 'resume_failed', { message: 'corrupt' });
           return;
         }
@@ -637,10 +637,10 @@ async function handleBotConnection(ws: WebSocket, user: AuthedUser) {
                 if(session!==active||!currentBot(active)||!socketAuthorized(ws)||signal.aborted)return;
                 send(ws,'coach_chunk',{ply:userPly,text:answer.text});
                 send(ws,'coach_done',{ply:userPly,text:answer.text,actions:answer.actions});
-              }catch(err){console.warn('[auto-coach] failed',err);}
+              }catch{console.warn('[auto-coach] failed');}
             };
-          } catch (err) {
-            console.error('[classify-user-move]', err);
+          } catch {
+            console.error('[classify-user-move] failed');
           }
         });
 
@@ -1339,7 +1339,7 @@ async function endPvpGame(session: PvpSession, result: '1-0' | '0-1' | '1/2-1/2'
       if(player.ws&&savedIds.has(id)&&(color==='white'?session.whiteGameId:session.blackGameId)===id)
         send(player.ws,'analysis_ready',{game_id:id});
     }
-  }).catch(e=>console.warn('[finished-analysis]',e));
+  }).catch(()=>console.warn('[finished-analysis] failed'));
 }
 
 interface RatingRowDb { rating: number; rd: number; games_played: number; last_played_at: string | null }

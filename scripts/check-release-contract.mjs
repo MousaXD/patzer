@@ -4,6 +4,7 @@ import {readFileSync} from 'node:fs';
 
 const release=readFileSync('.github/workflows/release.yml','utf8');
 const ci=readFileSync('.github/workflows/ci.yml','utf8');
+const dockerHub=readFileSync('.github/workflows/docker-publish.yml','utf8');
 const releaseJobs=release.split(/^  (?=verify:|regression:|publish:)/m);
 const job=name=>{
   const fragment=releaseJobs.find(s=>s.startsWith(`${name}:\n`));
@@ -30,4 +31,33 @@ for(const [name,body] of [['ci',ci],['release',regression]]){
   assert.doesNotMatch(body,/--no-fund playwright\s*\n/,`${name} must not float Playwright`);
 }
 assert.match(publish,/push: true/, 'publication must remain explicitly dependent on gated publish job');
-console.log('PASS: exact-head tagged release, regression prerequisite, and pinned browser QA contract');
+
+// Optional Docker Hub publishing must meet the same exact-head prerequisites.
+// Keep its explicit fork opt-in on every job, including the prerequisite jobs,
+// so the ordinary main push does not start expensive release verification.
+const dockerHubJobs=dockerHub.split(/^  (?=verify:|regression:|publish:)/m);
+const dockerJob=name=>{
+  const fragment=dockerHubJobs.find(s=>s.startsWith(`${name}:\n`));
+  assert(fragment,`missing Docker Hub ${name} job`);
+  return fragment;
+};
+const hubVerify=dockerJob('verify'),hubRegression=dockerJob('regression'),hubPublish=dockerJob('publish');
+const optIn="vars.PATZER_DOCKER_PUBLISH == 'true' && vars.PATZER_DOCKER_IMAGE != ''";
+for(const [name,body] of [['verify',hubVerify],['regression',hubRegression],['publish',hubPublish]]){
+  assert(body.includes(optIn),`Docker Hub ${name} must retain explicit fork opt-in`);
+  assert.match(body,/git rev-parse HEAD\)" = "\$GITHUB_SHA"/,`Docker Hub ${name} must verify exact HEAD`);
+  assert.match(body,/persist-credentials: false/,`Docker Hub ${name} must not persist checkout credentials`);
+}
+assert.match(hubPublish,/needs: \[verify, regression\]/);
+assert.match(hubVerify,/node: \['20', '22'\]/);
+for(const command of ['npm ci','node scripts/check-release-contract.mjs','npm run typecheck','npm test','npm run build'])
+  assert(hubVerify.includes(command),`Docker Hub compatibility verification is missing ${command}`);
+for(const command of ['npm run test:e2e','npm run test:resume','npm run test:oidc','npm run test:ui',
+  'npm run test:resume-ui','scripts/verify-review-integration.sh','scripts/test-review-migration.mjs',
+  'integrations/mcp/test.mjs','integrations/mcp/transport.test.mjs'])
+  assert(hubRegression.includes(command),`Docker Hub regression is missing ${command}`);
+assert.match(hubRegression,/--save-exact playwright@1\.56\.1/);
+assert.match(hubPublish,/push: true/);
+assert.match(hubPublish,/images: \$\{\{ vars.PATZER_DOCKER_IMAGE \}\}/);
+assert.match(hubPublish,/platforms: linux\/amd64/);
+console.log('PASS: exact-head tagged/Docker Hub release prerequisites, fork opt-in and pinned browser QA contract');

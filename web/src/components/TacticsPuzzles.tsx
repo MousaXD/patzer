@@ -46,6 +46,174 @@ type Status = 'play' | 'wrong' | 'solved' | 'shown';
 type AttemptSaveState = 'idle' | 'pending' | 'saved' | 'error' | 'stale';
 interface AttemptBody { id: string; solved: boolean; daily?: string;owner_id:number;operation_id:string;played_line?:string[];recall?:RecallOffer }
 
+// A reload loses the in-memory first attempt, not the server's idempotency
+// receipt. Retain only the command actually dispatched, never unsent moves or
+// a rating claim. sessionStorage is per tab; account creation is the owner
+// incarnation fence so a recycled user id cannot inherit an older attempt.
+type TacticsScope = { owner: number; incarnation: string };
+const TACTICS_PENDING = 'patzer.tactics.pending.v1:';
+const scopeOf = (user: ReturnType<typeof useAuth.getState>['user']): TacticsScope | null =>
+  user && Number.isSafeInteger(user.id) && user.id > 0 && typeof user.created_at === 'string' && user.created_at.length > 0
+    ? { owner: user.id, incarnation: user.created_at } : null;
+const pendingSlot = (scope: TacticsScope) => TACTICS_PENDING + JSON.stringify([scope.owner, scope.incarnation]);
+function validPendingAttempt(value: unknown, scope: TacticsScope): value is AttemptBody {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const v = value as Record<string, unknown>;
+  const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+  if (Object.keys(v).some(key => !['id','solved','owner_id','operation_id','daily','played_line','recall'].includes(key)) ||
+    v.owner_id !== scope.owner || typeof v.id !== 'string' || !/^[a-zA-Z0-9]{1,40}$/.test(v.id) ||
+    typeof v.solved !== 'boolean' || typeof v.operation_id !== 'string' || !uuid.test(v.operation_id)) return false;
+  if (v.daily !== undefined && (typeof v.daily !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(v.daily))) return false;
+  if (v.played_line !== undefined && (!Array.isArray(v.played_line) || !v.solved ||
+    v.played_line.length < 2 || v.played_line.length > 40 ||
+    !v.played_line.every(move => typeof move === 'string' && /^[a-h][1-8][a-h][1-8][qrbn]?$/.test(move)))) return false;
+  if (v.recall !== undefined) {
+    const r = v.recall;
+    if (v.daily !== undefined || !r || typeof r !== 'object' || Array.isArray(r)) return false;
+    const o = r as Record<string, unknown>;
+    if (Object.keys(o).sort().join(',') !== 'cutoff_utc,day,digest,offer' ||
+      typeof o.day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(o.day) ||
+      typeof o.cutoff_utc !== 'string' || !/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(o.cutoff_utc) ||
+      typeof o.digest !== 'string' || !/^[a-f0-9]{64}$/.test(o.digest) ||
+      typeof o.offer !== 'string' || !/^[a-f0-9]{64}$/.test(o.offer)) return false;
+  }
+  return true;
+}
+function restorePendingAttempt(scope: TacticsScope | null): AttemptBody | null {
+  if (!scope) return null;
+  try {
+    const raw = sessionStorage.getItem(pendingSlot(scope));
+    if (!raw || raw.length > 2048) return null;
+    const saved = JSON.parse(raw) as { scope?: TacticsScope; command?: unknown };
+    return saved?.scope?.owner === scope.owner && saved.scope.incarnation === scope.incarnation &&
+      validPendingAttempt(saved.command,scope) ? saved.command : null;
+  } catch { return null; }
+}
+function retainPendingAttempt(scope: TacticsScope | null, command: AttemptBody): boolean {
+  if (!scope || !validPendingAttempt(command,scope)) return false;
+  try {
+    const raw = JSON.stringify({ scope, command });
+    if (raw.length > 2048) return false;
+    sessionStorage.setItem(pendingSlot(scope),raw);
+    return true;
+  } catch { return false; }
+}
+function clearPendingAttempt(scope: TacticsScope | null, command: AttemptBody) {
+  if (!scope) return;
+  try {
+    if (JSON.stringify(restorePendingAttempt(scope)) === JSON.stringify(command))
+      sessionStorage.removeItem(pendingSlot(scope));
+  } catch { /* storage may be unavailable; no server history is deleted */ }
+}
+function validAttemptAck(response: Attempt, body: AttemptBody): boolean {
+  return response?.operation_id === body.operation_id && typeof response.rated === 'boolean' &&
+    Number.isFinite(response.rating_before) && Number.isFinite(response.rating_after) &&
+    ['canonical_line','terminal_mate','self_reported'].includes(response.verification) &&
+    (body.daily === undefined || (response.day === body.daily && typeof response.daily_counted === 'boolean')) &&
+    (body.recall === undefined || (response.recall_day === body.recall.day &&
+      typeof response.recall_counted === 'boolean' && response.rated === false));
+}
+
+function PendingTacticRecovery({ scope, command, onResolved }: {
+  scope: TacticsScope; command: AttemptBody; onResolved: (confirmed: boolean) => void;
+}) {
+  const { t } = useTranslation();
+  const qc = useQueryClient();
+  const [busy,setBusy] = useState(false);
+  const [error,setError] = useState('');
+  const saving = useRef(false);
+  const mounted = useRef(false);
+  const terminal = ['recall_stale','daily_assignment_stale','daily_assignment_changed','operation_conflict'].includes(error);
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
+  const shouldBlock = useCallback<BlockerFunction>(({currentLocation,nextLocation}) => {
+    if(!busy) return false;
+    if(['/login','/setup','/signup','/forgot-password','/reset-password','/verify-email'].includes(nextLocation.pathname))return false;
+    return currentLocation.pathname !== nextLocation.pathname || currentLocation.search !== nextLocation.search;
+  },[busy]);
+  const blocker = useBlocker(shouldBlock);
+  const blockerRef = useRef(blocker);
+  blockerRef.current = blocker;
+  useEffect(() => {
+    if(!busy)return;
+    const warn=(event:BeforeUnloadEvent)=>{event.preventDefault();event.returnValue='';};
+    window.addEventListener('beforeunload',warn);
+    return()=>window.removeEventListener('beforeunload',warn);
+  },[busy]);
+  const stillOwner = () => {
+    const current = useAuth.getState().user;
+    return current?.id === scope.owner && current.created_at === scope.incarnation;
+  };
+  async function retry() {
+    if (saving.current || !stillOwner()) return;
+    saving.current = true; setBusy(true); setError('');
+    try {
+      // Explicit click only. Never invent a fresh id, outcome, offer or day.
+      const ack = await api.post<Attempt>('/api/tactics/attempt',command);
+      if (!mounted.current || !stillOwner()) return;
+      if (!validAttemptAck(ack,command)) throw Error('missing_acknowledgement');
+      clearPendingAttempt(scope,command);
+      void qc.invalidateQueries({ queryKey: [...STATS_KEY,scope.owner] });
+      void qc.invalidateQueries({ queryKey: [...DAILY_KEY,scope.owner] });
+      void invalidateLearningProjections(qc,scope.owner);
+      if(blockerRef.current.state==='blocked'){
+        blockerRef.current.proceed();
+        return; // navigation will unmount us; no late parent state update
+      }
+      onResolved(true); // historical receipt, NOT a new mastery/rating award
+    } catch (failure) {
+      if (mounted.current && stillOwner()) setError(failure instanceof Error ? failure.message : 'save_failed');
+    } finally {
+      saving.current = false;
+      if (mounted.current && stillOwner()) setBusy(false);
+    }
+  }
+  function leaveWithoutConfirmation() {
+    if (busy || !stillOwner()) return;
+    // An explicit local retry dismissal, not a delete of any server history.
+    clearPendingAttempt(scope,command);
+    onResolved(false);
+  }
+  return (
+    <div className="card mx-auto max-w-lg space-y-3 p-5" role="region"
+      aria-label={t('train.puzzles.restoreRegion',{defaultValue:'Previous tactic save'})}>
+      <p className="text-sm font-semibold">{t('train.puzzles.restorePending',{defaultValue:'A previous puzzle result has not been confirmed.'})}</p>
+      <p className="text-xs text-chesscom-600 dark:text-chesscom-300">
+        {t('train.puzzles.restoreExact',{defaultValue:'Retry the exact original attempt to check its receipt. Nothing will be submitted until you choose Retry. A replay is not a new puzzle solve.'})}
+      </p>
+      {command.daily && <p className="text-xs">{t('train.puzzles.restoreDailyDay',{defaultValue:'Original study day: {{day}}',day:command.daily})}</p>}
+      {command.recall && <p className="text-xs">{t('train.puzzles.restoreRecallDay',{defaultValue:'Original recall day: {{day}}',day:command.recall.day})}</p>}
+      {error && <p role="alert" className="text-xs text-move-mistake">{terminal
+        ? t('train.puzzles.restoreStale',{defaultValue:'The server rejected the old assignment ({{reason}}). Do not change its operation ID. Continue to load a current assignment.',reason:error})
+        : t('train.puzzles.restoreError',{defaultValue:'The original save is still unconfirmed ({{reason}}). You can retry or deliberately continue without confirmation.',reason:error})}</p>}
+      <div className="flex flex-wrap gap-2">
+        {!terminal && <button type="button" className="btn-primary min-h-11 text-sm" disabled={busy} onClick={() => void retry()}>
+          {busy ? t('train.puzzles.savingAttempt',{defaultValue:'Saving your puzzle result…'}) : t('train.puzzles.retryPrior',{defaultValue:'Retry previous save'})}
+        </button>}
+        <button type="button" className="btn-secondary min-h-11 text-sm" disabled={busy} onClick={leaveWithoutConfirmation}>
+          {t('train.puzzles.continuePrior',{defaultValue:'Continue without confirmation'})}
+        </button>
+      </div>
+      <p className="text-xs text-chesscom-500">{t('train.puzzles.historyUnchanged',{defaultValue:'This attempt may already be recorded. Continuing discards only the browser retry; existing server history is not deleted.'})}</p>
+      {blocker.state==='blocked' && (
+        <div role="alertdialog" aria-modal="true" aria-label={t('train.puzzles.restoreNavTitle',{defaultValue:'Previous attempt still saving'})}
+          className="fixed inset-0 z-[70] flex items-center justify-center bg-black/55 p-4">
+          <div className="card w-full max-w-md space-y-3 p-5">
+            <p>{t('train.puzzles.restoreNavBody',{defaultValue:'This exact attempt is still being checked. Stay until the response, or explicitly leave it unconfirmed.'})}</p>
+            <div className="flex gap-2">
+              <button type="button" className="btn-primary min-h-11" onClick={()=>blocker.reset()}>
+                {t('train.puzzles.stay',{defaultValue:'Stay here'})}
+              </button>
+              <button type="button" className="btn-secondary min-h-11" onClick={()=>blocker.proceed()}>
+                {t('train.puzzles.leaveUnsaved',{defaultValue:'Leave without confirmation'})}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 export default function TacticsPuzzles({ daily = false, onLeaveDaily }: { daily?: boolean; onLeaveDaily?: () => void }) {
   const { t } = useTranslation();
   const { user } = useAuth();
@@ -123,6 +291,26 @@ export default function TacticsPuzzles({ daily = false, onLeaveDaily }: { daily?
 
   const data = daily ? assignedToday : assignedNext;
   const loading = user?.id == null || (daily ? dailyLoading : isLoading);
+  const recoveryScope = scopeOf(user);
+  const recoveryKey = recoveryScope ? pendingSlot(recoveryScope) : '';
+  const [recoveryGeneration,setRecoveryGeneration] = useState(0);
+  const [confirmedScope,setConfirmedScope] = useState<string|null>(null);
+  // Read only when the account incarnation changes or a deliberate recovery
+  // action resolves. A new live dispatch is not a recovered command.
+  const recovered = useMemo(() => restorePendingAttempt(recoveryScope),
+    [recoveryKey,recoveryGeneration]);
+  if (recovered && recoveryScope) return <PendingTacticRecovery
+    key={recoveryKey} scope={recoveryScope} command={recovered}
+    onResolved={confirmed => {
+      setConfirmedScope(confirmed ? recoveryKey : null);
+      setRecoveryGeneration(n => n+1);
+      setRun(n => n+1); // get current server assignment after historical replay
+    }} />;
+  const priorConfirmation = confirmedScope === recoveryKey && (
+    <p role="status" className="text-sm text-chesscom-600">
+      {t('train.puzzles.previousConfirmed',{defaultValue:'Previous save confirmed. An identical retry does not create a second result.'})}
+    </p>
+  );
 
   if (daily && dailyError && !assignedToday) return (
     <div role="alert" className="card flex flex-col items-center gap-3 p-8 text-center">
@@ -135,6 +323,7 @@ export default function TacticsPuzzles({ daily = false, onLeaveDaily }: { daily?
     const dailyStatus=today?.day===assignedToday.day&&today?.puzzle?.id===assignedToday.puzzle?.id?today:assignedToday;
     return (
       <div className="space-y-3">
+        {priorConfirmation}
         <div className="card flex flex-wrap items-center justify-between gap-2 p-3">
           <div className="text-sm font-semibold text-chesscom-900 dark:text-chesscom-100">{t('train.puzzles.daily.title')}</div>
           <div className="flex items-center gap-3 text-xs text-chesscom-500">
@@ -162,6 +351,7 @@ export default function TacticsPuzzles({ daily = false, onLeaveDaily }: { daily?
 
   return (
     <div className="space-y-3">
+      {priorConfirmation}
       <div className="flex flex-wrap items-center gap-2"><button type="button" aria-pressed={!recallMode} disabled={attemptBusy} className="btn-secondary" onClick={()=>{setRecallMode(false);setRun(r=>r+1);}}>{t('train.puzzles.newRated',{defaultValue:'New rated puzzles'})}</button><button type="button" aria-pressed={recallMode} disabled={attemptBusy} className="btn-secondary" onClick={()=>{setRecallMode(true);setRun(r=>r+1);}}>{t('train.puzzles.recall',{defaultValue:'Unrated recall'})}</button></div>
       <div className="flex flex-wrap items-center gap-1.5">
         <ThemeChip active={theme === null} disabled={attemptBusy} onClick={() => { setTheme(null); setRun((r) => r + 1); }} label={t('train.puzzles.themes.all')} />
@@ -234,6 +424,8 @@ function Puzzle({ puzzle, stats, daily, recall,onNext,onReload, onLeaveUnsaved, 
 }) {
   const { t } = useTranslation();
   const { user } = useAuth();
+  const incarnation = user?.created_at;
+  const scope = scopeOf(user);
   const qc = useQueryClient();
   const player = playerOf(puzzle);
   // How many moves of the line are on the board. 0: the opponent's first
@@ -247,6 +439,7 @@ function Puzzle({ puzzle, stats, daily, recall,onNext,onReload, onLeaveUnsaved, 
   const [alternate,setAlternate]=useState<{fen:string;lastMove:[string,string];turn:'white'|'black'}|null>(null);
   const [boardKey, setBoardKey] = useState(0);
   const [saveState, setSaveState] = useState<AttemptSaveState>('idle');
+  const [volatile,setVolatile] = useState(false);
   const attemptRef = useRef<AttemptBody | null>(null);
   const leavingExplicitlyRef = useRef(false);
   const mountedRef = useRef(true);
@@ -280,13 +473,18 @@ function Puzzle({ puzzle, stats, daily, recall,onNext,onReload, onLeaveUnsaved, 
   const yourTurn = saveState !== 'stale' && !done && n % 2 === 1 && (status === 'play' || status === 'wrong');
 
   function persist(body: AttemptBody) {
-    if(!mountedRef.current||useAuth.getState().user?.id!==body.owner_id)return;
+    const active = useAuth.getState().user;
+    if(!mountedRef.current||active?.id!==body.owner_id||active.created_at!==incarnation)return;
+    setVolatile(!retainPendingAttempt(scope,body)); // only the actually dispatched attempt
     setSaveState('pending');
     onBusyChange(true);
     void api.post<Attempt>('/api/tactics/attempt', body)
       .then((r) => {
-        if (!mountedRef.current||useAuth.getState().user?.id!==body.owner_id) return;
-        if(r?.operation_id!==body.operation_id||typeof r.rated!=='boolean'||!Number.isFinite(r.rating_before)||!Number.isFinite(r.rating_after)||!['canonical_line','terminal_mate','self_reported'].includes(r.verification)||(body.daily!==undefined&&(r.day!==body.daily||typeof r.daily_counted!=='boolean'))||(body.recall!==undefined&&(r.recall_day!==body.recall.day||typeof r.recall_counted!=='boolean'||r.rated)))throw Error('missing_acknowledgement');
+        const current = useAuth.getState().user;
+        if (!mountedRef.current||current?.id!==body.owner_id||current.created_at!==incarnation) return;
+        if(!validAttemptAck(r,body))throw Error('missing_acknowledgement');
+        clearPendingAttempt(scope,body);
+        setVolatile(false);
         setResult(r);
         setSaveState('saved');
         onBusyChange(false);
@@ -295,8 +493,11 @@ function Puzzle({ puzzle, stats, daily, recall,onNext,onReload, onLeaveUnsaved, 
         void invalidateLearningProjections(qc,body.owner_id);
       })
       .catch((error:unknown) => {
-        if (!mountedRef.current||useAuth.getState().user?.id!==body.owner_id)return;
+        const current = useAuth.getState().user;
+        if (!mountedRef.current||current?.id!==body.owner_id||current.created_at!==incarnation)return;
         if(error instanceof Error&&['recall_stale','daily_assignment_stale','daily_assignment_changed'].includes(error.message)){
+          clearPendingAttempt(scope,body); // definitive nonreceipt, not server history
+          setVolatile(false);
           setSaveState('stale');onBusyChange(false);
         }else setSaveState('error');
       });
@@ -304,7 +505,8 @@ function Puzzle({ puzzle, stats, daily, recall,onNext,onReload, onLeaveUnsaved, 
   function send(solved: boolean,played_line?:string[]) {
     // The first try is the only rated one. Retry must resend that *same*
     // result, even if the player found the full line after a failed request.
-    if (attemptRef.current||!user||useAuth.getState().user?.id!==user.id) return;
+    const active = useAuth.getState().user;
+    if (attemptRef.current||!user||active?.id!==user.id||active.created_at!==incarnation) return;
     const body: AttemptBody = { id: puzzle.id, solved, owner_id:user.id,operation_id:operationId(),...(played_line?{played_line}:{}), ...(daily ? { daily } : {}),...(recall?{recall}:{}) };
     attemptRef.current = body;
     persist(body);
@@ -314,8 +516,14 @@ function Puzzle({ puzzle, stats, daily, recall,onNext,onReload, onLeaveUnsaved, 
   }
   function continueUnsaved() {
     leavingExplicitlyRef.current = true;
+    if(attemptRef.current)clearPendingAttempt(scope,attemptRef.current);
+    setVolatile(false);
     onBusyChange(false);
     onLeaveUnsaved();
+  }
+  function loadCurrentAssignment() {
+    if(attemptRef.current&&saveState==='stale')clearPendingAttempt(scope,attemptRef.current);
+    onReload();
   }
   function lose() {
     if (!clean) return;
@@ -466,6 +674,9 @@ function Puzzle({ puzzle, stats, daily, recall,onNext,onReload, onLeaveUnsaved, 
               {t('train.puzzles.savingAttempt', { defaultValue: 'Saving your puzzle result…' })}
             </div>
           )}
+          {volatile && unsaved && <p role="status" className="mt-2 text-xs text-chesscom-500">
+            {t('train.puzzles.restoreVolatile',{defaultValue:'Browser storage is unavailable; the exact retry may be lost if this tab reloads.'})}
+          </p>}
           {saveState === 'error' && (
             <div role="alert" className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-md border border-move-mistake/40 bg-move-mistake/5 p-3 text-xs">
               <span className="text-chesscom-700 dark:text-chesscom-200">
@@ -479,7 +690,7 @@ function Puzzle({ puzzle, stats, daily, recall,onNext,onReload, onLeaveUnsaved, 
           {saveState === 'stale' && (
             <div role="alert" className="mt-3 space-y-2 rounded-md border border-gold-500/40 p-3 text-xs">
               <p>{t('train.puzzles.assignmentChanged',{defaultValue:'The study assignment changed. This attempt was not recorded. Load the current assignment before trying again.'})}</p>
-              <button type="button" onClick={onReload} className="btn-primary min-h-11 text-sm">{t('train.puzzles.loadCurrentAssignment',{defaultValue:'Load current assignment'})}</button>
+              <button type="button" onClick={loadCurrentAssignment} className="btn-primary min-h-11 text-sm">{t('train.puzzles.loadCurrentAssignment',{defaultValue:'Load current assignment'})}</button>
             </div>
           )}
 

@@ -248,16 +248,46 @@ try{
   observe('retained-personal-practice',{actualSession:true,actualBoard:true,canonicalReceipt:true,postSolveCoach:true,retainedEvent:true});
   await page.goto(base+'/train?tab=puzzles&daily=1');
   await page.getByRole('button',{name:'Hint',exact:true}).waitFor({state:'visible'});
-  const dailyResponse=page.waitForResponse(r=>r.url().endsWith('/api/tactics/attempt')&&r.request().method()==='POST');
+  const dailyCommands=[];
+  let dailyReceipt;
+  const attemptUrl='**/api/tactics/attempt';
+  // A real committed response is lost before reaching the browser. Reload
+  // the same document and explicitly recover the retained original operation.
+  await page.route(attemptUrl,async route=>{
+    if(route.request().method()!=='POST')return route.continue();
+    dailyCommands.push(route.request().postDataJSON());
+    if(dailyCommands.length===1){
+      const response=await route.fetch();assert.equal(response.status(),200);
+      dailyReceipt=await response.json();
+      await route.abort('failed');
+    }else await route.continue();
+  });
   await page.getByRole('button',{name:'Hint',exact:true}).click();
-  const dailyReceipt=await (await dailyResponse).json();
+  await page.getByRole('button',{name:'Retry saving',exact:true}).waitFor();
   assert.equal(dailyReceipt.daily_counted,true);
   assert.equal(dailyReceipt.rated,true);
   const pinned=db.prepare('SELECT timezone FROM tactics_study_calendar WHERE user_id=?').get(user.id);
   assert(pinned.timezone);
   const savedDaily=db.prepare('SELECT day,solved FROM tactics_daily_completions WHERE user_id=?').get(user.id);
   assert.deepEqual(savedDaily,{day:dailyReceipt.day,solved:0});
-  observe('daily-practice-receipt',{actualSession:true,actualHint:true,retainedDaily:true,separateRated:true,timezone:pinned.timezone});
+  const receipts=()=>db.prepare('SELECT * FROM tactics_practice_receipts WHERE user_id=?').all(user.id);
+  const before=receipts();assert.equal(before.length,1);
+  page.once('dialog',dialog=>dialog.accept());
+  await page.reload();
+  const recovery=page.getByRole('region',{name:'Previous tactic save'});
+  const retry=recovery.getByRole('button',{name:'Retry previous save'});
+  await retry.waitFor();
+  assert.equal(dailyCommands.length,1);
+  assert((await retry.boundingBox()).height>=44);
+  const replay=page.waitForResponse(r=>r.url().endsWith('/api/tactics/attempt')&&r.status()===200);
+  await retry.focus();await retry.press('Enter');
+  assert.deepEqual(await (await replay).json(),dailyReceipt);
+  await page.getByText('Previous save confirmed. An identical retry does not create a second result.',{exact:true}).waitFor();
+  assert.deepEqual(dailyCommands,[dailyCommands[0],dailyCommands[0]]);
+  assert.deepEqual(receipts(),before);
+  assert.deepEqual(db.prepare('SELECT day,solved FROM tactics_daily_completions WHERE user_id=?').get(user.id),savedDaily);
+  await page.unroute(attemptUrl);
+  observe('daily-practice-receipt',{actualSession:true,actualHint:true,retainedDaily:true,separateRated:true,timezone:pinned.timezone,actualLostAck:true,documentReload:true,noAutomaticResubmit:true,exactReplay:true,immutableReceipt:true,keyboardRetry:true});
   console.log(JSON.stringify({status:'COMPLETE',observations,scope:'selected keyboard/ARIA contracts only; no assistive-technology or WCAG certification'}));
 }catch(e){console.error(e);exit=1;}
 finally{await browser?.close();rmSync(dir,{recursive:true,force:true});process.exit(exit);}

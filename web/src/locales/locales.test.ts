@@ -61,6 +61,15 @@ describe.each([['de',de],['es',es],['ru',ru],['bg',bg]] as const)('%s lesson rec
     }
   });
 });
+describe.each([['de',de],['es',es],['ru',ru],['bg',bg]] as const)('%s tactic recovery labels',(lang,locale)=>{
+  it('localizes the recovered receipt journey and preserves its placeholders',()=>{
+    for(const key of ['restoreRegion','restorePending','restoreExact','restoreDailyDay','restoreRecallDay','restoreError','restoreStale','retryPrior','continuePrior','historyUnchanged','restoreNavTitle','restoreNavBody','previousConfirmed','restoreVolatile'] as const){
+      expect(locale.train.puzzles[key].trim().length,lang+':'+key).toBeGreaterThan(0);
+      expect(locale.train.puzzles[key]).not.toEqual(en.train.puzzles[key]);
+      expect(placeholders(locale.train.puzzles[key])).toEqual(placeholders(en.train.puzzles[key]));
+    }
+  });
+});
 // Practice is a safety-sensitive, accessible journey: missing translations
 // otherwise silently display English controls in a non-English exercise.
 // Validate all five supported locales and the interpolated move metadata.
