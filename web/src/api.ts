@@ -1,10 +1,21 @@
 let unauthorizedHandler: (() => void) | null = null;
+let sessionContext: (()=>unknown)|null=null;
 
-export function setUnauthorizedHandler(fn: (() => void) | null): void {
+export function setUnauthorizedHandler(fn: (() => void) | null,context?:()=>unknown): void {
   unauthorizedHandler = fn;
+  sessionContext=fn&&context?context:null;
 }
 
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  // A response belongs to the browser auth generation at dispatch, not
+  // whichever account happens to be active when fetch/JSON parsing finishes.
+  // This is a client fence, never a substitute for server authorization.
+  const capture=sessionContext,epoch=capture?.();
+  const current=()=>{
+    init.signal?.throwIfAborted();
+    if(capture&&(!sessionContext||sessionContext()!==epoch))throw Error('account_changed');
+  };
+  current();
   const res = await fetch(path, {
     ...init,
     credentials: 'same-origin',
@@ -17,18 +28,22 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
       ...(init.headers || {}),
     },
   });
+  current();
   if (!res.ok) {
+    let err: unknown;
+    try { err = await res.json(); } catch { err = null; }
+    current();
     if (res.status === 401 && !path.startsWith('/api/auth/')) {
       unauthorizedHandler?.();
     }
-    let err: unknown;
-    try { err = await res.json(); } catch { err = null; }
     const e = new Error((err as { error?: string })?.error ?? `HTTP ${res.status}`) as Error & { status?: number; data?: unknown };
     e.status = res.status;
     e.data = err;
     throw e;
   }
-  return res.json() as Promise<T>;
+  const data=await res.json() as T;
+  current();
+  return data;
 }
 
 export const api = {

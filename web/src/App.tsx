@@ -54,7 +54,7 @@ export default function App() {
   useEffect(() => {
     setUnauthorizedHandler(() => {
       if (useAuth.getState().user) useAuth.getState().setUser(null);
-    });
+    },()=>useAuth.getState().sessionEpoch);
     return () => setUnauthorizedHandler(null);
   }, []);
 

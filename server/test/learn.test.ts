@@ -1,3 +1,5 @@
+import Database from 'better-sqlite3';
+import { randomUUID } from 'node:crypto';
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -77,5 +79,70 @@ describe('learn progress', () => {
     expect(learn.hasRoomFor(OTHER, `filler-${learn.MAX_LESSONS_PER_USER - 1}`)).toBe(true);
     expect(learn.hasRoomFor(ME, 'brand-new')).toBe(true);
     db.prepare('DELETE FROM learn_progress WHERE user_id = ?').run(OTHER);
+  });
+});
+
+describe('revisioned lesson commands through authenticated routes',()=>{
+  it('preserves original completion receipts and rejects stale progress across independent sessions',async()=>{
+    const {createSession,SESSION_COOKIE_NAME}=await import('../src/auth/sessions.js');
+    const route=(await import('../src/routes/learn.js')).default;
+    const owner=ME;
+    db.prepare("INSERT OR IGNORE INTO profiles(user_id,display_name) VALUES(?,?)").run(ME,'Me');
+    db.prepare("INSERT OR IGNORE INTO profiles(user_id,display_name) VALUES(?,?)").run(OTHER,'Other');
+    const cookies=[ME,ME,OTHER].map(id=>SESSION_COOKIE_NAME+'='+createSession(id));
+    const send=(body:object,session=0,lesson='lesson-receipt')=>route.request('/'+lesson,{method:'POST',headers:{Cookie:cookies[session],'Content-Type':'application/json'},body:JSON.stringify(body)});
+    const command=(revision:number,result:object)=>({owner_id:owner,revision,operation_id:randomUUID(),...result});
+    const first=command(0,{step:2,flawed:1});
+    const result=await send(first);
+    expect(result.status).toBe(200);
+    const ack=await result.json();
+    expect(ack).toMatchObject({owner_id:owner,operation_id:first.operation_id,progress:{lesson_id:'lesson-receipt',revision:1,step:2,flawed:1,stars:0},verification:'self_reported'});
+    const finish=command(1,{stars:2});
+    const saved=await send(finish,1);expect(saved.status).toBe(200);
+    const receipt=await saved.json() as {progress:{completed_at:string};stars_gained:number};
+    expect(receipt).toMatchObject({stars_gained:2,progress:{revision:2,step:0,flawed:0,stars:2}});
+    const next=command(2,{step:3,flawed:0});
+    expect((await send(next,1)).status).toBe(200);
+    expect(await (await send(finish)).json()).toEqual(receipt);
+    expect((await send({...finish,stars:3})).status).toBe(409);
+    expect((await send(command(1,{step:1,flawed:0}))).status).toBe(409);
+    expect((await send(command(3,{stars:3}),2)).status).toBe(409);
+    expect((await send({step:1,flawed:0})).status).toBe(409);
+    expect((await send({...next},0,'different-lesson')).status).toBe(409);
+    const row=learn.listProgress(ME).find(r=>r.lesson_id==='lesson-receipt');
+    expect(row).toMatchObject({revision:3,step:3,flawed:0,stars:2,completed_at:receipt.progress.completed_at});
+    expect(learn.listProgress(OTHER)).not.toContainEqual(expect.objectContaining({lesson_id:'lesson-receipt'}));
+  });
+  it('does not commit or acknowledge a lesson command when its originating session was revoked during body parsing',async()=>{
+    const {createSession,SESSION_COOKIE_NAME}=await import('../src/auth/sessions.js');
+    const route=(await import('../src/routes/learn.js')).default;
+    const owner=ME;
+    db.prepare("INSERT OR IGNORE INTO profiles(user_id,display_name) VALUES(?,?)").run(owner,'Me');
+    const live=createSession(owner),lesson='revoked-lesson';
+    const original={owner_id:owner,revision:0,operation_id:randomUUID(),step:1,flawed:0};
+    const committed=await route.request('/'+lesson,{method:'POST',headers:{Cookie:SESSION_COOKIE_NAME+'='+live,'Content-Type':'application/json'},body:JSON.stringify(original)});
+    expect(committed.status).toBe(200);
+    const receipt=await committed.json();
+    const writer=new Database(db.name);
+    try{
+      const saved=writer.prepare('SELECT * FROM learn_save_receipts WHERE user_id=?').all(owner);
+      const progress=learn.listProgress(owner);
+      for(const body of [original,{owner_id:owner,revision:1,operation_id:randomUUID(),stars:3},{stars:3}]){
+        const session=createSession(owner);
+        let entered!:()=>void,controller!:ReadableStreamDefaultController<Uint8Array>;
+        const ready=new Promise<void>(resolve=>entered=resolve);
+        const stream=new ReadableStream<Uint8Array>({start(c){controller=c;},pull(){entered();}},{highWaterMark:0});
+        const pending=route.request('/'+lesson,{method:'POST',headers:{Cookie:SESSION_COOKIE_NAME+'='+session,'Content-Type':'application/json'},body:stream,duplex:'half'} as RequestInit&{duplex:'half'});
+        await ready;
+        writer.prepare('DELETE FROM sessions WHERE token=?').run(session.split('.')[0]);
+        controller.enqueue(new TextEncoder().encode(JSON.stringify(body)));controller.close();
+        const denied=await pending;
+        expect(denied.status).toBe(409);
+        expect(await denied.json()).toEqual({error:'session_revoked'});
+      }
+      expect(learn.listProgress(owner)).toEqual(progress);
+      expect(writer.prepare('SELECT * FROM learn_save_receipts WHERE user_id=?').all(owner)).toEqual(saved);
+      expect(await (await route.request('/'+lesson,{method:'POST',headers:{Cookie:SESSION_COOKIE_NAME+'='+live,'Content-Type':'application/json'},body:JSON.stringify(original)})).json()).toEqual(receipt);
+    }finally{writer.close();}
   });
 });

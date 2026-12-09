@@ -22,6 +22,7 @@ import type { CourseDef, LevelDef } from '../learn/types';
 
 export interface LessonProgress {
   lesson_id: string;
+  revision?: number;
   step: number;
   flawed: number;
   stars: number;
@@ -29,7 +30,7 @@ export interface LessonProgress {
   updated_at: string;
 }
 
-export const fetchLearnProgress = () => api.get<{ lessons: LessonProgress[] }>('/api/learn');
+export const fetchLearnProgress = (owner?:number) => api.get<{ lessons: LessonProgress[] }>('/api/learn'+(owner===undefined?'':'?owner_id='+owner));
 
 /** Curriculum + lesson texts in the current language, loaded on demand. */
 export function useLearnContent(): { cur: Curriculum | null; failed: boolean; retry: () => void } {
@@ -93,7 +94,7 @@ export default function Learn() {
   const { data, isLoading, isError, isFetching, refetch } = useQuery({
     queryKey: [...LEARN_QUERY_KEY, user?.id],
     enabled: user?.id != null,
-    queryFn: fetchLearnProgress,
+    queryFn: () => fetchLearnProgress(user?.id),
   });
 
   const progress = useMemo(() => new Map((data?.lessons ?? []).map((r) => [r.lesson_id, r])), [data]);
@@ -105,7 +106,7 @@ export default function Learn() {
 
   useEffect(() => { window.scrollTo({ top: 0 }); }, [lessonId, courseId]);
 
-  if (failed || isError) return (
+  if (failed || (isError&&!data)) return (
     <div role="alert" className="card mx-auto flex w-full max-w-lg flex-col items-center gap-3 p-8 text-center">
       <p className="text-sm text-move-mistake">{t('learn.loadError')}</p>
       <p className="text-xs text-chesscom-500">{t('learn.retryExplanation', { defaultValue: 'Check your connection and try again.' })}</p>
@@ -133,9 +134,10 @@ export default function Learn() {
       <LessonPlayer
         // A cached lesson on two accounts is still two distinct sessions.
         // Remount the stateful board when the signed-in player changes.
-        key={`${user?.id ?? 'none'}:${ref.lesson.id}`}
+        key={JSON.stringify([user?.id,user?.created_at,ref.lesson.id])}
         refInfo={ref}
         resume={resume}
+        revision={row?.revision??0}
         bestStars={row?.stars ?? 0}
         totalStars={totalStars}
         next={cur.lessons[ref.order + 1] ?? null}

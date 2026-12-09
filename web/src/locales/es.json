@@ -879,6 +879,10 @@
     "share": "Copiar enlace a la posición"
   },
   "learn": {
+    "progressConflict": "Esta lección cambió en otra sesión. Carga el progreso guardado para descartar el intento sin guardar; no se sobrescribirá el resultado más reciente.",
+    "reloadProgress": "Descartar el intento sin guardar y cargar el progreso",
+    "starsSnapshot": "Estrellas de esta sesión de aprendizaje; abre el curso para ver el total actual.",
+    "selfReportedResult": "Progreso de lección autodeclarado, no dominio verificado.",
     "nav": "Aprender"
   },
   "train": {

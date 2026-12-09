@@ -53,6 +53,14 @@ describe.each([['de',de],['es',es],['ru',ru],['bg',bg]] as const)('%s study cale
   });
 });
 
+describe.each([['de',de],['es',es],['ru',ru],['bg',bg]] as const)('%s lesson recovery labels',(lang,locale)=>{
+  it('localizes conflict recovery, star scope and self-reported evidence',()=>{
+    for(const key of ['progressConflict','reloadProgress','starsSnapshot','selfReportedResult'] as const){
+      expect(locale.learn[key].trim().length,lang+':'+key).toBeGreaterThan(0);
+      expect(locale.learn[key]).not.toEqual(en.learn[key]);
+    }
+  });
+});
 // Practice is a safety-sensitive, accessible journey: missing translations
 // otherwise silently display English controls in a non-English exercise.
 // Validate all five supported locales and the interpolated move metadata.

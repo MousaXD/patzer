@@ -517,6 +517,20 @@ db.exec(`CREATE TABLE IF NOT EXISTS learn_progress (
   PRIMARY KEY (user_id, lesson_id)
 )`);
 
+// Add a revision without rewriting historical stars, steps or timestamps.
+db.transaction(()=>{
+  ensureColumn('learn_progress','revision','INTEGER NOT NULL DEFAULT 0 CHECK(revision>=0)');
+  db.exec(`CREATE TABLE IF NOT EXISTS learn_save_receipts (
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  operation_id TEXT NOT NULL,
+  lesson_id TEXT NOT NULL,
+  request_hash TEXT NOT NULL,
+  response_json TEXT NOT NULL,
+  PRIMARY KEY(user_id,operation_id)
+);
+CREATE INDEX IF NOT EXISTS learn_save_receipts_lesson ON learn_save_receipts(user_id,lesson_id);`);
+}).immediate();
+
 // Tactic puzzles (Train → Puzzles): puzzles from the Lichess database that
 // ship with Patzer (see chess/tactics.ts). One row per puzzle you tried —
 // only the first try is rated, so `solved` and the ratings are from that try —

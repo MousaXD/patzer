@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const { get } = vi.hoisted(() => ({ get: vi.fn() }));
 vi.mock('../api', () => ({ api: { get } }));
 
-import { useAuth } from './auth';
+import { useAuth,type User } from './auth';
 
 beforeEach(() => {
   get.mockReset();
@@ -55,6 +55,18 @@ describe('global bootstrap recovery and concurrency', () => {
     expect(useAuth.getState()).toMatchObject({ loading: false, setupRequired: false, user: null });
   });
 
+  it('cannot restore a previous account after an explicit identity replacement during refresh',async()=>{
+    const old={id:1,created_at:'old'} as User,newer={id:2,created_at:'new'} as User;
+    useAuth.getState().setUser(old);
+    let reply!:(r:unknown)=>void;
+    get.mockResolvedValueOnce({setup_required:false}).mockImplementationOnce(()=>new Promise(resolve=>{reply=resolve;}));
+    const pending=useAuth.getState().refresh();
+    await Promise.resolve();
+    useAuth.getState().setUser(newer);
+    reply({user:old});await pending;
+    expect(useAuth.getState().user).toBe(newer);
+    expect(useAuth.getState().loading).toBe(false);
+  });
   it('does not revive a timed-out refresh when its delayed response finally arrives', async () => {
     let resolveOld!: (value: unknown) => void;
     get.mockImplementationOnce(() => new Promise((resolve) => { resolveOld = resolve; }))

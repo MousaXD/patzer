@@ -283,7 +283,7 @@ function LearnTile() {
   // cached progress from a previous account is never displayed on Home.
   const { data, isPending, isError, refetch } = useQuery({
     queryKey: [...LEARN_QUERY_KEY, user?.id],
-    queryFn: fetchLearnProgress,
+    queryFn: () => fetchLearnProgress(user?.id),
     enabled: user?.id != null,
   });
   if ((isPending || isError) && !data) {

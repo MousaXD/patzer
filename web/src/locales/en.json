@@ -1161,6 +1161,10 @@
     }
   },
   "learn": {
+    "progressConflict": "This lesson changed in another session. Load saved progress to discard the unsaved run; it will not overwrite the newer result.",
+    "reloadProgress": "Discard unsaved run and load saved progress",
+    "starsSnapshot": "Lesson-session star snapshot; open the course for current totals.",
+    "selfReportedResult": "Self-reported lesson progress, not verified mastery.",
     "nav": "Learn",
     "title": "Learn",
     "subtitle": "Interactive lessons — from how the pieces move to tactics and endgames. Collect stars and level up.",

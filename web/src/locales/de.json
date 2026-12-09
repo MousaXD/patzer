@@ -1161,6 +1161,10 @@
     }
   },
   "learn": {
+    "progressConflict": "Diese Lektion wurde in einer anderen Sitzung geändert. Lade den gespeicherten Fortschritt, um den ungespeicherten Durchlauf zu verwerfen. Das neuere Ergebnis bleibt erhalten.",
+    "reloadProgress": "Ungespeicherten Durchlauf verwerfen und Fortschritt laden",
+    "starsSnapshot": "Sternestand dieser Lernsitzung. Öffne den Kurs für den aktuellen Gesamtstand.",
+    "selfReportedResult": "Selbst gemeldeter Lernfortschritt, keine überprüfte Beherrschung.",
     "nav": "Lernen",
     "title": "Lernen",
     "subtitle": "Interaktive Lektionen – von den Gangarten der Figuren bis zu Taktik und Endspielen. Sammle Sterne und steig im Level auf.",
