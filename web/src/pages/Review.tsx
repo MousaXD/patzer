@@ -8,7 +8,7 @@ import { useAuth } from '../state/auth';
 import { fmtAccuracy, fmtTimeControl } from '../lib/utils';
 import { cn } from '../lib/utils';
 import type { GameRow } from '../types';
-import {LIBRARY_RETAINED_PAGES, emptyLibraryTrail, nextLibraryRequest, previousLibraryRequest, recordLibraryPage, sameLibraryRequest, type LibraryTrail} from '../lib/libraryPagination';
+import {LIBRARY_RETAINED_PAGES, coherentLibraryWindow, emptyLibraryTrail, nextLibraryRequest, previousLibraryRequest, recordLibraryPage, sameLibraryRequest, type LibraryTrail} from '../lib/libraryPagination';
 
 type ImportSource = 'chesscom' | 'lichess';
 type HistoryStatus = {
@@ -117,6 +117,7 @@ export default function Review() {
   const firstAppendedGameRef = useRef<HTMLAnchorElement | null>(null);
   const firstVisibleGameRef = useRef<HTMLAnchorElement | null>(null);
   const nextWindowRef = useRef<HTMLButtonElement | null>(null);
+  const restartWindowRef = useRef<HTMLButtonElement | null>(null);
   const pageRequestRef = useRef<{start: number; scope: string; windowStart: number; keyboard: boolean; trigger: HTMLButtonElement} | null>(null);
   const windowFocusRef = useRef<{start: number; scope: string} | null>(null);
   const [exploreMode, setExploreMode] = useState<ExploreMode>(searchParams.has('opponent') ? 'opponents' : 'openings');
@@ -212,6 +213,8 @@ export default function Review() {
   const filterSignature = JSON.stringify([...Object.values(filters), fromDate, toDate, selectedOpening, selectedOpponent]);
   const paginationScope = JSON.stringify([user?.id, user?.created_at, bookmarkedOnly, q, filterSignature]);
   const currentPaginationScope = useRef(paginationScope);
+  const paginationGeneration = useRef(0);
+  if (currentPaginationScope.current !== paginationScope) paginationGeneration.current += 1;
   currentPaginationScope.current = paginationScope;
   const activeFilters = !!fromDate || !!toDate || !!selectedOpening || !!selectedOpponent ||
     Object.entries(filters).some(([key, value]) => value && !(key === 'sort' && value === 'newest'));
@@ -338,6 +341,7 @@ export default function Review() {
       if (selectedOpponent) params.set('opponent', selectedOpponent);
       const result=await api.get<GamePage>(`/api/games?${params.toString()}`, { signal });
       signal.throwIfAborted();
+      if(!coherentLibraryWindow([result],[pageParam]))throw Error('library_window_changed');
       const next=nextLibraryRequest(result,pageParam);
       if(direction==='backward'){
         const first=qc.getQueryData<InfiniteData<GamePage,PageRequest>>(libraryKey)?.pageParams[0];
@@ -611,13 +615,23 @@ export default function Review() {
   const retainedEnd=retainedStart+games.length;
   const visitedCount=paginated?Math.max(retainedEnd,trail?.highWater??0):games.length;
   const savedWindow = location.state?.libraryWindow;
+  const validSavedWindow = savedWindow?.scope === paginationScope && Number.isSafeInteger(savedWindow.start) &&
+    savedWindow.start >= 0 && savedWindow.start % MOUNTED_GAME_LIMIT === 0 ? savedWindow.start as number : null;
   const lastWindowStart = Math.floor(Math.max(0, retainedEnd - 1) / MOUNTED_GAME_LIMIT) * MOUNTED_GAME_LIMIT;
   const firstCompleteWindow=Math.ceil(retainedStart/MOUNTED_GAME_LIMIT)*MOUNTED_GAME_LIMIT;
   const lastVisitedWindow=Math.floor(Math.max(0,visitedCount-1)/MOUNTED_GAME_LIMIT)*MOUNTED_GAME_LIMIT;
-  const windowStart = savedWindow?.scope === paginationScope && Number.isSafeInteger(savedWindow.start) &&
-    savedWindow.start >= 0 && savedWindow.start % MOUNTED_GAME_LIMIT === 0
-    ? Math.max(firstCompleteWindow,Math.min(savedWindow.start, lastWindowStart)) : firstCompleteWindow;
-  const mountedGames = games.slice(windowStart-retainedStart, windowStart-retainedStart+MOUNTED_GAME_LIMIT);
+  const windowStart = validSavedWindow === null ? firstCompleteWindow
+    : Math.max(firstCompleteWindow,Math.min(validSavedWindow,lastWindowStart));
+  // The route may survive after inactive query/checkpoint eviction or a live
+  // import/delete can shift the retained window. Never silently clamp the
+  // requested 401–600 group into a different 1–40 or 201–400 group.
+  const coherentPages=!paginated||coherentLibraryWindow(pages,data?.pageParams??[]);
+  const savedWindowUnavailable=validSavedWindow!==null && (
+    windowStart!==validSavedWindow || validSavedWindow<retainedStart ||
+    Math.min(validSavedWindow+MOUNTED_GAME_LIMIT,visitedCount)>retainedEnd);
+  const invalidPageWindow=paginated&&(!coherentPages || (lastPage?.total??0)<retainedEnd);
+  const windowUnavailable=!isLoading && (savedWindowUnavailable||invalidPageWindow);
+  const mountedGames = windowUnavailable ? [] : games.slice(windowStart-retainedStart,windowStart-retainedStart+MOUNTED_GAME_LIMIT);
   const atLastWindow = windowStart === lastWindowStart && windowStart>=lastVisitedWindow;
   const [restoringWindow,setRestoringWindow]=useState(false);
   const [windowFailure,setWindowFailure]=useState<{scope:string;start:number}|null>(null);
@@ -640,8 +654,10 @@ export default function Review() {
   }
   async function restoreWindow(start:number){
     if(restoreLock.current===paginationScope||start<0)return;
+    if(!coherentPages||invalidPageWindow){setWindowFailure({scope:paginationScope,start});return;}
     if(start>=retainedStart&&Math.min(start+MOUNTED_GAME_LIMIT,visitedCount)<=retainedEnd){selectWindow(start);return;}
     const scope=paginationScope;
+    const generation=paginationGeneration.current;
     restoreLock.current=scope;setRestoringWindow(true);setWindowFailure(null);
     try{
       let cached=data;
@@ -649,36 +665,47 @@ export default function Review() {
       // A navigation spans one 200-row group; allow six 40-row requests,
       // including the boundary page. Keep the visible group during recovery.
       for(let n=0;n<6;n++){
-        if(currentPaginationScope.current!==scope)return;
+        if(currentPaginationScope.current!==scope||paginationGeneration.current!==generation)return;
+        if(qc.getQueryData(libraryKey)!==cached||!cached||!coherentLibraryWindow(cached.pages,cached.pageParams))
+          throw Error('library_window_changed');
         const first=cached?.pageParams[0]?.offset??0;
         const last=cached?.pageParams.at(-1);
         const end=(last?.offset??0)+(cached?.pages.at(-1)?.games.length??0);
         if(first<=start&&end>=targetEnd){selectWindow(start);return;}
         const result=first>start?await fetchPreviousPage({cancelRefetch:false}):await fetchNextPage({cancelRefetch:false});
-        if(currentPaginationScope.current!==scope)return;
-        if(result.isError||result.data===cached)throw Error('library_window_changed');
+        if(currentPaginationScope.current!==scope||paginationGeneration.current!==generation)return;
+        if(result.isError||result.data===cached||result.data!==qc.getQueryData(libraryKey)||
+          !result.data||!coherentLibraryWindow(result.data.pages,result.data.pageParams))
+          throw Error('library_window_changed');
         cached=result.data;
       }
-      if(currentPaginationScope.current!==scope)return;
+      if(currentPaginationScope.current!==scope||paginationGeneration.current!==generation)return;
       const first=cached?.pageParams[0]?.offset??0,last=cached?.pageParams.at(-1);
       if(first<=start&&(last?.offset??0)+(cached?.pages.at(-1)?.games.length??0)>=targetEnd){selectWindow(start);return;}
       throw Error('library_window_changed');
-    }catch{if(currentPaginationScope.current===scope)setWindowFailure({scope,start});}
+    }catch{if(currentPaginationScope.current===scope&&paginationGeneration.current===generation)setWindowFailure({scope,start});}
     finally{if(restoreLock.current===scope){restoreLock.current=null;setRestoringWindow(false);}}
   }
-  function restartPaging(){
-    setWindowFailure(null);pageRequestRef.current=null;selectWindow(0);
+  async function restartPaging(){
+    setWindowFailure(null);pageRequestRef.current=null;
+    // The reset empties the active query before its first page commits. Keep
+    // the focus request until React has rendered that new page and its link.
+    windowFocusRef.current={start:0,scope:paginationScope};
+    setSearchParams(searchParams,{replace:true,state:{...location.state,libraryWindow:{start:0,scope:paginationScope}}});
     qc.setQueryData(trailKey,emptyLibraryTrail());
-    void qc.resetQueries({queryKey:libraryKey,exact:true});
+    await qc.resetQueries({queryKey:libraryKey,exact:true});
   }
   useEffect(() => {
     const requested = windowFocusRef.current;
     if (!requested) return;
     if (requested.scope !== paginationScope) { windowFocusRef.current = null; return; }
-    if (requested.start !== windowStart) return;
+    if (requested.start !== windowStart || !data || isLoading || windowUnavailable || !mountedGames.length) return;
     windowFocusRef.current = null;
     firstVisibleGameRef.current?.focus();
-  }, [paginationScope, windowStart]);
+  }, [paginationScope, windowStart, data, isLoading, windowUnavailable, mountedGames.length]);
+  useEffect(()=>{
+    if(windowUnavailable&&document.activeElement===document.body)restartWindowRef.current?.focus({preventScroll:true});
+  },[windowUnavailable]);
   useEffect(() => {
     const requested = pageRequestRef.current;
     if (requested == null) return;
@@ -1256,7 +1283,7 @@ export default function Review() {
         </div>
       )}
 
-      {!isLoading && !initialError && games.length > 0 && (
+      {!isLoading && !initialError && games.length > 0 && !windowUnavailable && (
         <>
         {visitedCount > MOUNTED_GAME_LIMIT && (
           <div className="flex flex-wrap items-center justify-between gap-2" role="group"
@@ -1297,12 +1324,13 @@ export default function Review() {
         </>
       )}
       {restoringWindow&&<p role="status" className="text-center text-sm text-chesscom-500">{t('common.loading',{defaultValue:'Loading games…'})}</p>}
-      {windowFailure?.scope===paginationScope&&<div role="alert" className="card flex flex-wrap items-center justify-center gap-3 border-bad/30 p-3">
+      {(windowUnavailable||windowFailure?.scope===paginationScope)&&<div role="alert" className="card flex flex-wrap items-center justify-center gap-3 border-bad/30 p-3">
         <span className="text-sm text-bad">{t('review.libraryRestoreFailed',{defaultValue:'Could not restore this group. Retry or restart paging to refresh the library.'})}</span>
-        <button className="btn-secondary min-h-11 text-sm" onClick={()=>void restoreWindow(windowFailure.start)}>{t('common.retry',{defaultValue:'Retry'})}</button>
-        <button className="btn-secondary min-h-11 text-sm" onClick={restartPaging}>{t('review.libraryRestartPaging',{defaultValue:'Restart library paging'})}</button>
+        {!windowUnavailable&&windowFailure?.scope===paginationScope&&
+          <button className="btn-secondary min-h-11 text-sm" onClick={()=>void restoreWindow(windowFailure.start)}>{t('common.retry',{defaultValue:'Retry'})}</button>}
+        <button ref={restartWindowRef} className="btn-secondary min-h-11 text-sm" onClick={()=>void restartPaging()}>{t('review.libraryRestartPaging',{defaultValue:'Restart library paging'})}</button>
       </div>}
-      {!restoringWindow && !isLoading && !initialError && atLastWindow && isFetchNextPageError && (
+      {!windowUnavailable && !restoringWindow && !isLoading && !initialError && atLastWindow && isFetchNextPageError && (
         <div role="alert" className="card flex flex-wrap items-center justify-center gap-3 border-bad/30 p-3">
           <span className="text-sm text-bad">{t('review.moreFailed', { defaultValue: 'Could not load more games. Your loaded games are still available.' })}</span>
           <button ref={retryMoreRef} type="button" className="btn-secondary min-h-11 shrink-0 text-sm"
@@ -1314,7 +1342,7 @@ export default function Review() {
           </button>
         </div>
       )}
-      {!restoringWindow && !isLoading && !initialError && atLastWindow && hasNextPage && !isFetchNextPageError && (
+      {!windowUnavailable && !restoringWindow && !isLoading && !initialError && atLastWindow && hasNextPage && !isFetchNextPageError && (
         <div className="flex justify-center">
           <button ref={loadMoreRef} type="button" className="btn-secondary min-h-11 px-5 text-sm" disabled={isFetchingNextPage}
             onClick={(event) => {

@@ -446,18 +446,7 @@ export async function explainCoaching(input: ExplainCoachingInput, lang: Languag
   };
   let before:EngineLine[]|null=null,after:EngineLine[]|null=null;
   try{
-    if(process.env.STOCKFISH_SHARED_BUDGET_DB===undefined){
-      // Preserve existing parallelism for non-opted-in deployments, but wait
-      // for both branches to settle before using or discarding their facts.
-      const results=await Promise.allSettled([
-        coachEngine(input.fen,3,input.signal),
-        fenAfter&&!new Chess(fenAfter).isGameOver()?coachEngine(fenAfter,1,input.signal):Promise.resolve(null),
-      ]);
-      before=results[0].status==='fulfilled'?results[0].value:null;
-      after=results[1].status==='fulfilled'?results[1].value:null;
-    }else if(input.userId>0){
-      [before,after]=await runOwnerAnalysis(db.name,input.userId,searchPair,input.signal);
-    }
+    if(input.userId>0)[before,after]=await runOwnerAnalysis(db.name,input.userId,searchPair,input.signal);
   }catch{/* No admitted engine evidence; use deterministic board facts. */}
   input.signal?.throwIfAborted();
 
@@ -580,7 +569,7 @@ export async function hintCoaching(fen: string, userId: number, lang: Language, 
   // What the best move achieves — never the move itself.
   let lines:EngineLine[]|null=null;
   try{
-    if(process.env.STOCKFISH_SHARED_BUDGET_DB===undefined||userId>0)
+    if(userId>0)
       lines=await runOwnerAnalysis(db.name,userId,()=>coachEngine(fen,1,signal),signal);
   }catch{/* Missing engine evidence remains unknown. */}
   signal?.throwIfAborted();

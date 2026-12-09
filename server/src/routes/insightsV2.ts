@@ -20,6 +20,7 @@ import { db } from '../db.js';
 import { requireAuth } from '../auth/middleware.js';
 import { USER_ANALYSIS_COLUMNS, CURRENT_USER_EVIDENCE_SQL } from '../chess/currentUserAnalysis.js';
 import { personalAnalysisSummary, PHASES, emptyQuality, emptyTaxonomy, type PatternKey,type PatternExample } from '../chess/personalAnalysisSummary.js';
+import { phaseMeasurements } from '../chess/phaseMeasurements.js';
 import { cohortPopulation,cohortCoverage,cohortInsights,cohortRates,parseCohort } from '../chess/insightsCohort.js';
 import { OpeningPopulationAccumulator,OPENING_METADATA_COLUMNS,OPENING_SOURCE_SQL,type OpeningAnalysisRow } from '../chess/openingExposure.js';
 import type { Classification, GamePhase, Color } from '../types.js';
@@ -241,6 +242,7 @@ export function lifetimeInsights(userId:number) {
         promising_to_losing:"player_perspective_score_drop_from_advantage_to_at_most_small_advantage"
       },categories:patterns},
       rating_origin:"local_rating_history",
+      phase_measurements:phaseMeasurements(phaseAcc),
       phase_accuracy: {
         opening: phaseAcc.opening.n ? Math.round((phaseAcc.opening.sum / phaseAcc.opening.n) * 10) / 10 : 0,
         middlegame: phaseAcc.middlegame.n ? Math.round((phaseAcc.middlegame.sum / phaseAcc.middlegame.n) * 10) / 10 : 0,

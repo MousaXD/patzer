@@ -25,6 +25,7 @@ import { Tabs } from '../components/ui';
 import { operationId } from '../lib/operationId';
 import { invalidateLearningProjections } from '../lib/learningQueries';
 import { clearDispatchedAttempt, restoreDispatchedAttempts, retainDispatchedAttempt } from '../lib/dispatchedAttemptRecovery';
+import { personalReceiptHash, personalReceiptMatches, validPersonalReceipt, type PersonalReceipt } from '../lib/personalReceiptReconcile';
 
 
 interface Stats {
@@ -105,7 +106,7 @@ function FromYourGames({ onPuzzles }: { onPuzzles: () => void }) {
   const { data, isLoading, isError, refetch } = useQuery({
     // A personal puzzle contains the player's private game position. Never
     // reuse it across accounts on a shared browser or after the day changes.
-    queryKey: ['train-next', user?.id, today, run, skipParam,targetScope],
+    queryKey: ['train-next', user?.id, user?.created_at, today, run, skipParam,targetScope],
     enabled: user?.id != null,
     queryFn: () => api.get<{ puzzle: Puzzle | null; due: number; awaiting_analysis?: number;target_status?:'ready'|'stale'|'unavailable' }>(
       `/api/train/next?today=${today}&owner_id=${user?.id}${targetScope?'&'+targetScope:''}${skipParam ? `&skip=${encodeURIComponent(skipParam)}` : ''}`,
@@ -116,7 +117,7 @@ function FromYourGames({ onPuzzles }: { onPuzzles: () => void }) {
   });
 
   const { data: stats, isError: statsError, refetch: retryStats } = useQuery({
-    queryKey: ['train-stats', user?.id, today],
+    queryKey: ['train-stats', user?.id, user?.created_at, today],
     enabled: user?.id != null,
     queryFn: () => api.get<Stats>(`/api/train/stats?today=${today}`),
   });
@@ -166,6 +167,7 @@ function FromYourGames({ onPuzzles }: { onPuzzles: () => void }) {
     </header>
   );
 
+  const history=recoveryScope&&<PersonalReceiptHistory key={recoveryKey} scope={recoveryScope}/>;
   if (pendingRecovery && recoveryScope) return (
     <PersonalPracticeRecovery key={recoveryKey+':'+pendingRecovery.operation_id} scope={recoveryScope} command={pendingRecovery}
       onResolved={(confirmed) => {
@@ -184,7 +186,7 @@ function FromYourGames({ onPuzzles }: { onPuzzles: () => void }) {
 
   if (isError || !data) return (
     <div className="mx-auto max-w-2xl space-y-4">
-      {header}{confirmed}
+      {header}{confirmed}{history}
       <div role="alert" className="card flex flex-col items-center gap-3 p-8 text-center">
         <div className="text-base font-semibold">{t('train.loadFailed', { defaultValue: 'Your personal puzzles could not be loaded' })}</div>
         <p className="max-w-md text-sm text-chesscom-500">{t('train.loadFailedDesc', { defaultValue: 'This is a loading problem, not a completed practice queue. Your games and earlier attempts are safe.' })}</p>
@@ -193,11 +195,11 @@ function FromYourGames({ onPuzzles }: { onPuzzles: () => void }) {
     </div>
   );
 
-  if(targeted&&!puzzle)return <div className="mx-auto max-w-2xl space-y-4">{header}{confirmed}<div className="card flex flex-col items-center gap-3 p-8 text-center"><p role="status">{data.target_status==='stale'?t('train.targetStale',{defaultValue:'This reviewed position has changed. Open the current Review to select it again.'}):t('train.targetUnavailable',{defaultValue:'This exact position is no longer available for personal practice.'})}</p><button type="button" className="btn-primary" onClick={clearTarget}>{t('train.clearTarget',{defaultValue:'Return to personal practice queue'})}</button></div></div>;
+  if(targeted&&!puzzle)return <div className="mx-auto max-w-2xl space-y-4">{header}{confirmed}{history}<div className="card flex flex-col items-center gap-3 p-8 text-center"><p role="status">{data.target_status==='stale'?t('train.targetStale',{defaultValue:'This reviewed position has changed. Open the current Review to select it again.'}):t('train.targetUnavailable',{defaultValue:'This exact position is no longer available for personal practice.'})}</p><button type="button" className="btn-primary" onClick={clearTarget}>{t('train.clearTarget',{defaultValue:'Return to personal practice queue'})}</button></div></div>;
   if (!puzzle) {
     return (
       <div className="mx-auto max-w-2xl space-y-4">
-        {header}{confirmed}
+        {header}{confirmed}{history}
         <div className="card flex flex-col items-center gap-3 p-10 text-center">
           {skipped.length > 0
             ? <RotateCcw className="h-8 w-8 text-chesscom-500" aria-hidden="true" />
@@ -249,9 +251,9 @@ function FromYourGames({ onPuzzles }: { onPuzzles: () => void }) {
 
   return (
     <div className="mx-auto w-full min-w-0 max-w-5xl">
-      {header}{confirmed}
+      {header}{confirmed}{history}
       {targeted&&<div className="mb-3 flex flex-wrap items-center justify-between gap-2 card p-3"><p role="status">{t('train.reviewTarget',{defaultValue:'Specific position selected from Review'})}</p><button type="button" onClick={clearTarget} className="btn-secondary text-sm">{t('train.clearTarget',{defaultValue:'Return to personal practice queue'})}</button></div>}
-      <OwnPuzzle key={`${user.id}:${puzzle.game_id}:${puzzle.ply}:${puzzle.source_revision}:${puzzle.analysis_generation}:${puzzle.analysis_epoch}:${today}:${run}`} puzzle={puzzle} assignmentDay={today}
+      <OwnPuzzle key={`${recoveryKey}:${puzzle.game_id}:${puzzle.ply}:${puzzle.source_revision}:${puzzle.analysis_generation}:${puzzle.analysis_epoch}:${today}:${run}`} puzzle={puzzle} assignmentDay={today}
         onNext={() => targeted?clearTarget():nextRun()} onLeaveUnsaved={() => leaveUnsaved(puzzle)} />
     </div>
   );
@@ -370,6 +372,40 @@ function validPersonalAck(result:AttemptResult,body:AttemptPayload){
     (body.alternative_receipt===undefined||(result.verification==='verified_alternative'&&
       ['terminal_mate','terminal_draw','engine_estimate'].includes(result.alternative_kind??'')));
 }
+function personalReceiptUrl(scope:PersonalRecoveryScope,extra:Record<string,string>={}){
+  return '/api/train/receipts?'+new URLSearchParams({owner_id:String(scope.owner),account_created_at:scope.incarnation,...extra});
+}
+function PersonalReceiptHistory({scope}:{scope:PersonalRecoveryScope}){
+  const {t}=useTranslation();
+  const [state,setState]=useState<'idle'|'loading'|'ready'|'error'>('idle');
+  const [receipts,setReceipts]=useState<PersonalReceipt[]>([]);
+  const active=useRef<AbortController|null>(null);
+  useEffect(()=>()=>{active.current?.abort();active.current=null;},[]);
+  async function check(){
+    if(active.current)return;
+    const ac=new AbortController();active.current=ac;setState('loading');setReceipts([]);
+    try{
+      const result=await api.get<{receipts:unknown[]}>(personalReceiptUrl(scope),{signal:ac.signal});
+      const current=useAuth.getState().user;
+      if(ac.signal.aborted||current?.id!==scope.owner||current.created_at!==scope.incarnation)return;
+      if(!Array.isArray(result.receipts)||result.receipts.length>20||!result.receipts.every(validPersonalReceipt))throw Error('invalid_receipt');
+      setReceipts(result.receipts);setState('ready');
+    }catch{if(!ac.signal.aborted&&useAuth.getState().user?.id===scope.owner&&useAuth.getState().user?.created_at===scope.incarnation)setState('error');}
+    finally{if(active.current===ac)active.current=null;}
+  }
+  return <section className="mb-3 space-y-2 text-xs" aria-label={t('train.mine.receiptHistoryRegion',{defaultValue:'Confirmed personal practice history'})}>
+    <button type="button" className="btn-secondary min-h-11" disabled={state==='loading'} onClick={()=>void check()}>{state==='loading'?t('common.loading'):t('train.puzzles.receiptHistoryCheck',{defaultValue:'Check saved attempts (read only)'})}</button>
+    {state==='error'&&<p role="alert">{t('train.puzzles.receiptHistoryError',{defaultValue:'Saved attempts could not be checked. No attempts were sent or changed.'})}</p>}
+    {state==='ready'&&<div className="card max-w-xl space-y-2 p-3">
+      <p className="font-semibold">{t('train.mine.receiptHistoryTitle',{defaultValue:'Most recent committed personal attempts (up to 20)'})}</p>
+      <p>{t('train.puzzles.receiptHistoryExplain',{defaultValue:'These are existing server records, not new results. Older or unconfirmed requests may not appear.'})}</p>
+      {!receipts.length?<p role="status">{t('train.mine.receiptHistoryEmpty',{defaultValue:'No committed personal receipts found in this history window.'})}</p>:<ul className="space-y-2">{receipts.map(r=><li key={r.operation_id} className="border-t border-chesscom-200 pt-2 dark:border-chesscom-700">
+        <p>{r.study_day} · {t('train.mine.receiptPosition',{defaultValue:'Game {{game}}, ply {{ply}}',game:r.game_id,ply:r.ply})}</p>
+        <p>{r.reported_solved?t('train.puzzles.receiptReportedSolved',{defaultValue:'Reported solved'}):t('train.puzzles.receiptReportedMissed',{defaultValue:'Reported missed'})} · {r.verification==='canonical_line'?t('train.mine.receiptCanonical',{defaultValue:'Checked solution line'}):r.verification==='verified_alternative'?t('train.mine.receiptAlternative',{defaultValue:'Checked alternative position'}):t('train.mine.receiptReported',{defaultValue:'Self-reported attempt'})} · {r.counted?t('train.mine.receiptCounted',{defaultValue:'Counted'}):t('train.mine.receiptNotCounted',{defaultValue:'Not counted'})}</p>
+      </li>)}</ul>}
+    </div>}
+  </section>;
+}
 function PersonalPracticeRecovery({scope,command,onResolved}:{
   scope:PersonalRecoveryScope;command:AttemptPayload;onResolved:(confirmed:boolean)=>void;
 }){
@@ -377,6 +413,7 @@ function PersonalPracticeRecovery({scope,command,onResolved}:{
   const qc=useQueryClient();
   const [busy,setBusy]=useState(false);
   const [error,setError]=useState('');
+  const [checkState,setCheckState]=useState<'idle'|'checking'|'missing'|'mismatch'|'unavailable'|'error'>('idle');
   const posting=useRef(false);
   const mounted=useRef(false);
   useEffect(()=>{mounted.current=true;return()=>{mounted.current=false;};},[]);
@@ -392,19 +429,39 @@ function PersonalPracticeRecovery({scope,command,onResolved}:{
     window.addEventListener('beforeunload',warn);
     return()=>window.removeEventListener('beforeunload',warn);
   },[busy]);
-  const terminal=['stale_puzzle','study_day_stale','study_day_before_last_attempt','operation_conflict','not_found'].includes(error);
+  const terminal=checkState==='mismatch'||['stale_puzzle','study_day_stale','study_day_before_last_attempt','operation_conflict','not_found'].includes(error);
+  function confirm(){
+    clearPersonalCommand(scope,command);
+    void qc.invalidateQueries({queryKey:['train-stats',scope.owner]});
+    void invalidateLearningProjections(qc,scope.owner);
+    if(blockerRef.current.state==='blocked'){blockerRef.current.proceed();return;}
+    onResolved(true);
+  }
+  async function checkReceipt(){
+    if(posting.current||!stillOwner()||checkState==='mismatch')return;
+    posting.current=true;setBusy(true);setCheckState('checking');
+    try{
+      const hash=await personalReceiptHash(command);
+      if(!mounted.current||!stillOwner())return;
+      const result=await api.get<{state:string;receipt:unknown}>(personalReceiptUrl(scope,{operation_id:command.operation_id,request_hash:hash}));
+      if(!mounted.current||!stillOwner())return;
+      if(result.state!=='confirmed'||!personalReceiptMatches(result.receipt,command))throw Error('invalid_receipt');
+      confirm();
+    }catch(failure){
+      if(mounted.current&&stillOwner()){
+        const status=(failure as {status?:number})?.status;
+        setCheckState(status===404?'missing':status===409?'mismatch':failure instanceof Error&&failure.message==='secure_hash_unavailable'?'unavailable':'error');
+      }
+    }finally{posting.current=false;if(mounted.current&&stillOwner())setBusy(false);}
+  }
   async function retry(){
-    if(posting.current||!stillOwner())return;
+    if(posting.current||!stillOwner()||terminal)return;
     posting.current=true;setBusy(true);setError('');
     try{
       const result=await api.post<AttemptResult>('/api/train/attempt',command);
       if(!mounted.current||!stillOwner())return;
       if(!validPersonalAck(result,command))throw Error('missing_acknowledgement');
-      clearPersonalCommand(scope,command);
-      void qc.invalidateQueries({queryKey:['train-stats',scope.owner]});
-      void invalidateLearningProjections(qc,scope.owner);
-      if(blockerRef.current.state==='blocked'){blockerRef.current.proceed();return;}
-      onResolved(true); // receipt confirmed; NOT a new solve or credit
+      confirm(); // receipt confirmed; NOT a new solve or credit
     }catch(failure){
       if(mounted.current&&stillOwner())setError(failure instanceof Error?failure.message:'save_failed');
     }finally{
@@ -426,7 +483,12 @@ function PersonalPracticeRecovery({scope,command,onResolved}:{
     {error&&<p role="alert" className="text-xs text-move-mistake">{terminal
       ?t('train.mine.recoveryStale',{defaultValue:'The server rejected the original attempt ({{reason}}). Do not change its identity; continue to load the current position.',reason:error})
       :t('train.mine.recoveryError',{defaultValue:'The previous result remains unconfirmed ({{reason}}). Retry exactly or continue without confirmation.',reason:error})}</p>}
+    {checkState==='missing'&&<p role="status">{t('train.puzzles.receiptNotFound',{defaultValue:'No committed receipt exists for that exact operation ID. Nothing was sent. You may deliberately retry the original request or continue without confirmation.'})}</p>}
+    {checkState==='mismatch'&&<p role="alert">{t('train.puzzles.receiptMismatch',{defaultValue:'The operation ID exists, but its saved request hash differs. No request was replayed or credited. Do not retry this conflicting command.'})}</p>}
+    {checkState==='unavailable'&&<p role="status">{t('train.puzzles.receiptHashUnavailable',{defaultValue:'Secure receipt comparison is unavailable in this browser. The original retry is still available; no request was sent.'})}</p>}
+    {checkState==='error'&&<p role="alert">{t('train.puzzles.receiptCheckFailed',{defaultValue:'Could not verify the committed receipt. Nothing was sent; the original retry is still preserved.'})}</p>}
     <div className="flex flex-wrap gap-2">
+      {checkState!=='mismatch'&&<button type="button" className="btn-secondary min-h-11" disabled={busy} onClick={()=>void checkReceipt()}>{checkState==='checking'?t('common.loading'):t('train.puzzles.receiptCheck',{defaultValue:'Check original server receipt (read only)'})}</button>}
       {!terminal&&<button type="button" className="btn-primary min-h-11" disabled={busy} onClick={()=>void retry()}>{busy
         ?t('train.mine.savingAttempt',{defaultValue:'Saving your practice result…'})
         :t('train.mine.recoveryRetry',{defaultValue:'Retry previous save'})}</button>}

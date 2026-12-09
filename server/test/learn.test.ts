@@ -1,5 +1,5 @@
 import Database from 'better-sqlite3';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -132,6 +132,17 @@ describe('revisioned lesson commands through authenticated routes',()=>{
     const next=command(2,{step:3,flawed:0});
     expect((await send(next,1)).status).toBe(200);
     expect(await (await send(finish)).json()).toEqual(receipt);
+    const incarnation=(db.prepare('SELECT created_at FROM users WHERE id=?').get(owner) as {created_at:string}).created_at;
+    const q=new URLSearchParams({owner_id:String(owner),account_created_at:incarnation,lesson_id:'lesson-receipt',operation_id:finish.operation_id,request_hash:createHash('sha256').update(JSON.stringify(['lesson-receipt',finish])).digest('hex')});
+    const read=()=>route.request('/receipts?'+q,{headers:{Cookie:cookies[1]}});
+    const before=db.prepare('SELECT * FROM learn_save_receipts WHERE user_id=?').all(owner);
+    const confirmed=await read();expect(confirmed.status).toBe(200);expect(await confirmed.json()).toEqual(receipt);
+    expect(confirmed.headers.get('Cache-Control')).toBe('private, no-store');
+    expect((await route.request('/receipts?'+q,{headers:{Cookie:cookies[2]}})).status).toBe(409);
+    q.set('request_hash','0'.repeat(64));expect((await read()).status).toBe(409);
+    q.set('operation_id',randomUUID());expect((await read()).status).toBe(404);
+    expect(db.prepare('SELECT * FROM learn_save_receipts WHERE user_id=?').all(owner)).toEqual(before);
+
     expect((await send({...finish,stars:3})).status).toBe(409);
     expect((await send(command(1,{step:1,flawed:0}))).status).toBe(409);
     expect((await send(command(3,{stars:3}),2)).status).toBe(409);

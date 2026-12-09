@@ -1,3 +1,4 @@
+import {ownerAnalysisAdmission} from './analysisAgentWork.js';
 import { acquireSharedEngineBudget,acquireSharedHttpJob,withEngineOwner } from './sharedEngineBudget.js';
 import { type NativeCgroupBoundary,verifyNativeCgroupWorker } from './nativeCgroupBoundary.js';
 // Process-local reservations for every native Stockfish child, including
@@ -136,15 +137,18 @@ export async function acquireSharedHttpAnalysis(database:string,owner:number|rea
  * await native teardown inside work. Live play itself uses the distinct
  * reserved resource lane; this wrapper is for analysis, not bot moves. */
 export async function runOwnerAnalysis<T>(
-  database:string,owner:number|readonly number[],work:()=>Promise<T>,signal:AbortSignal=new AbortController().signal,
+  database:string,owner:number|readonly number[],work:()=>Promise<T>,signal:AbortSignal=new AbortController().signal, lane:'interactive'|'background'='interactive',
 ):Promise<T>{
   signal.throwIfAborted();
-  const job=await acquireSharedHttpAnalysis(database,owner,signal);
+  const local=ownerAnalysisAdmission.tryAcquire(owner,lane);
+  if(!local)throw Error('engine_busy');
+  let job:Awaited<ReturnType<typeof acquireSharedHttpAnalysis>>;
   try{
+    job=await acquireSharedHttpAnalysis(database,owner,signal);
     signal.throwIfAborted();
     if(job===null)throw Error('engine_busy');
     const result=await withEngineOwner(database,owner,work,job?.token);
     signal.throwIfAborted();
     return result;
-  }finally{job?.release();}
+  }finally{try{job?.release();}finally{local();}}
 }

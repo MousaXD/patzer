@@ -398,6 +398,47 @@ const attemptSchema = z.object({
   first_failure:z.object({kind:z.enum(['move','hint','reveal']),step:z.number().int().min(0).max(4),prefix:z.array(uciSchema).max(4)}).strict().optional(),
 });
 
+// A read cannot award practice credit or reconstruct a lost signed command.
+// Only already committed, versioned receipts are eligible. Project no private
+// position, move line, signed offer, hash, or failure context into history.
+const personalReceiptQuery=z.object({
+  owner_id:z.coerce.number().int().positive().safe(),
+  account_created_at:z.string().min(1).max(128),
+  operation_id:z.string().uuid().optional(),
+  request_hash:z.string().regex(/^[a-f0-9]{64}$/).optional(),
+}).strict();
+type PersonalReceiptRow={operation_id:string;request_hash:string;game_id:number;ply:number;study_day:string;reported_solved:number;verification:string;alternative_kind:string|null;counted:number;done:number;created_at:string};
+const personalReceiptColumns='operation_id,request_hash,game_id,ply,study_day,reported_solved,verification,alternative_kind,counted,done,created_at';
+function personalReceipt(row:PersonalReceiptRow){
+  if(!/^[a-f0-9]{64}$/.test(row.request_hash)||!['canonical_line','self_reported'].includes(row.verification)||
+    (row.alternative_kind!==null&&!['terminal_mate','terminal_draw','engine_estimate'].includes(row.alternative_kind))||
+    ![row.reported_solved,row.counted,row.done].every(v=>v===0||v===1))return null;
+  return {operation_id:row.operation_id,game_id:row.game_id,ply:row.ply,study_day:row.study_day,
+    reported_solved:!!row.reported_solved,verification:row.alternative_kind?'verified_alternative':row.verification,
+    counted:!!row.counted,done:!!row.done,recorded_at:row.created_at};
+}
+router.get('/receipts',c=>{
+  c.header('Cache-Control','private, no-store');
+  const query=personalReceiptQuery.safeParse(Object.fromEntries(new URL(c.req.url).searchParams));
+  if(!query.success)return c.json({error:'invalid_input'},400);
+  const me=c.get('user'),{owner_id,account_created_at,operation_id,request_hash}=query.data;
+  if(owner_id!==me.id||account_created_at!==me.created_at)return c.json({error:'account_changed'},409);
+  if((operation_id===undefined)!==(request_hash===undefined))return c.json({error:'invalid_input'},400);
+  return db.transaction(()=>{
+    const cookie=c.get('authenticatedCookie');
+    if(!cookie||!sessionBelongsTo(cookie,me.id))return c.json({error:'unauthorized'},401);
+    if(operation_id){
+      const row=db.prepare(`SELECT ${personalReceiptColumns} FROM personal_practice_events WHERE user_id=? AND operation_id=?`).get(me.id,operation_id) as PersonalReceiptRow|undefined;
+      if(!row)return c.json({state:'not_found'},404);
+      if(row.request_hash!==request_hash)return c.json({state:'payload_mismatch'},409);
+      const receipt=personalReceipt(row);
+      return receipt?c.json({state:'confirmed',receipt}):c.json({state:'invalid_receipt'},422);
+    }
+    const rows=db.prepare(`SELECT ${personalReceiptColumns} FROM personal_practice_events WHERE user_id=? AND operation_id IS NOT NULL AND request_hash IS NOT NULL ORDER BY created_at DESC,id DESC LIMIT 20`).all(me.id) as PersonalReceiptRow[];
+    return c.json({receipts:rows.map(personalReceipt).filter(r=>r!==null),limit:20});
+  })();
+});
+
 router.post('/attempt', async (c) => {
   const me = c.get('user');
   const parsed = attemptSchema.safeParse(await c.req.json().catch(() => ({})));

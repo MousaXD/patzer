@@ -4,6 +4,15 @@ import {clearDispatchedAttempt,retainDispatchedAttempt,restoreDispatchedAttempts
 export type LessonResult={stars:number}|{step:number;flawed:number};
 export type LessonCommand=LessonResult&{owner_id:number;revision:number;operation_id:string};
 export type LessonScope={owner:number;incarnation:string;lesson:string};
+/** Exact server canonical hash. Do not send the original command again just
+ * to check whether a previous dispatch committed. */
+export async function lessonReceiptHash(lesson:string,command:LessonCommand){
+  if(typeof crypto==='undefined'||!crypto.subtle)throw Error('secure_hash_unavailable');
+  const canonical={owner_id:command.owner_id,revision:command.revision,operation_id:command.operation_id,
+    ...('stars' in command?{stars:command.stars}:{step:command.step,flawed:command.flawed})};
+  const hash=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(JSON.stringify([lesson,canonical])));
+  return Array.from(new Uint8Array(hash),byte=>byte.toString(16).padStart(2,'0')).join('');
+}
 const slot=(scope:LessonScope)=>'patzer.lesson.pending.v1:'+JSON.stringify([scope.owner,scope.incarnation,scope.lesson]);
 export function validLessonCommand(value:unknown,scope:LessonScope):value is LessonCommand{
   if(!value||typeof value!=='object')return false;

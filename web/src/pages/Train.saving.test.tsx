@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { createMemoryRouter, Link, RouterProvider } from 'react-router-dom';
 import { Chess } from 'chess.js';
+import { createHash, webcrypto } from 'node:crypto';
 
 const mocks = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn(), day:"2026-12-08",owner:17,incarnation:'fixture-account-created' }));
 vi.mock('../api', () => ({ api: { get: mocks.get, post: mocks.post } }));
@@ -64,9 +65,36 @@ beforeEach(() => {
   });
 });
 
-afterEach(() => { cleanup(); sessionStorage.clear(); localStorage.clear(); vi.resetAllMocks(); });
+afterEach(() => { cleanup(); sessionStorage.clear(); localStorage.clear(); vi.resetAllMocks(); vi.unstubAllGlobals(); });
 
 describe('personal puzzle attempt persistence', () => {
+  it('confirms an exact closed-tab command by hash without posting a second attempt',async()=>{
+    vi.stubGlobal('crypto',webcrypto);
+    mocks.post.mockRejectedValueOnce(Error('lost acknowledgement'));
+    mount();fireEvent.click(await screen.findByRole('button',{name:'Play e4'}));
+    await screen.findByRole('alert');
+    const c=mocks.post.mock.calls[0]![1];
+    cleanup();sessionStorage.clear();mocks.day='2026-12-09';
+    const fallback=mocks.get.getMockImplementation()!;
+    mocks.get.mockImplementation((url:string)=>{
+      if(!url.startsWith('/api/train/receipts?'))return fallback(url);
+      const q=new URL(url,'https://fixture.test').searchParams;
+      expect(q.get('owner_id')).toBe('17');expect(q.get('account_created_at')).toBe(mocks.incarnation);
+      expect(q.get('operation_id')).toBe(c.operation_id);
+      expect(q.get('request_hash')).toBe(createHash('sha256').update(JSON.stringify({game_id:c.game_id,ply:c.ply,source_revision:c.source_revision,analysis_generation:c.analysis_generation,analysis_epoch:c.analysis_epoch,solved:c.solved,attempted_uci:c.attempted_uci,today:c.today,owner_id:c.owner_id,operation_id:c.operation_id,played_line:c.played_line})).digest('hex'));
+      return Promise.resolve({state:'confirmed',receipt:{operation_id:c.operation_id,game_id:c.game_id,ply:c.ply,study_day:c.today,reported_solved:true,verification:'canonical_line',counted:true,done:true,recorded_at:'2026-12-08 10:00:00'}});
+    });
+    mount();fireEvent.click(await screen.findByRole('button',{name:'Check original server receipt (read only)'}));
+    expect(await screen.findByText(/Previous practice save confirmed/)).toBeTruthy();
+    expect(mocks.post).toHaveBeenCalledTimes(1);expect(localStorage.length).toBe(0);
+  });
+  it('shows committed history on request on a fresh browser, not a new solve',async()=>{
+    const fallback=mocks.get.getMockImplementation()!;
+    mocks.get.mockImplementation((url:string)=>url.startsWith('/api/train/receipts?')?Promise.resolve({receipts:[{operation_id:'test-receipt',game_id:101,ply:1,study_day:'2026-12-08',reported_solved:true,verification:'verified_alternative',counted:false,done:true,recorded_at:'2026-12-08 10:00:00'}],limit:20}):fallback(url));
+    mount();fireEvent.click(await screen.findByRole('button',{name:'Check saved attempts (read only)'}));
+    expect(await screen.findByText(/Checked alternative position/)).toBeTruthy();
+    expect(screen.getByText(/Not counted/)).toBeTruthy();expect(mocks.post).not.toHaveBeenCalled();
+  });
   it('sends a keyboard-entered legal SAN as the same canonical practice line as dragging',async()=>{
     mocks.post.mockImplementation((_url,body)=>Promise.resolve({counted:true,done:true,due_on:null,
       operation_id:body.operation_id,verification:'canonical_line',completion_scope:'canonical_line_completed'}));
@@ -245,14 +273,14 @@ describe('personal puzzle attempt persistence', () => {
     mocks.post.mockImplementationOnce(()=>new Promise(resolve=>{acknowledge=resolve;}));
     mount();
     const solve=await screen.findByRole('button',{name:'Play e4'});
-    await waitFor(()=>expect(lastClient.getQueryData(['train-stats',17,'2026-12-08'])).toBeTruthy());
+    await waitFor(()=>expect(lastClient.getQueryData(['train-stats',17,mocks.incarnation,'2026-12-08'])).toBeTruthy());
     mocks.day='2026-12-09';
     fireEvent.click(solve);
     await screen.findByText('Saving your practice result…');
     const body=mocks.post.mock.calls[0]![1];
     expect(body.today).toBe('2026-12-08');
     // A stats refetch triggers a parent render while the save is pending.
-    act(()=>{lastClient.setQueryData(['train-stats',17,'2026-12-08'],{total:2,solved:0,failed:0,accuracy:0,due:0});});
+    act(()=>{lastClient.setQueryData(['train-stats',17,mocks.incarnation,'2026-12-08'],{total:2,solved:0,failed:0,accuracy:0,due:0});});
     await screen.findByText('Saving your practice result…');
     expect(mocks.get.mock.calls.filter(([url])=>url.startsWith('/api/train/next')).every(([url])=>url.includes('today=2026-12-08'))).toBe(true);
     acknowledge({operation_id:body.operation_id,counted:true,done:true,due_on:null,verification:'canonical_line'});

@@ -280,7 +280,7 @@ describe('explicit learning aggregates',()=>{
     const result=await actual.json();
     expect(result).toMatchObject({scope:'owner_learning_aggregates',insights:{games_total:1},tactics:{played:0,solved:0},personal_practice:{current_total:0}});
     const {lifetimeInsights}=await import('../src/routes/insightsV2.js');
-    expect(result).toMatchObject({insights:{time_class_stats:lifetimeInsights(1).time_class_stats}});
+    expect(result).toMatchObject({insights:{time_class_stats:lifetimeInsights(1).time_class_stats,phase_measurements:lifetimeInsights(1).phase_measurements}});
     expect(JSON.stringify(result)).not.toContain('Opponent');
     expect(db.prepare('SELECT COUNT(*) AS n FROM tactics_daily_assignments').get()).toEqual(before);
     expect((await req('/api/mcp-read/learning?owner_id=2','GET',bearer(grant))).status).toBe(400);

@@ -1,4 +1,5 @@
 // @vitest-environment happy-dom
+import { webcrypto, createHash } from 'node:crypto';
 import { StrictMode } from 'react';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -84,7 +85,7 @@ function ack(body:{owner_id:number;operation_id:string;revision:number;stars?:nu
 }
 const accept=async(_url:string,body:Parameters<typeof ack>[0])=>ack(body);
 const finishBody={owner_id:17,revision:0,operation_id:expect.any(String),stars:3};
-afterEach(() => { cleanup();sessionStorage.clear();localStorage.clear(); mocks.post.mockReset();mocks.get.mockReset();mocks.owner=17; });
+afterEach(() => { cleanup();vi.unstubAllGlobals();sessionStorage.clear();localStorage.clear(); mocks.post.mockReset();mocks.get.mockReset();mocks.owner=17; });
 
 describe('LessonPlayer saved progress', () => {
   it('does not acknowledge a mismatched lesson receipt and retries the same owner-bound command', async()=>{
@@ -130,6 +131,24 @@ describe('LessonPlayer saved progress', () => {
     recovered.unmount();mount();
     expect(await screen.findByRole('button',{name:'learn.finish'})).toBeTruthy();
     expect(screen.queryByRole('button',{name:'Retry saving'})).toBeNull();
+  });
+  it('checks an exact committed receipt after closing a tab without repeating the POST',async()=>{
+    vi.stubGlobal('crypto',webcrypto);
+    mocks.post.mockRejectedValueOnce(Error('lost acknowledgement'));
+    const original=mount();fireEvent.click(await screen.findByRole('button',{name:'learn.finish'}));
+    await screen.findByRole('alert');const command=mocks.post.mock.calls[0]![1];
+    original.unmount();sessionStorage.clear();mount();
+    mocks.get.mockImplementation(async(url:string)=>{
+      if(url.startsWith('/api/learn/receipts?')){
+        const query=new URLSearchParams(url.split('?')[1]);
+        expect(query.get('request_hash')).toBe(createHash('sha256').update(JSON.stringify(['board',{owner_id:command.owner_id,revision:command.revision,operation_id:command.operation_id,stars:command.stars}])).digest('hex'));
+        return ack(command);
+      }
+      return {lessons:[{...ack(command).progress,revision:3}]};
+    });
+    fireEvent.click(await screen.findByRole('button',{name:'Check original server receipt (read only)'}));
+    await screen.findByText('Previous save confirmed. Current lesson progress loaded.');
+    expect(mocks.post).toHaveBeenCalledTimes(1);expect(screen.queryByText('learn.starsGained')).toBeNull();
   });
   it('keeps a recovered command isolated from another owner and discards only after a successful current read',async()=>{
     mocks.post.mockRejectedValueOnce(Error('offline'));

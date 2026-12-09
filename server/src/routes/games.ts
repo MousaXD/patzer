@@ -301,6 +301,7 @@ const notesSchema = z.object({
   notes: z.string().max(4000),
   expected_revision: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
   owner_id: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional(),
+  account_created_at: z.string().min(1).max(128).optional(),
 });
 router.patch('/:id/notes', async (c) => {
   const user = c.get('user');
@@ -312,7 +313,8 @@ router.patch('/:id/notes', async (c) => {
   return db.transaction(() => {
     const original = c.get('authenticatedCookie');
     if (!original || !sessionBelongsTo(original, user.id)) return c.json({ error: 'unauthorized' }, 401);
-    if (parsed.data.owner_id !== undefined && parsed.data.owner_id !== user.id) return c.json({ error: 'not_found' }, 404);
+    if ((parsed.data.owner_id !== undefined && parsed.data.owner_id !== user.id) ||
+        (parsed.data.account_created_at !== undefined && parsed.data.account_created_at !== user.created_at)) return c.json({ error: 'not_found' }, 404);
     const current = db.prepare('SELECT notes,notes_revision FROM games WHERE id=? AND user_id=?').get(id,user.id) as
       { notes: string | null; notes_revision: number } | undefined;
     if (!current) return c.json({ error: 'not_found' }, 404);

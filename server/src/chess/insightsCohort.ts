@@ -1,6 +1,7 @@
 import { db } from '../db.js';
 import { CURRENT_USER_EVIDENCE_SQL, USER_ANALYSIS_COLUMNS } from './currentUserAnalysis.js';
 import { personalAnalysisSummary, PHASES } from './personalAnalysisSummary.js';
+import { phaseMeasurements } from './phaseMeasurements.js';
 import { SCORING_VERSION } from './classifier.js';
 import { OpeningPopulationAccumulator,OPENING_METADATA_COLUMNS,OPENING_SOURCE_SQL,type OpeningAnalysisRow } from './openingExposure.js';
 
@@ -128,7 +129,8 @@ export function cohortInsights(owner:number,filter:CohortFilter){
       opening_population:openings.coverage,
       opening_repertoire:openings.top.map(({name,...row})=>row),
       ...cohortRates(population,measured,accuracySum),
-      phase_accuracy:Object.fromEntries(PHASES.map(p=>[p,{samples:phases[p].n,accuracy:phases[p].n?round(phases[p].sum/phases[p].n):null}])),
+      phase_measurements:phaseMeasurements(phases),
+      phase_accuracy:phaseMeasurements(phases).phases,
       truncated:false};
   })();
 }

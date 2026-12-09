@@ -79,12 +79,12 @@ function detail(fullmove: number, revision: number, generation: number, cp: numb
     analysis_stale: false,
   };
 }
-function account(owner: number) {
-  useAuth.getState().setUser({ id: owner, profile: { board_theme: 'green' } } as User);
+function account(owner: number, incarnation=`fixture-${owner}`) {
+  useAuth.getState().setUser({ id: owner, created_at:incarnation, profile: { board_theme: 'green' } } as User);
 }
 function mount(initial: ReturnType<typeof detail>, initialUrl = `/review/${id}?ply=1`) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
-  client.setQueryData(['game', id, initial.game.user_id], initial);
+  client.setQueryData(['game', id, initial.game.user_id, useAuth.getState().user?.created_at], initial);
   const router = createMemoryRouter([
     { path: '/review/:id', element: <GameAnalyzer /> },
     { path: '/review', element: <div>Library destination</div> },
@@ -152,7 +152,7 @@ describe('render-bound saved review evidence', () => {
     const client = mount(detail(1, 0, 1, 83));
     fireEvent.click(await screen.findByRole('button', { name: 'Engine lines' }));
     await waitFor(() => expect(pending.length).toBe(1));
-    act(() => { client.setQueryData(['game', id, 1], detail(1, 0, 2, 91)); });
+    act(() => { client.setQueryData(['game', id, 1, 'fixture-1'], detail(1, 0, 2, 91)); });
     await waitFor(() => expect(pending.length).toBe(2));
     expect(pending[1]?.fen).toBe(pending[0]?.fen);
     const result = (fen: string) => ({
@@ -178,18 +178,18 @@ describe('render-bound saved review evidence', () => {
     fireEvent.change(notes, { target: { value: 'my unsaved draft' } });
     harness.commits.length = 0;
     // Same relative ply and SAN/UCI, different source revision and board.
-    act(() => { client.setQueryData(['game', id, 1], { ...b, analysis: null }); });
+    act(() => { client.setQueryData(['game', id, 1, 'fixture-1'], { ...b, analysis: null }); });
     await waitFor(() => expect(screen.getByTestId('score').textContent).toBe('unknown'));
     expect(harness.commits.length).toBeGreaterThan(0);
     expect(harness.commits.every(c => c.cp === null && c.summary === null && c.coach === null && c.arrows === '[]')).toBe(true);
     expect((screen.getByPlaceholderText('Your private notes on this game…') as HTMLTextAreaElement).value).toBe('my unsaved draft');
     // A new source-bound generation can now be rendered immediately.
-    act(() => { client.setQueryData(['game', id, 1], b); });
+    act(() => { client.setQueryData(['game', id, 1, 'fixture-1'], b); });
     await waitFor(() => expect(screen.getByTestId('score').textContent).toBe('91'));
     expect(screen.getByTestId('report').textContent).toBe('91');
     expect(JSON.parse(screen.getByTestId('coach').textContent!).body).toMatchObject({source_revision:1,analysis_generation:2,analysis_epoch:2});
     harness.commits.length = 0;
-    act(() => { client.setQueryData(['game', id, 1], detail(12, 1, 3, 97)); });
+    act(() => { client.setQueryData(['game', id, 1, 'fixture-1'], detail(12, 1, 3, 97)); });
     await waitFor(() => expect(screen.getByTestId('score').textContent).toBe('97'));
     expect(harness.commits.every(c => c.cp === 97 && c.summary === '97')).toBe(true);
     expect((notes as HTMLTextAreaElement).value).toBe('my unsaved draft');
@@ -211,7 +211,7 @@ describe('render-bound saved review evidence', () => {
     expect(screen.queryByDisplayValue('account 1 secret')).toBeNull();
     await act(async () => settle(detail(12, 0, 1, 91, 2)));
     await waitFor(() => expect(screen.getByTestId('score').textContent).toBe('91'));
-    expect(client.getQueryData(['game', id, 1])).toEqual(detail(1, 0, 1, 83));
+    expect(client.getQueryData(['game', id, 1, 'fixture-1'])).toEqual(detail(1, 0, 1, 83));
     expect(harness.patch).not.toHaveBeenCalled();
   });
 });
@@ -244,10 +244,10 @@ describe('versioned private notes in Review', () => {
     expect(harness.patch).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button',{name:'review.notesRetrySave'}));
     await waitFor(()=>expect(harness.patch).toHaveBeenCalledWith(`/api/games/${id}/notes`,{
-      notes:'draft saved through reload',expected_revision:4,owner_id:1,
+      notes:'draft saved through reload',expected_revision:4,owner_id:1,account_created_at:"fixture-1",
     }));
     await waitFor(()=>expect(screen.queryByText('review.notesRecovered')).toBeNull());
-    expect(sessionStorage.getItem(`review:notes-draft:v1:1:${id}`)).toBeNull();
+    expect(sessionStorage.getItem(`review:notes-draft:v2:${JSON.stringify([1,"fixture-1",id])}`)).toBeNull();
   });
 
   it('survives repeated reload with a conflicting server revision until the player chooses', async () => {
@@ -271,10 +271,10 @@ describe('versioned private notes in Review', () => {
     harness.patch.mockResolvedValue({ok:true,notes_revision:4});
     fireEvent.click(screen.getByRole('button',{name:'review.notesKeepMine'}));
     await waitFor(()=>expect(harness.patch).toHaveBeenCalledWith(`/api/games/${id}/notes`,{
-      notes:'my recovered note',expected_revision:3,owner_id:1,
+      notes:'my recovered note',expected_revision:3,owner_id:1,account_created_at:"fixture-1",
     }));
     await waitFor(()=>expect(screen.queryByText('review.notesConflict')).toBeNull());
-    expect(sessionStorage.getItem(`review:notes-draft:v1:1:${id}`)).toBeNull();
+    expect(sessionStorage.getItem(`review:notes-draft:v2:${JSON.stringify([1,"fixture-1",id])}`)).toBeNull();
   });
 
   it('keeps a recovered note private to its account and discards a save already acknowledged before reload', async () => {
@@ -298,9 +298,17 @@ describe('versioned private notes in Review', () => {
     await open();
     expect(editor().value).toBe('account one draft');
     expect(screen.queryByText('review.notesRecovered')).toBeNull();
-    expect(sessionStorage.getItem(`review:notes-draft:v1:1:${id}`)).toBeNull();
+    expect(sessionStorage.getItem(`review:notes-draft:v2:${JSON.stringify([1,"fixture-1",id])}`)).toBeNull();
   });
 
+  it('does not recover a private draft under a recycled numeric account id',async()=>{
+    const saved=snapshot('old saved text',2);mount(saved);
+    fireEvent.change(await open(),{target:{value:'private previous incarnation'}});
+    cleanup();account(1,'replacement-incarnation');mount(snapshot('replacement saved',0));
+    expect((await open()).value).toBe('replacement saved');
+    expect(screen.queryByText('private previous incarnation')).toBeNull();
+    expect(harness.patch).not.toHaveBeenCalled();
+  });
   it('clears the recoverable copy when leaving a failed note via explicit discard', async () => {
     const current=snapshot('original notes',2);
     harness.patch.mockRejectedValue(new Error('network failed'));
@@ -313,7 +321,7 @@ describe('versioned private notes in Review', () => {
     expect(await screen.findByRole('alertdialog')).toBeTruthy();
     fireEvent.click(screen.getByRole('button',{name:'settings.discardChanges'}));
     expect(await screen.findByText('Library destination')).toBeTruthy();
-    expect(sessionStorage.getItem(`review:notes-draft:v1:1:${id}`)).toBeNull();
+    expect(sessionStorage.getItem(`review:notes-draft:v2:${JSON.stringify([1,"fixture-1",id])}`)).toBeNull();
     cleanup();
     mount(current);
     expect((await open()).value).toBe('original notes');
@@ -330,14 +338,14 @@ describe('versioned private notes in Review', () => {
     const input=await open();
     fireEvent.change(input,{target:{value:'local draft'}});
     saved=snapshot('other device',3);
-    act(()=>client.setQueryData(['game',id,1],saved));
+    act(()=>client.setQueryData(['game',id,1,'fixture-1'],saved));
     await screen.findByText('review.notesConflict');
     expect(editor().value).toBe('local draft');
     expect(screen.getByText('other device')).toBeTruthy();
     fireEvent.blur(input);
     expect(harness.patch).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button',{name:'review.notesKeepMine'}));
-    await waitFor(()=>expect(harness.patch).toHaveBeenCalledWith(`/api/games/${id}/notes`,{notes:'local draft',expected_revision:3,owner_id:1}));
+    await waitFor(()=>expect(harness.patch).toHaveBeenCalledWith(`/api/games/${id}/notes`,{notes:'local draft',expected_revision:3,owner_id:1,account_created_at:'fixture-1'}));
     await waitFor(()=>expect(screen.queryByText('review.notesConflict')).toBeNull());
     expect(editor().value).toBe('local draft');
     expect(screen.getByTestId('score').textContent).toBe('83');
@@ -364,7 +372,7 @@ describe('versioned private notes in Review', () => {
     await screen.findByText('review.notesConflict');
     expect(editor().value).toBe('newer draft');
     expect(screen.getByText('remote saved')).toBeTruthy();
-    act(()=>client.setQueryData(['game',id,1],snapshot('stale read',2)));
+    act(()=>client.setQueryData(['game',id,1,'fixture-1'],snapshot('stale read',2)));
     expect(editor().value).toBe('newer draft');
     fireEvent.click(screen.getByRole('button',{name:'review.notesUseSaved'}));
     await waitFor(()=>expect(editor().value).toBe('remote saved'));

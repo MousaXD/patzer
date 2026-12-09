@@ -24,6 +24,29 @@ export class AnalysisAdmission {
   get inUse(): number { return this.active; }
 }
 
+/** Application-level admission shared by Review, Training, coach and durable
+ * analysis. Counts work, not native processes or OS memory; the existing
+ * engine budgets remain the authority for those. No queued closures. */
+export class OwnerAnalysisAdmission {
+  private readonly slots:AnalysisAdmission;
+  private readonly owners=new Set<number>();
+  private background=0;
+  constructor(limit=2){this.slots=new AnalysisAdmission(limit);}
+  hasOwner(owner:number){return this.owners.has(owner);}
+  tryAcquire(owner:number|readonly number[],lane:'interactive'|'background'='interactive'){
+    const ids=typeof owner==='number'?[owner]:[...owner];
+    if(ids.length<1||ids.length>2||ids.some(id=>!Number.isSafeInteger(id)||id<1)||new Set(ids).size!==ids.length)throw Error('engine_invalid_owner');
+    if(ids.some(id=>this.owners.has(id))||lane==='background'&&this.background>=1)return null;
+    const releaseSlot=this.slots.tryAcquire();if(!releaseSlot)return null;
+    for(const id of ids)this.owners.add(id);
+    if(lane==='background')this.background++;
+    let released=false;
+    return ()=>{if(released)return;released=true;for(const id of ids)this.owners.delete(id);if(lane==='background')this.background--;releaseSlot();};
+  }
+  get inUse(){return this.slots.inUse;}
+}
+export const ownerAnalysisAdmission=new OwnerAnalysisAdmission(2);
+
 /** Short-lived, bounded successful-result cache. Rejected searches are never cached. */
 export class AnalysisResultCache<V> {
   private readonly entries = new Map<string, { value: V; expiresAt: number }>();

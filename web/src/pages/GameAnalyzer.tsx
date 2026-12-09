@@ -87,7 +87,7 @@ type Tab = 'moves' | 'report' | 'moments';
 export default function GameAnalyzer() {
   const { id } = useParams<{ id: string }>();
   const { user } = useAuth();
-  return <GameAnalyzerView key={JSON.stringify([user?.id, id])} />;
+  return <GameAnalyzerView key={JSON.stringify([user?.id, user?.created_at, id])} />;
 }
 
 /** A failed background refetch can replace the practice board without an
@@ -118,7 +118,7 @@ function GameAnalyzerView() {
   const gameId = Number(id);
 
   const { data, refetch, isLoading, isFetching, isError, error: loadError } = useQuery({
-    queryKey: ['game', gameId, user?.id],
+    queryKey: ['game', gameId, user?.id, user?.created_at],
     queryFn: ({ signal }) => api.get<GameDetail>(`/api/games/${gameId}`, { signal }),
     enabled: user?.id != null && Number.isSafeInteger(gameId) && gameId > 0,
   });
@@ -1470,6 +1470,7 @@ function GameAnalyzerView() {
             key={`${user?.id ?? 'no-account'}:${gameId}`}
             gameId={gameId}
             accountId={user?.id}
+            accountIncarnation={user?.created_at}
             bookmarked={!!data.game.bookmarked}
             notes={data.game.notes ?? ''}
             notesRevision={data.game.notes_revision}
@@ -1496,10 +1497,11 @@ function GameAnalyzerView() {
   );
 }
 
-function GameMetaToolbar({ gameId, accountId, bookmarked, notes, notesRevision, flipped, onFlip, onShare, shareUrl, linkCopied, shareCopyFailed, shareCopyAttempt, sharingVariation }: { gameId: number; accountId: number | undefined; bookmarked: boolean; notes: string; notesRevision: number | undefined; flipped: boolean; onFlip: () => void; onShare: () => Promise<void>; shareUrl: string; linkCopied: boolean; shareCopyFailed: boolean; shareCopyAttempt: number; sharingVariation: boolean }) {
+function GameMetaToolbar({ gameId, accountId, accountIncarnation, bookmarked, notes, notesRevision, flipped, onFlip, onShare, shareUrl, linkCopied, shareCopyFailed, shareCopyAttempt, sharingVariation }: { gameId: number; accountId: number | undefined; accountIncarnation: string | undefined; bookmarked: boolean; notes: string; notesRevision: number | undefined; flipped: boolean; onFlip: () => void; onShare: () => Promise<void>; shareUrl: string; linkCopied: boolean; shareCopyFailed: boolean; shareCopyAttempt: number; sharingVariation: boolean }) {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
-  const [restoredNotes] = useState(() => recoverReviewNoteDraft(accountId, gameId, { notes, revision: notesRevision ?? -1 }));
+  const noteOwner=accountId!=null&&accountIncarnation?{id:accountId,created_at:accountIncarnation}:undefined;
+  const [restoredNotes] = useState(() => recoverReviewNoteDraft(noteOwner, gameId, { notes, revision: notesRevision ?? -1 }));
   const [saveError, setSaveError] = useState(restoredNotes.conflict ? 'review.notesConflict' : restoredNotes.recovered ? 'review.notesRecovered' : '');
   const [showNotes, setShowNotes] = useState(restoredNotes.recovered);
   const [draft, setDraft] = useState(restoredNotes.draft);
@@ -1536,7 +1538,7 @@ function GameMetaToolbar({ gameId, accountId, bookmarked, notes, notesRevision, 
 
   const star = useMutation({
     mutationFn: (next: boolean) => {
-      if (accountId == null || useAuth.getState().user?.id !== accountId) throw new Error('account_changed');
+      if (accountId == null || useAuth.getState().user?.id !== accountId || useAuth.getState().user?.created_at !== accountIncarnation) throw new Error('account_changed');
       return api.patch(`/api/games/${gameId}/bookmark`, { bookmarked: next });
     },
     onMutate: (next: boolean) => { setBookmarkRetryTarget(null); setStarred(next); },
@@ -1563,16 +1565,16 @@ function GameMetaToolbar({ gameId, accountId, bookmarked, notes, notesRevision, 
   const saveNotes = useMutation({
     // Rapid blur/save events may overlap. Serialize them so an older PATCH
     // cannot overwrite a newer note on the server.
-    scope: { id: `review-notes:${accountId}:${gameId}` },
+    scope: { id: `review-notes:${JSON.stringify([accountId,accountIncarnation,gameId])}` },
     mutationFn: async (text: string) => {
-      if (accountId == null || useAuth.getState().user?.id !== accountId) throw new Error('account_changed');
+      if (accountId == null || useAuth.getState().user?.id !== accountId || useAuth.getState().user?.created_at !== accountIncarnation) throw new Error('account_changed');
       // Each queued request takes the last *acknowledged* revision at actual
       // execution, never one silently adopted from a dirty background refetch.
       if (noteConflictRef.current) throw new Error('notes_conflict_pending');
       const revision = confirmedNotesRef.current.revision;
       if (!Number.isSafeInteger(revision) || revision < 0) throw new Error('missing_notes_revision');
       const response = await api.patch<{ ok: boolean; notes_revision: number }>(`/api/games/${gameId}/notes`, {
-        notes: text, expected_revision: revision, owner_id: accountId,
+        notes: text, expected_revision: revision, owner_id: accountId, account_created_at: accountIncarnation,
       });
       if (!response?.ok || !Number.isSafeInteger(response.notes_revision) || response.notes_revision < revision) throw new Error('invalid_notes_acknowledgement');
       return { notes: text, revision: response.notes_revision };
@@ -1606,13 +1608,13 @@ function GameMetaToolbar({ gameId, accountId, bookmarked, notes, notesRevision, 
     // Retain a recoverable copy through failed PATCH requests and unplanned
     // reloads. Never persist clean acknowledged notes for longer than needed.
     if (draft !== acknowledgedDraft) {
-      writeReviewNoteDraft(accountId, gameId, {
+      writeReviewNoteDraft(noteOwner, gameId, {
         base: unresolvedBaseRef.current ?? confirmedNotesRef.current, draft,
       });
     } else if (!saveNotes.isPending && !saveError) {
-      writeReviewNoteDraft(accountId, gameId, null);
+      writeReviewNoteDraft(noteOwner, gameId, null);
     }
-  }, [accountId, gameId, draft, acknowledgedDraft, saveNotes.isPending, saveError]);
+  }, [accountId, accountIncarnation, gameId, draft, acknowledgedDraft, saveNotes.isPending, saveError]);
   useEffect(() => {
     // A refetch during a queued save can contain our own just-written text.
     // Reconcile only when all ordered saves have settled.
@@ -1713,7 +1715,7 @@ function GameMetaToolbar({ gameId, accountId, bookmarked, notes, notesRevision, 
                 // Discard means discard the reload-recovery copy too. Otherwise
                 // the user explicitly leaves a failed draft, then sees that
                 // discarded private note reappear on a later same-tab reload.
-                writeReviewNoteDraft(accountId, gameId, null);
+                writeReviewNoteDraft(noteOwner, gameId, null);
                 notesBlocker.proceed();
               }}>
                 {t('settings.discardChanges')}
@@ -1785,7 +1787,7 @@ function GameMetaToolbar({ gameId, accountId, bookmarked, notes, notesRevision, 
               setDraft(next);
               // Save synchronously with the input event so reload immediately
               // after typing also has a recoverable draft in this tab.
-              writeReviewNoteDraft(accountId, gameId, next === acknowledgedDraft ? null : {
+              writeReviewNoteDraft(noteOwner, gameId, next === acknowledgedDraft ? null : {
                 base: unresolvedBaseRef.current ?? confirmedNotesRef.current, draft: next,
               });
             }}

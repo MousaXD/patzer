@@ -39,7 +39,7 @@ async function sweep(){
         if(!complete)throw Error('analysis_source_changed');
         if(claim.kind==='auto')saved.add(claim.job.id);
         else for(const {member} of claim.job.work)saved.add(member.id);
-      },controller.signal);
+      },controller.signal,'background');
     }catch(e){
       if(e instanceof Error&&e.message==='engine_busy')deferDurableAnalysis(db,claim.kind,job.id,job.token);
       else if(claim.kind==='auto')failAutoAnalysis(db,claim.job);

@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import {coherentLibraryWindow, nextLibraryRequest} from '../lib/libraryPagination';
 
 const mocks = vi.hoisted(() => ({
   get: vi.fn(),
@@ -54,8 +55,8 @@ function makeGame(id: number) {
   };
 }
 
-function mount(initial = '/review') {
-  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+function mount(initial: string | {pathname:string;state:unknown} = '/review', existingClient?: QueryClient) {
+  const queryClient = existingClient ?? new QueryClient({ defaultOptions: { queries: { retry: false } } });
   // Keep the DOM harness deterministic under Router 7. The built-app browser
   // probe separately exercises the production router with transitions enabled.
   const view = () => (
@@ -70,6 +71,10 @@ function mount(initial = '/review') {
   );
   const result = render(view());
   return { ...result, queryClient, rerenderReview: () => result.rerender(view()) };
+}
+
+function defaultLibraryScope() {
+  return JSON.stringify([7,undefined,false,'',JSON.stringify(['','','','','newest','','','',''])]);
 }
 
 function openDateRange() {
@@ -624,6 +629,128 @@ describe('Review library with large histories', () => {
     expect(requests.map(p=>p.get('cursor'))).toEqual([null,'stable-page-40','stable-page-80']);
     expect(requests.every(p=>!p.has('offset'))).toBe(true);
     expect(screen.queryByRole('button',{name:'Load more games'})).toBeNull();
+  });
+
+  it('requires a coherent cursor chain and rejects repeated IDs or changed continuation checkpoints', () => {
+    const first={games:Array.from({length:40},(_,i)=>makeGame(i+1)),total:120,
+      offset:0,has_more:true,next_cursor:'stable-40'};
+    const second={games:Array.from({length:40},(_,i)=>makeGame(i+41)),total:120,
+      offset:0,has_more:true,next_cursor:'stable-80'};
+    const firstRequest={offset:0,limit:40};
+    const secondRequest=nextLibraryRequest(first,firstRequest)!;
+    expect(coherentLibraryWindow([first,second],[firstRequest,secondRequest])).toBe(true);
+    // A concurrent insertion that rewrites a boundary cannot be treated as
+    // the old cursor's 41–80 window, even if all rows look individually valid.
+    expect(coherentLibraryWindow([first,second],[firstRequest,{...secondRequest,cursor:'new-boundary'}])).toBe(false);
+    expect(coherentLibraryWindow([first,{...second,games:[makeGame(40),...second.games.slice(1)]}],
+      [firstRequest,secondRequest])).toBe(false);
+    expect(coherentLibraryWindow([first,{...second,next_cursor:null}],
+      [firstRequest,secondRequest])).toBe(false);
+    // Legacy cumulative-limit responses remain supported.
+    expect(coherentLibraryWindow([{games:[makeGame(1)],total:1}],[firstRequest])).toBe(true);
+  });
+
+  it('fails closed and restarts from the first page after inactive window and checkpoint eviction', async () => {
+    const requests:string[]=[];
+    mocks.get.mockImplementation(async (url:string) => {
+      if(!url.startsWith('/api/games?'))return {total:800,classified:0,unclassified:800,openings:[]};
+      const p=new URLSearchParams(url.split('?')[1]);
+      requests.push(p.get('cursor')??'start');
+      const offset=p.get('cursor')?Number(p.get('cursor')!.slice(5)):0;
+      return {games:Array.from({length:40},(_,i)=>makeGame(offset+i+1)),total:800,
+        offset:0,has_more:true,next_cursor:`page-${offset+40}`};
+    });
+    const first=mount();
+    await screen.findByText('40 of 800 games');
+    const queryClient=first.queryClient;
+    first.unmount();
+    // Represents the 60-second inactive GC of both cached game rows and
+    // compact cursor checkpoints. Router location state outlives query GC.
+    queryClient.removeQueries({queryKey:['games','library',7]});
+    queryClient.removeQueries({queryKey:['library-window-checkpoints']});
+    mount({pathname:'/review',state:{libraryWindow:{start:400,scope:defaultLibraryScope()}}},queryClient);
+    expect(await screen.findByRole('alert')).toHaveProperty('textContent',
+      expect.stringContaining('Could not restore this group'));
+    expect(document.querySelectorAll('a[href^="/review/"]')).toHaveLength(0);
+    expect(screen.queryByRole('button',{name:'Next loaded games'})).toBeNull();
+    expect(screen.queryByRole('button',{name:'Retry'})).toBeNull();
+    const restart=screen.getByRole('button',{name:'Restart library paging'});
+    expect(document.activeElement).toBe(restart);
+    await act(async()=>fireEvent.click(restart));
+    await screen.findByText('40 of 800 games');
+    await waitFor(()=>expect(document.querySelector('a[href="/review/1"]')).toBeTruthy());
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(document.activeElement?.getAttribute('href')).toBe('/review/1');
+    expect(requests.every(cursor=>cursor==='start')).toBe(true);
+    expect(screen.getByRole('button',{name:'Load more games'})).toBeTruthy();
+  });
+
+  it('rejects a live cursor overlap and recovers on explicit restart without a false group', async () => {
+    let boundaryChanged=false;
+    const requests:string[]=[];
+    mocks.get.mockImplementation(async(url:string)=>{
+      if(!url.startsWith('/api/games?'))return {total:120,classified:0,unclassified:120,openings:[]};
+      const params=new URLSearchParams(url.split('?')[1]);
+      const cursor=params.get('cursor');requests.push(cursor??'start');
+      const offset=cursor==='stable-40'?40:0;
+      const games=Array.from({length:40},(_,i)=>makeGame(offset+i+1));
+      if(cursor==='stable-40'&&boundaryChanged)games[0]=makeGame(40);
+      return {games,total:120,offset:0,has_more:true,next_cursor:offset===0?'stable-40':'stable-80'};
+    });
+    mount();
+    await screen.findByText('40 of 120 games');
+    boundaryChanged=true;
+    fireEvent.click(screen.getByRole('button',{name:'Load more games'}));
+    const failure=await screen.findByRole('alert');
+    expect(failure.textContent).toContain('Could not restore this group');
+    expect(document.querySelectorAll('a[href^="/review/"]')).toHaveLength(0);
+    expect(screen.queryByRole('button',{name:'Load more games'})).toBeNull();
+    const restart=screen.getByRole('button',{name:'Restart library paging'});
+    await act(async()=>fireEvent.click(restart));
+    await screen.findByText('40 of 120 games');
+    await waitFor(()=>expect(document.querySelectorAll('a[href^="/review/"]')).toHaveLength(40));
+    expect(document.activeElement?.getAttribute('href')).toBe('/review/1');
+    expect(requests).toEqual(['start','stable-40','start']);
+  });
+
+  it('withdraws a mounted deep group when a concurrent cache mutation breaks its cursor chain', async () => {
+    const requests:string[]=[];
+    mocks.get.mockImplementation(async(url:string)=>{
+      if(!url.startsWith('/api/games?'))return {total:280,classified:0,unclassified:280,openings:[]};
+      const params=new URLSearchParams(url.split('?')[1]);
+      const cursor=params.get('cursor');requests.push(cursor??'start');
+      const offset=cursor?Number(cursor.slice(5)):0;
+      return {games:Array.from({length:40},(_,i)=>makeGame(offset+i+1)),total:280,
+        offset:0,has_more:true,next_cursor:`page-${offset+40}`};
+    });
+    const {queryClient}=mount();
+    await screen.findByText('40 of 280 games');
+    for(const count of [80,120,160,200,240]){
+      fireEvent.click(screen.getByRole('button',{name:'Load more games'}));
+      await screen.findByText(`${count} of 280 games`);
+    }
+    await screen.findByText('Showing loaded games 201–240');
+    expect(document.querySelector('a[href="/review/201"]')).toBeTruthy();
+    const library=queryClient.getQueryCache().findAll({queryKey:['games','library',7]})[0]!;
+    const original=library.state.data as {pages:{games:ReturnType<typeof makeGame>[];total:number}[];pageParams:unknown[]};
+    const mutated={...original,pages:original.pages.map((page,index)=>index===1
+      ? {...page,games:[{...page.games[0]!,id:original.pages[0]!.games.at(-1)!.id},...page.games.slice(1)]}
+      : page)};
+    // Simulate an overlapping invalidation/refetch committing a different
+    // page boundary while the deep group is mounted. Do not display the
+    // misleading 201–240 group or quietly clamp it to another window.
+    await act(async()=>queryClient.setQueryData(library.queryKey,mutated));
+    const warning=await screen.findByRole('alert');
+    expect(warning.textContent).toContain('Could not restore this group');
+    expect(document.querySelector('a[href="/review/201"]')).toBeNull();
+    expect(document.querySelectorAll('a[href^="/review/"]')).toHaveLength(0);
+    const restart=screen.getByRole('button',{name:'Restart library paging'});
+    await waitFor(()=>expect(document.activeElement).toBe(restart));
+    await act(async()=>fireEvent.click(restart));
+    await waitFor(()=>expect(document.querySelector('a[href="/review/1"]')).toBeTruthy());
+    expect(document.activeElement?.getAttribute('href')).toBe('/review/1');
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(requests.at(-1)).toBe('start');
   });
 
   it('bounds retained rows and restores evicted groups by their original continuation cursors', async () => {

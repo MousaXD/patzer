@@ -454,3 +454,17 @@ describe('goalText', () => {
     expect(goalText(t, goal)).toEqual({ title: 'Stored title', description: 'Stored description' });
   });
 });
+
+// Both restored-operation controls and the history views must use real locale entries.
+describe.each([['de',de],['es',es],['ru',ru],['bg',bg]] as const)('%s receipt and library recovery',(lang,locale)=>{
+  it('localizes every new receipt/history and paging recovery string',()=>{
+    const base=flatten(en),other=flatten(locale);
+    const keys=Object.keys(base).filter(key=>/^train\.(mine|puzzles)\.receipt[A-Z]/.test(key)||/^review\.library(RestoreFailed|RestartPaging)$/.test(key));
+    expect(keys.length).toBe(34);
+    for(const key of keys){
+      expect(other[key]?.trim(),lang+':'+key).toBeTruthy();
+      expect(other[key],key).not.toEqual(base[key]);
+      expect(placeholders(other[key]!),key).toEqual(placeholders(base[key]!));
+    }
+  });
+});

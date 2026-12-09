@@ -84,9 +84,9 @@ function TacticsReceiptHistory({scope}:{scope:TacticsScope|null}){
       {receipts.length===0?<p role="status">{t('train.puzzles.receiptHistoryEmpty',{defaultValue:'No committed tactic receipts found in this history window.'})}</p>:
       <ul className="space-y-1.5">{receipts.map(receipt=><li key={receipt.operation_id} className="rounded border border-chesscom-200 p-2 dark:border-chesscom-700">
         <span className="font-semibold">{receipt.puzzle_id}</span>{' · '}
-        {receipt.mode}{receipt.study_day?' · '+receipt.study_day:''}{' · '}
-        {receipt.reported_solved?'reported solved':'reported missed'}{' · '}{receipt.verification}
-        {' · '}{receipt.rated?'first rated try':receipt.daily_counted?'daily result recorded':receipt.recall_counted?'recall recorded':'no new credit'}
+        {t(receipt.mode==='regular'?'train.puzzles.receiptModeRegular':receipt.mode==='daily'?'train.puzzles.receiptModeDaily':'train.puzzles.receiptModeRecall',{defaultValue:receipt.mode})}{receipt.study_day?' · '+receipt.study_day:''}{' · '}
+        {receipt.reported_solved?t('train.puzzles.receiptReportedSolved',{defaultValue:'reported solved'}):t('train.puzzles.receiptReportedMissed',{defaultValue:'reported missed'})}{' · '}{receipt.verification==='self_reported'?t('train.puzzles.receiptSelfReported',{defaultValue:'Self-reported'}):t('train.puzzles.receiptVerified',{defaultValue:'Verified'})}
+        {' · '}{receipt.rated?t('train.puzzles.receiptRated',{defaultValue:'first rated try'}):receipt.daily_counted?t('train.puzzles.receiptDaily',{defaultValue:'daily result recorded'}):receipt.recall_counted?t('train.puzzles.receiptRecall',{defaultValue:'recall recorded'}):t('train.puzzles.receiptNoCredit',{defaultValue:'no new credit'})}
       </li>)}</ul>}
     </div>}
   </section>;

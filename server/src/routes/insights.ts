@@ -6,6 +6,7 @@ import { db } from '../db.js';
 import { requireAuth } from '../auth/middleware.js';
 import { USER_ANALYSIS_COLUMNS, CURRENT_USER_EVIDENCE_SQL, type UserAnalysisRow } from '../chess/currentUserAnalysis.js';
 import { personalAnalysisSummary, PHASES, emptyQuality } from '../chess/personalAnalysisSummary.js';
+import { phaseMeasurements } from '../chess/phaseMeasurements.js';
 import type { Classification, GamePhase } from '../types.js';
 
 const router = new Hono();
@@ -103,6 +104,7 @@ router.get('/', (c) => {
 
   return c.json({
     games_analyzed: analyzedCount,
+    phase_measurements:phaseMeasurements({opening:{sum:phaseAcc.opening.pos,n:phaseAcc.opening.count},middlegame:{sum:phaseAcc.middlegame.pos,n:phaseAcc.middlegame.count},endgame:{sum:phaseAcc.endgame.pos,n:phaseAcc.endgame.count}}),
     phase_samples: { opening:phaseAcc.opening.count,middlegame:phaseAcc.middlegame.count,endgame:phaseAcc.endgame.count },
     weak_spots: weak.slice(0, 4),
     phase_accuracy: {

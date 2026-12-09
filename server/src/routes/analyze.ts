@@ -14,7 +14,7 @@ import { validBoardScore } from '../chess/engineScore.js';
 import { configuredLocalFingerprint, type EngineMultiEval } from '../chess/stockfish.js';
 import { sameLocalIdentity, reusableLocalIdentity } from '../chess/localEngineIdentity.js';
 import { AD_HOC_OPTIONS, adHocProvenance, reusableAdHoc, type AdHocProvenance } from '../chess/adHocProvenance.js';
-import { AnalysisAdmission, AnalysisResultCache, stopEngineOnAbort } from '../chess/analysisAgentWork.js';
+import { ownerAnalysisAdmission, AnalysisResultCache, stopEngineOnAbort } from '../chess/analysisAgentWork.js';
 import { scoreVariationMove, VariationScoringError, type VariationMoveQuality } from '../chess/variationScoring.js';
 import {
   classifyByWpDrop, refineClassification, normalizeEval, cpToWinPct,
@@ -44,16 +44,12 @@ const schema = z.object({
 // One active compute job per owner across full game, position and
 // variation, independent of browser/MCP credential. Two shared HTTP slots;
 // no queue of stale navigation requests. Native child budget remains separate.
-const inflight = new Set<number>();
-const engineSlots = new AnalysisAdmission(2);
 // Reserve synchronously before any awaited admission. The optional shared
 // ticket spans the whole request, while the native child row independently
 // stays charged until observed exit even if teardown times out.
 async function acquireHttpWork(owner:number,guard:ReturnType<typeof mcpComputeGuard>){
-  if(inflight.has(owner))return null;
-  const local=engineSlots.tryAcquire();
+  const local=ownerAnalysisAdmission.tryAcquire(owner);
   if(!local)return null;
-  inflight.add(owner);
   let shared:Awaited<ReturnType<typeof acquireSharedHttpAnalysis>>;
   let success=false;
   try{
@@ -64,10 +60,10 @@ async function acquireHttpWork(owner:number,guard:ReturnType<typeof mcpComputeGu
     success=true;
     return {
       async run<T>(work:()=>T):Promise<Awaited<T>>{return await withEngineOwner(db.name,owner,work,shared?.token);},
-      release(){try{shared?.release();}finally{inflight.delete(owner);local();}}
+      release(){try{shared?.release();}finally{local();}}
     };
   }finally{
-    if(!success){shared?.release();guard.close();inflight.delete(owner);local();}
+    if(!success){try{shared?.release();}finally{guard.close();local();}}
   }
 }
 
@@ -156,7 +152,7 @@ router.post('/', async (c) => {
   const sourceCurrent=(epoch:number)=>!!db.prepare(`SELECT 1 FROM games
     WHERE id=? AND user_id=? AND source_revision=? AND analysis_epoch=?`)
     .get(game_id,user.id,game.source_revision,epoch);
-  if (inflight.has(user.id)) return c.json({ error: guard.protectedRequest?'mcp_compute_busy':'already_analyzing' }, 429);
+  if (ownerAnalysisAdmission.hasOwner(user.id)) return c.json({ error: guard.protectedRequest?'mcp_compute_busy':'already_analyzing' }, 429);
 
   if (!force && existing && existing.depth >= depth) {
     const admitted = admitStoredAnalysis(game, existing);
@@ -269,7 +265,7 @@ router.post('/position', async (c) => {
     const issue = guard.check();
     return issue ? c.json({ error: issue }, mcpComputeStatus(issue)) : c.json(cached);
   }
-  if (inflight.has(user.id)) return c.json({ error: guard.protectedRequest?'mcp_compute_busy':'already_analyzing' }, 429);
+  if (ownerAnalysisAdmission.hasOwner(user.id)) return c.json({ error: guard.protectedRequest?'mcp_compute_busy':'already_analyzing' }, 429);
   let admission:Awaited<ReturnType<typeof acquireHttpWork>>;
   try{admission=await acquireHttpWork(user.id,guard);}
   catch{const issue=guard.check();return issue?c.json({error:issue},mcpComputeStatus(issue)):c.json({error:'engine_error'},503);}
@@ -384,7 +380,7 @@ router.post('/variation-move', async (c) => {
     if(guard.signal.aborted)return c.json({error:'analysis_cancelled'},503);
     return c.json({quality:{...cached,score_perspective:'white'}});
   }
-  if (inflight.has(user.id)) return c.json({ error: guard.protectedRequest?'mcp_compute_busy':'already_analyzing' }, 429);
+  if (ownerAnalysisAdmission.hasOwner(user.id)) return c.json({ error: guard.protectedRequest?'mcp_compute_busy':'already_analyzing' }, 429);
   const signal = guard.signal;
   if (signal.aborted) return c.json({ error: 'analysis_cancelled' }, 503);
   let admission:Awaited<ReturnType<typeof acquireHttpWork>>;

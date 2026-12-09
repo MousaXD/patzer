@@ -33,6 +33,32 @@ const saveSchema=z.union([
   z.object(step).strict(),
 ]);
 
+// Exact acknowledgement lookup, not a write or lesson-credit claim. Use the
+// same immutable receipt as POST replay and validate the stored envelope.
+const receiptQuery=z.object({owner_id:z.coerce.number().int().positive().safe(),account_created_at:z.string().min(1).max(128),
+  lesson_id:z.string().max(40).regex(LESSON_ID),operation_id:z.string().uuid(),request_hash:z.string().regex(/^[a-f0-9]{64}$/)}).strict();
+const storedAck=z.object({owner_id:z.number().int().positive(),operation_id:z.string().uuid(),verification:z.literal('self_reported'),stars_gained:z.number().int().min(0).max(3),
+  progress:z.object({lesson_id:z.string().regex(LESSON_ID),revision:z.number().int().positive().safe(),step:z.number().int().min(0).max(MAX_STEPS),flawed:z.number().int().min(0).max(MAX_STEPS),stars:z.number().int().min(0).max(3),completed_at:z.string().nullable(),updated_at:z.string()}).strict()}).strict();
+router.get('/receipts',c=>{
+  c.header('Cache-Control','private, no-store');
+  const parsed=receiptQuery.safeParse(Object.fromEntries(new URL(c.req.url).searchParams));
+  if(!parsed.success)return c.json({error:'invalid_input'},400);
+  const me=c.get('user'),q=parsed.data;
+  if(q.owner_id!==me.id||q.account_created_at!==me.created_at)return c.json({error:'account_changed'},409);
+  return db.transaction(()=>{
+    const cookie=c.get('authenticatedCookie');
+    if(!cookie||!sessionBelongsTo(cookie,me.id))return c.json({error:'session_revoked'},409);
+    const row=db.prepare('SELECT lesson_id,request_hash,response_json FROM learn_save_receipts WHERE user_id=? AND operation_id=?').get(me.id,q.operation_id) as {lesson_id:string;request_hash:string;response_json:string}|undefined;
+    if(!row)return c.json({error:'receipt_not_found'},404);
+    if(row.lesson_id!==q.lesson_id||row.request_hash!==q.request_hash)return c.json({error:'operation_conflict'},409);
+    let value:unknown;
+    try{value=JSON.parse(row.response_json);}catch{return c.json({error:'invalid_receipt'},422);}
+    const ack=storedAck.safeParse(value);
+    if(!ack.success||ack.data.owner_id!==me.id||ack.data.operation_id!==q.operation_id||ack.data.progress.lesson_id!==q.lesson_id||ack.data.progress.flawed>ack.data.progress.step||ack.data.stars_gained>ack.data.progress.stars)return c.json({error:'invalid_receipt'},422);
+    return c.json(ack.data);
+  })();
+});
+
 router.post('/:lesson', async (c) => {
   const me = c.get('user');
   const lesson = c.req.param('lesson');

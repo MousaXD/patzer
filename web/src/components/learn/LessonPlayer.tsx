@@ -19,7 +19,7 @@ import { LogoMark } from '../Logo';
 import LessonIcon, { PieceIcon } from './LessonIcon';
 import { api } from '../../api';
 import { operationId } from '../../lib/operationId';
-import {restoreLessonCommand,retainLessonCommand,clearLessonCommand,type LessonResult as Result,type LessonCommand as Command,type LessonScope} from '../../learn/lessonRecovery';
+import {restoreLessonCommand,retainLessonCommand,clearLessonCommand,lessonReceiptHash,type LessonResult as Result,type LessonCommand as Command,type LessonScope} from '../../learn/lessonRecovery';
 import { invalidateLearningProjections } from '../../lib/learningQueries';
 import { useAuth } from '../../state/auth';
 import i18n from '../../i18n';
@@ -271,6 +271,7 @@ export default function LessonPlayer({ refInfo, resume, revision=0, totalStars, 
   const [volatile,setVolatile]=useState(false);
   const [saveStatus, setSaveStatus] = useState<ProgressSaveStatus>(recovered?'error':'idle');
   const [saveError,setSaveError]=useState('');
+  const [receiptCheck,setReceiptCheck]=useState<'idle'|'missing'|'unavailable'|'error'>('idle');
   const [reloading,setReloading]=useState(false);
   const [queueGeneration,setQueueGeneration]=useState(0);
   const [gained,setGained]=useState<number|null>(null);
@@ -345,15 +346,21 @@ export default function LessonPlayer({ refInfo, resume, revision=0, totalStars, 
   // progress may already exist. Retry exactly, then read current progress.
   // Do not celebrate the historical receipt as a new star award.
   const recovering=useRef(false);
-  async function reloadLesson(retryRecovered=false){
+  async function reloadLesson(retryRecovered=false,readOnly=false){
     if(recovering.current||reloading||!stillOwner()||owner==null)return;
     const queue=savesRef.current;
     const pending=recovered??dispatched.current;
-    recovering.current=true;setReloading(true);
+    recovering.current=true;setReloading(true);setReceiptCheck('idle');
     try{
       let floor=Math.max(progressRevision.current,pending?.revision??0);
       if(retryRecovered&&recovered){
-        const ack=await api.post<Ack>('/api/learn/'+lesson.id,recovered);
+        let ack:Ack;
+        if(readOnly){
+          if(!scope)throw Error('account_changed');
+          const hash=await lessonReceiptHash(scope.lesson,recovered);
+          if(!stillOwner()||queue!==savesRef.current)return;
+          ack=await api.get<Ack>('/api/learn/receipts?'+new URLSearchParams({owner_id:String(scope.owner),account_created_at:scope.incarnation,lesson_id:scope.lesson,operation_id:recovered.operation_id,request_hash:hash}));
+        }else ack=await api.post<Ack>('/api/learn/'+lesson.id,recovered);
         if(!stillOwner()||queue!==savesRef.current)return;
         floor=Math.max(floor,validateAck(ack,recovered).revision);
         progressRevision.current=floor;
@@ -386,7 +393,10 @@ export default function LessonPlayer({ refInfo, resume, revision=0, totalStars, 
         const message=error instanceof Error?error.message:'save_failed';
         // Keep a restored exact retry available even if the current GET
         // fails; a definitive POST conflict must use explicit discard.
-        if(retryRecovered)setSaveError(message);
+        if(readOnly){
+          if(message==='operation_conflict')setSaveError(message);
+          else setReceiptCheck(message==='receipt_not_found'?'missing':message==='secure_hash_unavailable'?'unavailable':'error');
+        }else if(retryRecovered)setSaveError(message);
         else if(!recovered)setSaveError('stale_lesson');
       }
     }finally{recovering.current=false;if(stillOwner()&&queue===savesRef.current)setReloading(false);}
@@ -500,6 +510,8 @@ export default function LessonPlayer({ refInfo, resume, revision=0, totalStars, 
         {conflict?t('learn.reloadProgress',{defaultValue:'Discard unsaved run and load saved progress'}):t('learn.retrySave',{defaultValue:'Retry saving'})}
       </button>
       {recovered&&!conflict&&<button type="button" disabled={reloading} onClick={()=>void reloadLesson()} className="btn-secondary min-h-11 text-sm">{t('learn.reloadProgress',{defaultValue:'Discard unsaved run and load saved progress'})}</button>}
+      {recovered&&!conflict&&<button type="button" disabled={reloading} onClick={()=>void reloadLesson(true,true)} className="btn-secondary min-h-11 text-sm">{t('train.puzzles.receiptCheck',{defaultValue:'Check original server receipt (read only)'})}</button>}
+      {receiptCheck!=='idle'&&<p className="w-full text-xs" role="status">{receiptCheck==='missing'?t('train.puzzles.receiptNotFound',{defaultValue:'No committed receipt exists for that exact operation ID. Nothing was sent. You may deliberately retry the original request or continue without confirmation.'}):receiptCheck==='unavailable'?t('train.puzzles.receiptHashUnavailable',{defaultValue:'Secure receipt comparison is unavailable in this browser. The original retry is still available; no request was sent.'}):t('train.puzzles.receiptCheckFailed',{defaultValue:'Could not verify the committed receipt. Nothing was sent; the original retry is still preserved.'})}</p>}
     </div>
   ) : finished && saveStatus === 'saving' ? (
     <div role="status" className="mx-auto mb-3 w-full max-w-[980px] text-center text-xs text-chesscom-500">

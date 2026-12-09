@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { AnalysisAdmission, AnalysisResultCache, BoundedAnalysisQueue, stopEngineOnAbort } from '../src/chess/analysisAgentWork.js';
+import { OwnerAnalysisAdmission, AnalysisAdmission, AnalysisResultCache, BoundedAnalysisQueue, stopEngineOnAbort } from '../src/chess/analysisAgentWork.js';
 
 describe('analysis-agent engine admission', () => {
   it('never exceeds the global slot count and releases exactly once', () => {
@@ -108,5 +108,17 @@ describe('live queue authority cancellation',()=>{
     await first;await cancelled;await sealed;
     expect(queue.inUse).toBe(0);
     expect(queue.tryRun(async()=>1)).toBeNull();
+  });
+});
+
+describe('cross-surface owner admission',()=>{
+  it('reserves interactive capacity, fences both game owners and never queues stale work',()=>{
+    const slots=new OwnerAnalysisAdmission(2);
+    const durable=slots.tryAcquire([1,2],'background')!;expect(durable).toBeTypeOf('function');
+    expect(slots.tryAcquire(2)).toBeNull();expect(slots.tryAcquire(3,'background')).toBeNull();
+    const review=slots.tryAcquire(3)!;expect(review).toBeTypeOf('function');expect(slots.tryAcquire(4)).toBeNull();
+    review();review();expect(slots.inUse).toBe(1);
+    const train=slots.tryAcquire(4)!;expect(train).toBeTypeOf('function');
+    durable();train();expect(slots.inUse).toBe(0);expect(slots.hasOwner(2)).toBe(false);
   });
 });

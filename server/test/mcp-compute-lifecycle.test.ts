@@ -82,6 +82,26 @@ function deferredEngine() {
 }
 const position = { fen: new Chess().fen(), purpose: 'study', depth: 8, lines: 1 };
 describe('MCP engine request lifecycle', () => {
+  it('shares owner admission with other application analysis surfaces, including cancellation',async()=>{
+    const {runOwnerAnalysis}=await import('../src/chess/engineProcessBudget.js');
+    const {ownerAnalysisAdmission}=await import('../src/chess/analysisAgentWork.js');
+    const g=issue();const controller=new AbortController();
+    let finish!:()=>void;let entered!:()=>void;
+    const started=new Promise<void>(resolve=>{entered=resolve;});
+    const work=runOwnerAnalysis(db.name,1,async()=>{entered();await new Promise<void>(resolve=>{finish=resolve;});},controller.signal);
+    const completion=expect(work).rejects.toThrow();
+    try{
+      await started;expect(ownerAnalysisAdmission.inUse).toBe(1);
+      const busy=await request('/api/analyze/position',position,g.grant);expect(busy.status).toBe(429);expect(create).not.toHaveBeenCalled();
+      controller.abort();
+      expect(ownerAnalysisAdmission.hasOwner(1)).toBe(true);
+      const stillBusy=await request('/api/analyze/position',position,g.grant);expect(stillBusy.status).toBe(429);
+      expect(await runOwnerAnalysis(db.name,2,async()=>42)).toBe(42);
+    }finally{finish?.();await completion;}
+    expect(ownerAnalysisAdmission.inUse).toBe(0);
+    const job=deferredEngine();const response=request('/api/analyze/position',position,g.grant);await job.searching;
+    job.finish(score);expect((await response).status).toBe(200);
+  });
   it('cancels an in-flight position search when the grant is revoked', async () => {
     const g = issue();
     const job = deferredEngine();

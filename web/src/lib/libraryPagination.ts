@@ -8,10 +8,11 @@ export type LibraryPageRequest={offset:number;limit:number;cursor?:string};
 type Edge={previous:LibraryPageRequest;next:LibraryPageRequest};
 export type LibraryTrail={edges:Record<number,Edge>;highWater:number};
 export const emptyLibraryTrail=():LibraryTrail=>({edges:{},highWater:0});
+type LibraryPage={games:readonly {id:number}[];total:number;offset?:number;has_more?:boolean;next_cursor?:string|null};
 export function sameLibraryRequest(a:LibraryPageRequest|undefined,b:LibraryPageRequest|undefined){
   return !!a&&!!b&&a.offset===b.offset&&a.limit===b.limit&&a.cursor===b.cursor;
 }
-export function nextLibraryRequest(page:{games:unknown[];total:number;offset?:number;has_more?:boolean;next_cursor?:string|null},request:LibraryPageRequest):LibraryPageRequest|undefined{
+export function nextLibraryRequest(page:{games:readonly unknown[];total:number;offset?:number;has_more?:boolean;next_cursor?:string|null},request:LibraryPageRequest):LibraryPageRequest|undefined{
   if(typeof page.has_more==='boolean'){
     if(!page.has_more||!page.games.length)return undefined;
     const offset=(page.next_cursor?request.offset:page.offset??request.offset)+page.games.length;
@@ -24,6 +25,31 @@ export function nextLibraryRequest(page:{games:unknown[];total:number;offset?:nu
 export function previousLibraryRequest(trail:LibraryTrail,first:LibraryPageRequest){
   const edge=trail.edges[first.offset];
   return edge&&sameLibraryRequest(edge.next,first)?edge.previous:undefined;
+}
+/** A cursor window must be an uninterrupted chain of the exact requests that
+ * produced its pages. Concurrent deletes/imports can change that chain while
+ * React Query refetches or restores a bounded window. Reject mixed epochs and
+ * repeated IDs rather than silently mounting a plausible but wrong group. */
+export function coherentLibraryWindow(pages:readonly LibraryPage[],requests:readonly LibraryPageRequest[]):boolean{
+  if(!pages.length||pages.length!==requests.length)return false;
+  if(typeof pages[0]?.has_more!=='boolean')return true; // legacy cumulative-limit API
+  const seen=new Set<number>();
+  for(let i=0;i<pages.length;i++){
+    const page=pages[i]!,request=requests[i]!;
+    if(typeof page.has_more!=='boolean'||!Array.isArray(page.games)||
+      !Number.isSafeInteger(page.total)||page.total<0||
+      !Number.isSafeInteger(request.offset)||request.offset<0||
+      request.limit!==LIBRARY_PAGE_SIZE||
+      (!request.cursor&&page.offset!=null&&page.offset!==request.offset)||
+      (request.cursor&&page.has_more&&!page.next_cursor))return false;
+    for(const game of page.games){
+      if(!game||!Number.isSafeInteger(game.id)||game.id<=0||seen.has(game.id))return false;
+      seen.add(game.id);
+    }
+    if(i>0&&!sameLibraryRequest(nextLibraryRequest(pages[i-1]!,requests[i-1]!),request))return false;
+    if(page.has_more&&!nextLibraryRequest(page,request))return false;
+  }
+  return true;
 }
 export function recordLibraryPage(trail:LibraryTrail,request:LibraryPageRequest,next:LibraryPageRequest|undefined,count:number,backward:boolean):LibraryTrail{
   if(!Number.isSafeInteger(count)||count<0)return trail;

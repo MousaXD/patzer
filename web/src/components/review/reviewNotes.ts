@@ -15,13 +15,14 @@ export type NoteSnapshot = { notes: string; revision: number };
  * this tab until the server acknowledges it. The revision is required so a
  * recovered draft never silently overwrites a newer edit from another tab. */
 export type RecoverableReviewNoteDraft = { base: NoteSnapshot; draft: string };
-const DRAFT_VERSION = 1;
-const DRAFT_PREFIX = 'review:notes-draft:v1:';
+const DRAFT_VERSION = 2;
+const DRAFT_PREFIX = 'review:notes-draft:v2:';
+export type ReviewNoteOwner = { id:number; created_at:string } | undefined;
 
-function draftKey(accountId: number | undefined, gameId: number): string | null {
-  if (!Number.isSafeInteger(accountId) || (accountId ?? 0) < 1 ||
+function draftKey(owner: ReviewNoteOwner, gameId: number): string | null {
+  if (!owner || !Number.isSafeInteger(owner.id) || owner.id < 1 || typeof owner.created_at !== 'string' || !owner.created_at ||
       !Number.isSafeInteger(gameId) || gameId < 1) return null;
-  return `${DRAFT_PREFIX}${accountId}:${gameId}`;
+  return `${DRAFT_PREFIX}${JSON.stringify([owner.id,owner.created_at,gameId])}`;
 }
 
 function validSnapshot(value: unknown): value is NoteSnapshot {
@@ -31,8 +32,8 @@ function validSnapshot(value: unknown): value is NoteSnapshot {
     Number.isSafeInteger(v.revision) && v.revision! >= -1;
 }
 
-export function readReviewNoteDraft(accountId: number | undefined, gameId: number): RecoverableReviewNoteDraft | null {
-  const key = draftKey(accountId, gameId);
+export function readReviewNoteDraft(owner: ReviewNoteOwner, gameId: number): RecoverableReviewNoteDraft | null {
+  const key = draftKey(owner, gameId);
   if (!key) return null;
   try {
     const raw = sessionStorage.getItem(key);
@@ -46,8 +47,8 @@ export function readReviewNoteDraft(accountId: number | undefined, gameId: numbe
   } catch { return null; } // Private/disabled browser storage must not block the editor.
 }
 
-export function writeReviewNoteDraft(accountId: number | undefined, gameId: number, value: RecoverableReviewNoteDraft | null) {
-  const key = draftKey(accountId, gameId);
+export function writeReviewNoteDraft(owner: ReviewNoteOwner, gameId: number, value: RecoverableReviewNoteDraft | null) {
+  const key = draftKey(owner, gameId);
   if (!key) return;
   try {
     if (!value || value.draft === value.base.notes) sessionStorage.removeItem(key);
@@ -57,14 +58,14 @@ export function writeReviewNoteDraft(accountId: number | undefined, gameId: numb
 }
 
 export function recoverReviewNoteDraft(
-  accountId: number | undefined, gameId: number, current: NoteSnapshot,
+  owner: ReviewNoteOwner, gameId: number, current: NoteSnapshot,
 ): { draft: string; base: NoteSnapshot | null; conflict: NoteSnapshot | null; recovered: boolean } {
-  const stored = readReviewNoteDraft(accountId, gameId);
+  const stored = readReviewNoteDraft(owner, gameId);
   if (!stored) return { draft: current.notes, base: null, conflict: null, recovered: false };
   // A pending save may have succeeded immediately before a reload. Never
   // re-offer a draft that is already the server's acknowledged text.
   if (stored.draft === current.notes) {
-    writeReviewNoteDraft(accountId, gameId, null);
+    writeReviewNoteDraft(owner, gameId, null);
     return { draft: current.notes, base: null, conflict: null, recovered: false };
   }
   const changed = current.revision !== stored.base.revision || current.notes !== stored.base.notes;

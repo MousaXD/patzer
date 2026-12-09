@@ -487,6 +487,8 @@ describe('platform API with 1,200 isolated synthetic games plus another user', (
       expect(read()).toEqual(winner);
       expect((await save(a,'unversioned')).status).toBe(409);
       expect((await save(a,'wrong owner',winner.notes_revision,1)).status).toBe(404);
+      const staleIncarnation=await gamesRoute.request(`/${id}/notes`,{method:'PATCH',headers:{Cookie:a,'Content-Type':'application/json'},body:JSON.stringify({notes:'wrong incarnation',expected_revision:winner.notes_revision,owner_id:3,account_created_at:'old-account'})});
+      expect(staleIncarnation.status).toBe(404);expect(await staleIncarnation.json()).toEqual({error:'not_found'});
       const foreign=await save(cookie,'foreign',winner.notes_revision,1);
       expect(foreign.status).toBe(404); expect(await foreign.json()).toEqual({error:'not_found'});
       expect(read()).toEqual(winner);
@@ -706,6 +708,7 @@ describe('platform backend edge-case protection', () => {
     expect(data.move_quality.counts.blunder).toBe(0);
     expect(data.accuracy_trend).toEqual([]);
     expect(data.phase_accuracy.opening).toBe(0);
+    expect(data).toMatchObject({phase_measurements:{version:1,unit:"percent",phases:{opening:{samples:0,accuracy:null}}}});
   });
 });
 

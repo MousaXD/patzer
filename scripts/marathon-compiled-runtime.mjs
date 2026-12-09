@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createServer } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
 import {databaseSnapshot} from './database-snapshot.mjs';
 
@@ -34,10 +34,12 @@ const sessionSecret='synthetic-session-secret-'+marker;
 const cookieValues=[];
 let output='',overflow=false,closed=false,child;
 let db;
-try{
+const request=(path,options={})=>fetch(base+path,{...options,redirect:'manual',signal:AbortSignal.timeout(5000)});
+async function boot(database){
+  closed=false;
   child=spawn(process.execPath,['server/dist/index.js'],{
     cwd:root,env:{
-      PATH:process.env.PATH,HOME:scratch,NODE_ENV:'production',HOST:'127.0.0.1',PORT:String(port),DB_PATH:dbPath,
+      PATH:process.env.PATH,HOME:scratch,NODE_ENV:'production',HOST:'127.0.0.1',PORT:String(port),DB_PATH:database,
       SESSION_SECRET:sessionSecret,COOKIE_SECURE:'true',TRUST_PROXY:'false',UPDATE_CHECK:'0',CHESSCOM_SYNC_MINUTES:'0',
       OIDC_ISSUER:'',OIDC_CLIENT_ID:'',ENGINE_BACKEND:'local',
     },stdio:['ignore','pipe','pipe'],
@@ -47,13 +49,18 @@ try{
     if(output.length+chunk.length>256*1024){overflow=true;return;}
     output+=chunk.toString();
   });
-  const request=(path,options={})=>fetch(base+path,{...options,redirect:'manual',signal:AbortSignal.timeout(5000)});
   let ready=false;
   for(let i=0;i<80&&!closed;i++){
     try{const health=await request('/api/health');if(health.ok&&(await health.json()).ok){ready=true;break;}}catch{}
     await delay(100);
   }
   assert(ready,'compiled server did not become ready');
+}
+async function stopFixture(){
+  if(child&&!closed){const exited=once(child,'exit');child.kill('SIGTERM');await exited;}
+}
+try{
+  await boot(dbPath);
   assert.equal((await (await request('/api/health')).json()).schema_revision,1);
   const html=await request('/');assert.equal(html.status,200);assert.match(await html.text(),/<html/i);
   const meta=await request('/api/meta');assert.equal(meta.status,200);assert.notEqual((await meta.json()).version,'unknown');
@@ -75,7 +82,7 @@ try{
   // This is a synthetic HTTP client, not evidence that a browser transports
   // a Secure cookie over a real TLS proxy.
   const me=await request('/api/auth/me',{headers:{Cookie:cookie}});
-  assert.equal(me.status,200);assert.equal((await me.json()).user.username,username);
+  assert.equal(me.status,200);const identity=(await me.json()).user;assert.equal(identity.username,username);
   const games=await request('/api/games?q='+encodeURIComponent(query),{headers:{Cookie:cookie}});
   assert.equal(games.status,200);assert.deepEqual((await games.json()).games,[]);
   const csrf=await request('/api/auth/logout',{method:'POST',headers:{Cookie:cookie}});
@@ -88,6 +95,13 @@ try{
   assert.equal(unknown.status,403);await unknown.text();
   const fallbackPage=await request('/'+fallback);
   assert.equal(fallbackPage.status,200);await fallbackPage.text();
+  const lessonCommand={owner_id:identity.id,revision:0,operation_id:randomUUID(),stars:2};
+  const lessonSave=await request('/api/learn/board',{method:'POST',headers:{...json,Cookie:cookie},body:JSON.stringify(lessonCommand)});
+  assert.equal(lessonSave.status,200);const lessonAck=await lessonSave.json();
+  const receiptHash=createHash('sha256').update(JSON.stringify(['board',lessonCommand])).digest('hex');
+  const receiptQuery=new URLSearchParams({owner_id:String(identity.id),account_created_at:identity.created_at,lesson_id:'board',operation_id:lessonCommand.operation_id,request_hash:receiptHash});
+  const receipt=await request('/api/learn/receipts?'+receiptQuery,{headers:{Cookie:cookie}});
+  assert.equal(receipt.status,200);assert.deepEqual(await receipt.json(),lessonAck);
   const backupPath=join(scratch,'backup.db'),restorePath=join(scratch,'restored.db');
   assert.equal((await databaseSnapshot('backup',dbPath,backupPath)).verified,true);
   const snapshot=await databaseSnapshot('restore',backupPath,restorePath);
@@ -97,6 +111,9 @@ try{
     assert.equal(restored.prepare('SELECT count(*) AS n FROM users').get().n,1);
     assert.equal(restored.prepare('SELECT username FROM users').get().username,username);
     assert.equal(restored.prepare('SELECT count(*) AS n FROM sessions').get().n,0);
+    const savedReceipt=restored.prepare('SELECT request_hash,response_json FROM learn_save_receipts WHERE user_id=? AND operation_id=?').get(identity.id,lessonCommand.operation_id);
+    assert.equal(savedReceipt.request_hash,receiptHash);assert.deepEqual(JSON.parse(savedReceipt.response_json),lessonAck);
+    assert.deepEqual(restored.prepare('SELECT revision,stars FROM learn_progress WHERE user_id=? AND lesson_id=?').get(identity.id,'board'),{revision:1,stars:2});
     assert.equal(restored.prepare('SELECT MAX(revision) AS revision FROM patzer_schema_migrations').get().revision,1);
     assert.deepEqual(restored.pragma('foreign_key_check'),[]);
     assert.equal(restored.pragma('integrity_check',{simple:true}),'ok');
@@ -117,24 +134,43 @@ try{
     assert.equal(backup.pragma('integrity_check',{simple:true}),'ok');
     assert.equal(backup.prepare('SELECT count(*) AS n FROM users').get().n,1);
   }finally{backup.close();}
+  // Boot the restored copy through the actual compiled app, with the same
+  // synthetic signing configuration. Restore must invalidate old sessions
+  // while preserving committed receipts for an explicitly reauthenticated owner.
+  await stopFixture();await boot(restorePath);
+  const oldSession=await request('/api/auth/me',{headers:{Cookie:cookie}});
+  assert.deepEqual(await oldSession.json(),{user:null});
+  assert.equal((await request('/api/learn/receipts?'+receiptQuery,{headers:{Cookie:cookie}})).status,401);
+  const fresh=await request('/api/auth/login',{method:'POST',headers:json,body:JSON.stringify({username,password})});
+  assert.equal(fresh.status,200);
+  const freshCookie=fresh.headers.getSetCookie().find(x=>x.startsWith('chess_session='))?.split(';')[0];
+  assert(freshCookie);cookieValues.push(freshCookie.slice(freshCookie.indexOf('=')+1));
+  const confirmed=await request('/api/learn/receipts?'+receiptQuery,{headers:{Cookie:freshCookie}});
+  assert.equal(confirmed.status,200);assert.deepEqual(await confirmed.json(),lessonAck);
+  const replay=await request('/api/learn/board',{method:'POST',headers:{...json,Cookie:freshCookie},body:JSON.stringify(lessonCommand)});
+  assert.equal(replay.status,200);assert.deepEqual(await replay.json(),lessonAck);
+  const restoredLive=new Database(restorePath,{readonly:true});
+  try{
+    assert.deepEqual(restoredLive.prepare('SELECT revision,stars FROM learn_progress WHERE user_id=? AND lesson_id=?').get(identity.id,'board'),{revision:1,stars:2});
+    assert.equal(restoredLive.prepare('SELECT count(*) AS n FROM learn_save_receipts WHERE user_id=?').get(identity.id).n,1);
+    assert.deepEqual(restoredLive.pragma('foreign_key_check'),[]);
+    assert.equal(restoredLive.pragma('integrity_check',{simple:true}),'ok');
+  }finally{restoredLive.close();}
   await delay(100);
   assert(!overflow,'log capture exceeded bound');
   assert(output.includes('[auth] login_failed reason=invalid_credentials'));
   assert(output.includes('[auth] login_ok user_id='));
   assert(/\[http\] GET \/api\/games 200 \d+ms/.test(output),"game search audit absent");
   assert(/\[http\] POST \/api\/\* 403 \d+ms/.test(output),"CSRF rejection log absent");
-  for(const value of [username,password,deniedName,query,fallback,authHeader,sentCookie,sessionSecret,...cookieValues]){
+  for(const value of [username,password,deniedName,query,fallback,authHeader,sentCookie,sessionSecret,lessonCommand.operation_id,receiptHash,...cookieValues]){
     assert(value&&!output.includes(value),'private synthetic value appeared in application logs');
   }
   console.log(JSON.stringify({status:'PASS',node:process.version,abi:process.versions.modules,sqlite,compiledBoot:true,
-    productionMode:true,login:true,logout:true,csrf:true,cors:true,secureCookieAttributes:true,walBackup:true,stagedRestore:true,restoredSessionsRevoked:true,
-    applicationLogPrivacy:true,capturedBytes:Buffer.byteLength(output),syntheticValuesChecked:8+cookieValues.length,
-    scope:'single loopback compiled process; no real TLS proxy, external provider, Docker or drain certification'}));
+    productionMode:true,login:true,logout:true,csrf:true,cors:true,secureCookieAttributes:true,walBackup:true,stagedRestore:true,restoredSessionsRevoked:true,restoredLessonReceiptPreserved:true,restoredBoot:true,receiptReplayIdempotent:true,
+    applicationLogPrivacy:true,capturedBytes:Buffer.byteLength(output),syntheticValuesChecked:10+cookieValues.length,
+    scope:'sequential disposable loopback compiled processes; no real TLS proxy, external provider, Docker or drain certification'}));
 }finally{
   db?.close();
-  if(child&&!closed){
-    const exited=once(child,'exit');child.kill('SIGTERM');
-    await exited;
-  }
+  await stopFixture();
   rmSync(scratch,{recursive:true,force:true});
 }

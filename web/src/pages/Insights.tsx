@@ -57,6 +57,7 @@ interface InsightsV2 {
   };
   phase_accuracy: { opening: number; middlegame: number; endgame: number };
   phase_samples?: { opening: number; middlegame: number; endgame: number };
+  phase_measurements?: {version:1;unit:"percent";denominator:"games_with_measured_player_phase";phases:Record<"opening"|"middlegame"|"endgame",{samples:number;accuracy:number|null}>};
   accuracy_trend: { t: string; acc: number; result: string | null }[];
   move_quality?: {
     counts: Record<string, number>;
@@ -147,7 +148,7 @@ export default function Insights() {
 
       {/* Phase accuracy + Time-class breakdown side-by-side */}
       <div className="grid gap-4 md:grid-cols-2">
-        {data.games_analyzed ? <PhaseAccuracyCard data={data.phase_accuracy} samples={data.phase_samples} /> : (
+        {data.games_analyzed ? <PhaseAccuracyCard data={data.phase_accuracy} samples={data.phase_samples} measurements={data.phase_measurements} /> : (
           <div className="card flex flex-col justify-center gap-2 p-4">
             <h2 className="text-sm font-semibold">Accuracy requires game analysis</h2>
             <p className="text-xs text-chesscom-500">Your results are already counted below. Analyze a game to unlock move-level accuracy and mistakes.</p>
@@ -347,10 +348,11 @@ function MoveQualityCard({ data }: { data: NonNullable<InsightsV2['move_quality'
 }
 
 /* ───── Phase accuracy ─────────────────────────────────────────────────── */
-function PhaseAccuracyCard({ data, samples }: {
-  data: InsightsV2['phase_accuracy']; samples?: InsightsV2['phase_samples'];
+function PhaseAccuracyCard({ data, samples, measurements }: {
+  data: InsightsV2['phase_accuracy']; samples?: InsightsV2['phase_samples']; measurements?:InsightsV2['phase_measurements'];
 }) {
   const { t } = useTranslation();
+  const phase=(key:"opening"|"middlegame"|"endgame")=>measurements?.version===1?measurements.phases[key]:{accuracy:data[key],samples:samples?.[key]??0};
   return (
     <section className="card p-4">
       <div className="mb-3 flex items-center gap-2">
@@ -358,18 +360,18 @@ function PhaseAccuracyCard({ data, samples }: {
         <h2 className="text-xs font-semibold uppercase tracking-wider text-chesscom-500">{t('insights.phaseAccuracy', { defaultValue: 'Phase accuracy' })}</h2>
       </div>
       <div className="grid grid-cols-3 gap-2">
-        <PhaseStat label={t('review.opening', { defaultValue: 'Opening' })} value={data.opening} samples={samples?.opening ?? 0} />
-        <PhaseStat label={t('review.middlegame', { defaultValue: 'Middlegame' })} value={data.middlegame} samples={samples?.middlegame ?? 0} />
-        <PhaseStat label={t('review.endgame', { defaultValue: 'Endgame' })} value={data.endgame} samples={samples?.endgame ?? 0} />
+        <PhaseStat label={t('review.opening', { defaultValue: 'Opening' })} value={phase("opening").accuracy} samples={phase("opening").samples} />
+        <PhaseStat label={t('review.middlegame', { defaultValue: 'Middlegame' })} value={phase("middlegame").accuracy} samples={phase("middlegame").samples} />
+        <PhaseStat label={t('review.endgame', { defaultValue: 'Endgame' })} value={phase("endgame").accuracy} samples={phase("endgame").samples} />
       </div>
       <p className="mt-3 text-xs text-chesscom-500">{t('insights.phaseCoverage', { defaultValue: 'Each score averages analyzed games with moves in that phase. A dash means there are no measured games for that phase.' })}</p>
     </section>
   );
 }
 
-function PhaseStat({ label, value, samples }: { label: string; value: number; samples: number }) {
+function PhaseStat({ label, value, samples }: { label: string; value: number|null; samples: number }) {
   const { t } = useTranslation();
-  const measured = samples > 0 && Number.isFinite(value);
+  const measured = samples > 0 && value!==null && Number.isFinite(value);
   const tone = !measured ? 'text-chesscom-400' : value >= 80 ? 'text-board-dark' : value >= 60 ? 'text-gold-600' : 'text-mistake';
   return (
     <div className="rounded-md bg-chesscom-50/70 px-3 py-3 text-center dark:bg-chesscom-900/40">

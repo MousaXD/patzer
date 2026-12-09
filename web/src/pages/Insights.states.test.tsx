@@ -93,6 +93,12 @@ describe('Insights data states', () => {
     expect(screen.getByText('6 legal standard-start replays · 0 excluded among games without a recorded custom start')).toBeTruthy();
     expect(screen.getByText('6 with stored ECO and known side · ECO is not a verified variation')).toBeTruthy();
   });
+  it('prefers nullable versioned phase measurements and renders a genuine measured zero',async()=>{
+    mocks.get.mockImplementation((url:string)=>Promise.resolve(url==='/api/achievements'?{achievements:[]}:{games_total:3,games_analyzed:3,personal_puzzle_positions:false,activity_heatmap:[],rating_trajectory:{},time_class_stats:{},opening_repertoire:[],mistake_taxonomy:{},accuracy_trend:[],phase_accuracy:{opening:99,middlegame:99,endgame:99},phase_samples:{opening:3,middlegame:3,endgame:3},phase_measurements:{version:1,unit:'percent',denominator:'games_with_measured_player_phase',phases:{opening:{samples:1,accuracy:0},middlegame:{samples:0,accuracy:null},endgame:{samples:2,accuracy:72.4}}}}));
+    mount();await screen.findByText('Phase accuracy');
+    const section=screen.getByText('Phase accuracy').closest('section')!;
+    expect(section.textContent).toContain('0.0%');expect(section.textContent).toContain('Not measured');expect(section.textContent).toContain('72.4%');expect(section.textContent).not.toContain('99.0%');
+  });
   it('opens general tactics rather than promising personal puzzles when analyzed games have no playable mistakes', async () => {
     mocks.get.mockImplementation((url: string) => {
       if (url === '/api/achievements') return Promise.resolve({ achievements: [] });
