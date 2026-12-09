@@ -1,24 +1,33 @@
-import {afterAll,beforeAll,beforeEach,describe,expect,it} from 'vitest';
+import {afterAll,beforeAll,beforeEach,describe,expect,it,vi} from 'vitest';
 import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import Database from 'better-sqlite3';
 import {acquireProviderImport,captureImportLink,claimAutomaticImport,finishAutomaticImport,
   failAutomaticImport,providerClaimCurrent,renewProviderImport,releaseProviderImport,
-  enqueueRecentImport,claimRecentImport,cancelRecentImport,recordProviderCooldown,providerCooling,
+  enqueueRecentImport as enqueue,claimRecentImport as claimRecent,cancelRecentImport,recordProviderCooldown,providerCooling,
   noteBackgroundDemand,backgroundYieldsToManual,recordProviderService,installProviderImportJobs,
-  providerLaneFree,readyManualOwner,backgroundOwnerEligible} from '../src/chess/providerImportJobs.js';
+  providerLaneFree,readyManualOwner,backgroundOwnerEligible,type ImportLink,type ProviderWaiterAuthority} from '../src/chess/providerImportJobs.js';
 
 const scratch=mkdtempSync(join(tmpdir(),'patzer-provider-claims-'));
 process.env.DB_PATH=join(scratch,'test.db');
 let db:Database.Database,other:Database.Database;
 const t=100_000;
+const authorities=new Map<number,ProviderWaiterAuthority>();
+function enqueueRecentImport(conn:Database.Database,link:ImportLink,at?:number,authority=authorities.get(link.owner)!){
+  return enqueue(conn,link,at,authority);
+}
+function claimRecentImport(conn:Database.Database,link:ImportLink,token:string,authority:()=>void,at?:number,alternate?: (link:ImportLink,now:number)=>boolean,binding=authorities.get(link.owner)!){
+  return claimRecent(conn,link,token,authority,at,alternate,binding);
+}
 beforeAll(async()=>{
   db=(await import('../src/db.js')).db;other=new Database(process.env.DB_PATH!);other.pragma('foreign_keys=ON');
+  const {createSession}=await import('../src/auth/sessions.js');
   for(const owner of [1,2,3]){
     db.prepare("INSERT INTO users(id,username,password_hash,role) VALUES(?,?,'unused','user')").run(owner,'provider'+owner);
     db.prepare('INSERT INTO profiles(user_id,display_name,chesscom_username,lichess_username) VALUES(?,?,?,?)')
       .run(owner,'Fixture','public'+owner,'lich'+owner);
+    authorities.set(owner,{kind:'session',session_token:createSession(owner).split('.')[0]!});
   }
 });
 beforeEach(()=>db.exec('DELETE FROM provider_import_leases; DELETE FROM automatic_import_jobs; DELETE FROM history_import_jobs; DELETE FROM provider_import_owner_service; DELETE FROM provider_import_turns; DELETE FROM provider_import_dispatch; DELETE FROM provider_import_waiters; DELETE FROM games;'));
@@ -196,4 +205,75 @@ describe('provider lane and durable recurring import',()=>{
     expect(()=>claimRecentImport(other,link,next.token,()=>{},t+1502)).toThrow('linked_account_changed');
     expect(db.prepare('SELECT COUNT(*) n FROM provider_import_leases').get()).toEqual({n:0});
   });
+  it('removes revoked and stale linked manual demand before its deadline without touching active provider leases',async()=>{
+    const {createSession}=await import('../src/auth/sessions.js');
+    const oldSession=createSession(1),replacement=createSession(1),second=createSession(2);
+    const link1=captureImportLink(db,1,'chesscom')!,link2=captureImportLink(other,2,'chesscom')!;
+    const one={kind:'session' as const,session_token:oldSession.split('.')[0]!};
+    const two={kind:'session' as const,session_token:second.split('.')[0]!};
+    const nextAuthority={kind:'session' as const,session_token:replacement.split('.')[0]!};
+    const a=enqueueRecentImport(db,link1,t,one)!;
+    const b=enqueueRecentImport(other,link2,t+1,two)!;
+    const read=()=>other.transaction(()=>readyManualOwner(other,'chesscom',t+2)).immediate();
+    expect(read()).toBe(1);
+    // A second connection revokes the exact origin. The replacement live
+    // session for the same owner does not make the old waiter authorized.
+    other.prepare('DELETE FROM sessions WHERE token=?').run(one.session_token);
+    expect(read()).toBe(2);
+    const fresh=enqueueRecentImport(db,link1,t+3,nextAuthority)!;
+    expect(fresh).not.toBeNull();
+    expect(fresh.token).not.toBe(a.token);
+    expect(claimRecentImport(other,link2,b.token,()=>{},t+4,undefined,two)?.owner).toBe(2);
+    const active=other.prepare('SELECT * FROM provider_import_leases').all();
+    db.exec("UPDATE profiles SET chesscom_username='different' WHERE user_id=1; UPDATE profiles SET chesscom_username='public1' WHERE user_id=1");
+    // The opposite provider's owner turn must not be blocked by an
+    // abandoned stale manual waiter; no provider lease is released.
+    expect(other.transaction(()=>readyManualOwner(other,'chesscom',t+5)).immediate()).toBeUndefined();
+    const newer=captureImportLink(db,1,'chesscom')!;
+    const replacementTicket=enqueueRecentImport(db,newer,t+6,nextAuthority);
+    expect(replacementTicket).not.toBeNull();
+    cancelRecentImport(db,fresh.token);
+    expect(db.prepare('SELECT token FROM provider_import_waiters WHERE owner_id=1').get()).toEqual({token:replacementTicket!.token});
+    expect(other.prepare('SELECT * FROM provider_import_leases').all()).toEqual(active);
+  });
+
+  it('binds admission to the exact originating live session, grant and link',async()=>{
+    const {createSession}=await import('../src/auth/sessions.js');
+    const {issueImportGrant}=await import('../src/mcp/grants.js');
+    const link=captureImportLink(db,1,'chesscom')!;
+    const signed=createSession(1),alternate=createSession(1);
+    const original={kind:'session' as const,session_token:signed.split('.')[0]!};
+    const replacement={kind:'session' as const,session_token:alternate.split('.')[0]!};
+    const head=enqueueRecentImport(db,link,t,original)!;
+    expect(claimRecentImport(other,link,head.token,()=>{},t+1,undefined,replacement)).toBeNull();
+    expect(db.prepare('SELECT token FROM provider_import_waiters').get()).toEqual({token:head.token});
+    other.prepare("UPDATE sessions SET last_active_at=datetime('now','-8 days') WHERE token=?").run(original.session_token);
+    expect(other.transaction(()=>readyManualOwner(other,'chesscom',t+2)).immediate()).toBeUndefined();
+    expect(enqueueRecentImport(db,link,t+3,original)).toBeNull();
+    expect(enqueueRecentImport(db,link,t+3,{kind:'session',session_token:createSession(2).split('.')[0]!})).toBeNull();
+    vi.stubEnv('PATZER_LOCAL_MCP_IMPORTS','true');
+    try{
+      const grant=issueImportGrant(alternate,1,3600,'chesscom')!;
+      expect(grant).toBeTruthy();
+      const binding={kind:'grant' as const,grant_id:grant.id};
+      expect(enqueueRecentImport(db,captureImportLink(db,1,'lichess')!,t+4,binding)).toBeNull();
+      const ticket=enqueueRecentImport(db,link,t+4,binding)!;
+      expect(ticket).toBeTruthy();
+      expect(claimRecentImport(other,link,ticket.token,()=>{},t+5,undefined,replacement)).toBeNull();
+      expect(other.transaction(()=>readyManualOwner(other,'chesscom',t+6)).immediate()).toBe(1);
+      other.prepare('DELETE FROM mcp_import_grants WHERE id=?').run(grant.id);
+      expect(other.transaction(()=>readyManualOwner(other,'chesscom',t+7)).immediate()).toBeUndefined();
+      expect(claimRecentImport(db,link,ticket.token,()=>{},t+8,undefined,binding)).toBeNull();
+      expect(db.prepare('SELECT token FROM sessions WHERE token=?').get(replacement.session_token)).toBeTruthy();
+      expect(enqueueRecentImport(db,link,t+9,replacement)).toBeTruthy();
+    }finally{vi.unstubAllEnvs();}
+  });
+  it('retires legacy unbound waiters without inventing authority or touching provider service history',()=>{
+    db.prepare('INSERT INTO provider_import_waiters(owner_id,provider,token,deadline) VALUES(?,?,?,?)').run(1,'chesscom','old-fixture-waiter',t+1500);
+    const before=db.prepare('SELECT * FROM provider_import_owner_service').all();
+    expect(other.transaction(()=>readyManualOwner(other,'chesscom',t+1)).immediate()).toBeUndefined();
+    expect(db.prepare('SELECT COUNT(*) n FROM provider_import_waiters').get()).toEqual({n:0});
+    expect(db.prepare('SELECT * FROM provider_import_owner_service').all()).toEqual(before);
+  });
+
 });

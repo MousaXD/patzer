@@ -124,7 +124,7 @@ export function revokeReadGrant(ownerId: number, id: number): boolean {
 
 /** Validate without refreshing the browser's idle lifetime. The grant is
  * usable only while the original browser session remains valid. */
-export function readGrantUser(c: Context): { user: AuthedUser; scope: GrantScope; provider?: ImportProvider; learning_reads?:true } | null {
+export function readGrantUser(c: Context): { user: AuthedUser; scope: GrantScope; provider?: ImportProvider; import_grant_id?:number; learning_reads?:true } | null {
   const read = isGrantReadRoute(c.req.method, c.req.path);
   const compute = isGrantComputeRoute(c.req.method, c.req.path);
   const importing=isGrantImportRoute(c.req.method,c.req.path);
@@ -133,18 +133,18 @@ export function readGrantUser(c: Context): { user: AuthedUser; scope: GrantScope
   const raw = authorization?.match(/^Bearer (\S+)$/i)?.[1];
   if(raw && importTokenPattern.test(raw)) return db.transaction(()=>{
     if(!localImportEnabled() || !(importing || c.req.path==='/api/mcp-grants/identity' && c.req.method==='GET')) return null;
-    const row=db.prepare(`SELECT u.id,u.username,u.role,u.created_at,g.provider,g.linked_username,g.link_revision
+    const row=db.prepare(`SELECT u.id,u.username,u.role,u.created_at,g.provider,g.linked_username,g.link_revision,g.id AS import_grant_id
       FROM mcp_import_grants g JOIN sessions s ON s.token=g.session_token AND s.user_id=g.owner_id
       JOIN users u ON u.id=g.owner_id WHERE g.token_hash=?
       AND datetime(g.expires_at)>datetime('now') AND datetime(s.expires_at)>datetime('now')
       AND datetime(s.last_active_at)>datetime('now','-7 days')`).get(importDigest(raw)) as
-      (User & {provider:ImportProvider;linked_username:string;link_revision:number})|undefined;
+      (User & {provider:ImportProvider;linked_username:string;link_revision:number;import_grant_id:number})|undefined;
     if(!row || !['chesscom','lichess'].includes(row.provider) || (importing&&row.provider!==importProviderFor(c.req.path))) return null;
     const linked=linkedImportAccount(row.id,row.provider);
     if(!linked || linked.username!==row.linked_username || linked.revision!==row.link_revision) return null;
-    const {provider,linked_username,link_revision,...account}=row;
+    const {provider,linked_username,link_revision,import_grant_id,...account}=row;
     const profile=db.prepare('SELECT * FROM profiles WHERE user_id=?').get(row.id) as Profile|undefined;
-    return profile?{user:{...account,role:'user' as const,profile},scope:'local_public_imports' as const,provider}:null;
+    return profile?{user:{...account,role:'user' as const,profile},scope:'local_public_imports' as const,provider,import_grant_id}:null;
   })();
   if (!raw || !tokenPattern.test(raw)) return null;
   const user = db.prepare(`SELECT u.id, u.username, u.role, u.created_at, g.scope,g.learning_reads

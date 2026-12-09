@@ -7,6 +7,7 @@ import type {ImportPermit} from './importPermit.js';
 
 export type Provider='chesscom'|'lichess';
 export type ImportLink={owner:number;provider:Provider;username:string;revision:number};
+export type ProviderWaiterAuthority={kind:'session';session_token:string}|{kind:'grant';grant_id:number};
 export type ProviderClaim=ImportLink&{token:string};
 export type AutoImportClaim=ProviderClaim&{failures:number};
 const LEASE=60_000;
@@ -82,6 +83,14 @@ export function installProviderImportJobs(db:Database.Database){
     provider TEXT NOT NULL CHECK(provider IN ('chesscom','lichess')),
     token TEXT NOT NULL UNIQUE,deadline INTEGER NOT NULL
   );
+  -- Authority references are scheduling hints, never credentials to execute a request.
+  CREATE TABLE IF NOT EXISTS provider_import_waiter_bindings(
+    waiter_token TEXT PRIMARY KEY REFERENCES provider_import_waiters(token) ON DELETE CASCADE,
+    username TEXT NOT NULL,link_revision INTEGER NOT NULL,
+    session_token TEXT REFERENCES sessions(token) ON DELETE CASCADE,
+    grant_id INTEGER REFERENCES mcp_import_grants(id) ON DELETE CASCADE,
+    CHECK((session_token IS NOT NULL AND grant_id IS NULL) OR (session_token IS NULL AND grant_id IS NOT NULL))
+  );
   -- Scheduling hints only: a worker's policy does not authorize another
   -- worker to fetch, grant a lease, or prove that a process is alive.
   CREATE TABLE IF NOT EXISTS provider_automatic_workers(
@@ -109,8 +118,32 @@ export function noteBackgroundDemand(db:Database.Database,provider:Provider,read
   db.prepare(`INSERT INTO provider_import_dispatch(provider,background_until) VALUES(?,?)
     ON CONFLICT(provider) DO UPDATE SET background_until=MAX(background_until,excluded.background_until)`).run(provider,ready?now+10_000:0);
 }
+function waiterAuthorityCurrent(db:Database.Database,link:ImportLink,authority:ProviderWaiterAuthority){
+  if(!sameImportLink(db,link))return false;
+  if(authority.kind==='session')return !!db.prepare(`SELECT 1 FROM sessions WHERE token=? AND user_id=?
+    AND datetime(expires_at)>datetime('now') AND datetime(last_active_at)>datetime('now','-7 days')`)
+    .get(authority.session_token,link.owner);
+  return !!db.prepare(`SELECT 1 FROM mcp_import_grants g JOIN sessions s ON s.token=g.session_token AND s.user_id=g.owner_id
+    WHERE g.id=? AND g.owner_id=? AND g.provider=? AND g.linked_username=? AND g.link_revision=?
+    AND datetime(g.expires_at)>datetime('now') AND datetime(s.expires_at)>datetime('now')
+    AND datetime(s.last_active_at)>datetime('now','-7 days')`)
+    .get(authority.grant_id,link.owner,link.provider,link.username,link.revision);
+}
 function pruneWaiters(db:Database.Database,now:number){
+  if(!db.inTransaction)throw Error('provider_service_requires_transaction');
   db.prepare('DELETE FROM provider_import_waiters WHERE deadline<=?').run(now);
+  // At most 16 admitted waiters. Legacy unbound demand fails closed; a
+  // deleted credential cannot reserve another owner's service opportunity.
+  const rows=db.prepare(`SELECT w.token,w.owner_id,w.provider,b.username,b.link_revision,b.session_token,b.grant_id
+    FROM provider_import_waiters w LEFT JOIN provider_import_waiter_bindings b ON b.waiter_token=w.token`).all() as
+    {token:string;owner_id:number;provider:Provider;username:string|null;link_revision:number|null;session_token:string|null;grant_id:number|null}[];
+  for(const row of rows){
+    const authority:ProviderWaiterAuthority|null=row.session_token!==null?{kind:'session',session_token:row.session_token}:
+      row.grant_id!==null?{kind:'grant',grant_id:row.grant_id}:null;
+    if(!authority||row.username===null||row.link_revision===null||
+      !waiterAuthorityCurrent(db,{owner:row.owner_id,provider:row.provider,username:row.username,revision:row.link_revision},authority))
+      cancelRecentImport(db,row.token);
+  }
 }
 function compatibleWaiter(db:Database.Database,provider:Provider,now:number){
   return db.prepare(`SELECT w.token,w.owner_id FROM provider_import_waiters w WHERE w.provider=? AND w.deadline>?
@@ -130,6 +163,7 @@ export function providerLaneFree(db:Database.Database,provider:Provider,now:numb
  * owed background service cannot hold the other lane indefinitely. */
 export function readyManualOwner(db:Database.Database,provider:Provider,now:number){
   if(!db.inTransaction)throw Error('provider_service_requires_transaction');
+  pruneWaiters(db,now);
   if(!providerLaneFree(db,provider,now))return undefined;
   const lane=db.prepare('SELECT last_lane,background_until FROM provider_import_dispatch WHERE provider=?').get(provider) as {last_lane:string;background_until:number}|undefined;
   if(lane?.last_lane==='manual'&&lane.background_until>now)return undefined;
@@ -157,30 +191,36 @@ function recordOwnerService(db:Database.Database,link:ImportLink,now:number){
   db.prepare(`INSERT INTO provider_import_owner_turns VALUES(?,?) ON CONFLICT(owner_id)
     DO UPDATE SET last_provider=excluded.last_provider`).run(link.owner,link.provider);
 }
-export function enqueueRecentImport(db:Database.Database,link:ImportLink,at?:number){
+export function enqueueRecentImport(db:Database.Database,link:ImportLink,at:number|undefined,authority:ProviderWaiterAuthority){
   return db.transaction(()=>{
     const now=at??Date.now();
     if(!sameImportLink(db,link))throw Error('linked_account_changed');
     pruneWaiters(db,now);
+    if(!waiterAuthorityCurrent(db,link,authority))return null;
     if(providerCooling(db,link.provider,now)||db.prepare('SELECT 1 FROM provider_import_waiters WHERE owner_id=?').get(link.owner)
       ||db.prepare('SELECT 1 FROM provider_import_leases WHERE owner_id=? AND lease_until>?').get(link.owner,now)
       ||(db.prepare('SELECT COUNT(*) n FROM provider_import_waiters').get() as {n:number}).n>=16)return null;
     const token=randomUUID(),deadline=now+1500;
     db.prepare('INSERT INTO provider_import_waiters(owner_id,provider,token,deadline) VALUES(?,?,?,?)').run(link.owner,link.provider,token,deadline);
+    db.prepare('INSERT INTO provider_import_waiter_bindings VALUES(?,?,?,?,?)').run(token,link.username,link.revision,
+      authority.kind==='session'?authority.session_token:null,authority.kind==='grant'?authority.grant_id:null);
     return {token,deadline};
   }).immediate();
 }
 export function cancelRecentImport(db:Database.Database,token:string){
   db.prepare('DELETE FROM provider_import_waiters WHERE token=?').run(token);
 }
-export function claimRecentImport(db:Database.Database,link:ImportLink,token:string,authority:()=>void,at?:number,
-  alternateBackgroundReady?:(link:ImportLink,now:number)=>boolean){
+export function claimRecentImport(db:Database.Database,link:ImportLink,token:string,authority:()=>void,at:number|undefined,
+  alternateBackgroundReady:((link:ImportLink,now:number)=>boolean)|undefined,binding:ProviderWaiterAuthority){
   return db.transaction(()=>{
     const now=at??Date.now();
     authority();
     if(!sameImportLink(db,link))throw Error('linked_account_changed');
     pruneWaiters(db,now);
-    if(!db.prepare('SELECT 1 FROM provider_import_waiters WHERE token=? AND owner_id=? AND provider=?').get(token,link.owner,link.provider)
+    if(!db.prepare(`SELECT 1 FROM provider_import_waiters w JOIN provider_import_waiter_bindings b ON b.waiter_token=w.token
+      WHERE w.token=? AND w.owner_id=? AND w.provider=? AND b.username=? AND b.link_revision=?
+      AND b.session_token IS ? AND b.grant_id IS ?`).get(token,link.owner,link.provider,link.username,link.revision,
+        binding.kind==='session'?binding.session_token:null,binding.kind==='grant'?binding.grant_id:null)
       ||compatibleWaiter(db,link.provider,now)?.token!==token)return null;
     const lane=db.prepare('SELECT last_lane,background_until FROM provider_import_dispatch WHERE provider=?').get(link.provider) as {last_lane:string;background_until:number}|undefined;
     if(lane?.last_lane==='manual'&&lane.background_until>now)return null;

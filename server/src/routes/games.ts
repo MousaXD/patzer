@@ -6,8 +6,9 @@ import { db } from '../db.js';
 import { requireAuth } from '../auth/middleware.js';
 import { sessionBelongsTo } from '../auth/sessions.js';
 import { browserWorkGuard } from '../auth/browserWorkGuard.js';
-import { captureImportLink,enqueueRecentImport,claimRecentImport,cancelRecentImport,providerImportPermit,sameImportLink,type ImportLink } from '../chess/providerImportJobs.js';
+import { captureImportLink,enqueueRecentImport,claimRecentImport,cancelRecentImport,providerImportPermit,sameImportLink,type ImportLink,type ProviderWaiterAuthority } from '../chess/providerImportJobs.js';
 import type { Context } from 'hono';
+import { readGrantUser } from '../mcp/grants.js';
 import { mcpImportPermit } from '../mcp/importPolicy.js';
 import { getPlayer } from '../chess/chesscom.js';
 import { importChessComGames } from '../chess/chesscomImport.js';
@@ -403,7 +404,18 @@ async function requestImportPermit(c:Context,link:ImportLink,username:string){
   try{
     authority();
     guard?.start();
-    const waiter=enqueueRecentImport(db,link);
+    let binding:ProviderWaiterAuthority;
+    if(c.get('grantScope')==='local_public_imports'){
+      const grant=readGrantUser(c);
+      if(!grant||grant.scope!=='local_public_imports'||grant.user.id!==link.owner||grant.provider!==link.provider||!grant.import_grant_id)
+        throw Error('mcp_import_revoked');
+      binding={kind:'grant',grant_id:grant.import_grant_id};
+    }else{
+      const cookie=c.get('authenticatedCookie');
+      if(!cookie||!sessionBelongsTo(cookie,link.owner))throw Error('analysis_session_revoked');
+      binding={kind:'session',session_token:cookie.split('.')[0]!};
+    }
+    const waiter=enqueueRecentImport(db,link,undefined,binding);
     if(!waiter)throw Error(scoped?'mcp_import_busy':'import_in_progress');
     ticket=waiter.token;
     const end=performance.now()+1500;
@@ -412,7 +424,7 @@ async function requestImportPermit(c:Context,link:ImportLink,username:string){
       let yielded=false;
       const claim=claimRecentImport(db,link,ticket,authority,undefined,(candidate,now)=>{
         yielded=alternateBackgroundReady(candidate,now);return yielded;
-      });
+      },binding);
       if(claim){
         ticket=undefined;
         const permit=providerImportPermit(db,claim,authority,scoped?.signal??guard?.signal,!!scoped);

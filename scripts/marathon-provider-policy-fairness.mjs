@@ -8,7 +8,7 @@ import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import Database from 'better-sqlite3';
 import {acquireProviderImport,captureImportLink,recordProviderService,releaseProviderImport,
-  readyAutomaticImports} from '../server/src/chess/providerImportJobs.ts';
+  readyAutomaticImports,enqueueRecentImport,readyManualOwner,cancelRecentImport} from '../server/src/chess/providerImportJobs.ts';
 
 const self=fileURLToPath(import.meta.url),owner=66,name=id=>'policy'+id;
 if(process.argv[2]==='--worker'){
@@ -40,7 +40,11 @@ if(process.argv[2]==='--worker'){
       if(msg.op==='close'){server.close(()=>{db.close();process.exit(0);});return;}
       if(msg.op==='auth'){
         const session=createSession(owner),grant=issueImportGrant(session,owner,3600,'lichess');
-        assert(grant);result={session,grant:grant.grant};
+        assert(grant);result={session,grant:grant.grant,grantId:grant.id};
+      }else if(msg.op==='queue-fixture'){
+        result=enqueueRecentImport(db,captureImportLink(db,msg.owner??owner,'lichess'),msg.at,msg.binding);
+      }else if(msg.op==='ready-fixture'){
+        result=db.transaction(()=>readyManualOwner(db,'lichess',msg.at)??null).immediate();
       }else if(msg.op==='configure'){
         enableAutomaticImports(60_000,msg.bootSince??0,!!msg.bootOnly);
       }else if(msg.op==='opposite'){
@@ -144,10 +148,33 @@ if(process.argv[2]==='--worker'){
     assert.equal(db.prepare('SELECT COUNT(*) n FROM provider_import_leases').get().n,0);
     assert.equal(db.prepare('SELECT COUNT(*) n FROM provider_import_waiters').get().n,0);
     assert.equal(db.prepare('SELECT COUNT(*) n FROM games').get().n,0);
-    await close(c);await close(b);
+    // Deterministic scheduler ticks, distinct from the actual wall-clock
+    // policy expiry above. No provider fetch or native child is started.
+    const tick=100000,origin=await command(b,'auth'),replacement=await command(c,'auth');
+    const ticket=await command(b,'queue-fixture',{at:tick,binding:{kind:'grant',grant_id:origin.grantId}});
+    assert(ticket);assert.equal(await command(c,'ready-fixture',{at:tick+1}),owner);
+    // A process exit alone does not prove cancellation of a live credential.
+    await close(b);
+    assert.equal(await command(c,'ready-fixture',{at:tick+2}),owner);
+    const count=db.prepare('SELECT COUNT(*) n FROM fixture_requests').get().n;
+    db.prepare('DELETE FROM mcp_import_grants WHERE id=?').run(origin.grantId);
+    assert.equal(await command(c,'ready-fixture',{at:tick+3}),null);
+    assert.equal(db.prepare('SELECT COUNT(*) n FROM provider_import_waiters').get().n,0);
+    const fresh=await command(c,'queue-fixture',{at:tick+4,binding:{kind:'session',session_token:replacement.session.split('.')[0]}});
+    assert(fresh);assert.notEqual(fresh.token,ticket.token);
+    cancelRecentImport(db,ticket.token);
+    assert.equal(await command(c,'ready-fixture',{at:tick+5}),owner);
+    db.prepare("UPDATE profiles SET lichess_username='changed' WHERE user_id=?").run(owner);
+    db.prepare('UPDATE profiles SET lichess_username=? WHERE user_id=?').run(name(owner),owner);
+    assert.equal(await command(c,'ready-fixture',{at:tick+6}),null);
+    assert.equal(db.prepare('SELECT COUNT(*) n FROM provider_import_waiter_bindings').get().n,0);
+    assert.equal(db.prepare('SELECT COUNT(*) n FROM provider_import_leases').get().n,0);
+    assert.equal(db.prepare('SELECT COUNT(*) n FROM fixture_requests').get().n,count);
+    await close(c);
     console.log(JSON.stringify({status:'PASS',owners:owner,dispatch_window:64,configured_pid:a.pid,
       unconfigured_pid:b.pid,replacement_pid:c.pid,observed,policy_expiry_observed_at:Date.now(),
-      browser_and_mcp_busy_then_success:true,boot_retirement:true,worker_exit:true,remote_provider_traffic:false}));
+      browser_and_mcp_busy_then_success:true,boot_retirement:true,worker_exit:true,
+      exact_waiter_authority_after_worker_exit:true,revoked_grant_retired_before_deadline:true,stale_link_retired:true,replacement_ticket_preserved:true,remote_provider_traffic:false}));
   }finally{
     for(const w of workers)if(w.child.connected)w.child.send({op:'close'});
     await Promise.all(workers.map(w=>w.exit));db?.close();rmSync(scratch,{recursive:true,force:true});

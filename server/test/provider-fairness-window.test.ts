@@ -79,14 +79,14 @@ describe('opposite provider readiness beyond the dispatch window',()=>{
     expect(older).toHaveLength(64);
     expect(older.some(row=>row.owner_id===target)).toBe(false);
     expect(opposite('chesscom')).toBe(true);
-    const candidate=link(target,'chesscom'),ticket=enqueueRecentImport(db,candidate)!;
+    const candidate=link(target,'chesscom'),binding={kind:'session' as const,session_token:createSession(target).split('.')[0]!},ticket=enqueueRecentImport(db,candidate,undefined,binding)!;
     expect(ticket).toBeTruthy();
-    expect(claimRecentImport(db,candidate,ticket.token,()=>{},undefined,jobs.alternateBackgroundReady)).toBeNull();
+    expect(claimRecentImport(db,candidate,ticket.token,()=>{},undefined,jobs.alternateBackgroundReady,binding)).toBeNull();
     // Independent connection revokes the real original session. A stale job
     // outside the window must not reserve an owner's next opportunity.
     expect(other.prepare('DELETE FROM sessions WHERE token=?').run(session.split('.')[0]).changes).toBe(1);
     expect(opposite('chesscom')).toBe(false);
-    const admitted=claimRecentImport(db,candidate,ticket.token,()=>{},undefined,jobs.alternateBackgroundReady)!;
+    const admitted=claimRecentImport(db,candidate,ticket.token,()=>{},undefined,jobs.alternateBackgroundReady,binding)!;
     expect(admitted).toBeTruthy();release(admitted);
     expect(fetch).not.toHaveBeenCalled();
   });
