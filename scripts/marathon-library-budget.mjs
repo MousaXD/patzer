@@ -135,7 +135,8 @@ try{
     let additionalRequests=0;
     const countRequest=r=>{if(new URL(r.url()).pathname==='/api/games')additionalRequests++;};
     page.on('request',countRequest);
-    // Every loaded group remains accessible without another network page.
+    // Every visited group remains accessible; only the 600-row retained window
+    // is served without fetching. Evicted groups use original cursor checkpoints.
     for(let start=TOTAL-2*CAP;start>=0;start-=CAP){
       await nav.getByRole('button',{name:'Previous loaded games',exact:true}).press('Enter');
       await nav.getByText(range(start+1,start+CAP),{exact:true}).waitFor();await frames();
@@ -148,7 +149,7 @@ try{
       await nav.getByText(range(start+1,start+CAP),{exact:true}).waitFor();await frames();
       assert.deepEqual(await cardIds(),expected.slice(start,start+CAP));
     }
-    assert.equal(additionalRequests,0);page.off('request',countRequest);
+    assert.equal(additionalRequests,2*(TOTAL-600)/40);page.off('request',countRequest);
     await nav.getByRole('button',{name:'Previous loaded games'}).click();
     await nav.getByText(range(1601,1800),{exact:true}).waitFor();
     const reviewed=page.locator('main a[href="/review/251"]');

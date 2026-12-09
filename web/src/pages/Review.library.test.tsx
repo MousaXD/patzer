@@ -626,6 +626,45 @@ describe('Review library with large histories', () => {
     expect(screen.queryByRole('button',{name:'Load more games'})).toBeNull();
   });
 
+  it('bounds retained rows and restores evicted groups by their original continuation cursors', async () => {
+    const requests:string[]=[];
+    mocks.get.mockImplementation(async(url:string)=>{
+      if(!url.startsWith('/api/games?'))return {total:800,classified:0,unclassified:800,openings:[]};
+      const p=new URLSearchParams(url.split('?')[1]);
+      const cursor=p.get('cursor');requests.push(cursor??'start');
+      const offset=cursor?Number(cursor.slice(5)):0;
+      expect(p.has('offset')).toBe(false);
+      const games=Array.from({length:Math.min(40,800-offset)},(_,i)=>makeGame(offset+i+1));
+      return {games,total:800,offset:0,has_more:offset+games.length<800,next_cursor:offset+games.length<800?`page-${offset+games.length}`:null};
+    });
+    const {queryClient}=mount();
+    await screen.findByText('40 of 800 games');
+    const retained=()=>{
+      const q=queryClient.getQueryCache().findAll({queryKey:['games','library',7]})[0];
+      return (q?.state.data as {pages?:{games:unknown[]}[]}|undefined)?.pages?.reduce((n,p)=>n+p.games.length,0)??0;
+    };
+    const ids=()=>[...document.querySelectorAll('a[href^="/review/"]')].map(a=>a.getAttribute('href'));
+    for(let n=80;n<=800;n+=40){
+      const more=screen.getByRole('button',{name:'Load more games'});more.focus();fireEvent.click(more);
+      await screen.findByText(`${n} of 800 games`);
+      await waitFor(()=>expect(ids().at(-1)).toBe(`/review/${n}`));
+      expect(retained()).toBeLessThanOrEqual(600);
+    }
+    expect(retained()).toBe(600);
+    const group=async(start:number,back:boolean)=>{
+      fireEvent.click(screen.getAllByRole('button',{name:back?'Previous loaded games':'Next loaded games'})[0]!);
+      await screen.findByText(`Showing loaded games ${start+1}–${start+200}`);
+      await waitFor(()=>expect(ids()).toEqual(Array.from({length:200},(_,i)=>`/review/${start+i+1}`)));
+      expect(retained()).toBeLessThanOrEqual(600);
+    };
+    await group(400,true);await group(200,true);await group(0,true);
+    expect(requests.slice(20)).toEqual(['page-160','page-120','page-80','page-40','start']);
+    expect(document.activeElement?.getAttribute('href')).toBe('/review/1');
+    await group(200,false);await group(400,false);await group(600,false);
+    expect(requests.slice(-5)).toEqual(['page-600','page-640','page-680','page-720','page-760']);
+    expect(document.activeElement?.getAttribute('href')).toBe('/review/601');
+  },60_000);
+
   it('restores keyboard focus when a live cursor returns an empty final page', async () => {
     mocks.get.mockImplementation(async (url: string) => {
       const params = new URLSearchParams(url.split('?')[1] ?? '');
