@@ -94,6 +94,10 @@ try {
     if(url.pathname===root+'/games/archives')return respond({archives:[month]});
     if(url.href===month)return respond({games:[{url:'https://www.chess.com/game/live/456',rules:'chess',pgn:'1. e4 e5 1-0',end_time:1700000000,white:{username:'audit_public',result:'win',rating:1200},black:{username:'opponent',result:'resigned',rating:1200},time_class:'blitz',time_control:'180'}]});
     throw Error('unexpected public provider route');
+  } if(url.origin==='https://lichess.org'&&url.pathname==='/api/games/user/audit_public'&&opts?.redirect==='error'){
+    const h=new Headers(opts.headers);if(h.has('authorization')||h.has('cookie'))throw Error('public provider credentials leaked');
+    const g={id:'audit123',rated:false,variant:'standard',speed:'blitz',createdAt:1700000000000,lastMoveAt:1700000010000,status:'resign',winner:'white',players:{white:{user:{name:'Audit_public',id:'audit_public'},rating:1200},black:{user:{name:'Opponent',id:'opponent'},rating:1200}},clock:{initial:180,increment:0},pgn:'1. e4 e5 1-0'};
+    return Promise.resolve(new Response(JSON.stringify(g)+'\\n',{headers:{'content-type':'application/x-ndjson'}}));
   } if(url.protocol!=='http:'||url.hostname!=='127.0.0.1'||url.port!==process.env.PORT) throw Error('external network disabled in integration test'); return original(input,{...opts,redirect:'error'});};`);
   const app=launch(join(source,'node_modules/.bin/tsx'),['server/src/index.ts'],{cwd:source,env:{...cleanEnv,NODE_OPTIONS:'--import='+guard,DB_PATH:dbPath,STOCKFISH_PATH:stockfish,PORT:String(appPort),HOST:'127.0.0.1',ENGINE_BACKEND:'local',CHESSCOM_SYNC_MINUTES:'0',PATZER_LOCAL_MCP_LEGACY:'true',PATZER_LOCAL_MCP_GRANTS:'true',PATZER_LOCAL_MCP_COMPUTE:'true',PATZER_LOCAL_MCP_IMPORTS:'true',SESSION_SECRET:'AuditOnly_NotProduction_OnlyTest_2026'}});
   const api=`http://127.0.0.1:${appPort}`;
@@ -197,6 +201,59 @@ try {
   assert.equal(fullBody.analysis.engine_provenance.actual_backend,'local');
   assert.equal(fullBody.analysis.engine_provenance.local.binary_sha256,binaryHash);
   console.log('PASS: real scoped position and game computation, pinned binary, exact grant scope');
+  // All four learning tools traverse a real stdio bridge and authenticated
+  // Hono routes. Scores here are produced by the pinned native engine.
+  const learningDb=new Database(dbPath);
+  const exercise=Number(learningDb.prepare("INSERT INTO games(user_id,source,pgn,result,user_color) VALUES(1,'imported','1. f3 e5 2. g4 0-1','loss','white')").run().lastInsertRowid);
+  const exerciseAnalysis=await post('/api/analyze',compute.grant,{game_id:exercise,depth:8});
+  assert.equal(exerciseAnalysis.status,200,'real exercise analysis');
+  await exerciseAnalysis.json();
+  const stamp=learningDb.prepare('SELECT g.source_revision,a.analysis_generation,g.analysis_epoch FROM games g JOIN analyses a ON a.game_id=g.id WHERE g.id=?').get(exercise);
+  assert(stamp);
+  const args={game_id:exercise,ply:3,...stamp};
+  const count=()=>learningDb.prepare('SELECT COUNT(*) n FROM personal_practice_events').get().n;
+  const beforeCredit=count();
+  const learningGrant=await issue({include_learning:true});
+  try{
+    await withStdio(grantEnv(learningGrant,'cached_game_reads',{PATZER_MCP_LEARNING_READS:'true'}),async call=>{
+      const names=(await call('tools/list')).tools.map(t=>t.name);
+      assert.equal(names.length,7);
+      for(const name of ['list_games','get_game','get_game_review','get_learning_summary','get_game_cohort','get_practice_prompt','get_practice_reveal'])assert(names.includes(name));
+      const summary=resultData(await tool(call,'get_learning_summary'));
+      const rest=await apiCall('/api/insights/v2',{cookieHeader:cookie});
+      assert.equal(rest.status,200);
+      const insights=await rest.json();
+      assert.deepEqual(summary.insights.phase_measurements,insights.phase_measurements);
+      for(const phase of Object.values(summary.insights.phase_measurements.phases)){
+        assert(Number.isInteger(phase.samples)&&phase.samples>=0);
+        if(phase.samples===0)assert.equal(phase.accuracy,null);
+        else assert(typeof phase.accuracy==='number'&&phase.accuracy>=0&&phase.accuracy<=100);
+      }
+      const cohort=resultData(await tool(call,'get_game_cohort',{source:'imported'}));
+      const restCohort=await apiCall('/api/insights/v2/cohort?source=imported',{cookieHeader:cookie});
+      assert.equal(restCohort.status,200);
+      const {as_of_utc:restTime,...restValues}=await restCohort.json();
+      const {as_of_utc:mcpTime,...mcpValues}=cohort;
+      assert(Number.isFinite(Date.parse(restTime))&&Number.isFinite(Date.parse(mcpTime)));
+      assert(Math.abs(Date.parse(restTime)-Date.parse(mcpTime))<5000);
+      assert.deepEqual(mcpValues,restValues);
+      const prompt=resultData(await tool(call,'get_practice_prompt',args));
+      assert.equal(prompt.scope,'blind_saved_position');
+      assert.equal(prompt.game_id,exercise);assert.equal(prompt.ply,3);
+      assert.deepEqual(Object.keys(prompt).sort(),['analysis_epoch','analysis_generation','exercise_ref','fen','game_id','ply','schema_version','scope','side_to_move','source_revision','study_day','task'].sort());
+      const mark=requests().length;
+      denied(await tool(call,'get_practice_reveal',{...args,exercise_ref:prompt.exercise_ref,confirm_reveal:false}),/Explicit reveal confirmation/);
+      assert.equal(requests().length,mark);
+      const reveal=resultData(await tool(call,'get_practice_reveal',{...args,exercise_ref:prompt.exercise_ref,confirm_reveal:true}));
+      assert.equal(reveal.scope,'saved_practice_reveal');assert.equal(reveal.practice_credit,'none');
+      assert(reveal.saved_line.uci.length>0);
+      denied(await tool(call,'get_practice_prompt',{...args,analysis_epoch:args.analysis_epoch+1}),/HTTP 409/);
+      assert.equal(count(),beforeCredit);
+      assert.equal((await apiCall('/api/mcp-grants/'+learningGrant.id,{method:'DELETE',cookieHeader:cookie})).status,200);
+      denied(await tool(call,'get_learning_summary'),/session expired/);
+    });
+  }finally{learningDb.prepare('DELETE FROM games WHERE id=?').run(exercise);learningDb.close();}
+  console.log('PASS: all four learning tools over real stdio, REST phase/cohort parity, blind/reveal consent, stale epoch and no practice credit');
   // Separate game ensures the stdio computation is not a cache hit from
   // the direct HTTP test above.
   const stdioDb=new Database(dbPath);
@@ -275,6 +332,24 @@ try {
     assert.deepEqual(requests().slice(after),[{method:'GET',path:'/api/mcp-grants/identity'}]);
   });
   console.log('PASS: real exclusive import-grant stdio with mock public provider, consent, ownership, and revocation');
+  const lichessDb=new Database(dbPath);
+  lichessDb.prepare("UPDATE profiles SET lichess_username='audit_public' WHERE user_id=1").run();lichessDb.close();
+  const lichessGrant=await issue({scope:'local_public_imports',provider:'lichess',confirm_imports:true});
+  await withStdio(grantEnv(lichessGrant,'local_public_imports',{PATZER_MCP_IMPORT_PROVIDER:'lichess'}),async call=>{
+    assert.deepEqual((await call('tools/list')).tools.map(t=>t.name),['import_lichess_games']);
+    denied(await tool(call,'import_chesscom_games',{username:'audit_public',confirm_import:true}),/unavailable/);
+    denied(await tool(call,'import_lichess_games',{username:'audit_public'}),/confirm_import/);
+    const first=resultData(await tool(call,'import_lichess_games',{username:'audit_public',confirm_import:true}));
+    assert.equal(first.imported,1);
+    const again=resultData(await tool(call,'import_lichess_games',{username:'audit_public',confirm_import:true}));
+    assert.equal(again.imported,0);
+    const check=new Database(dbPath);
+    assert.equal(check.prepare("SELECT COUNT(*) n FROM games WHERE source='lichess' AND user_id=1").get().n,1);
+    check.prepare("DELETE FROM games WHERE source='lichess' AND user_id=1").run();check.close();
+    assert.equal((await apiCall(lichessGrant.revoke_path,{method:'DELETE',cookieHeader:cookie})).status,200);
+    denied(await tool(call,'import_lichess_games',{username:'audit_public',confirm_import:true}),/session expired/);
+  });
+  console.log('PASS: real Lichess scoped stdio with mocked public export, consent and duplicate protection');
   const bridge=launch(process.execPath,[resolve(fileURLToPath(new URL('./server.mjs',import.meta.url)))],{env:{...cleanEnv,MCP_API_KEY:key,PATZER_USERNAME:username,PATZER_PASSWORD_FILE:passwordFile,PATZER_PASSWORD:'',PATZER_URL:api,PATZER_OWNER_ID:'1',PATZER_ALLOW_LEGACY_TOOLS:'true',MCP_PORT:String(mcpPort)}});
   const mcp=`http://127.0.0.1:${mcpPort}/mcp`;
   try{await wait(`http://127.0.0.1:${mcpPort}/healthz`);}catch(e){throw Error(e.message+'; MCP stderr '+bridge._err);}

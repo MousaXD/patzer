@@ -28,6 +28,7 @@ import { USER_ANALYSIS_COLUMNS, CURRENT_USER_EVIDENCE_SQL, admitUserAnalysis, sc
 import { evidenceDigest, personalAnalysisSummary } from '../chess/personalAnalysisSummary.js';
 import { signAlternative,readAlternative,type AlternativeEvidence,type AlternativeKind } from '../chess/practiceAlternative.js';
 import type { AnalyzedMove } from '../types.js';
+import {validReceiptDay,validReceiptTimestamp,receiptOperationPattern} from '../chess/receiptValidation.js';
 import { personalPracticeEventCounts } from '../chess/learningRetention.js';
 
 const router = new Hono();
@@ -416,12 +417,30 @@ const personalReceiptQuery=z.object({
   operation_id:z.string().uuid().optional(),
   request_hash:z.string().regex(/^[a-f0-9]{64}$/).optional(),
 }).strict();
-type PersonalReceiptRow={operation_id:string;request_hash:string;game_id:number;ply:number;study_day:string;reported_solved:number;verification:string;alternative_kind:string|null;counted:number;done:number;created_at:string};
-const personalReceiptColumns='operation_id,request_hash,game_id,ply,study_day,reported_solved,verification,alternative_kind,counted,done,created_at';
+type PersonalReceiptRow={operation_id:string;request_hash:string;game_id:number;ply:number;study_day:string;reported_solved:number;verification:string;alternative_kind:string|null;counted:number;done:number;created_at:string;due_on:string|null;first_failure_kind:string|null;first_failure_json:string|null;failure_oversize:number};
+const personalReceiptColumns=`operation_id,request_hash,game_id,ply,study_day,reported_solved,verification,alternative_kind,counted,done,created_at,due_on,first_failure_kind,
+  CASE WHEN length(CAST(first_failure_json AS BLOB))<=1024 THEN first_failure_json ELSE NULL END AS first_failure_json,
+  CASE WHEN length(CAST(first_failure_json AS BLOB))>1024 THEN 1 ELSE 0 END AS failure_oversize`;
+const storedFailure=z.object({kind:z.enum(['move','hint','reveal']),step:z.number().int().min(0).max(4),prefix:z.array(uciSchema).max(4),move_legal:z.boolean().optional()}).strict();
+function parsePersonalFailure(row:PersonalReceiptRow){
+  if(row.failure_oversize)return undefined;
+  if(row.first_failure_json===null)return row.first_failure_kind===null?null:undefined;
+  try{
+    const parsed=storedFailure.safeParse(JSON.parse(row.first_failure_json));
+    if(!parsed.success)return undefined;
+    const f=parsed.data;
+    return f.kind===row.first_failure_kind&&f.step===f.prefix.length&&
+      (f.kind==='move')===(typeof f.move_legal==='boolean')&&row.reported_solved===0&&row.verification==='self_reported'&&row.alternative_kind===null?f:undefined;
+  }catch{return undefined;}
+}
 function personalReceipt(row:PersonalReceiptRow){
-  if(!/^[a-f0-9]{64}$/.test(row.request_hash)||!['canonical_line','self_reported'].includes(row.verification)||
+  if(!receiptOperationPattern.test(row.operation_id)||! /^[a-f0-9]{64}$/.test(row.request_hash)||
+    !Number.isSafeInteger(row.game_id)||row.game_id<1||!Number.isSafeInteger(row.ply)||row.ply<1||!validReceiptDay(row.study_day)||!validReceiptTimestamp(row.created_at)||
+    (row.due_on!==null&&!validReceiptDay(row.due_on))||!['canonical_line','self_reported'].includes(row.verification)||
     (row.alternative_kind!==null&&!['terminal_mate','terminal_draw','engine_estimate'].includes(row.alternative_kind))||
-    ![row.reported_solved,row.counted,row.done].every(v=>v===0||v===1))return null;
+    ![row.reported_solved,row.counted,row.done].every(v=>v===0||v===1)||
+    ((row.verification==='canonical_line'||row.alternative_kind!==null)&&row.reported_solved!==1)||
+    (row.alternative_kind!==null&&row.verification!=='self_reported')||parsePersonalFailure(row)===undefined)return null;
   return {operation_id:row.operation_id,game_id:row.game_id,ply:row.ply,study_day:row.study_day,
     reported_solved:!!row.reported_solved,verification:row.alternative_kind?'verified_alternative':row.verification,
     counted:!!row.counted,done:!!row.done,recorded_at:row.created_at};
@@ -436,6 +455,7 @@ router.get('/receipts',c=>{
   return db.transaction(()=>{
     const cookie=c.get('authenticatedCookie');
     if(!cookie||!sessionBelongsTo(cookie,me.id))return c.json({error:'unauthorized'},401);
+    if(!db.prepare('SELECT 1 FROM users WHERE id=? AND created_at=?').get(me.id,me.created_at))return c.json({error:'account_changed'},409);
     if(operation_id){
       const row=db.prepare(`SELECT ${personalReceiptColumns} FROM personal_practice_events WHERE user_id=? AND operation_id=?`).get(me.id,operation_id) as PersonalReceiptRow|undefined;
       if(!row)return c.json({state:'not_found'},404);
@@ -466,11 +486,20 @@ router.post('/attempt', async (c) => {
   return db.transaction(() => {
     const cookie=c.get('authenticatedCookie');
     if(!cookie||!sessionBelongsTo(cookie,me.id))return c.json({error:'analysis_session_revoked'},403);
+    if(!db.prepare('SELECT 1 FROM users WHERE id=? AND created_at=?').get(me.id,me.created_at))return c.json({error:'account_changed'},409);
     if(operation_id){
-      const receipt=db.prepare('SELECT request_hash,counted,done,due_on,verification,alternative_kind,first_failure_json FROM personal_practice_events WHERE user_id=? AND operation_id=?').get(me.id,operation_id) as {request_hash:string;counted:number;done:number;due_on:string|null;verification:string;alternative_kind:AlternativeKind|null;first_failure_json:string|null}|undefined;
+      const receipt=db.prepare(`SELECT ${personalReceiptColumns} FROM personal_practice_events WHERE user_id=? AND operation_id=?`).get(me.id,operation_id) as PersonalReceiptRow|undefined;
       if(receipt){
         if(receipt.request_hash!==requestHash)return c.json({error:'operation_conflict'},409);
-        return c.json({counted:!!receipt.counted,done:!!receipt.done,due_on:receipt.due_on,verification:receipt.alternative_kind?'verified_alternative':receipt.verification,completion_scope:receipt.alternative_kind?'position_solved':receipt.verification==='canonical_line'?'canonical_line_completed':'unverified',...(receipt.alternative_kind?{alternative_kind:receipt.alternative_kind}:{}),...(receipt.first_failure_json?{first_failure:JSON.parse(receipt.first_failure_json)}:{}),operation_id});
+        const summary=personalReceipt(receipt),failure=parsePersonalFailure(receipt);
+        if(!summary||summary.game_id!==game_id||summary.ply!==ply||summary.reported_solved!==solved||
+          (parsed.data.study_day!==undefined&&summary.study_day!==parsed.data.study_day)||
+          (parsed.data.today!==undefined&&parsed.data.study_day===undefined&&validReceiptDay(parsed.data.today)&&summary.study_day!==parsed.data.today)||
+          (!!parsed.data.alternative_receipt)!==(receipt.alternative_kind!==null)||
+          (played_line!==undefined&&!parsed.data.alternative_receipt&&receipt.verification!=='canonical_line')||
+          (!!first_failure)!==!!failure||(first_failure&&failure&&(failure.kind!==first_failure.kind||failure.step!==first_failure.step||
+            JSON.stringify(failure.prefix)!==JSON.stringify(first_failure.prefix.map(u=>u.toLowerCase())))))return c.json({error:'invalid_receipt'},422);
+        return c.json({counted:summary.counted,done:summary.done,due_on:receipt.due_on,verification:summary.verification,completion_scope:receipt.alternative_kind?'position_solved':receipt.verification==='canonical_line'?'canonical_line_completed':'unverified',...(receipt.alternative_kind?{alternative_kind:receipt.alternative_kind}:{}),...(failure?{first_failure:failure}:{}),operation_id});
       }
     }
     const found = loadPuzzleMove(me.id, game_id, ply);

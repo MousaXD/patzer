@@ -7,10 +7,10 @@ import { createMemoryRouter, Link, RouterProvider } from 'react-router-dom';
 import { Chess } from 'chess.js';
 import { createHash, webcrypto } from 'node:crypto';
 
-const mocks = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn(), day:"2026-12-08",owner:17,incarnation:'fixture-account-created' }));
+const mocks = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn(), day:"2026-12-08",owner:17,incarnation:'fixture-account-created',epoch:0 }));
 vi.mock('../api', () => ({ api: { get: mocks.get, post: mocks.post } }));
 vi.mock('../state/auth', () => {
-  const state=()=>({user:{id:mocks.owner,created_at:mocks.incarnation,profile:{board_theme:'green'}}});
+  const state=()=>({sessionEpoch:mocks.epoch,user:{id:mocks.owner,created_at:mocks.incarnation,profile:{board_theme:'green'}}});
   return {useAuth:Object.assign(state,{getState:state})};
 });
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string, options?: { defaultValue?: string }) => options?.defaultValue ?? key }) }));
@@ -56,7 +56,7 @@ function mount(path = '/train') {
 beforeEach(() => {
   mocks.day='2026-12-08';
   mocks.owner=17;
-  mocks.incarnation='fixture-account-created';
+  mocks.incarnation='fixture-account-created';mocks.epoch=0;
   mocks.get.mockImplementation((url: string) => {
     if (url.startsWith('/api/train/next')) return Promise.resolve({ puzzle, due: 0 });
     if (url.startsWith('/api/train/stats')) return Promise.resolve({ total: 1, solved: 0, failed: 0, accuracy: 0, due: 0 });
@@ -90,10 +90,22 @@ describe('personal puzzle attempt persistence', () => {
   });
   it('shows committed history on request on a fresh browser, not a new solve',async()=>{
     const fallback=mocks.get.getMockImplementation()!;
-    mocks.get.mockImplementation((url:string)=>url.startsWith('/api/train/receipts?')?Promise.resolve({receipts:[{operation_id:'test-receipt',game_id:101,ply:1,study_day:'2026-12-08',reported_solved:true,verification:'verified_alternative',counted:false,done:true,recorded_at:'2026-12-08 10:00:00'}],limit:20}):fallback(url));
+    mocks.get.mockImplementation((url:string)=>url.startsWith('/api/train/receipts?')?Promise.resolve({receipts:[{operation_id:'00000000-0000-4000-8000-000000000999',game_id:101,ply:1,study_day:'2026-12-08',reported_solved:true,verification:'verified_alternative',counted:false,done:true,recorded_at:'2026-12-08 10:00:00'}],limit:20}):fallback(url));
     mount();fireEvent.click(await screen.findByRole('button',{name:'Check saved attempts (read only)'}));
     expect(await screen.findByText(/Checked alternative position/)).toBeTruthy();
     expect(screen.getByText(/Not counted/)).toBeTruthy();expect(mocks.post).not.toHaveBeenCalled();
+  });
+  it('does not publish old-session history after a same-account session replacement',async()=>{
+    let resolve!:(value:unknown)=>void;
+    const pending=new Promise(r=>{resolve=r;});
+    const fallback=mocks.get.getMockImplementation()!;
+    mocks.get.mockImplementation((url:string)=>url.startsWith('/api/train/receipts?')?pending:fallback(url));
+    mount();fireEvent.click(await screen.findByRole('button',{name:'Check saved attempts (read only)'}));
+    await waitFor(()=>expect(mocks.get.mock.calls.some(([url])=>url.startsWith('/api/train/receipts?'))).toBe(true));
+    mocks.epoch++;
+    await act(async()=>{resolve({receipts:[{operation_id:'00000000-0000-4000-8000-000000000999',game_id:101,ply:1,study_day:'2026-12-08',reported_solved:true,verification:'verified_alternative',counted:false,done:true,recorded_at:'2026-12-08 10:00:00'}],limit:20});await pending;});
+    expect(screen.queryByText(/Checked alternative position/)).toBeNull();
+    expect(mocks.post).not.toHaveBeenCalled();
   });
   it('sends a keyboard-entered legal SAN as the same canonical practice line as dragging',async()=>{
     mocks.post.mockImplementation((_url,body)=>Promise.resolve({counted:true,done:true,due_on:null,
@@ -105,7 +117,7 @@ describe('personal puzzle attempt persistence', () => {
     await waitFor(()=>expect(mocks.post).toHaveBeenCalledTimes(1));
     expect(mocks.post.mock.calls[0]).toEqual(['/api/train/attempt',expect.objectContaining({
       solved:true,attempted_uci:'e2e4',played_line:['e2e4'],
-    })]);
+    }),{headers:{'X-Patzer-Account-Created-At':mocks.incarnation}}]);
   });
   it('does not grade or save an invalid keyboard move',async()=>{
     mount();
@@ -215,7 +227,7 @@ describe('personal puzzle attempt persistence', () => {
     expect(mocks.post).toHaveBeenCalledTimes(1);
     expect(sessionStorage.length).toBe(1);
     cleanup();
-    mocks.incarnation='fixture-account-created';
+    mocks.incarnation='fixture-account-created';mocks.epoch=0;
     mount();
     expect(await screen.findByRole('region',{name:'Previous personal practice save'})).toBeTruthy();
     expect(mocks.post).toHaveBeenCalledTimes(1);
@@ -273,14 +285,14 @@ describe('personal puzzle attempt persistence', () => {
     mocks.post.mockImplementationOnce(()=>new Promise(resolve=>{acknowledge=resolve;}));
     mount();
     const solve=await screen.findByRole('button',{name:'Play e4'});
-    await waitFor(()=>expect(lastClient.getQueryData(['train-stats',17,mocks.incarnation,'2026-12-08'])).toBeTruthy());
+    await waitFor(()=>expect(lastClient.getQueryData(['train-stats',17,mocks.incarnation,'2026-12-08',mocks.epoch])).toBeTruthy());
     mocks.day='2026-12-09';
     fireEvent.click(solve);
     await screen.findByText('Saving your practice result…');
     const body=mocks.post.mock.calls[0]![1];
     expect(body.today).toBe('2026-12-08');
     // A stats refetch triggers a parent render while the save is pending.
-    act(()=>{lastClient.setQueryData(['train-stats',17,mocks.incarnation,'2026-12-08'],{total:2,solved:0,failed:0,accuracy:0,due:0});});
+    act(()=>{lastClient.setQueryData(['train-stats',17,mocks.incarnation,'2026-12-08',mocks.epoch],{total:2,solved:0,failed:0,accuracy:0,due:0});});
     await screen.findByText('Saving your practice result…');
     expect(mocks.get.mock.calls.filter(([url])=>url.startsWith('/api/train/next')).every(([url])=>url.includes('today=2026-12-08'))).toBe(true);
     acknowledge({operation_id:body.operation_id,counted:true,done:true,due_on:null,verification:'canonical_line'});
@@ -409,7 +421,7 @@ describe('personal puzzle attempt persistence', () => {
     expect(mocks.post.mock.calls[2]).toEqual(['/api/train/attempt', expect.objectContaining({
       game_id: 101, ply: 1, solved: true, attempted_uci: 'g1f3',played_line:['g1f3'],alternative_receipt:'fixture-receipt',
       source_revision: 0, analysis_generation: 1,
-    })]);
+    }),{headers:{'X-Patzer-Account-Created-At':mocks.incarnation}}]);
   });
 
   it('retries the receipt for an accepted alternative with the actual attempted move', async () => {
@@ -423,7 +435,7 @@ describe('personal puzzle attempt persistence', () => {
     expect(localStorage.length).toBe(0); // never retain the signed board token across closed tabs
     expect(mocks.post.mock.calls[1]).toEqual(['/api/train/attempt', expect.objectContaining({
       solved: true, attempted_uci: 'g1f3',played_line:['g1f3'],alternative_receipt:'fixture-receipt',
-    })]);
+    }),{headers:{'X-Patzer-Account-Created-At':mocks.incarnation}}]);
     fireEvent.click(screen.getByRole('button', { name: 'Retry saving' }));
     await screen.findByText('train.mine.learned');
     expect(mocks.post.mock.calls[2]).toEqual(mocks.post.mock.calls[1]);
@@ -438,7 +450,7 @@ describe('personal puzzle attempt persistence', () => {
     await screen.findByText('train.mine.comesBack');
     expect(mocks.post.mock.calls[1]).toEqual(['/api/train/attempt', expect.objectContaining({
       solved: false, attempted_uci: 'g1f3',
-    })]);
+    }),{headers:{'X-Patzer-Account-Created-At':mocks.incarnation}}]);
     fireEvent.click(screen.getByRole('button', { name: 'Play e4' }));
     await screen.findByText('Correct!');
     expect(mocks.post).toHaveBeenCalledTimes(2);

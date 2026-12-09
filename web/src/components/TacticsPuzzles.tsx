@@ -1,3 +1,4 @@
+import {practiceScopeCurrent,practiceIncarnationHeaders} from '../lib/practiceAuthScope';
 // Train → Puzzles: tactic puzzles from the Lichess puzzle database (CC0) that
 // ship with Patzer, picked close to your puzzle rating. Like on chess.com: the
 // first try counts — a wrong move or a hint and the puzzle is lost for the
@@ -21,7 +22,7 @@ import { localDay } from '../lib/openingTrainer';
 import { browserStudyTimezone } from '../lib/tactics';
 import { operationId } from '../lib/operationId';
 import { clearDispatchedAttempt, restoreDispatchedAttempts, retainDispatchedAttempt } from '../lib/dispatchedAttemptRecovery';
-import { receiptMatchesCommand, tacticsReceiptHash, type ConfirmedTacticsReceipt } from '../lib/tacticsReceiptReconcile';
+import { receiptMatchesCommand, validTacticsReceipt, tacticsReceiptHash, type ConfirmedTacticsReceipt } from '../lib/tacticsReceiptReconcile';
 import { invalidateLearningProjections } from '../lib/learningQueries';
 import { Chess } from 'chess.js';
 
@@ -52,29 +53,27 @@ function TacticsReceiptHistory({scope}:{scope:TacticsScope|null}){
   const {t}=useTranslation();
   const [state,setState]=useState<'closed'|'loading'|'ready'|'error'>('closed');
   const [receipts,setReceipts]=useState<ConfirmedTacticsReceipt[]>([]);
-  const reading=useRef(false);
+  const {sessionEpoch}=useAuth();
+  const reading=useRef<AbortController|null>(null);
   const mounted=useRef(false);
-  useEffect(()=>{mounted.current=true;return()=>{mounted.current=false;};},[]);
-  const stillOwner=()=>{const current=useAuth.getState().user;
-    return !!scope&&current?.id===scope.owner&&current.created_at===scope.incarnation;};
+  useEffect(()=>{mounted.current=true;return()=>{mounted.current=false;reading.current?.abort();reading.current=null;};},[]);
+  const stillOwner=()=>practiceScopeCurrent(scope,sessionEpoch);
   async function check(){
     if(reading.current||!scope||!stillOwner())return;
-    reading.current=true;setState('loading');
+    const ac=new AbortController();reading.current=ac;setState('loading');setReceipts([]);
     try{
-      const result=await api.get<{receipts:ConfirmedTacticsReceipt[];limit:number}>(receiptsUrl(scope));
-      if(!mounted.current||!stillOwner())return;
+      const result=await api.get<{receipts:ConfirmedTacticsReceipt[];limit:number}>(receiptsUrl(scope),{signal:ac.signal});
+      if(ac.signal.aborted||!mounted.current||!stillOwner())return;
       if(!Array.isArray(result.receipts)||result.receipts.length>20||result.limit!==20||
-        result.receipts.some(row=>typeof row.operation_id!=='string'||typeof row.puzzle_id!=='string'||
-          !['regular','daily','recall'].includes(row.mode)||typeof row.reported_solved!=='boolean'||
-          typeof row.rated!=='boolean'||typeof row.recorded_at!=='string'))throw Error('invalid_receipts');
+        !result.receipts.every(validTacticsReceipt)||new Set(result.receipts.map(row=>row.operation_id)).size!==result.receipts.length)throw Error('invalid_receipts');
       setReceipts(result.receipts);setState('ready');
     }catch{
-      if(mounted.current&&stillOwner())setState('error');
-    }finally{reading.current=false;}
+      if(!ac.signal.aborted&&mounted.current&&stillOwner())setState('error');
+    }finally{if(reading.current===ac)reading.current=null;}
   }
   if(!scope)return null;
   return <section className="space-y-2 text-xs" aria-label={t('train.puzzles.receiptHistoryRegion',{defaultValue:'Confirmed tactic history'})}>
-    <button type="button" className="btn-secondary min-h-10 text-xs" disabled={state==='loading'} onClick={()=>void check()}>
+    <button type="button" className="btn-secondary min-h-11 text-xs" disabled={state==='loading'} onClick={()=>void check()}>
       {state==='loading'?t('common.loading',{defaultValue:'Loading…'}):t('train.puzzles.receiptHistoryCheck',{defaultValue:'Check saved attempts (read only)'})}
     </button>
     {state==='error'&&<p role="alert" className="text-move-mistake">{t('train.puzzles.receiptHistoryError',{defaultValue:'Saved attempts could not be checked. No attempts were sent or changed.'})}</p>}
@@ -200,10 +199,8 @@ function PendingTacticRecovery({ scope, command, onResolved }: {
     window.addEventListener('beforeunload',warn);
     return()=>window.removeEventListener('beforeunload',warn);
   },[busy]);
-  const stillOwner = () => {
-    const current = useAuth.getState().user;
-    return current?.id === scope.owner && current.created_at === scope.incarnation;
-  };
+  const {sessionEpoch}=useAuth();
+  const stillOwner=()=>practiceScopeCurrent(scope,sessionEpoch);
   async function checkCommitted(){
     if(reading.current||saving.current||busy||!stillOwner())return;
     reading.current=true;setCheckState('checking');
@@ -238,7 +235,7 @@ function PendingTacticRecovery({ scope, command, onResolved }: {
     saving.current = true; setBusy(true); setError('');
     try {
       // Explicit click only. Never invent a fresh id, outcome, offer or day.
-      const ack = await api.post<Attempt>('/api/tactics/attempt',command);
+      const ack = await api.post<Attempt>('/api/tactics/attempt',command,practiceIncarnationHeaders(scope));
       if (!mounted.current || !stillOwner()) return;
       if (!validAttemptAck(ack,command)) throw Error('missing_acknowledgement');
       clearPendingAttempt(scope,command);
@@ -313,7 +310,7 @@ function PendingTacticRecovery({ scope, command, onResolved }: {
 
 export default function TacticsPuzzles({ daily = false, onLeaveDaily }: { daily?: boolean; onLeaveDaily?: () => void }) {
   const { t } = useTranslation();
-  const { user } = useAuth();
+  const { user,sessionEpoch } = useAuth();
   const [recallMode,setRecallMode]=useState(false);
   const [theme, setTheme] = useState<string | null>(null);
   const [run, setRun] = useState(0);
@@ -332,7 +329,7 @@ export default function TacticsPuzzles({ daily = false, onLeaveDaily }: { daily?
   }
   // A new visit (even on the same local day) must not reuse the previous
   // visit's pinned offer or cache key. Account incarnation is part of it.
-  const visitScope=JSON.stringify([user?.id,user?.created_at,daily]);
+  const visitScope=JSON.stringify([user?.id,user?.created_at,sessionEpoch,daily]);
   const [visit,setVisit]=useState({scope:visitScope,number:0});
   const visitNumber=visit.scope===visitScope?visit.number:visit.number+1;
   if(visit.scope!==visitScope)setVisit({scope:visitScope,number:visitNumber});
@@ -342,12 +339,12 @@ export default function TacticsPuzzles({ daily = false, onLeaveDaily }: { daily?
   // The server's returned day remains authoritative for any attempt receipt.
   const todayKey = useMemo(() => localDay(), [visitNumber, run]);
   const { data: stats } = useQuery({
-    queryKey: [...STATS_KEY, user?.id],
+    queryKey: [...STATS_KEY, user?.id,user?.created_at,sessionEpoch],
     enabled: user?.id != null,
     queryFn: () => api.get<Stats>('/api/tactics/stats'),
   });
   const { data: today, isLoading: dailyLoading, isError: dailyError, refetch: retryDaily } = useQuery({
-    queryKey: ['tactics-daily-play', user?.id, todayKey, run,visitNumber,user?.created_at],
+    queryKey: ['tactics-daily-play', user?.id, todayKey, run,visitNumber,user?.created_at,sessionEpoch],
     queryFn: () => api.get<Daily>(`/api/tactics/daily?today=${todayKey}&timezone=${encodeURIComponent(browserStudyTimezone())}`),
     enabled: daily && user?.id != null,
     staleTime: Infinity,
@@ -355,7 +352,7 @@ export default function TacticsPuzzles({ daily = false, onLeaveDaily }: { daily?
     refetchOnWindowFocus: false,
   });
   const { data: next, isLoading, isError, refetch: retryNext } = useQuery({
-    queryKey: ['tactics-next', user?.id, theme, run, skipParam,recallMode,visitNumber,user?.created_at],
+    queryKey: ['tactics-next', user?.id, theme, run, skipParam,recallMode,visitNumber,user?.created_at,sessionEpoch],
     queryFn: () => {
       const search = new URLSearchParams();
       if(recallMode)search.set('recall','1');
@@ -389,7 +386,7 @@ export default function TacticsPuzzles({ daily = false, onLeaveDaily }: { daily?
   const data = daily ? assignedToday : assignedNext;
   const loading = user?.id == null || (daily ? dailyLoading : isLoading);
   const recoveryScope = scopeOf(user);
-  const recoveryKey = recoveryScope ? pendingSlot(recoveryScope) : '';
+  const recoveryKey = recoveryScope ? pendingSlot(recoveryScope)+':'+sessionEpoch : '';
   const [recoveryGeneration,setRecoveryGeneration] = useState(0);
   const [confirmedScope,setConfirmedScope] = useState<string|null>(null);
   // Read only when the account incarnation changes or a deliberate recovery
@@ -524,8 +521,7 @@ function Puzzle({ puzzle, stats, daily, recall,onNext,onReload, onLeaveUnsaved, 
   onNext: () => void; onReload:()=>void; onLeaveUnsaved: () => void; onBusyChange: (busy: boolean) => void;
 }) {
   const { t } = useTranslation();
-  const { user } = useAuth();
-  const incarnation = user?.created_at;
+  const { user,sessionEpoch } = useAuth();
   const scope = scopeOf(user);
   const qc = useQueryClient();
   const player = playerOf(puzzle);
@@ -574,15 +570,13 @@ function Puzzle({ puzzle, stats, daily, recall,onNext,onReload, onLeaveUnsaved, 
   const yourTurn = saveState !== 'stale' && !done && n % 2 === 1 && (status === 'play' || status === 'wrong');
 
   function persist(body: AttemptBody) {
-    const active = useAuth.getState().user;
-    if(!mountedRef.current||active?.id!==body.owner_id||active.created_at!==incarnation)return;
+    if(!mountedRef.current||body.owner_id!==scope?.owner||!practiceScopeCurrent(scope,sessionEpoch))return;
     setVolatile(!retainPendingAttempt(scope,body)); // only the actually dispatched attempt
     setSaveState('pending');
     onBusyChange(true);
-    void api.post<Attempt>('/api/tactics/attempt', body)
+    void api.post<Attempt>('/api/tactics/attempt', body,practiceIncarnationHeaders(scope))
       .then((r) => {
-        const current = useAuth.getState().user;
-        if (!mountedRef.current||current?.id!==body.owner_id||current.created_at!==incarnation) return;
+        if (!mountedRef.current||!practiceScopeCurrent(scope,sessionEpoch)) return;
         if(!validAttemptAck(r,body))throw Error('missing_acknowledgement');
         clearPendingAttempt(scope,body);
         setVolatile(false);
@@ -594,8 +588,7 @@ function Puzzle({ puzzle, stats, daily, recall,onNext,onReload, onLeaveUnsaved, 
         void invalidateLearningProjections(qc,body.owner_id);
       })
       .catch((error:unknown) => {
-        const current = useAuth.getState().user;
-        if (!mountedRef.current||current?.id!==body.owner_id||current.created_at!==incarnation)return;
+        if (!mountedRef.current||!practiceScopeCurrent(scope,sessionEpoch))return;
         if(error instanceof Error&&['recall_stale','daily_assignment_stale','daily_assignment_changed'].includes(error.message)){
           clearPendingAttempt(scope,body); // definitive nonreceipt, not server history
           setVolatile(false);
@@ -606,8 +599,7 @@ function Puzzle({ puzzle, stats, daily, recall,onNext,onReload, onLeaveUnsaved, 
   function send(solved: boolean,played_line?:string[]) {
     // The first try is the only rated one. Retry must resend that *same*
     // result, even if the player found the full line after a failed request.
-    const active = useAuth.getState().user;
-    if (attemptRef.current||!user||active?.id!==user.id||active.created_at!==incarnation) return;
+    if (attemptRef.current||!user||!practiceScopeCurrent(scope,sessionEpoch)) return;
     const body: AttemptBody = { id: puzzle.id, solved, owner_id:user.id,operation_id:operationId(),...(played_line?{played_line}:{}), ...(daily ? { daily } : {}),...(recall?{recall}:{}) };
     attemptRef.current = body;
     persist(body);

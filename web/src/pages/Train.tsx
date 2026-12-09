@@ -1,3 +1,4 @@
+import {practiceScopeCurrent,practiceIncarnationHeaders} from '../lib/practiceAuthScope';
 // Tactic Trainer — solve puzzles extracted from your own analyzed games.
 // The point: chess.com puzzles are generic. Patzer's are *yours* — every
 // position is a real moment from your own play where you missed something.
@@ -68,9 +69,9 @@ export default function Train() {
 
 function FromYourGames({ onPuzzles }: { onPuzzles: () => void }) {
   const { t } = useTranslation();
-  const { user } = useAuth();
+  const { user,sessionEpoch } = useAuth();
   const recoveryScope = personalRecoveryScope(user);
-  const recoveryKey = recoveryScope ? personalRecoverySlot(recoveryScope) : '';
+  const recoveryKey = recoveryScope ? personalRecoverySlot(recoveryScope)+':'+sessionEpoch : '';
   const [recoveryRevision,setRecoveryRevision] = useState(0);
   const [recoveredConfirmed,setRecoveredConfirmed] = useState<string | null>(null);
   // Restore only on a new tab/account incarnation or deliberate resolution,
@@ -106,7 +107,7 @@ function FromYourGames({ onPuzzles }: { onPuzzles: () => void }) {
   const { data, isLoading, isError, refetch } = useQuery({
     // A personal puzzle contains the player's private game position. Never
     // reuse it across accounts on a shared browser or after the day changes.
-    queryKey: ['train-next', user?.id, user?.created_at, today, run, skipParam,targetScope],
+    queryKey: ['train-next', user?.id, user?.created_at, today, run, skipParam,targetScope,sessionEpoch],
     enabled: user?.id != null,
     queryFn: () => api.get<{ puzzle: Puzzle | null; due: number; awaiting_analysis?: number;target_status?:'ready'|'stale'|'unavailable' }>(
       `/api/train/next?today=${today}&owner_id=${user?.id}${targetScope?'&'+targetScope:''}${skipParam ? `&skip=${encodeURIComponent(skipParam)}` : ''}`,
@@ -117,7 +118,7 @@ function FromYourGames({ onPuzzles }: { onPuzzles: () => void }) {
   });
 
   const { data: stats, isError: statsError, refetch: retryStats } = useQuery({
-    queryKey: ['train-stats', user?.id, user?.created_at, today],
+    queryKey: ['train-stats', user?.id, user?.created_at, today,sessionEpoch],
     enabled: user?.id != null,
     queryFn: () => api.get<Stats>(`/api/train/stats?today=${today}`),
   });
@@ -379,18 +380,18 @@ function PersonalReceiptHistory({scope}:{scope:PersonalRecoveryScope}){
   const {t}=useTranslation();
   const [state,setState]=useState<'idle'|'loading'|'ready'|'error'>('idle');
   const [receipts,setReceipts]=useState<PersonalReceipt[]>([]);
+  const {sessionEpoch}=useAuth();
   const active=useRef<AbortController|null>(null);
   useEffect(()=>()=>{active.current?.abort();active.current=null;},[]);
   async function check(){
-    if(active.current)return;
+    if(active.current||!practiceScopeCurrent(scope,sessionEpoch))return;
     const ac=new AbortController();active.current=ac;setState('loading');setReceipts([]);
     try{
       const result=await api.get<{receipts:unknown[]}>(personalReceiptUrl(scope),{signal:ac.signal});
-      const current=useAuth.getState().user;
-      if(ac.signal.aborted||current?.id!==scope.owner||current.created_at!==scope.incarnation)return;
-      if(!Array.isArray(result.receipts)||result.receipts.length>20||!result.receipts.every(validPersonalReceipt))throw Error('invalid_receipt');
+      if(ac.signal.aborted||!practiceScopeCurrent(scope,sessionEpoch))return;
+      if(!Array.isArray(result.receipts)||result.receipts.length>20||!result.receipts.every(validPersonalReceipt)||new Set(result.receipts.map(r=>r.operation_id)).size!==result.receipts.length)throw Error('invalid_receipt');
       setReceipts(result.receipts);setState('ready');
-    }catch{if(!ac.signal.aborted&&useAuth.getState().user?.id===scope.owner&&useAuth.getState().user?.created_at===scope.incarnation)setState('error');}
+    }catch{if(!ac.signal.aborted&&practiceScopeCurrent(scope,sessionEpoch))setState('error');}
     finally{if(active.current===ac)active.current=null;}
   }
   return <section className="mb-3 space-y-2 text-xs" aria-label={t('train.mine.receiptHistoryRegion',{defaultValue:'Confirmed personal practice history'})}>
@@ -417,7 +418,8 @@ function PersonalPracticeRecovery({scope,command,onResolved}:{
   const posting=useRef(false);
   const mounted=useRef(false);
   useEffect(()=>{mounted.current=true;return()=>{mounted.current=false;};},[]);
-  const stillOwner=()=>{const current=useAuth.getState().user;return current?.id===scope.owner&&current.created_at===scope.incarnation;};
+  const {sessionEpoch}=useAuth();
+  const stillOwner=()=>practiceScopeCurrent(scope,sessionEpoch);
   const shouldBlock=useCallback<BlockerFunction>(({currentLocation,nextLocation})=>
     busy&&!['/login','/setup','/signup','/forgot-password','/reset-password','/verify-email'].includes(nextLocation.pathname)&&
     (currentLocation.pathname!==nextLocation.pathname||currentLocation.search!==nextLocation.search),[busy]);
@@ -458,7 +460,7 @@ function PersonalPracticeRecovery({scope,command,onResolved}:{
     if(posting.current||!stillOwner()||terminal)return;
     posting.current=true;setBusy(true);setError('');
     try{
-      const result=await api.post<AttemptResult>('/api/train/attempt',command);
+      const result=await api.post<AttemptResult>('/api/train/attempt',command,practiceIncarnationHeaders(scope));
       if(!mounted.current||!stillOwner())return;
       if(!validPersonalAck(result,command))throw Error('missing_acknowledgement');
       confirm(); // receipt confirmed; NOT a new solve or credit
@@ -517,8 +519,7 @@ function isObsoletePuzzleError(error: unknown): boolean {
 
 function OwnPuzzle({ puzzle, assignmentDay, onNext, onLeaveUnsaved }: { puzzle: Puzzle; assignmentDay:string;onNext: () => void; onLeaveUnsaved: () => void }) {
   const { t } = useTranslation();
-  const { user } = useAuth();
-  const incarnation=user?.created_at;
+  const { user,sessionEpoch } = useAuth();
   const recoveryScope=personalRecoveryScope(user);
   const qc = useQueryClient();
   // The line in the shape of a Lichess puzzle, for the shared board helpers.
@@ -540,10 +541,7 @@ function OwnPuzzle({ puzzle, assignmentDay, onNext, onLeaveUnsaved }: { puzzle: 
   const [receipt,setReceipt]=useState<AttemptResult|null>(null);
   const active=useRef(false);
   useEffect(()=>{active.current=true;return ()=>{active.current=false;};},[]);
-  const currentOwner=()=>{
-    const current=useAuth.getState().user;
-    return active.current&&current?.id===user?.id&&current?.created_at===incarnation;
-  };
+  const currentOwner=()=>active.current&&practiceScopeCurrent(recoveryScope,sessionEpoch);
   // The first try is authoritative. A retry must resend that same attempt,
   // not overwrite a failed first move with a later corrected move.
   const attemptRef = useRef<AttemptPayload | null>(null);
@@ -553,7 +551,7 @@ function OwnPuzzle({ puzzle, assignmentDay, onNext, onLeaveUnsaved }: { puzzle: 
     if(!currentOwner()||body.owner_id!==user?.id)return;
     setVolatile(!retainPersonalCommand(recoveryScope,body));
     setSaveState('pending');
-    void api.post<AttemptResult>('/api/train/attempt', body)
+    void api.post<AttemptResult>('/api/train/attempt', body,practiceIncarnationHeaders(recoveryScope))
       .then(result => {
         if(!currentOwner())return;
         if(!validPersonalAck(result,body))throw Error('missing_acknowledgement');

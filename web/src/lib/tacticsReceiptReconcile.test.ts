@@ -24,6 +24,9 @@ describe('browser read-only tactics reconciliation',()=>{
     const receipt:ConfirmedTacticsReceipt={operation_id:id,puzzle_id:body.id,mode:'regular',study_day:null,
       reported_solved:true,verification:'canonical_line',rated:true,daily_counted:null,recall_counted:null,recorded_at:'2026-12-09 18:45:00'};
     expect(receiptMatchesCommand(receipt,body)).toBe(true);
+    expect(receiptMatchesCommand({...receipt,recorded_at:'2026-02-30 00:00:00'},body)).toBe(false);
+    expect(receiptMatchesCommand({...receipt,request_hash:'private fixture'} as ConfirmedTacticsReceipt,body)).toBe(false);
+    expect(receiptMatchesCommand({...receipt,daily_counted:true},body)).toBe(false);
     expect(receiptMatchesCommand({...receipt,puzzle_id:'other'},body)).toBe(false);
     expect(receiptMatchesCommand({...receipt,reported_solved:false},body)).toBe(false);
     expect(receiptMatchesCommand({...receipt,operation_id:'another'},body)).toBe(false);

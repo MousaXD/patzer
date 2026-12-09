@@ -1,6 +1,7 @@
 import {ownerAnalysisAdmission} from './analysisAgentWork.js';
-import { acquireSharedEngineBudget,acquireSharedHttpJob,withEngineOwner } from './sharedEngineBudget.js';
+import { acquireSharedEngineBudget,acquireSharedHttpJob,withEngineOwner,type AnalysisLane,currentEngineOwners } from './sharedEngineBudget.js';
 import { type NativeCgroupBoundary,verifyNativeCgroupWorker } from './nativeCgroupBoundary.js';
+import type {ChildProcess} from 'node:child_process';
 import {applicationDrain} from '../applicationDrain.js';
 // Process-local reservations for every native Stockfish child, including
 // hosted fallback, background analysis, coaching, practice and live play.
@@ -14,6 +15,7 @@ const DEFAULT_ALLOCATION: Allocation = { threads: 1, hashMb: 16 };
 const PLAY_RESERVE: Resources = { processes: 1, threads: 1, hashMb: 32 };
 const active: Resources = { processes: 0, threads: 0, hashMb: 0 };
 let rejected = 0;
+const nativeOwners=new Set<number>();
 let sharedPath:string|undefined;
 
 function limit(name: string, fallback: number, min: number, max: number): number {
@@ -53,7 +55,7 @@ export interface EngineProcessLease {
    * available only after the engine acknowledges the new configuration. */
   reserve(next: Allocation): boolean;
   confirm(next: Allocation): void;
-  attach(pid:number|undefined):void;
+  attach(pid:number|undefined,child?:Pick<ChildProcess,'pid'|'exitCode'|'signalCode'>):void;
   release(): void;
 }
 
@@ -65,6 +67,8 @@ export function acquireEngineProcess(priority: EnginePriority,expectedBoundary?:
   // The standard native Stockfish defaults are 1 thread and 16 MiB Hash.
   // Reserve before spawn; live play also reserves its expected 32 MiB
   // up-front so two concurrent play starts cannot race for the same Hash.
+  const owners=priority==='analysis'?currentEngineOwners():[];
+  if(owners.some(id=>nativeOwners.has(id))){rejected++;return null;}
   const initial = priority === 'play' ? { threads: 1, hashMb: PLAY_RESERVE.hashMb } : DEFAULT_ALLOCATION;
   if (!fits(priority, { processes: 1, ...initial })) {
     rejected++;
@@ -83,7 +87,9 @@ export function acquireEngineProcess(priority: EnginePriority,expectedBoundary?:
   active.processes++;
   active.threads += allocation.threads;
   active.hashMb += allocation.hashMb;
-  let released = false;
+  for(const owner of owners)nativeOwners.add(owner);
+  let released = false,attached=false;
+  let ownedChild:Pick<ChildProcess,'pid'|'exitCode'|'signalCode'>|undefined;
   const valid = (next: Allocation) => Number.isSafeInteger(next.threads) && next.threads >= 1 && next.threads <= 16
     && Number.isSafeInteger(next.hashMb) && next.hashMb >= 1 && next.hashMb <= 4096;
   const update = (next: Allocation) => {
@@ -115,11 +121,19 @@ export function acquireEngineProcess(priority: EnginePriority,expectedBoundary?:
       shared?.confirm(next);
       update(next);
     },
-    attach(pid){shared?.attach(pid);},
+    attach(pid,child){
+      if(released||attached||child&&child.pid!==pid)throw Error('engine_budget_attachment');
+      if(pid!==undefined&&!child&&!shared)throw Error('engine_budget_attachment');
+      attached=true;ownedChild=child;shared?.attach(pid);
+    },
     release() {
       if (released) return;
+      // A successful cancellation request is not an exit event. A bound
+      // ChildProcess handle remains charged until Node observes exit.
+      if(ownedChild?.pid!==undefined&&ownedChild.exitCode===null&&ownedChild.signalCode===null)return;
       if(shared&&!shared.release())return;
       released = true;
+      for(const owner of owners)nativeOwners.delete(owner);
       active.processes--;
       active.threads -= allocation.threads;
       active.hashMb -= allocation.hashMb;
@@ -128,13 +142,13 @@ export function acquireEngineProcess(priority: EnginePriority,expectedBoundary?:
 }
 
 /** Uses the same cap/configuration identity as native reservations. */
-export async function acquireSharedHttpAnalysis(database:string,owner:number|readonly number[],signal:AbortSignal){
+export async function acquireSharedHttpAnalysis(database:string,owner:number|readonly number[],signal:AbortSignal,lane:AnalysisLane='interactive'){
   const path=process.env.STOCKFISH_SHARED_BUDGET_DB;
   if(path===undefined)return undefined;
   if(sharedPath!==undefined&&path!==sharedPath)throw Error('engine_shared_budget_mismatch');
   if(sharedPath===undefined&&active.processes>0)throw Error('engine_shared_budget_mismatch');
   sharedPath=path;
-  return acquireSharedHttpJob(path,limits(),database,owner,signal);
+  return acquireSharedHttpJob(path,limits(),database,owner,signal,lane);
 }
 
 /** Opt-in shared analysis ticket for non-analyze entrypoints. The caller must
@@ -149,7 +163,7 @@ export async function runOwnerAnalysis<T>(
   if(!local)throw Error('engine_busy');
   let job:Awaited<ReturnType<typeof acquireSharedHttpAnalysis>>;
   try{
-    job=await acquireSharedHttpAnalysis(database,owner,signal);
+    job=await acquireSharedHttpAnalysis(database,owner,signal,lane);
     signal.throwIfAborted();
     if(job===null)throw Error('engine_busy');
     const result=await withEngineOwner(database,owner,work,job?.token);

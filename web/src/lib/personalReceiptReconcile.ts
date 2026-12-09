@@ -1,3 +1,4 @@
+import {receiptOperationPattern,validReceiptDay,validReceiptTimestamp} from './receiptValidation';
 /** Match the server's Zod field ordering exactly, including nested failure
  * metadata. Hash locally; never send the signed alternative token or moves
  * in a GET URL. No receipt is inferred from a hash or a local command. */
@@ -26,9 +27,10 @@ export interface PersonalReceipt {
 export function validPersonalReceipt(r:unknown):r is PersonalReceipt{
   if(!r||typeof r!=='object')return false;
   const v=r as PersonalReceipt;
-  return typeof v.operation_id==='string'&&Number.isSafeInteger(v.game_id)&&v.game_id>0&&Number.isSafeInteger(v.ply)&&v.ply>0&&
-    typeof v.study_day==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(v.study_day)&&typeof v.reported_solved==='boolean'&&
-    ['canonical_line','self_reported','verified_alternative'].includes(v.verification)&&typeof v.counted==='boolean'&&typeof v.done==='boolean'&&typeof v.recorded_at==='string';
+  if(Object.keys(v).sort().join(',')!=='counted,done,game_id,operation_id,ply,recorded_at,reported_solved,study_day,verification')return false;
+  return typeof v.operation_id==='string'&&receiptOperationPattern.test(v.operation_id)&&Number.isSafeInteger(v.game_id)&&v.game_id>0&&Number.isSafeInteger(v.ply)&&v.ply>0&&
+    validReceiptDay(v.study_day)&&typeof v.reported_solved==='boolean'&&
+    ['canonical_line','self_reported','verified_alternative'].includes(v.verification)&&typeof v.counted==='boolean'&&typeof v.done==='boolean'&&validReceiptTimestamp(v.recorded_at)&&(v.verification==='self_reported'||v.reported_solved);
 }
 export function personalReceiptMatches(r:unknown,c:PersonalReceiptCommand):boolean{
   return validPersonalReceipt(r)&&r.operation_id===c.operation_id&&r.game_id===c.game_id&&r.ply===c.ply&&

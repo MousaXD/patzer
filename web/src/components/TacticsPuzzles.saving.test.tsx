@@ -1,13 +1,13 @@
 // @vitest-environment happy-dom
 import { StrictMode } from 'react';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { createMemoryRouter, Link, RouterProvider, useSearchParams } from 'react-router-dom';
 import {createHash,webcrypto} from 'node:crypto';
 
 const mocks = vi.hoisted(() => ({
-  get: vi.fn(), post: vi.fn(), studyDay: '2026-11-12', owner: 17, incarnation: 'fixture-created-at',
+  get: vi.fn(), post: vi.fn(), studyDay: '2026-11-12', owner: 17, incarnation: 'fixture-created-at', epoch:0,
 }));
 vi.mock('../api', () => ({ api: { get: mocks.get, post: mocks.post } }));
 vi.mock('../lib/openingTrainer', async (original) => ({
@@ -15,7 +15,7 @@ vi.mock('../lib/openingTrainer', async (original) => ({
   localDay: () => mocks.studyDay,
 }));
 vi.mock('../state/auth', () => {
-  const state = () => ({ user: { id: mocks.owner, created_at: mocks.incarnation,
+  const state = () => ({ sessionEpoch:mocks.epoch,user: { id: mocks.owner, created_at: mocks.incarnation,
     profile: { board_theme: 'green' } } });
   return { useAuth: Object.assign(state, { getState: state }) };
 });
@@ -58,7 +58,7 @@ function mount(daily = false) {
 beforeEach(() => {
   mocks.studyDay = '2026-11-12';
   mocks.owner = 17;
-  mocks.incarnation = 'fixture-created-at';
+  mocks.incarnation = 'fixture-created-at';mocks.epoch=0;
   mocks.get.mockImplementation((url: string) => {
     if (url === '/api/tactics/stats') return Promise.resolve(stats);
     if (url.startsWith('/api/tactics/next')) return Promise.resolve({ puzzle });
@@ -92,6 +92,19 @@ describe('Lichess tactic puzzle attempt persistence', () => {
     expect(readUrl).toContain('owner_id=17');
     expect(readUrl).toContain('account_created_at=fixture-created-at');
     expect(readUrl).not.toContain('operation_id'); // no request body on another device
+    expect(mocks.post).not.toHaveBeenCalled();
+  });
+
+  it('does not accept a previous session history reply after same-account session replacement',async()=>{
+    let resolve!:(value:unknown)=>void;
+    const pending=new Promise(r=>{resolve=r;});
+    const fallback=mocks.get.getMockImplementation()!;
+    mocks.get.mockImplementation((url:string)=>url.startsWith('/api/tactics/receipts?')?pending:fallback(url));
+    mount();fireEvent.click(await screen.findByRole('button',{name:'Check saved attempts (read only)'}));
+    await waitFor(()=>expect(mocks.get.mock.calls.some(([url])=>url.startsWith('/api/tactics/receipts?'))).toBe(true));
+    mocks.epoch++;
+    await act(async()=>{resolve({limit:20,receipts:[{operation_id:'00000000-0000-4000-8000-000000000999',puzzle_id:puzzle.id,mode:'daily',study_day:'2026-11-12',reported_solved:false,verification:'self_reported',rated:false,daily_counted:true,recall_counted:null,recorded_at:'2026-11-12 09:00:00'}]});await pending;});
+    expect(screen.queryByRole('region',{name:'Committed tactic receipts'})).toBeNull();
     expect(mocks.post).not.toHaveBeenCalled();
   });
 
@@ -280,7 +293,7 @@ describe('Lichess tactic puzzle attempt persistence', () => {
     expect(mocks.post).toHaveBeenCalledTimes(1);
     expect(sessionStorage.length).toBe(1); // do not erase old history
     cleanup();
-    mocks.incarnation = 'fixture-created-at';
+    mocks.incarnation = 'fixture-created-at';mocks.epoch=0;
     mount();
     expect(await screen.findByRole('region', { name: 'Previous tactic save' })).toBeTruthy();
     expect(mocks.post).toHaveBeenCalledTimes(1);
@@ -489,7 +502,7 @@ describe('Lichess tactic puzzle attempt persistence', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'train.puzzles.solution' }));
     const warning = await screen.findByRole('alert');
     expect(warning.textContent).toContain('Your first puzzle attempt was not confirmed');
-    expect(mocks.post).toHaveBeenCalledWith('/api/tactics/attempt', expect.objectContaining({ id: puzzle.id, solved: false,owner_id:17,operation_id:expect.any(String) }));
+    expect(mocks.post).toHaveBeenCalledWith('/api/tactics/attempt', expect.objectContaining({ id: puzzle.id, solved: false,owner_id:17,operation_id:expect.any(String) }),{headers:{'X-Patzer-Account-Created-At':mocks.incarnation}});
     expect((screen.getByRole('button', { name: 'train.puzzles.themes.fork' }) as HTMLButtonElement).disabled).toBe(true);
     expect(screen.queryByText('train.puzzles.notRated')).toBeNull();
 

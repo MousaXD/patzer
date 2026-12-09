@@ -12,6 +12,8 @@
 import { db } from '../db.js';
 import { Chess } from 'chess.js';
 import { createHash } from 'node:crypto';
+import {z} from 'zod';
+import {validReceiptDay,validReceiptTimestamp,receiptOperationPattern} from './receiptValidation.js';
 import { studyCalendar,studyTimezone,studyDay,studyCutoff,previousStudyDay,studyOffer,validStudyOffer } from './studyCalendar.js';
 import { afterRecallTry,type RecallState } from './gamePuzzles.js';
 export { studyTimezone,studyDay,studyCutoff } from './studyCalendar.js';
@@ -248,8 +250,14 @@ export function recordTacticsCommand(userId:number,command:TacticsCommand,now=ne
   return db.transaction(()=>{
     if(command.owner_id!==userId)return {status:409,body:{error:'account_changed'}};
     const hash=createHash('sha256').update(JSON.stringify(command)).digest('hex');
-    const receipt=db.prepare('SELECT request_hash,result_json FROM tactics_practice_receipts WHERE user_id=? AND operation_id=?').get(userId,command.operation_id) as {request_hash:string;result_json:string}|undefined;
-    if(receipt)return receipt.request_hash===hash?{status:200,body:JSON.parse(receipt.result_json)}:{status:409,body:{error:'operation_conflict'}};
+    const receipt=db.prepare(`SELECT ${tacticsReceiptColumns} FROM tactics_practice_receipts WHERE user_id=? AND operation_id=?`).get(userId,command.operation_id) as CommittedTacticsRow|undefined;
+    if(receipt){
+      if(receipt.request_hash!==hash)return {status:409,body:{error:'operation_conflict'}};
+      const ack=parseTacticsReceipt(receipt);
+      if(!ack||receipt.puzzle_id!==command.id||receipt.solved!==Number(command.solved)||receipt.day!==(command.daily??null)||receipt.recall_day!==(command.recall?.day??null))
+        return {status:422,body:{error:'invalid_receipt'}};
+      return {status:200,body:ack};
+    }
     let puzzle=puzzleById(command.id);
     if(command.daily){
       const assigned=assignment(userId,command.daily);
@@ -294,33 +302,54 @@ export function recordTacticsCommand(userId:number,command:TacticsCommand,now=ne
  * here. Do not return played lines, signed recall offers or request hashes. */
 interface CommittedTacticsRow{
   operation_id:string;request_hash:string;puzzle_id:string;day:string|null;recall_day:string|null;
-  solved:number;verification:string;result_json:string;created_at:string;
+  solved:number;verification:string;result_json:string|null;created_at:string;recall_counted:number|null;recall_stage:number|null;
 }
 export interface CommittedTacticsSummary {
   operation_id:string;puzzle_id:string;mode:'regular'|'daily'|'recall';study_day:string|null;
   reported_solved:boolean;verification:'canonical_line'|'terminal_mate'|'self_reported';
   rated:boolean;daily_counted:boolean|null;recall_counted:boolean|null;recorded_at:string;
 }
-const tacticsReceiptColumns='operation_id,request_hash,puzzle_id,day,recall_day,solved,verification,result_json,created_at';
-function receiptSummary(row:CommittedTacticsRow):CommittedTacticsSummary|null{
+const tacticsReceiptColumns=`operation_id,request_hash,puzzle_id,day,recall_day,solved,verification,
+  CASE WHEN length(CAST(result_json AS BLOB)) BETWEEN 2 AND 2048 THEN result_json ELSE NULL END AS result_json,
+  recall_counted,recall_stage,created_at`;
+const baseTacticsAck=z.object({rated:z.boolean(),rating_before:z.number().int().safe(),rating_after:z.number().int().safe(),
+  verification:z.enum(['canonical_line','terminal_mate','self_reported']),operation_id:z.string().uuid()});
+const tacticsAck=z.union([baseTacticsAck.strict(),
+  baseTacticsAck.extend({day:z.string().refine(validReceiptDay),daily_counted:z.boolean(),streak:z.number().int().nonnegative().safe()}).strict(),
+  baseTacticsAck.extend({rated:z.literal(false),recall_day:z.string().refine(validReceiptDay),recall_counted:z.boolean(),
+    recall_stage:z.number().int().min(0).max(5),due_on:z.string().refine(validReceiptDay)}).strict()]);
+type TacticsAck=z.infer<typeof baseTacticsAck>&{day?:string;daily_counted?:boolean;streak?:number;recall_day?:string;recall_counted?:boolean;recall_stage?:number;due_on?:string};
+function parseTacticsReceipt(row:CommittedTacticsRow):TacticsAck|null{
+  if(!receiptOperationPattern.test(row.operation_id)||! /^[a-f0-9]{64}$/.test(row.request_hash)||
+    !/^[a-zA-Z0-9]{1,10}$/.test(row.puzzle_id)||!validReceiptTimestamp(row.created_at)||
+    (row.solved!==0&&row.solved!==1)||(row.day!==null&&row.recall_day!==null)||
+    row.result_json===null||Buffer.byteLength(row.result_json)>2048)return null;
   try{
-    const body=JSON.parse(row.result_json) as Record<string,unknown>;
-    if(body?.operation_id!==row.operation_id||typeof body.rated!=='boolean'||
-      !['canonical_line','terminal_mate','self_reported'].includes(row.verification)||
-      !Number.isSafeInteger(row.solved)||(row.solved!==0&&row.solved!==1)||
-      (row.day!==null&&row.recall_day!==null))return null;
-    const mode=row.recall_day!==null?'recall':row.day!==null?'daily':'regular';
-    if(mode==='daily'&&(body.day!==row.day||typeof body.daily_counted!=='boolean'))return null;
-    if(mode==='recall'&&(body.recall_day!==row.recall_day||typeof body.recall_counted!=='boolean'||body.rated!==false))return null;
+    const parsed=tacticsAck.safeParse(JSON.parse(row.result_json));
+    if(!parsed.success)return null;
+    const body:TacticsAck=parsed.data;
+    if(body.operation_id!==row.operation_id||body.verification!==row.verification||
+      (body.verification!=='self_reported'&&row.solved!==1)||(!body.rated&&body.rating_before!==body.rating_after))return null;
+    if('day' in body){
+      if(body.day!==row.day||row.recall_day!==null||row.recall_counted!==null||row.recall_stage!==null)return null;
+    }else if('recall_day' in body){
+      if(body.recall_day!==row.recall_day||row.day!==null||row.recall_counted!==Number(body.recall_counted)||row.recall_stage!==body.recall_stage)return null;
+    }else if(row.day!==null||row.recall_day!==null||row.recall_counted!==null||row.recall_stage!==null)return null;
+    return body;
+  }catch{return null;}
+}
+function receiptSummary(row:CommittedTacticsRow):CommittedTacticsSummary|null{
+    const body=parseTacticsReceipt(row);
+    if(!body)return null;
+    const mode='recall_day' in body?'recall':'day' in body?'daily':'regular';
     return {
       operation_id:row.operation_id,puzzle_id:row.puzzle_id,mode,
       study_day:row.recall_day??row.day,reported_solved:row.solved===1,
       verification:row.verification as CommittedTacticsSummary['verification'],rated:body.rated,
-      daily_counted:mode==='daily'?body.daily_counted as boolean:null,
-      recall_counted:mode==='recall'?body.recall_counted as boolean:null,
+      daily_counted:body.daily_counted??null,
+      recall_counted:body.recall_counted??null,
       recorded_at:row.created_at,
     };
-  }catch{return null;}
 }
 
 /** A hash match proves that the caller's original command matches the server's

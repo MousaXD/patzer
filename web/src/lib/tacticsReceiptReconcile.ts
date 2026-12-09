@@ -1,3 +1,4 @@
+import {receiptOperationPattern,validReceiptDay,validReceiptTimestamp} from './receiptValidation';
 /** Hash the *parsed server command*, not the browser's JSON property order.
  * Route validation in server/src/routes/tactics.ts uses the Zod schema order,
  * then moves owner_id and operation_id to the end before SHA-256 hashing.
@@ -34,11 +35,25 @@ export interface ConfirmedTacticsReceipt{
   rated:boolean;daily_counted:boolean|null;recall_counted:boolean|null;recorded_at:string;
 }
 
+export function validTacticsReceipt(value:unknown):value is ConfirmedTacticsReceipt{
+  if(!value||typeof value!=='object'||Array.isArray(value))return false;
+  const r=value as ConfirmedTacticsReceipt;
+  if(Object.keys(r).sort().join(',')!=='daily_counted,mode,operation_id,puzzle_id,rated,recall_counted,recorded_at,reported_solved,study_day,verification')return false;
+  if(typeof r.operation_id!=='string'||!receiptOperationPattern.test(r.operation_id)||
+    typeof r.puzzle_id!=='string'||!/^[a-zA-Z0-9]{1,10}$/.test(r.puzzle_id)||
+    typeof r.rated!=='boolean'||typeof r.reported_solved!=='boolean'||!validReceiptTimestamp(r.recorded_at)||
+    !['canonical_line','terminal_mate','self_reported'].includes(r.verification)||
+    (r.verification!=='self_reported'&&!r.reported_solved))return false;
+  if(r.mode==='regular')return r.study_day===null&&r.daily_counted===null&&r.recall_counted===null;
+  if(r.mode==='daily')return validReceiptDay(r.study_day)&&typeof r.daily_counted==='boolean'&&r.recall_counted===null;
+  return r.mode==='recall'&&validReceiptDay(r.study_day)&&r.rated===false&&r.daily_counted===null&&typeof r.recall_counted==='boolean';
+}
+
 /** The server's authenticated, hash-checked acknowledgement is required before
  * the browser can retire its exact local retry. This check never awards credit. */
 export function receiptMatchesCommand(receipt:ConfirmedTacticsReceipt,command:TacticsReceiptCommand):boolean{
   const mode=command.recall?'recall':command.daily?'daily':'regular';
-  return receipt?.operation_id===command.operation_id&&receipt.puzzle_id===command.id&&
+  return validTacticsReceipt(receipt)&&receipt.operation_id===command.operation_id&&receipt.puzzle_id===command.id&&
     receipt.mode===mode&&receipt.study_day===(command.recall?.day??command.daily??null)&&
     receipt.reported_solved===command.solved&&typeof receipt.rated==='boolean'&&
     ['canonical_line','terminal_mate','self_reported'].includes(receipt.verification)&&

@@ -12,7 +12,7 @@ let route:typeof import('../src/routes/train.js')['default'];
 let cookie:string,otherCookie:string,otherDevice:string,created:string;
 const path=(extra:Record<string,string>={})=>'/receipts?'+new URLSearchParams({owner_id:'1',account_created_at:created,...extra});
 const read=(url:string,session=cookie)=>route.request(url,{headers:{Cookie:session}});
-const post=(body:unknown)=>route.request('/attempt',{method:'POST',headers:{Cookie:cookie,'Content-Type':'application/json'},body:JSON.stringify(body)});
+const post=(body:unknown,incarnation=created)=>route.request('/attempt',{method:'POST',headers:{Cookie:cookie,'Content-Type':'application/json','X-Patzer-Account-Created-At':incarnation},body:JSON.stringify(body)});
 const hash=(value:unknown)=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const snapshot=()=>({attempts:db.prepare('SELECT * FROM puzzle_attempts ORDER BY id').all(),events:db.prepare('SELECT * FROM personal_practice_events ORDER BY id').all()});
 beforeAll(async()=>{
@@ -51,6 +51,19 @@ describe('personal practice read-only committed receipts',()=>{
     expect((await read(path({account_created_at:'old-incarnation'}))).status).toBe(409);
     expect((await read(path({operation_id:command.operation_id}))).status).toBe(400);
     expect((await read(path(),'' )).status).toBe(401);
+    expect((await post(command,'old-incarnation')).status).toBe(409);
+    expect((await post(command)).status).toBe(200);
+    const exact=path({operation_id:command.operation_id,request_hash:hash(command)});
+    for(const damaged of ['{','x'.repeat(2048),JSON.stringify({kind:'move',step:0,prefix:[],private_text:'secret fixture'})]){
+      db.prepare('UPDATE personal_practice_events SET first_failure_json=? WHERE operation_id=?').run(damaged,command.operation_id);
+      const corrupted=snapshot();
+      expect((await read(exact)).status).toBe(422);
+      expect((await post(command)).status).toBe(422);
+      expect(await (await read(path())).json()).toEqual({receipts:[],limit:20});
+      expect(snapshot()).toEqual(corrupted);
+    }
+    db.prepare('UPDATE personal_practice_events SET first_failure_json=NULL WHERE operation_id=?').run(command.operation_id);
     expect(snapshot()).toEqual(before);
+    expect((await post(command)).status).toBe(200);
   });
 });

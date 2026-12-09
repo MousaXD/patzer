@@ -1,3 +1,4 @@
+import {sharedBudgetIdleForDrain} from './chess/sharedEngineBudget.js';
 import { Hono } from 'hono';
 import { serve } from '@hono/node-server';
 import { requestAudit, requestError } from './requestAudit.js';
@@ -204,7 +205,7 @@ async function shutdown(){
     (server as unknown as Server).close(error=>error?reject(error):resolve()));
   const result=await observeApplicationDrain(applicationDrain,
     [httpClosed,closePlay(),closeLobby()],
-    ()=>ownerAnalysisAdmission.inUse===0&&engineProcessBudgetSnapshot().active.processes===0);
+    ()=>ownerAnalysisAdmission.inUse===0&&engineProcessBudgetSnapshot().active.processes===0&&sharedBudgetIdleForDrain());
   console.log('[shutdown] application_drain_'+result);
   if(result!=='drained')process.exitCode=1;
   // Natural process exit only. If a dependency or peer does not settle

@@ -12,8 +12,8 @@ const self=fileURLToPath(import.meta.url);
 if(process.argv[2]==='--worker'){
   const {StockfishEngine}=await import('../server/src/chess/stockfish.ts');
   const {db}=await import('../server/src/db.ts');
-  const {acquireEngineProcess,engineProcessBudgetSnapshot}=await import('../server/src/chess/engineProcessBudget.ts');
-  let engine,lease,holder,holderExit;
+  const {acquireEngineProcess,engineProcessBudgetSnapshot,acquireSharedHttpAnalysis}=await import('../server/src/chess/engineProcessBudget.ts');
+  let engine,lease,holder,holderExit,ticket;
   const rl=createInterface({input:process.stdin});
   const reply=value=>console.log('RESULT '+JSON.stringify(value));
   for await(const line of rl){
@@ -23,6 +23,12 @@ if(process.argv[2]==='--worker'){
       else if(command==='hash')await engine.setOption('Hash',Number(arg));
       else if(command==='threads')await engine.setOption('Threads',Number(arg));
       else if(command==='quit'){await engine.quit();engine=null;}
+      else if(command==='ticket'){
+        assert(!ticket);
+        ticket=await acquireSharedHttpAnalysis(db.name,1,new AbortController().signal,arg);
+        if(!ticket)throw Error('engine_busy');
+      }
+      else if(command==='release-ticket'){ticket?.release();ticket=null;}
       else if(command==='holder'){
         lease=acquireEngineProcess('analysis');assert(lease);
         holder=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore'});
@@ -37,11 +43,11 @@ if(process.argv[2]==='--worker'){
         assert.throws(()=>process.kill(holder.pid,0),{code:'ESRCH'});
         lease.release();assert.equal(engineProcessBudgetSnapshot().active.processes,0);holder=null;
       }
-      else if(command==='end'){await engine?.quit();if(holder){holder.kill('SIGTERM');await holderExit;lease.release();}reply({ok:true});break;}
+      else if(command==='end'){ticket?.release();await engine?.quit();if(holder){holder.kill('SIGTERM');await holderExit;lease.release();}reply({ok:true});break;}
       reply({ok:true});
     }catch(e){reply({error:e.message});}
   }
-  await engine?.quit();
+  ticket?.release();await engine?.quit();
   if(holder){holder.kill('SIGTERM');await holderExit;lease.release();}
   db.close();process.exit(0);
 }
@@ -101,6 +107,16 @@ try{
   assert.equal((await wrong.cmd('start analysis')).error,'engine_shared_budget_mismatch');
   await ok(b,'quit');await ok(c,'start analysis');await ok(c,'quit');await ok(a,'quit');
   assert.equal(totals().n,0);
+  // Independent workers and distinct app databases: one background claim
+  // is global to the cooperating ledger, not a per-account restriction.
+  await ok(a,'ticket background');
+  await denied(b,'ticket background');
+  await ok(c,'ticket interactive');
+  assert.deepEqual(view.prepare('SELECT lane,state FROM http_jobs ORDER BY seq').all(),[{lane:'background',state:'running'},{lane:'interactive',state:'running'}]);
+  await ok(a,'release-ticket');await ok(b,'ticket background');
+  await ok(b,'release-ticket');await ok(c,'release-ticket');
+  assert.equal(view.prepare('SELECT COUNT(*) n FROM http_jobs').get().n,0);
+  console.log('PASS: global background headroom across three independent workers');
   // Real direct child: premature release and reattachment must not free it.
   const held=await a.cmd('holder');assert.equal(held.ok,true);assert.equal(totals().n,1);
   await denied(b,'start analysis');
@@ -147,7 +163,7 @@ try{
   };
   const empty=legacy('empty-v1',false),occupied=legacy('occupied-v1',true);
   await runFresh('upgrade-empty',empty);
-  const upgraded=new Database(empty,{readonly:true});assert.equal(JSON.parse(upgraded.prepare('SELECT metadata FROM budget_meta').get().metadata)[0],3);assert.equal(upgraded.prepare('SELECT COUNT(*) AS n FROM engine_leases').get().n,0);upgraded.close();
+  const upgraded=new Database(empty,{readonly:true});assert.equal(JSON.parse(upgraded.prepare('SELECT metadata FROM budget_meta').get().metadata)[0],4);assert.equal(upgraded.prepare('SELECT COUNT(*) AS n FROM engine_leases').get().n,0);upgraded.close();
   await runFresh('reject-occupied',occupied,'engine_shared_budget_mismatch');
   const retained=new Database(occupied,{readonly:true});assert.equal(JSON.parse(retained.prepare('SELECT metadata FROM budget_meta').get().metadata)[0],1);assert.equal(retained.prepare('SELECT COUNT(*) AS n FROM engine_leases').get().n,1);retained.close();
   // v2 has one owner column on the job and native lease. Exercise both
@@ -162,12 +178,12 @@ try{
   };
   const emptyV2=v2('empty-v2',false),occupiedV2=v2('occupied-v2',true);
   await runFresh('upgrade-v2',emptyV2);
-  const v3=new Database(emptyV2,{readonly:true});assert.equal(JSON.parse(v3.prepare('SELECT metadata FROM budget_meta').get().metadata)[0],3);
+  const v3=new Database(emptyV2,{readonly:true});assert.equal(JSON.parse(v3.prepare('SELECT metadata FROM budget_meta').get().metadata)[0],4);
   assert(v3.prepare('PRAGMA table_info(http_jobs)').all().some(c=>c.name==='peer_key'));v3.close();
   await runFresh('reject-v2',occupiedV2,'engine_shared_budget_mismatch');
   const oldV2=new Database(occupiedV2,{readonly:true});assert.equal(JSON.parse(oldV2.prepare('SELECT metadata FROM budget_meta').get().metadata)[0],2);
   assert.equal(oldV2.prepare('SELECT COUNT(*) AS n FROM http_jobs').get().n,1);oldV2.close();
-  console.log(JSON.stringify({status:'PASS',real_processes:true,weighted_cap:true,play_reserve:true,config_mismatch:true,live_release_refused:true,immutable_attachment:true,actual_pid_disappearance:true,synthetic_orphan_retained:true,synthetic_pid_reuse:true,synthetic_unknown_retained:true,insecure_directory_rejected:true,insecure_file_rejected:true,empty_v1_upgraded:true,nonempty_v1_retained:true,empty_v2_upgraded:true,nonempty_v2_retained:true}));
+  console.log(JSON.stringify({status:'PASS',real_processes:true,global_background_headroom:true,weighted_cap:true,play_reserve:true,config_mismatch:true,live_release_refused:true,immutable_attachment:true,actual_pid_disappearance:true,synthetic_orphan_retained:true,synthetic_pid_reuse:true,synthetic_unknown_retained:true,insecure_directory_rejected:true,insecure_file_rejected:true,empty_v1_upgraded:true,nonempty_v1_retained:true,empty_v2_upgraded:true,nonempty_v2_retained:true}));
 }finally{
   view?.close();
   for(const w of workers){w.lines.close();if(w.child.exitCode===null)w.child.kill('SIGKILL');await w.exited;}

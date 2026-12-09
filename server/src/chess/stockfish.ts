@@ -280,7 +280,7 @@ export class StockfishEngine {
     proc.stdin.on('error', transportError);
     proc.on('error', transportError);
     try {
-      lease.attach(proc.pid);
+      lease.attach(proc.pid,proc);
       await this.sendAndWait('uci', (line) => {
         this.observeHandshake(line);
         if (line.startsWith('id name ')) {

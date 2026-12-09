@@ -16,8 +16,8 @@ const path=(owner:number,incarnation:string,extra:Record<string,string>={})=>'/r
   owner_id:String(owner),account_created_at:incarnation,...extra,
 });
 const read=(url:string,session=cookie)=>route.request(url,{headers:cookieHeader(session)});
-const post=(body:unknown,session=cookie)=>route.request('/attempt',{
-  method:'POST',headers:{...cookieHeader(session),'Content-Type':'application/json'},body:JSON.stringify(body),
+const post=(body:unknown,session=cookie,incarnation=created)=>route.request('/attempt',{
+  method:'POST',headers:{...cookieHeader(session),'Content-Type':'application/json','X-Patzer-Account-Created-At':incarnation},body:JSON.stringify(body),
 });
 const hash=(body:unknown)=>createHash('sha256').update(JSON.stringify(body)).digest('hex');
 const ledger=()=>db.prepare('SELECT user_id,operation_id,request_hash,result_json FROM tactics_practice_receipts ORDER BY rowid').all();
@@ -89,6 +89,19 @@ describe('read-only owner-scoped tactic receipt reconciliation',()=>{
     expect(JSON.stringify(list)).not.toContain(puzzle.fen);
     expect(credit()).toEqual(before);
     expect(((await (await read(path(2,foreignCreated),foreignCookie)).json()) as {receipts:unknown[]}).receipts).toEqual([]);
+    expect((await post(body,cookie,'old-incarnation')).status).toBe(409);
+    const original=(db.prepare('SELECT result_json FROM tactics_practice_receipts WHERE operation_id=?').get(body.operation_id) as {result_json:string}).result_json;
+    for(const damaged of ['{','x'.repeat(4096),JSON.stringify({...JSON.parse(original),private_text:'secret fixture'}),JSON.stringify({...JSON.parse(original),verification:'self_reported'})]){
+      db.prepare('UPDATE tactics_practice_receipts SET result_json=? WHERE operation_id=?').run(damaged,body.operation_id);
+      const corrupted=credit();
+      expect((await read(path(1,created,{operation_id:body.operation_id,request_hash:originalHash}))).status).toBe(422);
+      expect((await post(body)).status).toBe(422);
+      expect(await (await read(path(1,created))).json()).toEqual({receipts:[],limit:20});
+      expect(credit()).toEqual(corrupted);
+    }
+    db.prepare('UPDATE tactics_practice_receipts SET result_json=? WHERE operation_id=?').run(original,body.operation_id);
+    expect((await post(body)).status).toBe(200);
+    expect(credit()).toEqual(before);
     // Same numeric ID with another incarnation must not read prior receipts.
     expect((await read(path(1,'2026-12-08 00:00:00',{operation_id:body.operation_id,request_hash:originalHash}))).status).toBe(409);
   });

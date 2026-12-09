@@ -54,10 +54,9 @@ function openLedger(path:string,cap:BudgetResources):Ledger {
   if(parent.state!=='present')throw Error('engine_shared_budget_unavailable');
   const boot=readFileSync('/proc/sys/kernel/random/boot_id','utf8').trim(),ns=readlinkSync('/proc/self/ns/pid');
   const boundary=requiredNativeCgroup();
-  // Keep the old v3 identity byte-for-byte when no envelope is requested.
-  // An opted-in ledger binds all cooperating workers to one actual kernel
-  // subtree identity and limit. Use a new empty ledger for that deployment.
-  const metadata=JSON.stringify(boundary?[3,boot,ns,cap,boundary]:[3,boot,ns,cap]);
+  // v4 adds an explicit background lane to the shared admission policy.
+  // Mixed-version operation is not supported: upgrade an empty ledger only.
+  const metadata=JSON.stringify(boundary?[4,boot,ns,cap,boundary]:[4,boot,ns,cap]);
   if(ledger){
     if(ledger.path!==path||ledger.metadata!==metadata)throw Error('engine_shared_budget_mismatch');
     checkLedger(ledger);return ledger;
@@ -86,18 +85,21 @@ function openLedger(path:string,cap:BudgetResources):Ledger {
         // cannot be upgraded without weakening its original reservations.
         const v1=row.metadata===JSON.stringify([1,boot,ns,cap]);
         const v2=row.metadata===JSON.stringify([2,boot,ns,cap]);
-        if(boundary||(!v1&&!v2)||db.prepare('SELECT 1 FROM engine_leases LIMIT 1').get()
+        const v3=row.metadata===JSON.stringify(boundary?[3,boot,ns,cap,boundary]:[3,boot,ns,cap]);
+        if((boundary&&!v3)||(!v1&&!v2&&!v3)||db.prepare('SELECT 1 FROM engine_leases LIMIT 1').get()
           ||(tables.some(t=>t.name==='http_jobs')&&db.prepare('SELECT 1 FROM http_jobs LIMIT 1').get()))
           throw Error('engine_shared_budget_mismatch');
         if(v1)db.exec('ALTER TABLE engine_leases ADD COLUMN owner_key TEXT');
-        db.exec('ALTER TABLE engine_leases ADD COLUMN peer_key TEXT');
-        if(tables.some(t=>t.name==='http_jobs'))db.exec('ALTER TABLE http_jobs ADD COLUMN peer_key TEXT');
+        if(v1||v2)db.exec('ALTER TABLE engine_leases ADD COLUMN peer_key TEXT');
+        if((v1||v2)&&tables.some(t=>t.name==='http_jobs'))db.exec('ALTER TABLE http_jobs ADD COLUMN peer_key TEXT');
+        if(tables.some(t=>t.name==='http_jobs'))db.exec("ALTER TABLE http_jobs ADD COLUMN lane TEXT NOT NULL DEFAULT 'interactive' CHECK(lane IN ('interactive','background'))");
         db.prepare('UPDATE budget_meta SET metadata=? WHERE id=1').run(metadata);
       }
       db.exec(`CREATE TABLE IF NOT EXISTS http_jobs(
         seq INTEGER PRIMARY KEY AUTOINCREMENT, token TEXT NOT NULL UNIQUE,
         owner_key TEXT NOT NULL UNIQUE,peer_key TEXT,parent_pid INTEGER NOT NULL,parent_start TEXT NOT NULL,
-        state TEXT NOT NULL CHECK(state IN ('waiting','running')),deadline INTEGER NOT NULL
+        state TEXT NOT NULL CHECK(state IN ('waiting','running')),deadline INTEGER NOT NULL,
+        lane TEXT NOT NULL DEFAULT 'interactive' CHECK(lane IN ('interactive','background'))
       ); CREATE INDEX IF NOT EXISTS engine_leases_owner ON engine_leases(owner_key);`);
     }).immediate();
     ledger={path,db,metadata,parentStart:parent.start,device:st.dev,inode:st.ino};
@@ -109,9 +111,17 @@ function openLedger(path:string,cap:BudgetResources):Ledger {
 function ledgerTransaction<T>(l:Ledger,work:()=>T):T {
   const pending=[...pendingJobReleases];
   checkLedger(l);
-  const result=l.db.transaction(work).immediate();
-  for(const token of pending)pendingJobReleases.delete(token);
-  return result;
+  const result=l.db.transaction(()=>{
+    const current=l.db.prepare('SELECT metadata FROM budget_meta WHERE id=1').get() as {metadata:string}|undefined;
+    if(current?.metadata!==l.metadata)throw Error('engine_shared_budget_mismatch');
+    const value=work();
+    // A cleanup request is acknowledged only after the ticket is absent
+    // in the committed transaction, not simply because a sweep ran.
+    const settled=pending.filter(token=>!l.db.prepare('SELECT 1 FROM http_jobs WHERE token=?').get(token));
+    return {value,settled};
+  }).immediate();
+  for(const token of result.settled)pendingJobReleases.delete(token);
+  return result.value;
 }
 
 function reap(l:Ledger){
@@ -122,19 +132,22 @@ function reap(l:Ledger){
     if(row.child_pid!==null&&row.child_start!==null&&gone(row.child_pid,row.child_start))
       db.prepare('DELETE FROM engine_leases WHERE id=?').run(row.id);
   }
-  for(const token of pendingJobReleases){
-    db.prepare('DELETE FROM http_jobs WHERE token=? AND parent_pid=? AND parent_start=?').run(token,process.pid,l.parentStart);
-
-  }
-  const jobs=db.prepare('SELECT * FROM http_jobs').all() as {token:string;state:string;deadline:number;parent_pid:number;parent_start:string}[];
+  const jobs=db.prepare('SELECT * FROM http_jobs').all() as {token:string;state:string;deadline:number;parent_pid:number;parent_start:string;owner_key:string;peer_key:string|null}[];
   for(const job of jobs){
-    if(gone(job.parent_pid,job.parent_start)||(job.state==='waiting'&&job.deadline<=Date.now()))
-      db.prepare('DELETE FROM http_jobs WHERE token=?').run(job.token);
+    const requested=pendingJobReleases.has(job.token)&&job.parent_pid===process.pid&&job.parent_start===l.parentStart;
+    if(!requested&&!gone(job.parent_pid,job.parent_start)&&!(job.state==='waiting'&&job.deadline<=Date.now()))continue;
+    // A running ticket and native resource row are different claims. Keep
+    // the ticket charged while its original worker still has an associated
+    // native lease; uncertainty cannot be treated as cleanup.
+    if(db.prepare('SELECT 1 FROM engine_leases WHERE parent_pid=? AND parent_start=? AND (owner_key IN (?,?) OR peer_key IN (?,?))').get(job.parent_pid,job.parent_start,job.owner_key,job.peer_key,job.owner_key,job.peer_key))continue;
+    db.prepare('DELETE FROM http_jobs WHERE token=?').run(job.token);
   }
 }
 
 type OwnerContext={key:string;peer:string|null;jobToken?:string};
 const ownerContext=new AsyncLocalStorage<OwnerContext>();
+const localOwnerContext=new AsyncLocalStorage<readonly number[]>();
+export function currentEngineOwners(){return localOwnerContext.getStore()??[];}
 function ownerKey(database:string,owner:number){
   if(!Number.isSafeInteger(owner)||owner<1)throw Error('engine_invalid_owner');
   const st=statSync(database,{bigint:true});
@@ -149,14 +162,15 @@ function ownerKeys(database:string,owners:number|readonly number[]){
   return {key:keys[0]!,peer:keys[1]??null};
 }
 export function withEngineOwner<T>(database:string,owner:number|readonly number[],work:()=>T,jobToken?:string):T{
-  if(process.env.STOCKFISH_SHARED_BUDGET_DB===undefined)return work();
-  return ownerContext.run({...ownerKeys(database,owner),jobToken},work);
+  const ids=typeof owner==='number'?[owner]:[...owner];
+  return localOwnerContext.run(ids,()=>process.env.STOCKFISH_SHARED_BUDGET_DB===undefined?work():ownerContext.run({...ownerKeys(database,owner),jobToken},work));
 }
 export type SharedHttpJob={token:string;release:()=>void};
 /** Bounded FIFO for opted-in authenticated HTTP work only. No per-owner
  * duplicate, at most two running and sixteen waiting across participants.
  * Waiting expiry removes ONLY a ticket, never a native resource row. */
-export async function acquireSharedHttpJob(path:string,cap:BudgetResources,database:string,owner:number|readonly number[],signal:AbortSignal):Promise<SharedHttpJob|null>{
+export type AnalysisLane='interactive'|'background';
+export async function acquireSharedHttpJob(path:string,cap:BudgetResources,database:string,owner:number|readonly number[],signal:AbortSignal,lane:AnalysisLane='interactive'):Promise<SharedHttpJob|null>{
   const l=openLedger(path,cap),{db}=l,{key,peer}=ownerKeys(database,owner),token=randomUUID();
   const end=performance.now()+5000;
   const deadline=Date.now()+5000;
@@ -175,8 +189,12 @@ export async function acquireSharedHttpJob(path:string,cap:BudgetResources,datab
             if(db.prepare('SELECT 1 FROM http_jobs WHERE owner_key IN (?,?) OR peer_key IN (?,?)').get(key,peer,key,peer)
               ||db.prepare('SELECT 1 FROM engine_leases WHERE owner_key IN (?,?) OR peer_key IN (?,?)').get(key,peer,key,peer))return 'duplicate';
             if((db.prepare("SELECT COUNT(*) n FROM http_jobs WHERE state='waiting'").get() as {n:number}).n>=16)return 'busy';
-            db.prepare("INSERT INTO http_jobs(token,owner_key,peer_key,parent_pid,parent_start,state,deadline) VALUES(?,?,?,?,?,'waiting',?)")
-              .run(token,key,peer,process.pid,l.parentStart,deadline);
+            // A background sweep can use only one shared ticket, including
+            // waiting, across all cooperating workers. It cannot fill the
+            // shared queue or occupy both running slots.
+            if(lane==='background'&&db.prepare("SELECT 1 FROM http_jobs WHERE lane='background' LIMIT 1").get())return 'busy';
+            db.prepare("INSERT INTO http_jobs(token,owner_key,peer_key,parent_pid,parent_start,state,deadline,lane) VALUES(?,?,?,?,?,'waiting',?,?)")
+              .run(token,key,peer,process.pid,l.parentStart,deadline,lane);
           }
           const own=db.prepare('SELECT seq FROM http_jobs WHERE token=?').get(token) as {seq:number}|undefined;
           if(!own)return 'expired';
@@ -219,6 +237,7 @@ export function acquireSharedEngineBudget(path:string,cap:BudgetResources,reserv
     reap(l);
     if(owner){
       const {key,peer,jobToken}=owner;
+      if(jobToken&&pendingJobReleases.has(jobToken))return false;
       const jobs=db.prepare('SELECT token,state,owner_key,peer_key FROM http_jobs WHERE owner_key IN (?,?) OR peer_key IN (?,?)')
         .all(key,peer,key,peer) as {token:string;state:string;owner_key:string;peer_key:string|null}[];
       if(jobToken ? jobs.length!==1||jobs[0]!.token!==jobToken||jobs[0]!.state!=='running'
@@ -238,6 +257,7 @@ export function acquireSharedEngineBudget(path:string,cap:BudgetResources,reserv
     checkLedger(l);checkAdmission();
     const row=db.prepare('SELECT * FROM engine_leases WHERE id=?').get(id) as LeaseRow|undefined;
     const child=identity(childPid);
+    if(owner?.jobToken&&(pendingJobReleases.has(owner.jobToken)||!db.prepare("SELECT 1 FROM http_jobs WHERE token=? AND state='running' AND parent_pid=? AND parent_start=?").get(owner.jobToken,process.pid,parentStart)))throw Error('engine_shared_budget_lost');
     if(!row||row.parent_pid!==process.pid||row.parent_start!==parentStart||row.child_pid!==childPid||row.child_start!==childStart||
       row.threads!==allocation.threads||row.hashMb!==allocation.hashMb||child.state!=='present'||child.start!==childStart||child.ppid!==process.pid)
       throw Error('engine_shared_budget_lost');
@@ -279,9 +299,20 @@ export function acquireSharedEngineBudget(path:string,cap:BudgetResources,reserv
       if(released)return true;
       if(childPid!==undefined&&!gone(childPid,childStart))return false;
       released=true;
-      try{checkLedger(l);db.prepare('DELETE FROM engine_leases WHERE id=? AND parent_pid=? AND parent_start=?').run(id,process.pid,parentStart);}
+      try{ledgerTransaction(l,()=>{db.prepare('DELETE FROM engine_leases WHERE id=? AND parent_pid=? AND parent_start=?').run(id,process.pid,parentStart);reap(l);});}
       catch{console.warn('[engine-budget] shared release could not be recorded; reservation retained');}
       return true;
     },
   };
+}
+
+/** Only this worker's claims are relevant to its application drain.
+ * A busy/invalid ledger cannot be reported as a confirmed drain. */
+export function sharedBudgetIdleForDrain():boolean{
+  const l=ledger;if(!l)return true;
+  try{return ledgerTransaction(l,()=>{
+    reap(l);
+    return !l.db.prepare('SELECT 1 FROM http_jobs WHERE parent_pid=? AND parent_start=?').get(process.pid,l.parentStart)&&
+      !l.db.prepare('SELECT 1 FROM engine_leases WHERE parent_pid=? AND parent_start=?').get(process.pid,l.parentStart);
+  });}catch{return false;}
 }

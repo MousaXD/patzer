@@ -8,7 +8,7 @@ vi.mock('../src/config.js', () => ({ config: { stockfishPathHint: process.env.PA
 import { StockfishEngine } from '../src/chess/stockfish.js';
 import { ChessApiEngine } from '../src/chess/engine.js';
 import { config } from '../src/config.js';
-import { engineProcessBudgetSnapshot } from '../src/chess/engineProcessBudget.js';
+import { engineProcessBudgetSnapshot,acquireEngineProcess } from '../src/chess/engineProcessBudget.js';
 import { BoundedAnalysisQueue, ensureLiveAnalysisEngine } from '../src/chess/analysisAgentWork.js';
 
 const start = new Chess().fen();
@@ -82,6 +82,22 @@ afterEach(async () => {
 
 const unix = process.platform === 'win32' ? describe.skip : describe;
 unix('native process resource reservations and exit proof', () => {
+  it('retains a local owner reservation until the attached child has observed exit',async()=>{
+    const {withEngineOwner}=await import('../src/chess/sharedEngineBudget.js');
+    const take=(owner:number)=>withEngineOwner('/unused-test-root',owner,()=>acquireEngineProcess('analysis'));
+    const lease=take(41);expect(lease).not.toBeNull();
+    const handle:{pid:number;exitCode:number|null;signalCode:NodeJS.Signals|null}={pid:123,exitCode:null,signalCode:null};
+    lease!.attach(handle.pid,handle);
+    lease!.release();
+    expect(active().processes).toBe(1);
+    expect(take(41)).toBeNull();
+    expect(()=>lease!.attach(handle.pid,handle)).toThrow('engine_budget_attachment');
+    const independent=take(42);expect(independent).not.toBeNull();independent!.release();
+    handle.exitCode=0;lease!.release();
+    expect(active()).toEqual(empty);
+    const next=take(41);expect(next).not.toBeNull();next!.release();
+  });
+
   it('reserves thread/hash growth atomically, preserves play headroom and never sends rejected options', async () => {
     vi.stubEnv('STOCKFISH_MAX_PROCESSES', '4');
     vi.stubEnv('STOCKFISH_MAX_THREADS', '3');

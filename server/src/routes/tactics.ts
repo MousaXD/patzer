@@ -63,10 +63,11 @@ router.post('/attempt', async (c) => {
   return db.transaction(()=>{
   const cookie=c.get('authenticatedCookie');
   if(!cookie||!sessionBelongsTo(cookie,me.id))return c.json({error:'unauthorized'},401);
+  if(!db.prepare('SELECT 1 FROM users WHERE id=? AND created_at=?').get(me.id,me.created_at))return c.json({error:'account_changed'},409);
   if(operation_id){
     if(owner_id===undefined)return c.json({error:'invalid_input'},400);
     const result=recordTacticsCommand(me.id,{...input,owner_id,operation_id});
-    return c.json(result.body,result.status as 200|400|404|409);
+    return c.json(result.body,result.status as 200|400|404|409|422);
   }
   if(input.played_line||input.recall||owner_id!==undefined)return c.json({error:'invalid_input'},400);
   // Old clients retain ordinary rating behavior, but must reload to submit
@@ -102,14 +103,17 @@ router.get('/receipts',c=>{
   const me=c.get('user');
   const {owner_id,account_created_at,operation_id,request_hash}=parsed.data;
   if(owner_id!==me.id||account_created_at!==me.created_at)return c.json({error:'account_changed'},409);
+  return db.transaction(()=>{
   const cookie=c.get('authenticatedCookie');
   if(!cookie||!sessionBelongsTo(cookie,me.id))return c.json({error:'unauthorized'},401);
+  if(!db.prepare('SELECT 1 FROM users WHERE id=? AND created_at=?').get(me.id,me.created_at))return c.json({error:'account_changed'},409);
   if((operation_id===undefined)!==(request_hash===undefined))return c.json({error:'invalid_input'},400);
   if(operation_id&&request_hash){
     const outcome=reconcileTacticsReceipt(me.id,operation_id,request_hash);
     return c.json(outcome,outcome.state==='confirmed'?200:outcome.state==='not_found'?404:outcome.state==='payload_mismatch'?409:422);
   }
   return c.json({receipts:recentTacticsReceipts(me.id),limit:20});
+  })();
 });
 
 router.get('/calendar',c=>{
