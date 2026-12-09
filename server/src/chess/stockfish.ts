@@ -8,6 +8,7 @@ import { config } from '../config.js';
 import { getSetting } from '../db.js';
 import type { LocalEngineIdentity, UciSpinOption } from '../types.js';
 import { digestFile, explicitNetworkPaths, fileStamp, localFingerprint, safeNetworkName, type LocalFingerprint } from './localEngineIdentity.js';
+import { nativeEngineLaunch, verifyNativeAddressSpace } from './nativeEngineLimits.js';
 
 function discoverStockfishPath(): string | null {
   // Only well-known absolute paths and the explicit user hint are accepted.
@@ -231,12 +232,13 @@ export class StockfishEngine {
     this.optionsSent = { threads: null, hash_mb: null, skill_level: null };
     this.observations = this.emptyObservations();
     this.selectedNetworks = { eval_file: null, eval_file_small: null };
+    const launch = nativeEngineLaunch(this.path);
     const lease = acquireEngineProcess(this.priority);
     if (!lease) throw new Error('engine_busy');
     this.binaryStamp = fileStamp(this.path);
     this.binarySha256 = digestFile(this.path);
     let proc: ChildProcessWithoutNullStreams;
-    try { proc = spawn(this.path, [], { stdio: ['pipe', 'pipe', 'pipe'] }); }
+    try { proc = spawn(launch.command, launch.args, { stdio: ['pipe', 'pipe', 'pipe'] }); }
     catch (error) { lease.release(); throw error; }
     this.proc = proc;
     this.terminating = false;
@@ -281,6 +283,7 @@ export class StockfishEngine {
         }
         return line === 'uciok';
       }, StockfishEngine.HANDSHAKE_TIMEOUT_MS);
+      verifyNativeAddressSpace(proc.pid, launch.addressSpaceBytes);
       this.checkFiles();
       // Stockfish's standard defaults are reserved before spawn. A custom
       // binary advertising a larger default cannot enter service under a
@@ -324,20 +327,28 @@ export class StockfishEngine {
   }
 
   private onData(chunk: string): void {
-    this.buffer += chunk;
-    let idx: number;
-    while ((idx = this.buffer.indexOf('\n')) >= 0) {
-      const line = this.buffer.slice(0, idx).replace(/\r$/, '');
-      this.buffer = this.buffer.slice(idx + 1);
+    // Bound every individual line before concatenating or dispatching it.
+    // Many short lines in a single chunk remain legal; a complete oversize
+    // line is no safer than an unterminated one.
+    let offset = 0;
+    while (offset < chunk.length) {
+      const idx = chunk.indexOf('\n', offset);
+      const end = idx < 0 ? chunk.length : idx;
+      if (this.buffer.length + end - offset > 65_536) {
+        this.buffer = '';
+        this.failWaiters(new Error('stockfish: oversized output line'));
+        void this.quit().catch(() => undefined);
+        return;
+      }
+      this.buffer += chunk.slice(offset, end);
+      if (idx < 0) return;
+      const line = this.buffer.replace(/\r$/, '');
+      this.buffer = '';
+      offset = idx + 1;
       const waiters = this.waiters;
       this.waiters = [];
       for (const w of waiters) w(line);
-    }
-    // Only the un-terminated remainder is bounded; normal batches of many
-    // short UCI lines can exceed this size without being malformed.
-    if (this.buffer.length > 65_536) {
-      this.failWaiters(new Error('stockfish: oversized output line'));
-      void this.quit().catch(() => undefined);
+      if (this.terminating) return;
     }
   }
 

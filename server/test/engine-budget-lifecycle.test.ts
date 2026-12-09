@@ -226,6 +226,20 @@ unix('native process resource reservations and exit proof', () => {
 });
 
 unix('malformed UCI scores', () => {
+  it('rejects oversized complete output before accepting a later valid bestmove', async () => {
+    const f = fake({ score: 'info string ' + 'x'.repeat(70_000) + '\ninfo depth 8 score cp 10 pv e2e4' });
+    const a = engine(f.path);
+    await a.start();
+    await expect(a.evaluateMulti(start, 8, 1)).rejects.toThrow('oversized output line');
+    expectGone(f.pid());
+    expect(active()).toEqual(empty);
+  });
+  it('accepts batches of short lines whose combined size exceeds the per-line bound', async () => {
+    const f = fake({ score: ('info string ' + 'x'.repeat(100) + '\n').repeat(700) + 'info depth 8 score cp 10 pv e2e4' });
+    const a = engine(f.path);
+    await a.start();
+    await expect(a.evaluateMulti(start, 8, 1)).resolves.toMatchObject({cp:10,bestMoveUci:'e2e4'});
+  });
   it.each([
     'info depth 8 score mate 0 pv e2e4',
     'info depth 8 score mate 1.5 pv e2e4',

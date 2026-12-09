@@ -41,7 +41,7 @@ WORKDIR /app
 
 # Stockfish from Debian repos + tini as PID 1 to reap child Stockfish processes
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    stockfish ca-certificates tini \
+    stockfish ca-certificates tini util-linux \
  && rm -rf /var/lib/apt/lists/*
 
 COPY package.json ./

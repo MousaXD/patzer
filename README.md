@@ -384,6 +384,7 @@ All user-facing configuration is done **through the UI** and persisted in SQLite
 | `STOCKFISH_MAX_PROCESSES` | `6` | Per-server-process local engine ceiling (2–32), one slot reserved for live bot play; saturated requests fail fast |
 | `STOCKFISH_MAX_THREADS` | `8` | Total configured UCI search threads (2–512), one reserved for play |
 | `STOCKFISH_MAX_HASH_MB` | `768` | Total configured UCI Hash in MiB (48–131072), 32 MiB reserved for play; excludes NNUE and other engine/OS memory |
+| `STOCKFISH_MAX_ADDRESS_SPACE_MB` | unset | Optional Linux-only per-native-child virtual address-space ceiling (128–32768 MiB), set with system `prlimit` and verified via `/proc`; fails closed when unavailable or unverified |
 | `STOCKFISH_SHARED_BUDGET_DB` | unset | Optional absolute canonical path to a dedicated private SQLite ledger for cooperating Linux processes sharing one PID namespace and identical caps |
 | `LICHESS_EXPLORER_URL` | `https://explorer.lichess.ovh` | Opening-explorer upstream for the *Master games* panel (a self-hosted `lila-openingexplorer` works) |
 | `UPDATE_CHECK` | `1` | Set to `0` to disable the six-hourly "a newer release exists" check for the whole deployment (there's also a toggle in *Admin → System*) |
@@ -393,6 +394,8 @@ All user-facing configuration is done **through the UI** and persisted in SQLite
 | `CHESSCOM_SYNC_MINUTES` | `15` | Recurring linked Chess.com fetch interval; `0` disables recurring fetches (boot catch-up remains). Durable stored-game analysis and explicit history recovery use separate bounded sweeps. |
 | `DEEPSEEK_API_KEY` | (none) | DeepSeek key for the coach; wins over the key saved in *Admin → System* (handy with Docker secrets) |
 | `PUBLIC_BASE_URL` | (request origin) | Public address of the app, e.g. `https://chess.example.com`. Used for links in emails and the SSO callback; set it behind a reverse proxy. *Admin → System → Public base URL* wins when set |
+
+The optional Linux address-space limit applies to each newly launched native engine, including local fallback and live bot engines. It includes virtual mappings, NNUE, stacks and other address space, not just Hash. Size it for the actual engine and options: a cap that is too small can prevent startup or search. Patzer does not fall back to an uncapped launch if the configured limit cannot be established. This does not enforce a combined RSS ceiling, contain arbitrary descendant processes, or replace deployment-level memory/CPU controls. Cooperating processes still need the same shared ledger and configured UCI budgets; each participant must explicitly enable its own address-space limit.
 
 **Optional standalone MCP bridge configuration** is separate from the main Patzer server's environment. The recommended setup script writes `integrations/mcp/.env` on your machine (excluded from Git). You only need `MCP_API_KEY` if running the **local HTTP** transport:
 
