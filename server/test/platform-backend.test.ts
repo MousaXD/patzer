@@ -691,10 +691,10 @@ describe('manual Chess.com import resilience', () => {
       return new Response(JSON.stringify(data), { status: 200, headers: { 'Content-Type': 'application/json' } });
     }));
   }
-  async function postImport(username = 'importer') {
+  async function postImport(username = 'importer', owner = 6) {
     const { createSession, SESSION_COOKIE_NAME } = await import('../src/auth/sessions.js');
     return gamesRoute.request('/import/chesscom', {
-      method: 'POST', headers: { Cookie: `${SESSION_COOKIE_NAME}=${encodeURIComponent(createSession(6))}`, 'Content-Type': 'application/json' },
+      method: 'POST', headers: { Cookie: `${SESSION_COOKIE_NAME}=${encodeURIComponent(createSession(owner))}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ username, limit: 20 }),
     });
   }
@@ -711,7 +711,27 @@ describe('manual Chess.com import resilience', () => {
       expect(response.status).toBe(responseStatus);
       expect(await response.json()).toEqual({ error: code });
       expect(fetchSpy).toHaveBeenCalledTimes(1);
-    } finally { vi.unstubAllGlobals(); }
+      if (upstream === 429) {
+        const row = db.prepare("SELECT cooldown_until FROM provider_import_dispatch WHERE provider='chesscom'").get() as {cooldown_until:number};
+        expect(row.cooldown_until).toBeGreaterThan(Date.now());
+        const repeat = await postImport();
+        expect(repeat.status).toBe(429);
+        expect(await repeat.json()).toEqual({error:'import_in_progress'});
+        db.prepare("UPDATE profiles SET chesscom_username='other-importer' WHERE user_id=2").run();
+        const other = await postImport('other-importer', 2);
+        expect(other.status).toBe(429);
+        expect(await other.json()).toEqual({error:'import_in_progress'});
+        expect(fetchSpy).toHaveBeenCalledTimes(1);
+      }
+    } finally {
+      // The 429 scenario deliberately persists provider-wide cooldown. Expire
+      // only that scratch fixture's cooldown before independent upstream cases.
+      if (upstream === 429) {
+        db.prepare("UPDATE provider_import_dispatch SET cooldown_until=? WHERE provider='chesscom'").run(Date.now()-1);
+        db.prepare("UPDATE profiles SET chesscom_username=NULL WHERE user_id=2").run();
+      }
+      vi.unstubAllGlobals();
+    }
   });
 
   it('does not mistake network failure or a malformed profile reply for an absent player', async () => {
