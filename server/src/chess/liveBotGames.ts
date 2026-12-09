@@ -122,8 +122,8 @@ export function clearLiveBotGame(userId: number): boolean {
   try {
     db.prepare(`DELETE FROM live_bot_games WHERE user_id = ?`).run(userId);
     return true;
-  } catch (err) {
-    console.warn('[live-bot] clear failed', err);
+  } catch {
+    console.warn('[live-bot] clear_failed');
     return false;
   }
 }

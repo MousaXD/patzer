@@ -435,7 +435,7 @@ async function requestImportPermit(c:Context,link:ImportLink,username:string){
     }
     throw Error(scoped?'mcp_import_busy':'import_in_progress');
   }catch(e){guard?.close();scoped?.close();throw e;}
-  finally{if(ticket)try{cancelRecentImport(db,ticket);}catch(e){console.warn('[provider-import] waiter cleanup deferred',e instanceof Error?e.message:e);}}
+  finally{if(ticket)try{cancelRecentImport(db,ticket);}catch{console.warn('[provider-import] waiter_cleanup_deferred');}}
 }
 
 router.post('/import/chesscom', async (c) => {

@@ -34,8 +34,8 @@ export async function syncOnce(): Promise<void> {
     }
     await kickHistoryImports();
     await kickFinishedAnalysis();
-  } catch (err) {
-    console.error('[chesscom-sync]', err);
+  } catch {
+    console.error('[chesscom-sync] sweep_failed');
   } finally {
     running = false;
   }

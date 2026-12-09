@@ -8,8 +8,10 @@ import { installAnalysisEpochTriggers } from './chess/analysisEpoch.js';
 import { registerPersonalSummaryDatabase } from './chess/personalAnalysisSummary.js';
 import { registerOpeningExposureDatabase } from './chess/openingExposure.js';
 import { reconcileGoals } from './chess/goals.js';
+import { assertSupportedSchema, recordSchemaReady } from './schemaReadiness.js';
 
 export const db = new Database(config.dbPath);
+try { assertSupportedSchema(db); } catch (error) { db.close(); throw error; }
 db.pragma('journal_mode = WAL');
 db.pragma('foreign_keys = ON');
 db.pragma('busy_timeout = 5000');
@@ -825,6 +827,7 @@ export function pruneStaleRows(): void {
   }
 }
 
+export const schemaRevision = recordSchemaReady(db);
 pruneStaleRows();
 setInterval(pruneStaleRows, 6 * 60 * 60_000).unref();
 

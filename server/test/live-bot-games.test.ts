@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -106,6 +106,22 @@ describe('live bot games survive the socket that created them', () => {
     const replay = new Chess();
     replay.loadPgn(row.pgn, { strict: false });
     expect(replay.history()).toEqual(['e4', 'e5']);
+  });
+
+  it('retains a snapshot and logs only a fixed diagnostic on a failed clear', () => {
+    live.persistLiveBotGame(snapshotAfter(['d4']));
+    const snapshot = live.loadLiveBotGame(USER);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    db.exec("CREATE TEMP TRIGGER reject_clear BEFORE DELETE ON live_bot_games BEGIN SELECT RAISE(ABORT,'fixture-private-pgn'); END");
+    try {
+      expect(live.clearLiveBotGame(USER)).toBe(false);
+      expect(live.loadLiveBotGame(USER)).toEqual(snapshot);
+      expect(warn.mock.calls).toEqual([['[live-bot] clear_failed']]);
+    } finally {
+      db.exec('DROP TRIGGER reject_clear');
+      warn.mockRestore();
+      live.clearLiveBotGame(USER);
+    }
   });
 });
 

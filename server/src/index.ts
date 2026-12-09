@@ -3,7 +3,7 @@ import { serve } from '@hono/node-server';
 import { requestAudit, requestError } from './requestAudit.js';
 import { cors } from 'hono/cors';
 import { config } from './config.js';
-import './db.js';
+import { schemaRevision } from './db.js';
 
 import setupRoutes from './routes/setup.js';
 import authRoutes from './routes/auth.js';
@@ -97,7 +97,7 @@ app.use('/api/*', async (c, next) => {
   return c.json({ error: 'csrf_required' }, 403);
 });
 
-app.get('/api/health', (c) => c.json({ ok: true, time: new Date().toISOString() }));
+app.get('/api/health', (c) => c.json({ ok: true, schema_revision: schemaRevision, time: new Date().toISOString() }));
 
 app.route('/api/meta', metaRoutes);
 app.route('/api/setup', setupRoutes);

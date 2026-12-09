@@ -45,7 +45,7 @@ export function kickAutoReview(): void {
   // committed the analysis row before the sweep reads it.
   setImmediate(() => {
     void sweep()
-      .catch((err) => console.error('[auto-review]', err))
+      .catch(() => console.error('[auto-review] sweep_failed'))
       .finally(() => {
         running = false;
         if (pending) {
@@ -126,10 +126,10 @@ async function sweep(): Promise<void> {
       controller.signal.throwIfAborted();
       const saved = saveReviewIfFresh(db, row.game_id, row, row, review, language, audience, true);
       if (!saved) console.warn('[auto-review] discarded stale review for game', row.game_id);
-    } catch (err) {
+    } catch {
       // One bad game must not sink the sweep — log and move on. It'll be
       // retried the next time a game finishes (or on the next server start).
-      console.error('[auto-review] game', row.game_id, err);
+      console.error('[auto-review] game_failed');
     } finally {
       clearInterval(watch);
     }

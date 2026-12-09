@@ -58,9 +58,30 @@ function authorized(row:Row){
     !!db.prepare(`SELECT 1 FROM sessions WHERE token=? AND user_id=? AND datetime(expires_at)>datetime('now')
       AND datetime(last_active_at)>datetime('now','-7 days')`).get(row.session_token,row.owner_id);
 }
+// A damaged durable receipt must not block unrelated owners or turn arbitrary
+// stored JSON into a successful progress report. Keep committed games intact;
+// a new explicit import can safely deduplicate them.
+function readStatus(row:Row):HistoryStatus|null{
+  try{
+    if(typeof row.status_json!=='string'||row.status_json.length>16_384)return null;
+    const value=JSON.parse(row.status_json) as Record<string,unknown>|null;
+    if(!value||typeof value!=='object'||Array.isArray(value))return null;
+    const count=(v:unknown):v is number=>typeof v==='number'&&Number.isSafeInteger(v)&&v>=0;
+    const {fetched,imported,duplicates,skipped,enriched,completed,total,unit,updatedAt,error}=value;
+    const expectedUnit=row.provider==='chesscom'?'months':'games';
+    if(!count(fetched)||!count(imported)||!count(duplicates)||!count(skipped)||!count(enriched)||!count(completed)||
+      (total!==null&&!count(total))||unit!==expectedUnit||
+      (updatedAt!==undefined&&(typeof updatedAt!=='string'||!Number.isFinite(Date.parse(updatedAt))))||
+      (error!==undefined&&(typeof error!=='string'||!['linked_account_changed','player_not_found','rate_limited','analysis_session_revoked','chesscom_unavailable','lichess_unavailable','invalid_import_status'].includes(error))))return null;
+    return {source:row.provider,username:row.username,state:row.state,fetched,imported,duplicates,skipped,enriched,completed,total,unit:expectedUnit,
+      ...(typeof updatedAt==='string'?{updatedAt}:{}),...(typeof error==='string'?{error}:{})};
+  }catch{return null;}
+}
+function damagedStatus(row:Row):HistoryStatus{
+  return {...initial(row.provider,row.username,'error'),error:'invalid_import_status'};
+}
 function statusOf(row:Row):HistoryStatus{
-  const value=JSON.parse(row.status_json) as HistoryStatus;
-  return {...value,source:row.provider,username:row.username,state:row.state};
+  return readStatus(row)??damagedStatus(row);
 }
 function rowFor(owner:number,source:Provider){
   return db.prepare('SELECT * FROM history_import_jobs WHERE owner_id=? AND provider=?').get(owner,source) as Row|undefined;
@@ -101,10 +122,11 @@ function readyHistoryRows(provider:Provider,now:number,retireInvalid:boolean,own
       .all(provider,now,now,...(owner===undefined?[]:[owner])) as Row[];
     const valid:Row[]=[];
     for(const row of rows){
-      if(!authorized(row)){
+      const status=readStatus(row);
+      if(!status||!authorized(row)){
         if(!retireInvalid)continue;
-        const status={...statusOf(row),state:'error',error:'linked_account_changed',updatedAt:clock()};
-        db.prepare("UPDATE history_import_jobs SET state='error',status_json=?,token=NULL,session_token=NULL,session_proof='' WHERE job_id=?").run(JSON.stringify(status),row.job_id);
+        const invalid=status?{...status,state:'error',error:'linked_account_changed',updatedAt:clock()}:damagedStatus(row);
+        db.prepare("UPDATE history_import_jobs SET state='error',status_json=?,token=NULL,session_token=NULL,session_proof='' WHERE job_id=?").run(JSON.stringify(invalid),row.job_id);
         continue;
       }
       // An active claim is still demand, but not eligible for another lease.
@@ -299,10 +321,11 @@ async function processHistory(row:Row,lease:ProviderClaim,job:HistoryStatus,mont
       if(!owns)return;
       const message=error instanceof Error?error.message:String(error);
       const capacityBusy=row.provider==='lichess'&&message==='lichess_local_busy';
-      const retry=authorized(current)&&(capacityBusy||current.failures<4&&
+      const committed=readStatus(current);
+      const retry=!!committed&&authorized(current)&&(capacityBusy||current.failures<4&&
         (row.provider==='chesscom'?retryableChessComHistory(error):
         /^(?:lichess_(?:408|429|500|502|503|504|slice_timeout|idle_timeout)|rate_limited|fetch failed)$/.test(message)));
-      const status={...statusOf(current),state:retry?'running':'error',error:publicError(error,row.provider),updatedAt:clock()};
+      const status=committed?{...committed,state:retry?'running':'error',error:publicError(error,row.provider),updatedAt:clock()}:damagedStatus(current);
       const failures=current.failures+(capacityBusy?0:1);
       db.prepare(`UPDATE history_import_jobs SET state=?,status_json=?,token=NULL,failures=?,next_attempt_at=?,
         session_token=CASE WHEN ? THEN session_token ELSE NULL END,
@@ -347,7 +370,10 @@ export function startHistoryImport(userId:number,source:HistorySource,username:s
     const authority=captureImportLink(db,userId,source);
     if(!authority||authority.username!==username.toLowerCase())throw Error('linked_account_changed');
     const existing=rowFor(userId,source);
-    if(existing?.state==='running'&&authorized(existing)&&existing.link_revision===authority.revision)return statusOf(existing);
+    if(existing?.state==='running'&&authorized(existing)&&existing.link_revision===authority.revision){
+      const status=readStatus(existing);
+      if(status)return status;
+    }
     const next=initial(source,authority.username,'running');
     const token=signedSession.split('.')[0]!;
     const jobId=randomUUID();

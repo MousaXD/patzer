@@ -296,7 +296,7 @@ export function providerImportPermit(db:Database.Database,claim:ProviderClaim,au
     closed=true;clearInterval(timer);controller.abort();
     // A stale release cannot delete a replacement claim. Busy SQLite leaves
     // the old row charged until its lease expires; no false release proof.
-    try{releaseProviderImport(db,claim);}catch(e){console.warn('[provider-import] release deferred',e instanceof Error?e.message:e);}
+    try{releaseProviderImport(db,claim);}catch{console.warn('[provider-import] release_deferred');}
   }};
 }
 

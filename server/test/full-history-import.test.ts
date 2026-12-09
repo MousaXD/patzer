@@ -331,6 +331,37 @@ describe('full-history import API', () => {
     expect(await status('chesscom')).toMatchObject({state:'error',error:'linked_account_changed',completed:0,imported:0});
   });
 
+  it('retires a damaged durable status without losing committed games and allows explicit retry',async()=>{
+    const {kickHistoryImports}=await import('../src/chess/historyImportJobs.js');
+    await kickHistoryImports();
+    const jan=`https://api.chess.com/pub/player/${username}/games/2026/01`;
+    const feb=jan.slice(0,-2)+'02';
+    let fail=true;
+    const calls:string[]=[];
+    vi.stubGlobal('fetch',vi.fn(async(input:string|URL|Request)=>{
+      const url=String(input);
+      if(url.endsWith('/games/archives'))return Response.json({archives:[jan,feb]});
+      if(url===jan||url===feb){
+        calls.push(url);
+        if(url===feb&&fail)return new Response('',{status:503});
+        return Response.json({games:[chessGame(url===jan?1101:1102)]});
+      }
+      return Response.json({username});
+    }));
+    await start('chesscom');await kickHistoryImports();
+    expect(await status('chesscom')).toMatchObject({state:'running',completed:1,imported:1});
+    db.prepare("UPDATE history_import_jobs SET status_json=?,next_attempt_at=0 WHERE owner_id=41 AND provider='chesscom'").run('{broken');
+    expect(await status('chesscom')).toMatchObject({state:'error',error:'invalid_import_status'});
+    await kickHistoryImports();
+    expect(db.prepare("SELECT state,token,session_token FROM history_import_jobs WHERE owner_id=41 AND provider='chesscom'").get()).toEqual({state:'error',token:null,session_token:null});
+    expect(calls).toEqual([jan,feb]);
+    expect(db.prepare('SELECT COUNT(*) n FROM games WHERE user_id=41').get()).toEqual({n:1});
+    fail=false;
+    await start('chesscom');await kickHistoryImports();
+    expect(await finished('chesscom')).toMatchObject({state:'complete',completed:2,imported:1,duplicates:1});
+    expect(db.prepare('SELECT COUNT(*) n FROM games WHERE user_id=41').get()).toEqual({n:2});
+  });
+
   it('allows unrelated Chess.com work while a Lichess stream is still open',async()=>{
     const {createSession}=await import('../src/auth/sessions.js');
     const {startHistoryImport,getHistoryStatus,kickHistoryImports}=await import('../src/chess/historyImportJobs.js');
