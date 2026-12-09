@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { Chess } from 'chess.js';
 import { saveFixtureAnalysis } from './fixtures/admittedAnalysis.js';
+import { USER_ANALYSIS_COLUMNS, CURRENT_USER_EVIDENCE_SQL } from '../src/chess/currentUserAnalysis.js';
 
 const temp=mkdtempSync(join(tmpdir(),'patzer-train-queue-scale-'));
 process.env.DB_PATH=join(temp,'scale.db');
@@ -76,11 +77,37 @@ describe('exact queue traversal and source-versioned summary reuse',()=>{
     expect(await next(`&skip=${base+1}:1,${base+2}:1`)).toMatchObject({due:3,puzzle:{game_id:base+3,review:true}});
     expect(await next(`&game_id=${base+3}`)).toMatchObject({due:3,puzzle:{game_id:base+3,review:true}});
     const exhausted=`&skip=${base+1}:1,${base+2}:1,${base+3}:1`;
+    // The actual production query must not sort full evidence blobs on
+    // identical end dates. Test the plan against the seeded database.
+    const sql=`SELECT ${USER_ANALYSIS_COLUMNS} FROM analyses a JOIN games g ON g.id=a.game_id
+      WHERE g.user_id=? AND g.user_color IN ('white','black') AND (${CURRENT_USER_EVIDENCE_SQL})
+      ORDER BY g.end_time DESC,g.id DESC`;
+    const plan=()=> (db.prepare('EXPLAIN QUERY PLAN '+sql).all(owner) as {detail:string}[]).map(r=>r.detail);
+    expect(plan().some(p=>p.includes('idx_games_owner_end_id'))).toBe(true);
+    expect(plan().some(p=>p.includes('TEMP B-TREE'))).toBe(false);
     const cold=performance.now();
     expect(await next(exhausted)).toMatchObject({due:3,puzzle:null,awaiting_analysis:1});
     const firstMs=performance.now()-cold, warm=performance.now();
     expect(await next(exhausted)).toMatchObject({due:3,puzzle:null,awaiting_analysis:1});
     const warmMs=performance.now()-warm;
+    if(process.env.PATZER_TEST_TRAIN_SCALE_COMPARE_INDEX==='1'){
+      // Disposable fixture only. Compare the same exact committed population,
+      // same warm summary cache and same request with/without the new index.
+      // Recreate it even if an assertion fails. No bypass of evidence checks.
+      let previousMs=0;
+      db.exec('DROP INDEX idx_games_owner_end_id');
+      try{
+        expect(plan().some(p=>p.includes('TEMP B-TREE'))).toBe(true);
+        const started=performance.now();
+        expect(await next(exhausted)).toMatchObject({due:3,puzzle:null,awaiting_analysis:1});
+        previousMs=performance.now()-started;
+      }finally{
+        db.exec('CREATE INDEX idx_games_owner_end_id ON games(user_id,end_time DESC,id DESC)');
+      }
+      const started=performance.now();
+      expect(await next(exhausted)).toMatchObject({due:3,puzzle:null,awaiting_analysis:1});
+      console.log(JSON.stringify({index_comparison:size,legacy_warm_ms:Math.round(previousMs),indexed_warm_ms:Math.round(performance.now()-started),oracle:'PASS'}));
+    }
     // Previously negative cached evidence cannot hide a newly admitted
     // mistake. The old attempt's different solution makes it a fresh task.
     saveFixtureAnalysis(db,base+size,{scores:[600,0,0],best:{1:'Nf3'}});

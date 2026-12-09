@@ -7,6 +7,7 @@
 import { kickAutoReview } from './autoReview.js';
 import {enableAutomaticImports,kickHistoryImports} from './chess/historyImportJobs.js';
 import { kickFinishedAnalysis } from './finishedAnalysisWorker.js';
+import {applicationDrain,scheduleUntilDrain} from './applicationDrain.js';
 
 // Poll interval in minutes; 0 disables the timer (a one-off sync still runs on
 // boot so a restart always catches up).
@@ -18,14 +19,15 @@ let configured=false;
 
 export function startChessComSync(): void {
   // First catch-up shortly after boot, then on the interval.
-  setTimeout(() => void syncOnce(), 15_000).unref();
-  if (SYNC_MINUTES > 0) setInterval(() => void syncOnce(), 30_000).unref();
+  scheduleUntilDrain(()=>void syncOnce(),15_000,SYNC_MINUTES>0?30_000:undefined);
 }
 
 /** One full sync pass: import → analyze new games → review. Exported so a
  *  manual "Import" can kick it immediately and for tests. */
 export async function syncOnce(): Promise<void> {
   if (running) return;
+  const release=applicationDrain.enter();
+  if(!release)return;
   running = true;
   try {
     if(!configured){
@@ -38,13 +40,14 @@ export async function syncOnce(): Promise<void> {
     console.error('[chesscom-sync] sweep_failed');
   } finally {
     running = false;
+    release();
   }
   // Auto-review is deliberately fire-and-forget and isolated from the import
   // result: a review failure must never surface as (or block) a completed
   // import. kickAutoReview() sweeps on its own worker and never throws
   // synchronously; the guard is belt-and-braces.
   try {
-    kickAutoReview();
+    if(!applicationDrain.draining)kickAutoReview();
   } catch {
     // no-op — keep the sync loop alive regardless of the review.
   }

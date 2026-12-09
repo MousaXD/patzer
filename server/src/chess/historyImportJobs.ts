@@ -18,6 +18,7 @@ import {captureImportLink,sameImportLink,acquireProviderImport,providerImportPer
   advertiseAutomaticPolicy,automaticOwnerReady,
   type AutomaticPolicy,type AutoImportClaim,type ProviderClaim,type Provider} from './providerImportJobs.js';
 import {importChessComGames} from './chesscomImport.js';
+import {applicationDrain,scheduleUntilDrain} from '../applicationDrain.js';
 
 export type HistorySource = Provider;
 export interface HistoryStatus {
@@ -215,7 +216,7 @@ async function processHistory(row:Row,lease:ProviderClaim,job:HistoryStatus,mont
     if(!authorized(row))throw Error('linked_account_changed');
     if(!db.prepare("SELECT 1 FROM history_import_jobs WHERE job_id=? AND token=? AND state='running'").get(row.job_id,lease.token))
       throw Error('import_lease_lost');
-  });
+  },applicationDrain.signal);
   try{
     permit.assert();
     const username=row.username;
@@ -311,6 +312,10 @@ async function processHistory(row:Row,lease:ProviderClaim,job:HistoryStatus,mont
       saveStatus(row,lease,{...job,state:'complete',updatedAt:clock()});
     }).immediate();
   }catch(error){
+    // Keep committed checkpoints and the original authority on orderly
+    // cancellation. The next dispatcher reclaims after the owned permit
+    // closes (or its lease expires); do not charge a provider failure.
+    if(applicationDrain.draining)return;
     // Only the original attempt can publish its failure; an expired claim
     // cannot overwrite the replacement attempt's status. Read committed
     // counters rather than an in-memory increment from a rolled-back batch.
@@ -339,30 +344,35 @@ async function processHistory(row:Row,lease:ProviderClaim,job:HistoryStatus,mont
 
 const running:Partial<Record<Provider,Promise<void>>>={};
 function kickProvider(provider:Provider){
-  if(!running[provider])running[provider]=(async()=>{
-    for(let i=0;i<3;i++){
+  if(!running[provider]){
+    const release=applicationDrain.enter();
+    if(!release)return Promise.resolve();
+    running[provider]=(async()=>{
+    for(let i=0;i<3&&!applicationDrain.draining;i++){
       const work=claim(provider);if(!work)break;
       if(work.kind==='history')await processHistory(work.row,work.lease,work.status,work.months);
       else{
-        const permit=providerImportPermit(db,work.job);
+        const permit=providerImportPermit(db,work.job,undefined,applicationDrain.signal);
         try{
           await importChessComGames(work.job.owner,work.job.username,20,permit,
             ()=>finishAutomaticImport(db,work.job,work.interval));
         }catch(e){
-          failAutomaticImport(db,work.job);
-          console.warn('[chesscom-sync]',work.job.owner,publicError(e,'chesscom'));
+          if(!applicationDrain.draining){
+            failAutomaticImport(db,work.job);
+            console.warn('[chesscom-sync]',work.job.owner,publicError(e,'chesscom'));
+          }
         }finally{permit.close();}
       }
     }
-  })().catch(()=>console.error('[history-import]',provider,'worker_failed')).finally(()=>{delete running[provider];});
+    })().catch(()=>console.error('[history-import]',provider,'worker_failed')).finally(()=>{delete running[provider];release();});
+  }
   return running[provider]!;
 }
 export function kickHistoryImports(){
   return Promise.all([kickProvider('chesscom'),kickProvider('lichess')]).then(()=>undefined);
 }
 export function startHistoryImportWorker(){
-  setTimeout(()=>void kickHistoryImports(),1000).unref();
-  setInterval(()=>void kickHistoryImports(),5000).unref();
+  scheduleUntilDrain(()=>void kickHistoryImports(),1000,5000);
 }
 export function startHistoryImport(userId:number,source:HistorySource,username:string,signedSession:string):HistoryStatus{
   const status=db.transaction(()=>{

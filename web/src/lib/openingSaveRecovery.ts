@@ -21,10 +21,12 @@ const DAY=/^\d{4}-\d{2}-\d{2}$/;
 const UCI=/^[a-h][1-8][a-h][1-8][qrbn]?$/i;
 const SAN=/^[a-hA-HKQRBNO0x+#=1-8\-!?]{1,20}$/;
 const LIMIT=64;
+const MAX_SCAN=4096;
 const obj=(v:unknown):v is Record<string,unknown>=>!!v&&typeof v==='object'&&!Array.isArray(v);
 const exactKeys=(v:Record<string,unknown>,allowed:string[])=>Object.keys(v).every(k=>allowed.includes(k));
 const validScope=(s:OpeningRecoveryScope|null):s is OpeningRecoveryScope=>
-  !!s&&Number.isSafeInteger(s.owner)&&s.owner>0&&s.incarnation.length>0&&s.incarnation.length<=128;
+  !!s&&Number.isSafeInteger(s.owner)&&s.owner>0&&
+  typeof s.incarnation==='string'&&s.incarnation.length>0&&s.incarnation.length<=128;
 
 export function openingRecoveryScope(user:{id:number;created_at?:string}|null|undefined):OpeningRecoveryScope|null {
   const scope=user&&typeof user.created_at==='string'?{owner:user.id,incarnation:user.created_at}:null;
@@ -54,6 +56,58 @@ export function validOpeningPending(v:unknown,scope:OpeningRecoveryScope):v is O
 
 const scopePrefix=(scope:OpeningRecoveryScope)=>PREFIX+JSON.stringify([scope.owner,scope.incarnation])+':';
 const entryKey=(scope:OpeningRecoveryScope,pending:OpeningPending)=>scopePrefix(scope)+pending.body.operation_id;
+export const openingRecoveryStoragePrefix=(scope:OpeningRecoveryScope|null):string|null=>
+  validScope(scope)?scopePrefix(scope):null;
+
+type PendingRecord={scope:OpeningRecoveryScope;pending:OpeningPending;conflict?:true};
+export type OpeningPendingState='present'|'conflict'|'absent'|'unavailable';
+
+function storedRecord(raw:string,scope:OpeningRecoveryScope):PendingRecord|null{
+  if(raw.length>4096)return null;
+  try{
+    const value=JSON.parse(raw) as unknown;
+    if(!obj(value)||!exactKeys(value,['scope','pending','conflict'])||
+      !obj(value.scope)||!exactKeys(value.scope,['owner','incarnation'])||
+      value.scope.owner!==scope.owner||value.scope.incarnation!==scope.incarnation||
+      (value.conflict!==undefined&&value.conflict!==true)||
+      !validOpeningPending(value.pending,scope))return null;
+    return value as PendingRecord;
+  }catch{return null;}
+}
+
+/** A persisted mismatch belongs to the *exact* original command and owner
+ * incarnation. A different command under its UUID is also a conflict; neither
+ * can be silently retried after another tab changes local storage. This status
+ * is local to this browser, never synced or submitted as a practice attempt. */
+export function openingPendingState(scope:OpeningRecoveryScope|null,pending:OpeningPending):OpeningPendingState{
+  if(!validScope(scope)||!validOpeningPending(pending,scope))return 'absent';
+  try{
+    const raw=localStorage.getItem(entryKey(scope,pending));
+    if(raw===null)return 'absent';
+    const stored=storedRecord(raw,scope);
+    if(!stored||JSON.stringify(stored.pending)!==JSON.stringify(pending))return 'conflict';
+    return stored.conflict?'conflict':'present';
+  }catch{return 'unavailable';}
+}
+
+/** Mark a confirmed payload mismatch in the same per-operation storage slot,
+ * without altering the command, adding a device-wide marker or POSTing it.
+ * Once marked it remains blocked across remounts and other tabs until an
+ * explicit local dismissal. A removed/replaced slot is never recreated. */
+export function markOpeningPendingConflict(scope:OpeningRecoveryScope|null,pending:OpeningPending):boolean{
+  if(!validScope(scope)||!validOpeningPending(pending,scope))return false;
+  try{
+    const key=entryKey(scope,pending),raw=localStorage.getItem(key);
+    if(raw===null)return false;
+    const stored=storedRecord(raw,scope);
+    if(!stored||JSON.stringify(stored.pending)!==JSON.stringify(pending))return false;
+    if(stored.conflict)return true;
+    const next=JSON.stringify({scope:stored.scope,pending:stored.pending,conflict:true});
+    if(next.length>4096||localStorage.getItem(key)!==raw)return false;
+    localStorage.setItem(key,next);
+    return localStorage.getItem(key)===next;
+  }catch{return false;}
+}
 
 /** One key per operation avoids losing a concurrent tab's pending command to
  * a read/modify/write of a shared array. A failed storage write is surfaced
@@ -64,7 +118,12 @@ export function retainOpeningPending(scope:OpeningRecoveryScope|null,pending:Ope
     const key=entryKey(scope,pending);
     const json=JSON.stringify({scope,pending});
     if(json.length>4096)return false;
-    if(localStorage.getItem(key)!==null)return localStorage.getItem(key)===json;
+    const prior=localStorage.getItem(key);
+    if(prior!==null){
+      const record=storedRecord(prior,scope);
+      return !!record&&!record.conflict&&JSON.stringify(record.pending)===JSON.stringify(pending);
+    }
+    if(localStorage.length>MAX_SCAN)return false;
     let owned=0;
     for(let i=0;i<localStorage.length;i++)if(localStorage.key(i)?.startsWith(scopePrefix(scope)))owned++;
     if(owned>=LIMIT)return false;
@@ -77,15 +136,15 @@ export function restoreOpeningPending(scope:OpeningRecoveryScope|null):OpeningPe
   if(!validScope(scope))return [];
   const result:OpeningPending[]=[];
   try {
+    if(localStorage.length>MAX_SCAN)return [];
     const prefix=scopePrefix(scope);
     for(let i=0;i<localStorage.length&&result.length<LIMIT;i++){
       const key=localStorage.key(i);
       if(!key?.startsWith(prefix))continue;
       const raw=localStorage.getItem(key);
       if(!raw||raw.length>4096)continue;
-      const parsed=JSON.parse(raw) as {scope?:OpeningRecoveryScope;pending?:unknown};
-      if(parsed?.scope?.owner!==scope.owner||parsed.scope.incarnation!==scope.incarnation||
-        !validOpeningPending(parsed.pending,scope)||key!==entryKey(scope,parsed.pending))continue;
+      const parsed=storedRecord(raw,scope);
+      if(!parsed||key!==entryKey(scope,parsed.pending))continue;
       result.push(parsed.pending);
     }
   }catch{return result;}
@@ -94,11 +153,15 @@ export function restoreOpeningPending(scope:OpeningRecoveryScope|null):OpeningPe
 
 /** Never erase a pending command from another account or a newer incarnation.
  * Confirmation is an exact body match, not just a colliding operation ID. */
-export function clearOpeningPending(scope:OpeningRecoveryScope|null,pending:OpeningPending):void {
-  if(!validScope(scope)||!validOpeningPending(pending,scope))return;
+export function clearOpeningPending(scope:OpeningRecoveryScope|null,pending:OpeningPending):boolean {
+  if(!validScope(scope)||!validOpeningPending(pending,scope))return false;
   try {
     const key=entryKey(scope,pending);
     const raw=localStorage.getItem(key);
-    if(raw===JSON.stringify({scope,pending}))localStorage.removeItem(key);
-  }catch{/* original server receipt is unaffected */}
+    if(raw===null)return false;
+    const record=storedRecord(raw,scope);
+    if(!record||JSON.stringify(record.pending)!==JSON.stringify(pending))return false;
+    localStorage.removeItem(key);
+    return localStorage.getItem(key)===null;
+  }catch{return false;/* original server receipt is unaffected */}
 }

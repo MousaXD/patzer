@@ -62,7 +62,7 @@ export function evidenceDigest(row: PersonalEvidenceInput,requireSqlBytes=false)
       // Bind SQLite storage bytes, not the lossy decoded JS string. For
       // canonical in-memory writes use the bytes SQLite will receive.
       if(requireSqlBytes&&(!Object.hasOwn(EVIDENCE_TEXT_COLUMNS,field)||!Buffer.isBuffer(actual)))return null;
-      if(actual!==undefined&&(!Buffer.isBuffer(actual)||actual.toString('utf8')!==value))return null;
+      if(actual!==undefined&&!Buffer.isBuffer(actual))return null;
       const raw=Buffer.isBuffer(actual)?actual:Buffer.from(value,'utf8');
       if(raw.toString('utf8')!==value)return null;
       bytes+=raw.length;

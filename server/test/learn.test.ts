@@ -179,6 +179,11 @@ describe('revisioned lesson commands through authenticated routes',()=>{
     const data=await (await history()).json() as {receipts:{revision:number}[]};
     expect(data.receipts.map(r=>r.revision)).toEqual(Array.from({length:20},(_,i)=>22-i));
     const update=db.prepare('UPDATE learn_save_receipts SET response_json=? WHERE rowid=(SELECT MAX(rowid) FROM learn_save_receipts WHERE user_id=? AND lesson_id=?)');
+    const stored=(db.prepare('SELECT response_json FROM learn_save_receipts WHERE user_id=? AND lesson_id=? ORDER BY rowid DESC LIMIT 1').get(ME,lesson) as {response_json:string}).response_json;
+    const bad=JSON.parse(stored);bad.progress.updated_at='2026-02-31 00:00:00';
+    update.run(JSON.stringify(bad),ME,lesson);expect((await history()).status).toBe(422);
+    const duplicate=JSON.parse(stored);duplicate.progress.revision--;
+    update.run(JSON.stringify(duplicate),ME,lesson);expect((await history()).status).toBe(422);
     update.run('not json',ME,lesson);
     expect((await history()).status).toBe(422);
     update.run('x'.repeat(2049),ME,lesson);

@@ -12,6 +12,7 @@ import { isReviewSourceUnchanged, saveReviewIfFresh } from './coach/reviewCache.
 import { checkReviewAnalysisSource } from './coach/reviewSource.js';
 import { rowToAnalysis, type AnalysisRow } from './routes/analyze.js';
 import type { Audience, Language } from './types.js';
+import {applicationDrain} from './applicationDrain.js';
 
 interface ReviewRow extends AnalysisRow {
   game_id: number;
@@ -36,10 +37,13 @@ let running = false;
 let pending = false;
 
 export function kickAutoReview(): void {
+  if(applicationDrain.draining)return;
   if (running) {
     pending = true;
     return;
   }
+  const release=applicationDrain.enter();
+  if(!release)return;
   running = true;
   // setImmediate so the caller (the websocket end-of-game handler) has already
   // committed the analysis row before the sweep reads it.
@@ -48,6 +52,7 @@ export function kickAutoReview(): void {
       .catch(() => console.error('[auto-review] sweep_failed'))
       .finally(() => {
         running = false;
+        release();
         if (pending) {
           pending = false;
           kickAutoReview();
@@ -83,7 +88,7 @@ async function sweep(): Promise<void> {
   `);
 
   let lastId = 0;
-  for (;;) {
+  while (!applicationDrain.draining) {
     const row = selectNext.get(lastId) as ReviewRow | undefined;
     if (!row) break;
     lastId = row.game_id;
@@ -98,6 +103,7 @@ async function sweep(): Promise<void> {
     const analysis = rowToAnalysis(row);
     if (!analysis.moves.every(m => m.eval_before_cp !== null && m.eval_after_cp !== null)) continue;
     const controller = new AbortController();
+    const signal=AbortSignal.any([controller.signal,applicationDrain.signal]);
     const stillCurrent = () => {
       if (!isReviewSourceUnchanged(db, row.game_id, row, row, language, audience)) {
         controller.abort('review_source_changed');
@@ -118,12 +124,12 @@ async function sweep(): Promise<void> {
         userColor,
         userId: row.user_id,
         llmEnabled: false,
-        signal: controller.signal,
+        signal,
         onProgress: () => {
           if (!stillCurrent()) throw new Error('review_source_changed');
         },
       });
-      controller.signal.throwIfAborted();
+      signal.throwIfAborted();
       const saved = saveReviewIfFresh(db, row.game_id, row, row, review, language, audience, true);
       if (!saved) console.warn('[auto-review] discarded stale review for game', row.game_id);
     } catch {

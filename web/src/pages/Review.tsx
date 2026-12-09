@@ -119,7 +119,7 @@ export default function Review() {
   const nextWindowRef = useRef<HTMLButtonElement | null>(null);
   const restartWindowRef = useRef<HTMLButtonElement | null>(null);
   const pageRequestRef = useRef<{start: number; scope: string; windowStart: number; keyboard: boolean; trigger: HTMLButtonElement} | null>(null);
-  const windowFocusRef = useRef<{start: number; scope: string} | null>(null);
+  const windowFocusRef = useRef<{start: number; scope: string; trigger: Element | null} | null>(null);
   const [exploreMode, setExploreMode] = useState<ExploreMode>(searchParams.has('opponent') ? 'opponents' : 'openings');
   const [importMsg, setImportMsg] = useState<{ text: string; error?: boolean; scope: 'provider' | 'pgn' } | null>(null);
   const [bookmarkFailures, setBookmarkFailures] = useState<{id:number; players:string}[]>([]);
@@ -648,14 +648,18 @@ export default function Review() {
   const emptyFilteredResults = !isLoading && !initialError && games.length === 0 && !firstUseEmpty;
   const importControlsVisible = firstUseEmpty || importPanelOpen || historyRunning;
   const hiddenBookmarkFailures = bookmarkFailures.filter(failure => !mountedGames.some(game => game.id === failure.id));
-  function selectWindow(start: number) {
-    windowFocusRef.current = {start, scope:paginationScope};
+  function selectWindow(start: number, trigger: Element | null = document.activeElement) {
+    windowFocusRef.current = {start, scope:paginationScope, trigger};
     setSearchParams(searchParams, {replace:true, state:{...location.state, libraryWindow:{start, scope:paginationScope}}});
   }
   async function restoreWindow(start:number){
     if(restoreLock.current===paginationScope||start<0)return;
     if(!coherentPages||invalidPageWindow){setWindowFailure({scope:paginationScope,start});return;}
-    if(start>=retainedStart&&Math.min(start+MOUNTED_GAME_LIMIT,visitedCount)<=retainedEnd){selectWindow(start);return;}
+    // An evicted group can require several network round trips. Capture the
+    // initiating control before them, not whichever control is focused when
+    // the final page arrives: the player may have moved to Search meanwhile.
+    const trigger=document.activeElement;
+    if(start>=retainedStart&&Math.min(start+MOUNTED_GAME_LIMIT,visitedCount)<=retainedEnd){selectWindow(start,trigger);return;}
     const scope=paginationScope;
     const generation=paginationGeneration.current;
     restoreLock.current=scope;setRestoringWindow(true);setWindowFailure(null);
@@ -671,7 +675,7 @@ export default function Review() {
         const first=cached?.pageParams[0]?.offset??0;
         const last=cached?.pageParams.at(-1);
         const end=(last?.offset??0)+(cached?.pages.at(-1)?.games.length??0);
-        if(first<=start&&end>=targetEnd){selectWindow(start);return;}
+        if(first<=start&&end>=targetEnd){selectWindow(start,trigger);return;}
         const result=first>start?await fetchPreviousPage({cancelRefetch:false}):await fetchNextPage({cancelRefetch:false});
         if(currentPaginationScope.current!==scope||paginationGeneration.current!==generation)return;
         if(result.isError||result.data===cached||result.data!==qc.getQueryData(libraryKey)||
@@ -681,7 +685,7 @@ export default function Review() {
       }
       if(currentPaginationScope.current!==scope||paginationGeneration.current!==generation)return;
       const first=cached?.pageParams[0]?.offset??0,last=cached?.pageParams.at(-1);
-      if(first<=start&&(last?.offset??0)+(cached?.pages.at(-1)?.games.length??0)>=targetEnd){selectWindow(start);return;}
+      if(first<=start&&(last?.offset??0)+(cached?.pages.at(-1)?.games.length??0)>=targetEnd){selectWindow(start,trigger);return;}
       throw Error('library_window_changed');
     }catch{if(currentPaginationScope.current===scope&&paginationGeneration.current===generation)setWindowFailure({scope,start});}
     finally{if(restoreLock.current===scope){restoreLock.current=null;setRestoringWindow(false);}}
@@ -690,7 +694,7 @@ export default function Review() {
     setWindowFailure(null);pageRequestRef.current=null;
     // The reset empties the active query before its first page commits. Keep
     // the focus request until React has rendered that new page and its link.
-    windowFocusRef.current={start:0,scope:paginationScope};
+    windowFocusRef.current={start:0,scope:paginationScope,trigger:document.activeElement};
     setSearchParams(searchParams,{replace:true,state:{...location.state,libraryWindow:{start:0,scope:paginationScope}}});
     qc.setQueryData(trailKey,emptyLibraryTrail());
     await qc.resetQueries({queryKey:libraryKey,exact:true});
@@ -701,7 +705,10 @@ export default function Review() {
     if (requested.scope !== paginationScope) { windowFocusRef.current = null; return; }
     if (requested.start !== windowStart || !data || isLoading || windowUnavailable || !mountedGames.length) return;
     windowFocusRef.current = null;
-    firstVisibleGameRef.current?.focus();
+    // A late cursor restore/restart must not steal keyboard focus after the
+    // player intentionally selected another control while the list was busy.
+    if(document.activeElement===document.body||document.activeElement===requested.trigger)
+      firstVisibleGameRef.current?.focus();
   }, [paginationScope, windowStart, data, isLoading, windowUnavailable, mountedGames.length]);
   useEffect(()=>{
     if(windowUnavailable&&document.activeElement===document.body)restartWindowRef.current?.focus({preventScroll:true});

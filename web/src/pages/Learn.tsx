@@ -30,7 +30,7 @@ export interface LessonProgress {
   updated_at: string;
 }
 
-export const fetchLearnProgress = (owner?:number) => api.get<{ lessons: LessonProgress[];totals?:{lessons:number;stars:number} }>('/api/learn'+(owner===undefined?'':'?owner_id='+owner));
+export const fetchLearnProgress = (owner?:number,incarnation?:string) => api.get<{ lessons: LessonProgress[];totals?:{lessons:number;stars:number} }>('/api/learn'+(owner===undefined?'':'?'+new URLSearchParams({owner_id:String(owner),...(incarnation===undefined?{}:{account_created_at:incarnation})})));
 
 /** Curriculum + lesson texts in the current language, loaded on demand. */
 export function useLearnContent(): { cur: Curriculum | null; failed: boolean; retry: () => void } {
@@ -83,7 +83,7 @@ export function suggestedLesson(cur: Curriculum, progress: Map<string, LessonPro
 
 export default function Learn() {
   const { t } = useTranslation();
-  const { user } = useAuth();
+  const { user,sessionEpoch } = useAuth();
   const [params, setParams] = useSearchParams();
   const lessonId = params.get('lesson');
   const courseId = params.get('course');
@@ -92,9 +92,9 @@ export default function Learn() {
   // this browser must never inherit the previous player's earned stars or
   // lesson resume point while /api/learn is still loading.
   const { data, isLoading, isError, isFetching, refetch } = useQuery({
-    queryKey: [...LEARN_QUERY_KEY, user?.id],
+    queryKey: [...LEARN_QUERY_KEY, user?.id,user?.created_at,sessionEpoch],
     enabled: user?.id != null,
-    queryFn: () => fetchLearnProgress(user?.id),
+    queryFn: () => fetchLearnProgress(user?.id,user?.created_at),
   });
 
   const progress = useMemo(() => new Map((data?.lessons ?? []).map((r) => [r.lesson_id, r])), [data]);
@@ -134,7 +134,7 @@ export default function Learn() {
       <LessonPlayer
         // A cached lesson on two accounts is still two distinct sessions.
         // Remount the stateful board when the signed-in player changes.
-        key={JSON.stringify([user?.id,user?.created_at,ref.lesson.id])}
+        key={JSON.stringify([user?.id,user?.created_at,sessionEpoch,ref.lesson.id])}
         refInfo={ref}
         resume={resume}
         revision={row?.revision??0}

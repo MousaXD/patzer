@@ -277,13 +277,13 @@ function ContinueRow({ goals, achievements, planLoading, planError, retryPlan, a
 function LearnTile() {
   const { t } = useTranslation();
   const { t: tl } = useTranslation('learn');
-  const { user } = useAuth();
+  const { user,sessionEpoch } = useAuth();
   const { cur } = useLearnContent();
   // The shared learning invalidation prefix still refreshes this query, but
   // cached progress from a previous account is never displayed on Home.
   const { data, isPending, isError, refetch } = useQuery({
-    queryKey: [...LEARN_QUERY_KEY, user?.id],
-    queryFn: () => fetchLearnProgress(user?.id),
+    queryKey: [...LEARN_QUERY_KEY, user?.id,user?.created_at,sessionEpoch],
+    queryFn: () => fetchLearnProgress(user?.id,user?.created_at),
     enabled: user?.id != null,
   });
   if ((isPending || isError) && !data) {

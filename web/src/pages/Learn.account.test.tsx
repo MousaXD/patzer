@@ -6,6 +6,8 @@ import { MemoryRouter } from 'react-router-dom';
 
 const mocks = vi.hoisted(() => ({
   accountId: 7,
+  incarnation: 'first',
+  epoch: 0,
   get: vi.fn(),
   curriculum: null as unknown,
   lessonMounts: 0,
@@ -15,7 +17,7 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock('../api', () => ({ api: { get: mocks.get } }));
 vi.mock('../state/auth', () => ({
-  useAuth: () => ({ user: { id: mocks.accountId } }),
+  useAuth: () => ({ user: { id: mocks.accountId,created_at:mocks.incarnation },sessionEpoch:mocks.epoch }),
 }));
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
@@ -67,6 +69,7 @@ import type { Curriculum, LessonRef } from '../learn/content';
 
 beforeEach(() => {
   mocks.accountId = 7;
+  mocks.incarnation='first';mocks.epoch=0;
   mocks.curriculum = null;
   mocks.lessonMounts = 0;
   mocks.contentFailures = 0;
@@ -86,22 +89,38 @@ describe('Learn account-scoped progress', () => {
     );
     const page = render(view());
     await screen.findByText('common.loading');
-    await waitFor(() => expect(client.getQueryData<{ lessons: { lesson_id: string }[] }>(['learn-progress', 7])?.lessons[0]?.lesson_id).toBe('player-7'));
+    await waitFor(() => expect(client.getQueryData<{ lessons: { lesson_id: string }[] }>(['learn-progress', 7,'first',0])?.lessons[0]?.lesson_id).toBe('player-7'));
 
     mocks.accountId = 101;
     act(() => { page.rerender(view()); });
-    await waitFor(() => expect(client.getQueryData<{ lessons: { lesson_id: string }[] }>(['learn-progress', 101])?.lessons[0]?.lesson_id).toBe('player-101'));
+    await waitFor(() => expect(client.getQueryData<{ lessons: { lesson_id: string }[] }>(['learn-progress', 101,'first',0])?.lessons[0]?.lesson_id).toBe('player-101'));
 
     expect(mocks.get).toHaveBeenCalledTimes(2);
-    expect(client.getQueryData<{ lessons: { lesson_id: string }[] }>(['learn-progress', 7])?.lessons[0]?.lesson_id).toBe('player-7');
+    expect(client.getQueryData<{ lessons: { lesson_id: string }[] }>(['learn-progress', 7,'first',0])?.lessons[0]?.lesson_id).toBe('player-7');
+  });
+
+  it('fetches a fresh projection when the same numeric account is recreated or its session changes',async()=>{
+    const client=new QueryClient({defaultOptions:{queries:{retry:false}}});
+    const view=()=> <QueryClientProvider client={client}><MemoryRouter><Learn/></MemoryRouter></QueryClientProvider>;
+    const page=render(view());
+    await waitFor(()=>expect(client.getQueryData(['learn-progress',7,'first',0])).toBeDefined());
+    mocks.incarnation='replacement';mocks.epoch=1;
+    mocks.get.mockResolvedValueOnce({lessons:[]});
+    act(()=>page.rerender(view()));
+    await waitFor(()=>expect(client.getQueryData(['learn-progress',7,'replacement',1])).toEqual({lessons:[]}));
+    mocks.epoch=2;
+    act(()=>page.rerender(view()));
+    await waitFor(()=>expect(client.getQueryData(['learn-progress',7,'replacement',2])).toBeDefined());
+    expect(mocks.get).toHaveBeenCalledTimes(3);
+    expect(mocks.get.mock.calls[1]![0]).toContain('account_created_at=replacement');
   });
 
   it('remounts a stateful lesson when another account with cached progress opens the same lesson', async () => {
     const ref = { lesson: { id: 'intro', steps: [{ type: 'info' }] }, order: 0, course: { id: 'basics' } };
     mocks.curriculum = { byId: new Map([['intro', ref]]), lessons: [ref] };
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    client.setQueryData(['learn-progress', 7], { lessons: [] });
-    client.setQueryData(['learn-progress', 101], { lessons: [] });
+    client.setQueryData(['learn-progress', 7,'first',0], { lessons: [] });
+    client.setQueryData(['learn-progress', 101,'first',0], { lessons: [] });
     const view = () => (
       <QueryClientProvider client={client}>
         <MemoryRouter initialEntries={['/learn?lesson=intro']}><Learn /></MemoryRouter>

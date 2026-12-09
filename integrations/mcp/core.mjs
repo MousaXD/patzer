@@ -92,7 +92,7 @@ for (const d of defs) {
 }
 const byName = new Map(defs.map(d => [d.name, d]));
 const cachedReads = new Set(['list_games', 'get_game', 'get_game_review']);
-const enabled = n => ['get_game_cohort','get_learning_summary','get_practice_prompt','get_practice_reveal'].includes(n)?learningReads:grantMode && grantScope === 'local_analysis'
+const enabled = n => n==='generate_game_review'?false:['get_game_cohort','get_learning_summary','get_practice_prompt','get_practice_reveal'].includes(n)?learningReads:grantMode && grantScope === 'local_analysis'
   ? ['analyze_game','analyze_position'].includes(n)
   : grantMode && grantScope==='local_public_imports' ? n===('import_'+importProvider+'_games')
   : cachedReads.has(n) || (legacyTools && isLoopback && byName.has(n));
@@ -219,6 +219,7 @@ async function request(path, method='GET', data, signal) {
 async function callTool(n,a,signal) {
   signal?.throwIfAborted();
   const forward=(path,method,data)=>request(path,method,data,signal);
+  if(n==='generate_game_review'&&legacyTools&&isLoopback)fail('legacy_mcp_review_generation_unavailable');
   if (typeof n!=='string'||!enabled(n)) fail('Tool unavailable in this connection');
   checkArgs(n,a);
   if (grantMode && a.force === true) fail('Forced refresh is unavailable for scoped grants');
@@ -244,7 +245,7 @@ export async function dispatch(msg,signal) {
   if(msg.id===undefined) return null; // JSON-RPC notification
   if(msg.method==='initialize') return rpc(msg.id,{protocolVersion:'2025-03-26',capabilities:{tools:{listChanged:false}},serverInfo:{name:'patzer-mcp',version:'0.2.0'}});
   if(msg.method==='ping') return rpc(msg.id,{});
-  if(msg.method==='tools/list') return rpc(msg.id,{tools:defs.filter(d => enabled(d.name))});
+  if(msg.method==='tools/list') return rpc(msg.id,{tools:defs.filter(d => enabled(d.name)).map(d=>grantMode&&d.name==='analyze_game'?{...d,description:'Run or retrieve local Stockfish analysis for an owned completed game. Forced refresh is unavailable for scoped grants.',inputSchema:{...d.inputSchema,properties:{...d.inputSchema.properties,force:{type:'boolean',const:false,default:false},confirm_force:{type:'boolean',description:'Legacy compatibility field; does not authorize a scoped forced refresh'}}}}:d)});
   if(msg.method==='tools/call') {
     try { const n=msg.params?.name;const out=await callTool(n,msg.params?.arguments===undefined?{}:msg.params.arguments,signal);return rpc(msg.id,{content:[{type:'text',text:JSON.stringify(out)}]}); }
     catch(e){return rpc(msg.id,{isError:true,content:[{type:'text',text:e instanceof ToolError?e.message:signal?.aborted?'Request cancelled':'Patzer upstream request failed or exceeded transport limits'}]});}

@@ -4,14 +4,15 @@ import { db } from '../db.js';
 import { SESSION_COOKIE_NAME, sessionBelongsTo } from '../auth/sessions.js';
 import { directLocalMcpRequest, readGrantUser } from './grants.js';
 import { completedReplay, loadBoundedGame } from './completedGame.js';
+import {applicationDrain} from '../applicationDrain.js';
 
 type GameSnapshot = { id: number; revision: number };
-type Denial = 'mcp_compute_revoked' | 'mcp_active_rated_game' | 'mcp_game_changed' | 'mcp_compute_timeout' | 'mcp_compute_busy' | 'analysis_session_revoked';
+type Denial = 'mcp_compute_revoked' | 'mcp_active_rated_game' | 'mcp_game_changed' | 'mcp_compute_timeout' | 'mcp_compute_busy' | 'analysis_session_revoked' | 'application_draining';
 const activeOwners = new Set<number>();
 export const MCP_POSITION_BUDGET_MS = 30_000;
 export const MCP_GAME_BUDGET_MS = 120_000;
-export function mcpComputeStatus(issue: Denial): 403 | 429 | 504 {
-  return issue === 'mcp_compute_busy' ? 429 : issue === 'mcp_compute_timeout' ? 504 : 403;
+export function mcpComputeStatus(issue: Denial): 403 | 429 | 504 | 503 {
+  return issue === 'application_draining' ? 503 : issue === 'mcp_compute_busy' ? 429 : issue === 'mcp_compute_timeout' ? 504 : 403;
 }
 
 export function hasActiveRatedGame(owner: number): boolean {
@@ -37,6 +38,7 @@ export function mcpComputeGuard(c: Context, owner: number, game?: GameSnapshot) 
   const stop = () => { if (timer !== undefined) clearInterval(timer); timer = undefined; };
   function check(): Denial | null {
     if (denial) return denial;
+    if(applicationDrain.draining){denial='application_draining';stop();controller.abort();return denial;}
     if(!protectedRequest) {
       if(browserCookie!==undefined) {
         try {if(!sessionBelongsTo(browserCookie,owner)) denial='analysis_session_revoked';}
@@ -76,7 +78,7 @@ export function mcpComputeGuard(c: Context, owner: number, game?: GameSnapshot) 
   }
   return {
     protectedRequest,
-    signal: AbortSignal.any([controller.signal, c.req.raw.signal]),
+    signal: AbortSignal.any([controller.signal, c.req.raw.signal, applicationDrain.signal]),
     check,
     start() {
       if(check()||acquired||timer!==undefined)return;

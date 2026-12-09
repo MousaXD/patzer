@@ -44,11 +44,11 @@ interface TreeResponse { total_games: number; root: TreeNode; branch?:BranchPage
 const STARTING_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
 
 export default function Openings() {
-  const {user}=useAuth();
-  return <OpeningsSession key={user?.id ?? 'guest'} />;
+  const {user,sessionEpoch}=useAuth();
+  return <OpeningsSession key={JSON.stringify([user?.id,user?.created_at,sessionEpoch])} />;
 }
 function OpeningsSession() {
-  const {user}=useAuth();
+  const {user,sessionEpoch}=useAuth();
   const { t } = useTranslation();
   const [searchParams, setSearchParams] = useSearchParams();
   const tab = searchParams.get('tab') === 'trainer' ? 'trainer' : 'tree';
@@ -74,7 +74,7 @@ function OpeningsSession() {
   if(treeSnapshot!==null)treeParams.set('snapshot',treeSnapshot);
   const treeKey=treeParams.toString();
   const { data, isLoading, isFetching, isError, error, refetch } = useQuery({
-    queryKey: ['openings-tree',user?.id,treeKey],
+    queryKey: ['openings-tree',user?.id,user?.created_at,sessionEpoch,treeKey],
     enabled:user?.id!=null&&tab==='tree',
     staleTime:0,gcTime:0,retry:false,
     queryFn: ({signal}) => api.get<TreeResponse>('/api/openings/tree?'+treeKey,{signal}),
@@ -88,7 +88,7 @@ function OpeningsSession() {
     focusOnLoad.current=true;
     setSearchParams(params,{replace});
   }
-  const { data: trainer } = useQuery({ queryKey: trainerQueryKey(user?.id), queryFn: () => fetchTrainer(user?.id) });
+  const { data: trainer } = useQuery({ queryKey: trainerQueryKey(user?.id,undefined,user?.created_at,sessionEpoch), queryFn: () => fetchTrainer(user?.id) });
   // Moves up to the tree node picked with "Practice this line".
   const [selection,setSelection]=useState<{scope:string;moves:string[]}|null>(null);
   const practice=selection?.scope===scopeKey?selection.moves:null;

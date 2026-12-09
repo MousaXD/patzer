@@ -1,4 +1,5 @@
-import { bindSocketSession, socketAuthorized } from './sessionGuard.js';
+import { bindSocketSession, socketAuthorized, onPlayMessage, closeOwnedWebSockets } from './sessionGuard.js';
+import {applicationDrain} from '../applicationDrain.js';
 import { WebSocketServer, type WebSocket } from 'ws';
 import type { Server, IncomingMessage } from 'node:http';
 import { Chess } from 'chess.js';
@@ -186,7 +187,7 @@ function runOnAnalysisEngine(holder: LiveAnalysisHolder, owner: number, ws: WebS
   fn: () => Promise<void | AnalysisFollowup>,
   onRejected: (error: string) => void = () => {}): Promise<void> {
   const controller = new AbortController();
-  const signal=AbortSignal.any([controller.signal,holder.analysisQueue.signal]);
+  const signal=AbortSignal.any([controller.signal,holder.analysisQueue.signal,applicationDrain.signal]);
   const onClose = () => controller.abort();
   ws.once('close', onClose);
   const check=()=>{if(!socketAuthorized(ws))controller.abort();};
@@ -305,6 +306,10 @@ export function attachPlayWebSocket(server: Server) {
 
   server.on('upgrade', (req, socket, head) => {
     if (!req.url?.startsWith('/ws/play')) return;
+    if(applicationDrain.draining){
+      socket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n');
+      socket.destroy();return;
+    }
     if (req.headers.authorization !== undefined) {
       socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
       socket.destroy();
@@ -332,12 +337,17 @@ export function attachPlayWebSocket(server: Server) {
       // and let the close handler release the session.
       ws.on('error', () => {});
       bindSocketSession(ws, signed!, user.id);
-      routeConnection(ws, user, req);
+      const release=applicationDrain.enter();
+      if(!release){ws.close(1012,'server_restarting');return;}
+      void routeConnection(ws,user,req).catch(()=>{
+        send(ws,'error',{message:'game_connection_failed'});ws.close();
+      }).finally(release);
     });
   });
+  return ()=>closeOwnedWebSockets(wss);
 }
 
-function routeConnection(ws: WebSocket, user: AuthedUser, req: IncomingMessage) {
+async function routeConnection(ws: WebSocket, user: AuthedUser, req: IncomingMessage) {
   const url = new URL(req.url ?? '/', 'http://localhost');
   const gameParam = url.searchParams.get('game');
   if (gameParam) {
@@ -347,12 +357,12 @@ function routeConnection(ws: WebSocket, user: AuthedUser, req: IncomingMessage) 
       ws.close();
       return;
     }
-    void handlePvpConnection(ws, user, gameId).catch(() => {
+    await handlePvpConnection(ws, user, gameId).catch(() => {
       send(ws,'error',{message:'game_connection_failed'});
       ws.close();
     });
   } else {
-    handleBotConnection(ws, user);
+    await handleBotConnection(ws, user);
   }
 }
 
@@ -395,7 +405,7 @@ async function handleBotConnection(ws: WebSocket, user: AuthedUser) {
   // opened at all; this socket's job is to resume, not to advertise.
   send(ws, 'hello', { user: { id: user.id, username: user.username, display_name: user.profile.display_name } });
 
-  ws.on('message', async (raw) => {
+  onPlayMessage(ws,async (raw) => {
     if (!socketAuthorized(ws,true)) return;
     const msg = parsePlayEnvelope(raw.toString());
     if (!msg) return;
@@ -1013,7 +1023,7 @@ async function handlePvpConnection(ws: WebSocket, user: AuthedUser, gameId: numb
   });
   if (opp.ws) send(opp.ws, 'opponent_status', { online: true });
 
-  ws.on('message', async (raw) => {
+  onPlayMessage(ws,async (raw) => {
     if (!socketAuthorized(ws,true)) return;
     const msg = parsePlayEnvelope(raw.toString());
     if (!msg) return;

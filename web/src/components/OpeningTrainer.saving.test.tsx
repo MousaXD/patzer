@@ -13,12 +13,18 @@ vi.mock('./ChessBoard',()=>({default:({onMove,movable}: {onMove:(uci:string)=>vo
   <button disabled={!movable} onClick={()=>onMove('e2e4')}>Play e4</button>
   <button disabled={!movable} onClick={()=>onMove('d2d4')}>Play d4</button>
 </>}));
-import OpeningTrainer from './OpeningTrainer';
-import {retainOpeningPending} from '../lib/openingSaveRecovery';
+import OpeningTrainer,{trainerQueryKey} from './OpeningTrainer';
+import {clearOpeningPending,markOpeningPendingConflict,openingPendingState,
+  restoreOpeningPending,retainOpeningPending,type OpeningPending} from '../lib/openingSaveRecovery';
 import { useAuth, type User } from '../state/auth';
 const user=(id:number,incarnation='account-'+id)=>({id,created_at:incarnation,username:'fixture'+id,role:'user',profile:{board_theme:'green'}} as User);
 const line={id:'fixture',eco:'A00',name:'Fixture opening',moves:['e4'],color:'white'};
 const item={id:42,revision:7,line_id:null,line_name:'Fixture',color:'white',moves:[],fen:'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1',misses:1,streak:0};
+const pendingScope={owner:1,incarnation:'account-1'};
+const pending=(operation_id='12345678-1234-4234-8234-123456789abc'):Extract<OpeningPending,{kind:'miss'}>=>({kind:'miss',body:{
+  operation_id,owner_id:1,moves:['e4'],color:'white',line_name:'Private opening',today:'2026-12-09',
+}});
+const storageNotice=(key:string|null)=>act(()=>window.dispatchEvent(new StorageEvent('storage',{key,storageArea:localStorage})));
 function mount(){
  const qc=new QueryClient({defaultOptions:{queries:{retry:false}}});
  const router=createMemoryRouter([{path:'/',element:<><Link to="/home">Global Home</Link><OpeningTrainer repertoirePrefix={null} onClearRepertoire={()=>{}}/></>},{path:'/home',element:<p>Home reached</p>}],{initialEntries:['/']});
@@ -40,6 +46,11 @@ async function drill(){
 }
 async function review(){fireEvent.click(await screen.findByRole('button',{name:'openings.trainer.reviewStart'}));await screen.findByRole('button',{name:'Play e4'});}
 describe('opening save acknowledgements',()=>{
+ it('isolates opening trainer caches for account incarnations sharing a numeric owner',()=>{
+  expect(trainerQueryKey(1,'2026-12-09','old-account')).not.toEqual(trainerQueryKey(1,'2026-12-09','recreated-account'));
+  expect(trainerQueryKey(1,'2026-12-09','old-account',1)).not.toEqual(trainerQueryKey(1,'2026-12-09','old-account',2));
+  expect(trainerQueryKey(1,'2026-12-09','old-account').slice(0,2)).toEqual(['opening-trainer',1]);
+ });
  it('lists committed opening attempts only after a manual GET, with no new practice or private move payload',async()=>{
   const receipt={operation_id:'12345678-1234-4234-8234-123456789abc',kind:'review_answer',
     result:'correct',study_day:'2026-12-08',card_id:42,counted:true,recorded_at:'2026-12-09 09:00:00'};
@@ -124,6 +135,194 @@ describe('opening save acknowledgements',()=>{
   expect(mocks.post).toHaveBeenCalledTimes(1);
   fireEvent.click(screen.getByRole('button',{name:'Continue without confirmation'}));
   expect(localStorage.length).toBe(0);
+ });
+ it('keeps a committed payload mismatch blocked across remount and account-incarnation changes',async()=>{
+  vi.stubGlobal('crypto',webcrypto);
+  const original=pending();
+  expect(retainOpeningPending(pendingScope,original)).toBe(true);
+  mocks.get.mockImplementation((url:string)=>{
+    if(url.startsWith('/api/openings/trainer/receipts?'))return Promise.reject(Object.assign(new Error('HTTP 409'),
+      {status:409,data:{state:'payload_mismatch'}}));
+    if(url.startsWith('/api/openings/trainer?'))return Promise.resolve({lines:[line],learned_after:3,due:1,learning:1,learned:0});
+    throw Error(url);
+  });
+  mount();
+  fireEvent.click(await screen.findByRole('button',{name:'Check original server receipt (read only)'}));
+  await screen.findByText(/different saved command/);
+  expect(openingPendingState(pendingScope,original)).toBe('conflict');
+  expect(screen.queryByRole('button',{name:'Retry original save'})).toBeNull();
+  cleanup();
+  mount();
+  expect(await screen.findByText(/different saved command/)).toBeTruthy();
+  expect(screen.queryByRole('button',{name:'Retry original save'})).toBeNull();
+  expect((screen.getByRole('button',{name:'Check original server receipt (read only)'}) as HTMLButtonElement).disabled).toBe(true);
+  act(()=>useAuth.getState().setUser(user(1,'reincarnated')));
+  await screen.findByRole('button',{name:'Check saved opening attempts (read only)'});
+  expect(screen.queryByText(/different saved command/)).toBeNull();
+  act(()=>useAuth.getState().setUser(user(1)));
+  expect(await screen.findByText(/different saved command/)).toBeTruthy();
+  expect(openingPendingState(pendingScope,original)).toBe('conflict');
+  expect(mocks.post).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole('button',{name:'Continue without confirmation'}));
+  expect(openingPendingState(pendingScope,original)).toBe('absent');
+ });
+ it('does not mistake a revoked account 409 for an exact command hash conflict',async()=>{
+  vi.stubGlobal('crypto',webcrypto);
+  const original=pending();
+  retainOpeningPending(pendingScope,original);
+  mocks.get.mockImplementation((url:string)=>{
+    if(url.startsWith('/api/openings/trainer/receipts?'))
+      return Promise.reject(Object.assign(new Error('account_changed'),{status:409,data:{error:'account_changed'}}));
+    if(url.startsWith('/api/openings/trainer?'))return Promise.resolve({lines:[line],learned_after:3,due:1,learning:1,learned:0});
+    throw Error(url);
+  });
+  mount();
+  fireEvent.click(await screen.findByRole('button',{name:'Check original server receipt (read only)'}));
+  await screen.findByText(/Could not verify the committed receipt/);
+  expect(openingPendingState(pendingScope,original)).toBe('present');
+  expect(screen.getByRole('button',{name:'Retry original save'})).toBeTruthy();
+  expect(mocks.post).not.toHaveBeenCalled();
+ });
+ it('persists an explicit retry POST operation conflict without issuing a second retry',async()=>{
+  const original=pending();
+  retainOpeningPending(pendingScope,original);
+  mocks.post.mockRejectedValueOnce(Object.assign(new Error('operation_conflict'),{status:409}));
+  mount();
+  fireEvent.click(await screen.findByRole('button',{name:'Retry original save'}));
+  await screen.findByText(/different saved command/);
+  expect(openingPendingState(pendingScope,original)).toBe('conflict');
+  expect(mocks.post).toHaveBeenCalledTimes(1);
+  cleanup();
+  mount();
+  expect(await screen.findByText(/different saved command/)).toBeTruthy();
+  expect(screen.queryByRole('button',{name:'Retry original save'})).toBeNull();
+  expect(mocks.post).toHaveBeenCalledTimes(1);
+ });
+ it('reacts to a separate tab adding and removing a private pending command without network activity',async()=>{
+  mount();
+  await screen.findByRole('button',{name:'Check saved opening attempts (read only)'});
+  const original=pending();
+  retainOpeningPending(pendingScope,original);
+  storageNotice(localStorage.key(0));
+  expect(await screen.findByRole('region',{name:'Previous opening saves'})).toBeTruthy();
+  expect(mocks.post).not.toHaveBeenCalled();
+  expect(mocks.get.mock.calls.some(([url])=>url.startsWith('/api/openings/trainer/receipts?'))).toBe(false);
+  clearOpeningPending(pendingScope,original);
+  storageNotice('patzer.opening.pending.v1:'+JSON.stringify([1,'account-1'])+':'+original.body.operation_id);
+  expect(await screen.findByRole('button',{name:'Check saved opening attempts (read only)'})).toBeTruthy();
+  expect(mocks.post).not.toHaveBeenCalled();
+ });
+ it('holds a live drill on screen when another tab adds a pending command, then recovers it on exit',async()=>{
+  mount();await drill();
+  const original=pending();
+  retainOpeningPending(pendingScope,original);
+  storageNotice(localStorage.key(0));
+  expect(screen.queryByRole('region',{name:'Previous opening saves'})).toBeNull();
+  fireEvent.click(screen.getByRole('button',{name:'openings.trainer.otherLine'}));
+  expect(await screen.findByRole('region',{name:'Previous opening saves'})).toBeTruthy();
+  expect(mocks.post).not.toHaveBeenCalled();
+ });
+ it('ignores an old read-only receipt after another tab discards or replaces that operation',async()=>{
+  vi.stubGlobal('crypto',webcrypto);
+  const old=pending();
+  retainOpeningPending(pendingScope,old);
+  let resolve!: (value:unknown)=>void;
+  mocks.get.mockImplementation((url:string)=>{
+    if(url.startsWith('/api/openings/trainer/receipts?'))return new Promise(res=>{resolve=res;});
+    if(url.startsWith('/api/openings/trainer?'))return Promise.resolve({lines:[line],learned_after:3,due:1,learning:1,learned:0});
+    throw Error(url);
+  });
+  mount();
+  fireEvent.click(await screen.findByRole('button',{name:'Check original server receipt (read only)'}));
+  await waitFor(()=>expect(resolve).toBeTypeOf('function'));
+  clearOpeningPending(pendingScope,old);
+  const replacement={...old,body:{...old.body,moves:['d4']}};
+  retainOpeningPending(pendingScope,replacement);
+  storageNotice(localStorage.key(0));
+  await screen.findByRole('region',{name:'Previous opening saves'});
+  await act(async()=>resolve({state:'confirmed',receipt:{operation_id:old.body.operation_id,kind:'drill_miss',
+    result:'queued',study_day:old.body.today,card_id:42,counted:false,recorded_at:'2026-12-09 09:00:00'}}));
+  expect(openingPendingState(pendingScope,replacement)).toBe('present');
+  expect(screen.queryByText(/Previous opening save acknowledged/)).toBeNull();
+  expect(mocks.post).not.toHaveBeenCalled();
+ });
+ it('fences a late original-session result even after the same account signs out and back in',async()=>{
+  vi.stubGlobal('crypto',webcrypto);
+  const original=pending();
+  retainOpeningPending(pendingScope,original);
+  let resolve!: (value:unknown)=>void;
+  mocks.get.mockImplementation((url:string)=>{
+    if(url.startsWith('/api/openings/trainer/receipts?'))return new Promise(res=>{resolve=res;});
+    if(url.startsWith('/api/openings/trainer?'))return Promise.resolve({lines:[line],learned_after:3,due:1,learning:1,learned:0});
+    throw Error(url);
+  });
+  mount();
+  fireEvent.click(await screen.findByRole('button',{name:'Check original server receipt (read only)'}));
+  await waitFor(()=>expect(resolve).toBeTypeOf('function'));
+  act(()=>{
+    useAuth.getState().setUser(null);
+    useAuth.getState().setUser(user(1));
+  });
+  expect(await screen.findByRole('region',{name:'Previous opening saves'})).toBeTruthy();
+  await act(async()=>resolve({state:'confirmed',receipt:{operation_id:original.body.operation_id,kind:'drill_miss',
+    result:'queued',study_day:original.body.today,card_id:42,counted:false,recorded_at:'2026-12-09 09:00:00'}}));
+  expect(openingPendingState(pendingScope,original)).toBe('present');
+  expect(screen.queryByText(/Previous opening save acknowledged/)).toBeNull();
+  expect(mocks.post).not.toHaveBeenCalled();
+ });
+ it('ignores old manual history GET results after account incarnation changes',async()=>{
+  let resolve!: (value:unknown)=>void;
+  mocks.get.mockImplementation((url:string)=>{
+    if(url.startsWith('/api/openings/trainer/receipts?'))return new Promise(res=>{resolve=res;});
+    if(url.startsWith('/api/openings/trainer?'))return Promise.resolve({lines:[line],learned_after:3,due:1,learning:1,learned:0});
+    throw Error(url);
+  });
+  mount();
+  fireEvent.click(await screen.findByRole('button',{name:'Check saved opening attempts (read only)'}));
+  await waitFor(()=>expect(resolve).toBeTypeOf('function'));
+  act(()=>useAuth.getState().setUser(user(1,'recreated-account')));
+  await screen.findByRole('button',{name:'Check saved opening attempts (read only)'});
+  await act(async()=>resolve({receipts:[{operation_id:'12345678-1234-4234-8234-123456789abc',
+    kind:'drill_miss',result:'queued',card_id:42,study_day:'2026-12-09',counted:false,recorded_at:'2026-12-09 09:00:00'}],
+    limit:20,unavailable_count:0}));
+  expect(screen.queryByText('Drill miss saved')).toBeNull();
+  expect(mocks.post).not.toHaveBeenCalled();
+ });
+ it('blocks a live drill save if another tab marks the exact operation as conflicting before manual retry',async()=>{
+  mocks.post.mockRejectedValueOnce(Error('offline'));
+  mount();await drill();
+  fireEvent.click(screen.getByRole('button',{name:'openings.trainer.showMove'}));
+  await screen.findByText(/Some missed moves were not confirmed/);
+  const [original]=restoreOpeningPending(pendingScope);
+  expect(original).toBeDefined();
+  expect(markOpeningPendingConflict(pendingScope,original!)).toBe(true);
+  fireEvent.click(screen.getByRole('button',{name:'Retry saving'}));
+  await screen.findByText(/different saved command/);
+  expect(mocks.post).toHaveBeenCalledTimes(1);
+  expect(openingPendingState(pendingScope,original!)).toBe('conflict');
+ });
+ it('blocks a live drill operation when the server reports an immutable operation conflict',async()=>{
+  mocks.post.mockRejectedValueOnce(new Error('operation_conflict'));
+  mount();await drill();
+  fireEvent.click(screen.getByRole('button',{name:'openings.trainer.showMove'}));
+  await screen.findByText(/different saved command/);
+  const [original]=restoreOpeningPending(pendingScope);
+  expect(openingPendingState(pendingScope,original!)).toBe('conflict');
+  expect(screen.queryByRole('button',{name:'Retry saving'})).toBeNull();
+  expect(mocks.post).toHaveBeenCalledTimes(1);
+ });
+ it('blocks a live review retry when the persisted operation becomes a conflict in a second tab',async()=>{
+  mocks.post.mockRejectedValueOnce(Error('offline'));
+  mount();await review();
+  fireEvent.click(screen.getByRole('button',{name:'Play e4'}));
+  await screen.findByText(/Your review progress has not been counted/);
+  const [original]=restoreOpeningPending(pendingScope);
+  expect(original?.kind).toBe('review');
+  expect(markOpeningPendingConflict(pendingScope,original!)).toBe(true);
+  fireEvent.click(screen.getByRole('button',{name:'Retry saving'}));
+  await screen.findByText(/different saved command/);
+  expect(screen.queryByRole('button',{name:'Retry saving'})).toBeNull();
+  expect(mocks.post).toHaveBeenCalledTimes(1);
  });
  it('preserves a mismatch for one pending operation while checking a different one',async()=>{
   vi.stubGlobal('crypto',webcrypto);

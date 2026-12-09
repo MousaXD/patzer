@@ -11,7 +11,8 @@ import { ArrowRight, Check, Eye, GitBranch, GraduationCap, Lightbulb, Repeat, Ro
 import ChessBoard from './ChessBoard';
 import { api } from '../api';
 import { operationId } from '../lib/operationId';
-import { clearOpeningPending, openingRecoveryScope, restoreOpeningPending, retainOpeningPending,
+import { clearOpeningPending, openingRecoveryScope, openingRecoveryStoragePrefix, openingPendingState,
+  markOpeningPendingConflict, restoreOpeningPending, retainOpeningPending,
   type OpeningMissBody, type OpeningReviewBody, type OpeningPending, type OpeningRecoveryScope } from '../lib/openingSaveRecovery';
 import { openingReceiptHash,openingReceiptMatches,validOpeningReceipt,type OpeningCommittedReceipt } from '../lib/openingReceiptReconcile';
 import { invalidateLearningProjections } from '../lib/learningQueries';
@@ -37,7 +38,8 @@ interface ReviewAnswer { due_on?:string|null;assisted?:boolean;correct: boolean;
 interface ReviewRetry { correct: false; retry: true }
 
 export const TRAINER_QUERY_KEY = ['opening-trainer'];
-export const trainerQueryKey = (owner: number | undefined, today = localDay()) => [...TRAINER_QUERY_KEY, owner, today];
+export const trainerQueryKey = (owner: number | undefined, today = localDay(),incarnation?:string,sessionEpoch?:number) =>
+  [...TRAINER_QUERY_KEY, owner, incarnation, sessionEpoch, today];
 export const fetchTrainer = (owner?: number, today = localDay()) => api.get<TrainerInfo>(
   `/api/openings/trainer?today=${today}${owner === undefined ? '' : '&owner_id=' + owner}`);
 
@@ -75,9 +77,10 @@ function useMounted() {
   useEffect(() => { mounted.current=true; return () => { mounted.current=false; }; },[]);
   return mounted;
 }
-function sameOwner(owner: number | undefined, incarnation?:string) {
-  const active=useAuth.getState().user;
-  return owner !== undefined && active?.id === owner && active.created_at === incarnation;
+function sameOwner(owner: number | undefined, incarnation?:string,epoch?:number) {
+  const state=useAuth.getState(),active=state.user;
+  return owner !== undefined && active?.id === owner && active.created_at === incarnation &&
+    (epoch===undefined||epoch===state.sessionEpoch);
 }
 
 
@@ -100,8 +103,10 @@ type Mode =
   | { kind: 'review'; run: number };
 
 export default function OpeningTrainer(props: OpeningTrainerProps) {
-  const { user } = useAuth();
-  return <OpeningTrainerSession key={JSON.stringify([user?.id,user?.created_at])} {...props} />;
+  const { user,sessionEpoch } = useAuth();
+  // Logout/login or an auth refresh can replace the underlying session while
+  // the visible owner/incarnation stays identical. Retire all old callbacks.
+  return <OpeningTrainerSession key={JSON.stringify([user?.id,user?.created_at,sessionEpoch])} {...props} />;
 }
 
 interface OpeningTrainerProps {
@@ -115,17 +120,30 @@ interface OpeningTrainerProps {
 }
 
 function OpeningTrainerSession({ repertoirePrefix,repertoireScope='', onClearRepertoire, startLine, onStartLineUsed }: OpeningTrainerProps) {
-  const { user } = useAuth();
+  const { user,sessionEpoch } = useAuth();
   const { t } = useTranslation();
   const recoveryScope=openingRecoveryScope(user);
   const recoveryKey=recoveryScope?JSON.stringify([recoveryScope.owner,recoveryScope.incarnation]):'';
   const [recoveryGeneration,setRecoveryGeneration]=useState(0);
   const [recoveredAck,setRecoveredAck]=useState(false);
-  // Read only on mounting a new account or after an explicit resolution; a
-  // live request is not treated as a recovered command in the same session.
-  const recovered=useMemo(()=>restoreOpeningPending(recoveryScope),[recoveryKey,recoveryGeneration]);
   const [mode, setMode] = useState<Mode>({ kind: 'pick' });
-  const { data: info, isLoading, isError, refetch } = useQuery({ queryKey: trainerQueryKey(user?.id), queryFn: () => fetchTrainer(user?.id) });
+  // Read only on mounting a new account or after an explicit resolution; a
+  // live request is not treated as recovered while the drill/review is active.
+  const recovered=useMemo(()=>restoreOpeningPending(recoveryScope),[recoveryKey,recoveryGeneration,mode.kind]);
+  // Storage events arrive only in *other* tabs. They refresh this browser's
+  // device-local command snapshot, never fetch or send a server request.
+  useEffect(()=>{
+    const prefix=openingRecoveryStoragePrefix(recoveryScope);
+    if(!prefix)return;
+    const changed=(event:StorageEvent)=>{
+      if(event.key===null||event.key.startsWith(prefix))setRecoveryGeneration(n=>n+1);
+    };
+    const focused=()=>setRecoveryGeneration(n=>n+1);
+    window.addEventListener('storage',changed);
+    window.addEventListener('focus',focused);
+    return ()=>{window.removeEventListener('storage',changed);window.removeEventListener('focus',focused);};
+  },[recoveryKey]);
+  const { data: info, isLoading, isError, refetch } = useQuery({ queryKey: trainerQueryKey(user?.id,undefined,user?.created_at,sessionEpoch), queryFn: () => fetchTrainer(user?.id) });
 
   useEffect(() => {
     if (!startLine || !info) return;
@@ -145,7 +163,7 @@ function OpeningTrainerSession({ repertoirePrefix,repertoireScope='', onClearRep
   const startBranches = (drills: DrillLine[], total = drills.length) =>
     setMode({ kind: 'drill', line: drills[0]!, queue: drills.slice(1), total, run: Date.now(), phase: 'test' });
 
-  if(recoveryScope&&recovered.length)return <OpeningRecoveryPanel scope={recoveryScope} commands={recovered}
+  if(recoveryScope&&mode.kind==='pick'&&recovered.length)return <OpeningRecoveryPanel key={recoveryGeneration} scope={recoveryScope} commands={recovered}
     onResolved={(acknowledged)=>{setRecoveredAck(acknowledged);setRecoveryGeneration(n=>n+1);}}/>;
 
   if (mode.kind === 'drill') {
@@ -192,6 +210,7 @@ function OpeningTrainerSession({ repertoirePrefix,repertoireScope='', onClearRep
  * dispatched command to replay. A history GET must never post or award credit. */
 function OpeningReceiptHistory({scope}:{scope:OpeningRecoveryScope}){
   const {t}=useTranslation();
+  const epoch=useAuth(s=>s.sessionEpoch);
   const [state,setState]=useState<'idle'|'loading'|'ready'|'error'>('idle');
   const [receipts,setReceipts]=useState<OpeningCommittedReceipt[]>([]);
   const [unavailable,setUnavailable]=useState(0);
@@ -199,18 +218,18 @@ function OpeningReceiptHistory({scope}:{scope:OpeningRecoveryScope}){
   const mounted=useMounted();
   useEffect(()=>()=>{inFlight.current?.abort();inFlight.current=null;},[]);
   async function check(){
-    if(inFlight.current||!sameOwner(scope.owner,scope.incarnation))return;
+    if(inFlight.current||!sameOwner(scope.owner,scope.incarnation,epoch))return;
     const controller=new AbortController();inFlight.current=controller;setState('loading');setReceipts([]);setUnavailable(0);
     try{
       const result=await api.get<{receipts:unknown[];limit:number;unavailable_count:number}>('/api/openings/trainer/receipts?'+new URLSearchParams({
         owner_id:String(scope.owner),account_created_at:scope.incarnation,
       }),{signal:controller.signal});
-      if(controller.signal.aborted||!mounted.current||!sameOwner(scope.owner,scope.incarnation))return;
+      if(controller.signal.aborted||!mounted.current||!sameOwner(scope.owner,scope.incarnation,epoch))return;
       if(result.limit!==20||!Number.isSafeInteger(result.unavailable_count)||result.unavailable_count<0||
         result.unavailable_count>20||!Array.isArray(result.receipts)||result.receipts.length+result.unavailable_count>20||
         !result.receipts.every(validOpeningReceipt)||new Set(result.receipts.map(r=>r.operation_id)).size!==result.receipts.length)throw Error('invalid_receipts');
       setReceipts(result.receipts as OpeningCommittedReceipt[]);setUnavailable(result.unavailable_count);setState('ready');
-    }catch{if(!controller.signal.aborted&&mounted.current&&sameOwner(scope.owner,scope.incarnation))setState('error');}
+    }catch{if(!controller.signal.aborted&&mounted.current&&sameOwner(scope.owner,scope.incarnation,epoch))setState('error');}
     finally{if(inFlight.current===controller)inFlight.current=null;}
   }
   return <section className="mb-4 space-y-2 text-xs" aria-label={t('openings.trainer.receiptHistoryRegion',{defaultValue:'Confirmed opening practice history'})}>
@@ -242,16 +261,27 @@ function OpeningReceiptHistory({scope}:{scope:OpeningRecoveryScope}){
  * inferred from an old acknowledgement, and nothing posts on mount. */
 function OpeningRecoveryPanel({scope,commands,onResolved}:{scope:OpeningRecoveryScope;commands:OpeningPending[];onResolved:(acknowledged:boolean)=>void}){
   const {t}=useTranslation();
+  const epoch=useAuth(s=>s.sessionEpoch);
   const qc=useQueryClient();
   const mounted=useMounted();
   const inFlight=useRef(false);
+  const readController=useRef<AbortController|null>(null);
+  useEffect(()=>()=>{readController.current?.abort();readController.current=null;},[]);
   const [busy,setBusy]=useState<string|null>(null);
   const [error,setError]=useState<string|null>(null);
-  const [receiptChecks,setReceiptChecks]=useState<Record<string,'checking'|'missing'|'mismatch'|'unavailable'|'error'>>({});
+  const [receiptChecks,setReceiptChecks]=useState<Record<string,'checking'|'missing'|'mismatch'|'unavailable'|'error'>>(()=>
+    Object.fromEntries(commands.filter(p=>openingPendingState(scope,p)==='conflict').map(p=>[p.body.operation_id,'mismatch' as const])));
   const guard=useSaveGuard(busy!==null,scope.owner);
-  const current=()=>sameOwner(scope.owner,scope.incarnation);
+  const current=()=>sameOwner(scope.owner,scope.incarnation,epoch);
+  const refreshIfStale=(pending:OpeningPending)=>{
+    const state=openingPendingState(scope,pending);
+    if(state==='present')return true;
+    if(state==='absent')onResolved(false);
+    else setReceiptChecks(previous=>({...previous,[pending.body.operation_id]:state==='conflict'?'mismatch':'unavailable'}));
+    return false;
+  };
   async function retry(pending:OpeningPending){
-    if(inFlight.current||!current()||receiptChecks[pending.body.operation_id]==='mismatch')return;
+    if(inFlight.current||!current()||receiptChecks[pending.body.operation_id]==='mismatch'||!refreshIfStale(pending))return;
     inFlight.current=true;setBusy(pending.body.operation_id);setError(null);
     setReceiptChecks(previous=>{const next={...previous};delete next[pending.body.operation_id];return next;});
     try{
@@ -266,46 +296,63 @@ function OpeningRecoveryPanel({scope,commands,onResolved}:{scope:OpeningRecovery
           throw Error('missing_acknowledgement');
       }
       if(!mounted.current||!current())return;
-      clearOpeningPending(scope,pending);
+      if(!refreshIfStale(pending))return;
+      if(!clearOpeningPending(scope,pending)){onResolved(false);return;}
       void qc.invalidateQueries({queryKey:[...TRAINER_QUERY_KEY,scope.owner]});
       void qc.invalidateQueries({queryKey:['opening-trainer-review',scope.owner]});
       void invalidateLearningProjections(qc,scope.owner);
       onResolved(true);
     }catch(e){
-      if(mounted.current&&current())setError(e instanceof Error?e.message:'save_failed');
+      if(mounted.current&&current()){
+        if(e instanceof Error&&e.message==='operation_conflict'){
+          markOpeningPendingConflict(scope,pending);
+          setReceiptChecks(previous=>({...previous,[pending.body.operation_id]:'mismatch'}));
+        }
+        setError(e instanceof Error?e.message:'save_failed');
+      }
     }finally{
       inFlight.current=false;
       if(mounted.current&&current())setBusy(null);
     }
   }
   async function checkCommitted(pending:OpeningPending){
-    if(inFlight.current||!current())return;
+    if(inFlight.current||!current()||receiptChecks[pending.body.operation_id]==='mismatch'||!refreshIfStale(pending))return;
     inFlight.current=true;setBusy(pending.body.operation_id);setError(null);
     setReceiptChecks(previous=>({...previous,[pending.body.operation_id]:'checking'}));
+    const controller=new AbortController();readController.current=controller;
     try{
       const requestHash=await openingReceiptHash(pending);
-      if(!mounted.current||!current())return;
+      if(controller.signal.aborted||!mounted.current||!current()||!refreshIfStale(pending))return;
       const result=await api.get<{state:string;receipt:unknown}>('/api/openings/trainer/receipts?'+new URLSearchParams({
         owner_id:String(scope.owner),account_created_at:scope.incarnation,
         operation_id:pending.body.operation_id,request_hash:requestHash,
-      }));
-      if(!mounted.current||!current())return;
+      }),{signal:controller.signal});
+      if(controller.signal.aborted||!mounted.current||!current()||!refreshIfStale(pending))return;
       if(result.state!=='confirmed'||!openingReceiptMatches(pending,result.receipt))throw Error('invalid_receipt');
       // An exact committed receipt resolves only the local pending retry.
       // This GET never sends a command or credits another opening attempt.
-      clearOpeningPending(scope,pending);
+      if(!clearOpeningPending(scope,pending)){onResolved(false);return;}
       void qc.invalidateQueries({queryKey:[...TRAINER_QUERY_KEY,scope.owner]});
       void qc.invalidateQueries({queryKey:['opening-trainer-review',scope.owner]});
       void invalidateLearningProjections(qc,scope.owner);
       setReceiptChecks(previous=>{const next={...previous};delete next[pending.body.operation_id];return next;});
       onResolved(true);
     }catch(failure){
-      if(mounted.current&&current()){
+      if(!controller.signal.aborted&&mounted.current&&current()&&refreshIfStale(pending)){
         const status=(failure as {status?:unknown})?.status;
-        setReceiptChecks(previous=>({...previous,[pending.body.operation_id]:status===404?'missing':status===409?'mismatch':
-          failure instanceof Error&&failure.message==='secure_hash_unavailable'?'unavailable':'error'}));
+        const payload=(failure as {data?:{state?:string}})?.data;
+        const mismatch=status===409&&(payload?.state==='payload_mismatch'||
+          (failure instanceof Error&&failure.message==='payload_mismatch'));
+        const state=mismatch?'mismatch':status===404?'missing':
+          failure instanceof Error&&failure.message==='secure_hash_unavailable'?'unavailable':'error';
+        if(mismatch)markOpeningPendingConflict(scope,pending);
+        setReceiptChecks(previous=>({...previous,[pending.body.operation_id]:state}));
       }
-    }finally{inFlight.current=false;if(mounted.current&&current())setBusy(null);}
+    }finally{
+      if(readController.current===controller)readController.current=null;
+      inFlight.current=false;
+      if(mounted.current&&current())setBusy(null);
+    }
   }
   function dismiss(pending:OpeningPending){
     if(inFlight.current||!current())return;
@@ -321,7 +368,7 @@ function OpeningRecoveryPanel({scope,commands,onResolved}:{scope:OpeningRecovery
         ?t('openings.trainer.recoveryMiss',{defaultValue:'Missed move in {{name}} · original study day {{day}}',name:pending.body.line_name||'—',day:pending.body.today})
         :t('openings.trainer.recoveryReview',{defaultValue:'Review item {{id}} · original study day {{day}} · revision {{revision}}',id:pending.id,day:pending.body.study_day??pending.body.today,revision:pending.body.revision})}</p>
       <div className="flex flex-wrap gap-2">
-        <button type="button" disabled={busy!==null} onClick={()=>void checkCommitted(pending)} className="btn-secondary min-h-11 text-sm">
+        <button type="button" disabled={busy!==null||receiptChecks[pending.body.operation_id]==='mismatch'} onClick={()=>void checkCommitted(pending)} className="btn-secondary min-h-11 text-sm">
           {busy===pending.body.operation_id&&receiptChecks[pending.body.operation_id]==='checking'?
             t('openings.trainer.receiptChecking',{defaultValue:'Checking original receipt…'}):
             t('openings.trainer.receiptCheck',{defaultValue:'Check original server receipt (read only)'})}
@@ -415,10 +462,10 @@ function RepertoireCard({ prefix,scope, onClose, onStart }: {
   onStart: (line: DrillLine) => void;
 }) {
   const { t } = useTranslation();
-  const { user } = useAuth();
+  const { user,sessionEpoch } = useAuth();
   const key = prefix.join(' ');
   const { data, isLoading, isError } = useQuery({
-    queryKey: ['opening-trainer-repertoire', user?.id, key,scope],
+    queryKey: ['opening-trainer-repertoire', user?.id, user?.created_at, sessionEpoch, key,scope],
     queryFn: () => api.get<Record<Side, RepertoireSide>>(`/api/openings/trainer/repertoire?moves=${encodeURIComponent(key)}&owner_id=${user?.id ?? ''}${scope?'&'+scope:''}`),
   });
   const [chosen, setChosen] = useState<Side | null>(null);
@@ -550,7 +597,7 @@ function Drill({ line, phase: startPhase, due, onRestart, onExit, onReview, onBr
   branchPos?: { i: number; n: number };
 }) {
   const { t } = useTranslation();
-  const { user } = useAuth();
+  const { user,sessionEpoch } = useAuth();
   const qc = useQueryClient();
   const lineName = useLineName();
   const [phase, setPhase] = useState<Phase>(startPhase);
@@ -559,18 +606,20 @@ function Drill({ line, phase: startPhase, due, onRestart, onExit, onReview, onBr
   const start = line.branch?.at ?? 0;
   const [ply, setPly] = useState(start);
   // Keep each logical miss's original payload until acknowledged.
-  type MissSave = { body: OpeningMissBody; status:'pending'|'error'|'saved' };
+  type MissSave = { body: OpeningMissBody; status:'pending'|'error'|'saved'|'blocked' };
   const savesRef = useRef(new Map<number,MissSave>());
   const [saves, setSaves] = useState<MissSave[]>([]);
   const mounted = useMounted();
   const owner = user?.id;
   const incarnation=user?.created_at;
+  const current=()=>sameOwner(owner,incarnation,sessionEpoch);
   const recoveryScope=openingRecoveryScope(user);
   const [volatile,setVolatile]=useState(false);
   const missedCount = saves.filter(s => s.status === 'saved').length;
   const pendingCount = saves.filter(s => s.status === 'pending').length;
   const failedCount = saves.filter(s => s.status === 'error').length;
-  const guard = useSaveGuard(pendingCount + failedCount > 0,owner);
+  const blockedCount = saves.filter(s => s.status === 'blocked').length;
+  const guard = useSaveGuard(pendingCount + failedCount + blockedCount > 0,owner);
 
   const [slipped, setSlipped] = useState<Set<number>>(() => new Set());
   const [wrongAt, setWrongAt] = useState<number | null>(null);
@@ -602,33 +651,41 @@ function Drill({ line, phase: startPhase, due, onRestart, onExit, onReview, onBr
   }, [hint, watching, userTurn, fen, line.moves, ply]);
 
   function publishSaves() {
-    if (mounted.current && sameOwner(owner,incarnation)) setSaves(Array.from(savesRef.current.values()));
+    if (mounted.current && current()) setSaves(Array.from(savesRef.current.values()));
   }
 
   async function persistMiss(at: number, save: MissSave) {
-    if (!mounted.current || !sameOwner(owner,incarnation)) return;
+    if (!mounted.current || !current()) return;
     const pending:OpeningPending={kind:'miss',body:save.body};
-    if(!retainOpeningPending(recoveryScope,pending))setVolatile(true);
+    const retained=retainOpeningPending(recoveryScope,pending);
+    if(openingPendingState(recoveryScope,pending)==='conflict'){
+      savesRef.current.set(at,{...save,status:'blocked'});publishSaves();return;
+    }
+    if(!retained)setVolatile(true);
     savesRef.current.set(at,{...save,status:'pending'});
     publishSaves();
     try {
       const result = await api.post<{ok:boolean}>('/api/openings/trainer/miss',save.body);
       if (result?.ok !== true) throw new Error('missing_acknowledgement');
-      if(!mounted.current||!sameOwner(owner,incarnation))return;
+      if(!mounted.current||!current())return;
       clearOpeningPending(recoveryScope,pending);
       savesRef.current.set(at,{...save,status:'saved'});
       if (owner!==undefined) {
         void qc.invalidateQueries({queryKey:[...TRAINER_QUERY_KEY,owner]});
         void invalidateLearningProjections(qc,owner);
       }
-    } catch {
-      if(mounted.current&&sameOwner(owner,incarnation))savesRef.current.set(at,{...save,status:'error'});
+    } catch (err) {
+      if(mounted.current&&current()){
+        const conflict=err instanceof Error&&err.message==='operation_conflict';
+        if(conflict)markOpeningPendingConflict(recoveryScope,pending);
+        savesRef.current.set(at,{...save,status:conflict?'blocked':'error'});
+      }
     }
     publishSaves();
   }
 
   function miss(at: number) {
-    if (savesRef.current.has(at) || owner === undefined || !sameOwner(owner,incarnation)) return;
+    if (savesRef.current.has(at) || owner === undefined || !current()) return;
     void persistMiss(at,{body:{moves:line.moves.slice(0,at+1),color:line.color,line_name:line.name,
       today:localDay(),operation_id:operationId(),owner_id:owner},status:'pending'});
   }
@@ -809,6 +866,7 @@ function Drill({ line, phase: startPhase, due, onRestart, onExit, onReview, onBr
             <button type="button" onClick={retryMisses} className="btn-secondary text-sm">{t('openings.trainer.retrySave',{defaultValue:'Retry saving'})}</button>
           </div>
         )}
+        {blockedCount>0&&<p role="alert" className="card border-move-mistake p-3 text-sm">{t('openings.trainer.receiptMismatch',{defaultValue:'This operation ID has a different saved command. Nothing was sent or counted; do not retry this conflicting command.'})}</p>}
         {guard.notice}
 
         {phase !== 'ask' && <MovesSoFar moves={line.moves.slice(0, ply)} />}
@@ -858,18 +916,19 @@ function BranchNote({ line }: { line: DrillLine }) {
 
 function Review({ learnedAfter, onExit }: { learnedAfter: number; onExit: () => void }) {
   const { t } = useTranslation();
-  const { user } = useAuth();
+  const { user,sessionEpoch } = useAuth();
   const qc = useQueryClient();
   const lineName = useLineName();
   const owner = user?.id;
   const incarnation=user?.created_at;
+  const current=()=>sameOwner(owner,incarnation,sessionEpoch);
   const recoveryScope=openingRecoveryScope(user);
   const [today] = useState(localDay);
   const mounted = useMounted();
   // One snapshot of today's queue per session — answering reschedules items,
   // and a refetch mid-way would reshuffle the list under your feet.
   const { data, isLoading, isError } = useQuery({
-    queryKey: ['opening-trainer-review', owner, today],
+    queryKey: ['opening-trainer-review', owner, incarnation, sessionEpoch, today],
     queryFn: () => api.get<{ items: ReviewItem[] }>(`/api/openings/trainer/review?today=${today}&owner_id=${owner ?? ''}`),
     staleTime: Infinity,
     gcTime: 0,
@@ -914,14 +973,18 @@ function Review({ learnedAfter, onExit }: { learnedAfter: number; onExit: () => 
   }, [missed, replayed, answer]);
 
   async function persistReview(cmd: ReviewCommand) {
-    if (inFlight.current || !mounted.current || !sameOwner(owner,incarnation)) return;
+    if (inFlight.current || !mounted.current || !current()) return;
     inFlight.current=true;
     const pending:OpeningPending={kind:'review',id:cmd.id,body:cmd.body};
-    if(!retainOpeningPending(recoveryScope,pending))setVolatile(true);
+    const retained=retainOpeningPending(recoveryScope,pending);
+    if(openingPendingState(recoveryScope,pending)==='conflict'){
+      inFlight.current=false;setSaveError('operation_conflict');return;
+    }
+    if(!retained)setVolatile(true);
     setBusy(true); setSaveError(null);
     try {
       const r=await api.post<ReviewAnswer | ReviewRetry>(`/api/openings/trainer/review/${cmd.id}`,cmd.body);
-      if (!mounted.current || !sameOwner(owner,incarnation)) return;
+      if (!mounted.current || !current()) return;
       if (r && 'retry' in r && r.retry === true && r.correct === false) {
         clearOpeningPending(recoveryScope,pending);
         command.current=null;
@@ -947,21 +1010,23 @@ function Review({ learnedAfter, onExit }: { learnedAfter: number; onExit: () => 
       void qc.invalidateQueries({queryKey:[...TRAINER_QUERY_KEY,owner]});
       void invalidateLearningProjections(qc,cmd.body.owner_id);
     } catch (err) {
-      if (mounted.current && sameOwner(owner,incarnation)) {
+      if (mounted.current && current()) {
         if(err instanceof Error&&err.message==='stale_review'){
           clearOpeningPending(recoveryScope,pending);
           setVolatile(false);
         }
+        if(err instanceof Error&&err.message==='operation_conflict')
+          markOpeningPendingConflict(recoveryScope,pending);
         setSaveError(err instanceof Error ? err.message : 'save_failed');
         setBoardKey(k=>k+1);
       }
     } finally {
       inFlight.current=false;
-      if (mounted.current && sameOwner(owner,incarnation)) setBusy(false);
+      if (mounted.current && current()) setBusy(false);
     }
   }
   function submit(body: {uci:string;first?:boolean}|{reveal:true}) {
-    if (!item || command.current || owner === undefined || !sameOwner(owner,incarnation)) return;
+    if (!item || command.current || owner === undefined || !current()) return;
     command.current={id:item.id,body:{...body,today,operation_id:operationId(),owner_id:owner,revision:item.revision,study_day:item.study_day,study_offer:item.study_offer}};
     void persistReview(command.current);
   }
@@ -1000,19 +1065,19 @@ function Review({ learnedAfter, onExit }: { learnedAfter: number; onExit: () => 
   // "I don't play this any more": out of the queue for good. Not offered once
   // the answer is settled — the auto-advance would move on a second time.
   async function remove() {
-    if (!item || inFlight.current || command.current || !sameOwner(owner,incarnation)) return;
+    if (!item || inFlight.current || command.current || !current()) return;
     inFlight.current=true;
     setBusy(true);
     try {
       await api.del(`/api/openings/trainer/review/${item.id}?owner_id=${owner}&revision=${item.revision}`);
-      if (mounted.current && sameOwner(owner,incarnation)) {
+      if (mounted.current && current()) {
         void qc.invalidateQueries({queryKey:[...TRAINER_QUERY_KEY,owner]});
         if(owner!==undefined)void invalidateLearningProjections(qc,owner);
         next();
       }
-    } catch { if (mounted.current && sameOwner(owner,incarnation)) setSaveError('remove_failed'); } finally {
+    } catch { if (mounted.current && current()) setSaveError('remove_failed'); } finally {
       inFlight.current=false;
-      if (mounted.current && sameOwner(owner,incarnation)) setBusy(false);
+      if (mounted.current && current()) setBusy(false);
     }
   }
 
@@ -1115,8 +1180,10 @@ function Review({ learnedAfter, onExit }: { learnedAfter: number; onExit: () => 
           <div role="alert" className="card space-y-2 border-move-mistake p-3 text-sm">
             <p>{saveError === 'stale_review'
               ? t('openings.trainer.staleReview',{defaultValue:'This review item changed. Reload the queue before answering it again.'})
+              : saveError === 'operation_conflict'
+                ? t('openings.trainer.receiptMismatch',{defaultValue:'This operation ID has a different saved command. Nothing was sent or counted; do not retry this conflicting command.'})
               : t('openings.trainer.reviewSaveFailed',{defaultValue:'This change was not confirmed. Your review progress has not been counted here.'})}</p>
-            {command.current && saveError !== 'stale_review' && saveError !== 'account_changed' && saveError !== 'not_found' && (
+            {command.current && saveError !== 'stale_review' && saveError !== 'account_changed' && saveError !== 'not_found' && saveError !== 'operation_conflict' && (
               <button onClick={() => command.current && void persistReview(command.current)} className="btn-secondary text-sm">{t('openings.trainer.retrySave',{defaultValue:'Retry saving'})}</button>
             )}
             <button onClick={() => guard.leave(onExit)} className="btn-secondary text-sm">{t('openings.trainer.reloadQueue',{defaultValue:'Return to review queue'})}</button>

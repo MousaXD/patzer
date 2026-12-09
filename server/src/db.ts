@@ -813,6 +813,10 @@ db.exec(`CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id)`);
 db.exec(`CREATE INDEX IF NOT EXISTS idx_games_external_id ON games(external_id)`);
 db.exec(`CREATE INDEX IF NOT EXISTS idx_games_user_source_end ON games(user_id, source, end_time DESC)`);
 db.exec(`CREATE INDEX IF NOT EXISTS idx_games_user_opponent ON games(user_id, opponent_user_id)`);
+// Stable newest-first traversal must not sort full analysis payloads when
+// imported games share an end timestamp. Keep the legacy index available
+// for old installations; this additive index also preserves NULL ordering.
+db.exec(`CREATE INDEX IF NOT EXISTS idx_games_owner_end_id ON games(user_id, end_time DESC, id DESC)`);
 
 export function pruneStaleRows(): void {
   try {

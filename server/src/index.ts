@@ -39,10 +39,18 @@ import learnRoutes from './routes/learn.js';
 import { attachPlayWebSocket } from './ws/play.js';
 import { attachLobbyWebSocket } from './ws/lobby.js';
 import { prepareSsoOnlyFirstRun, warnIfNoPublicBaseUrl } from './auth/oidc.js';
+import {applicationDrain,observeApplicationDrain} from './applicationDrain.js';
+import {ownerAnalysisAdmission} from './chess/analysisAgentWork.js';
+import {engineProcessBudgetSnapshot} from './chess/engineProcessBudget.js';
 
 const app = new Hono();
 app.onError(requestError);
 app.use('*', requestAudit());
+app.use('*',async(c,next)=>{
+  const release=applicationDrain.enter();
+  if(!release)return c.json({error:'application_draining'},503,{'Cache-Control':'no-store','Connection':'close'});
+  try{await next();}finally{release();}
+});
 app.use('*', grantRouteBoundary);
 app.use('*', legacyMcpBoundary);
 
@@ -178,11 +186,32 @@ const server = serve({ fetch: app.fetch, port: config.port, hostname: config.hos
   console.log(`[chess] listening on http://${info.address}:${info.port}`);
 });
 
-attachPlayWebSocket(server as unknown as Server);
-attachLobbyWebSocket(server as unknown as Server);
+const closePlay=attachPlayWebSocket(server as unknown as Server);
+const closeLobby=attachLobbyWebSocket(server as unknown as Server);
 
 // Background Chess.com auto-import (and the analysis/review of the imported
 // games). Idempotent — safe to run alongside the manual Import button.
 startChessComSync();
 startFinishedAnalysisWorker();
 startHistoryImportWorker();
+
+// Only this application instance is drained. Do not release another
+// process's claims, alter host containment, or report exit based on a signal.
+async function shutdown(){
+  if(applicationDrain.draining)return;
+  applicationDrain.begin();
+  const httpClosed=new Promise<void>((resolve,reject)=>
+    (server as unknown as Server).close(error=>error?reject(error):resolve()));
+  const result=await observeApplicationDrain(applicationDrain,
+    [httpClosed,closePlay(),closeLobby()],
+    ()=>ownerAnalysisAdmission.inUse===0&&engineProcessBudgetSnapshot().active.processes===0);
+  console.log('[shutdown] application_drain_'+result);
+  if(result!=='drained')process.exitCode=1;
+  // Natural process exit only. If a dependency or peer does not settle
+  // before the deadline, its operator must not infer a successful drain.
+}
+const onShutdown=()=>{void shutdown().catch(()=>{
+  console.error('[shutdown] application_drain_failed');process.exitCode=1;
+});};
+process.on('SIGTERM',onShutdown);
+process.on('SIGINT',onShutdown);

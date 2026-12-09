@@ -249,7 +249,7 @@ export interface PlayerProps {
 export default function LessonPlayer({ refInfo, resume, revision=0, totalStars, next, onOpenLesson, onExit }: PlayerProps) {
   const { t } = useTranslation();
   const { t: tl } = useTranslation('learn');
-  const { user } = useAuth();
+  const { user,sessionEpoch } = useAuth();
   const qc = useQueryClient();
   const { lesson, course, level } = refInfo;
   const { text, has } = useLessonText(lesson.id);
@@ -298,7 +298,7 @@ export default function LessonPlayer({ refInfo, resume, revision=0, totalStars, 
   type Ack={owner_id:number;operation_id:string;verification:string;stars_gained:number;progress:{lesson_id:string;revision:number;step:number;flawed:number;stars:number;completed_at:string|null;updated_at:string}};
   const savesRef=useRef<LessonProgressQueue<Result>|null>(null);
   const dispatched=useRef<Command|null>(null);
-  const stillOwner=()=>{const active=useAuth.getState().user;return owner!=null&&active?.id===owner&&active.created_at===incarnation;};
+  const stillOwner=()=>{const current=useAuth.getState(),active=current.user;return current.sessionEpoch===sessionEpoch&&owner!=null&&active?.id===owner&&active.created_at===incarnation;};
   function validateAck(ack:Ack,command:Command){
     const p=ack?.progress;
     if(ack?.owner_id!==owner||ack.operation_id!==command.operation_id||ack.verification!=='self_reported'||
@@ -338,7 +338,7 @@ export default function LessonPlayer({ refInfo, resume, revision=0, totalStars, 
     });
     savesRef.current=saves;
     return()=>{live=false;saves.dispose();if(savesRef.current===saves)savesRef.current=null;};
-  },[lesson.id,owner,incarnation,qc,queueGeneration]);
+  },[lesson.id,owner,incarnation,sessionEpoch,qc,queueGeneration]);
   const save=useCallback((body:Result)=>{setConfirmed(false);savesRef.current?.enqueue(body);},[]);
   const conflict=saveError==='stale_lesson'||saveError==='lesson_client_update_required'||saveError==='operation_conflict';
   // A definitive conflict cannot be fixed by replaying with a new revision.
@@ -368,7 +368,7 @@ export default function LessonPlayer({ refInfo, resume, revision=0, totalStars, 
         setSaveError('');
         void invalidateLearningProjections(qc,owner);
       }
-      const response=await api.get<{lessons:Ack['progress'][]}>('/api/learn?owner_id='+owner);
+      const response=await api.get<{lessons:Ack['progress'][]}>('/api/learn?'+new URLSearchParams({owner_id:String(owner),...(scope?{account_created_at:scope.incarnation}:{})}));
       if(!stillOwner()||queue!==savesRef.current)return;
       if(!Array.isArray(response?.lessons))throw Error('invalid_progress');
       const row=response.lessons.find(r=>r.lesson_id===lesson.id);
@@ -523,7 +523,7 @@ export default function LessonPlayer({ refInfo, resume, revision=0, totalStars, 
   const recoveryFeedback=<>
     {confirmed&&<p role="status" className="mx-auto mb-3 max-w-[980px] text-sm">{t('learn.recoveryConfirmed',{defaultValue:'Previous save confirmed. Current lesson progress loaded.'})}</p>}
     {volatile&&saveStatus!=='idle'&&<p className="mx-auto mb-3 max-w-[980px] text-sm">{t('learn.recoveryVolatile',{defaultValue:'Browser storage is unavailable; this retry is retained only while the lesson remains open.'})}</p>}
-    {scope&&<LessonReceiptHistory key={JSON.stringify([scope.owner,scope.incarnation,scope.lesson])} scope={scope}/>}
+    {scope&&<LessonReceiptHistory key={JSON.stringify([scope.owner,scope.incarnation,scope.lesson,sessionEpoch])} scope={scope}/>}
   </>;
   // The router may publish its new location before React has committed its
   // blocker transition. Once the exact save is acknowledged, there is no

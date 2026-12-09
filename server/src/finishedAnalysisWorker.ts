@@ -8,12 +8,13 @@ import {renewAutoAnalysis,completeAutoAnalysis,failAutoAnalysis} from './chess/a
 import {renewFinishedAnalysis,completeFinishedAnalysis,failFinishedAnalysis} from './chess/finishedAnalysisJobs.js';
 import {deferDurableAnalysis} from './chess/durableAnalysisSchedule.js';
 import {kickAutoReview} from './autoReview.js';
+import {applicationDrain,scheduleUntilDrain} from './applicationDrain.js';
 
 let running:Promise<Set<number>>|null=null;
 const MAX_PER_SWEEP=3;
 async function sweep(){
   const saved=new Set<number>();
-  for(let i=0;i<MAX_PER_SWEEP;i++){
+  for(let i=0;i<MAX_PER_SWEEP&&!applicationDrain.draining;i++){
     const claim=claimDurableAnalysis(db);
     if(!claim)break;
     const {job}=claim;
@@ -21,6 +22,7 @@ async function sweep(){
     const primary=claim.kind==='auto'?claim.job.source:claim.job.work[0]!.source;
     const renew=()=>claim.kind==='auto'?renewAutoAnalysis(db,claim.job):renewFinishedAnalysis(db,claim.job);
     const controller=new AbortController();
+    const signal=AbortSignal.any([controller.signal,applicationDrain.signal]);
     const heartbeat=setInterval(()=>{
       try{if(!renew())controller.abort();}
       catch{controller.abort();}
@@ -32,15 +34,23 @@ async function sweep(){
         const analysis=await analyzePgnFull(primary.pgn,14,{
           score:null,userColor:claim.kind==='auto'?primary.user_color:null,
           opponentRating:claim.kind==='auto'?primary.opponent_rating_before:null,opponentRd:null,
-        },controller.signal);
-        controller.signal.throwIfAborted();
+        },signal);
+        signal.throwIfAborted();
         // Keep shared ticket through the fenced completion transaction.
         const complete=claim.kind==='auto'?completeAutoAnalysis(db,claim.job,analysis):completeFinishedAnalysis(db,claim.job,analysis);
         if(!complete)throw Error('analysis_source_changed');
         if(claim.kind==='auto')saved.add(claim.job.id);
         else for(const {member} of claim.job.work)saved.add(member.id);
-      },controller.signal,'background');
+      },signal,'background');
     }catch(e){
+      // A shutdown cancellation is not a failed chess analysis. Preserve
+      // the durable claim for expiry/restart if termination was unverified.
+      // Do not release a claim merely because cancellation was requested.
+      if(applicationDrain.draining){
+        if(e instanceof Error&&e.message==='analysis_cancelled')
+          deferDurableAnalysis(db,claim.kind,job.id,job.token);
+        break;
+      }
       if(e instanceof Error&&e.message==='engine_busy')deferDurableAnalysis(db,claim.kind,job.id,job.token);
       else if(claim.kind==='auto')failAutoAnalysis(db,claim.job);
       else failFinishedAnalysis(db,claim.job);
@@ -56,16 +66,17 @@ async function sweep(){
 }
 export function kickFinishedAnalysis():Promise<Set<number>>{
   if(!running){
+    const release=applicationDrain.enter();
+    if(!release)return Promise.resolve(new Set<number>());
     running=sweep().catch(()=>{
       console.error('[durable-analysis] sweep_failed');
       return new Set<number>();
-    }).finally(()=>{running=null;});
+    }).finally(()=>{running=null;release();});
   }
   return running;
 }
 export function startFinishedAnalysisWorker(){
   // No upstream provider access here. Pending imported games and locally
   // finalized receipts recover independently of provider availability.
-  setTimeout(()=>void kickFinishedAnalysis(),1000).unref();
-  setInterval(()=>void kickFinishedAnalysis(),30_000).unref();
+  scheduleUntilDrain(()=>void kickFinishedAnalysis(),1000,30_000);
 }

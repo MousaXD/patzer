@@ -1,4 +1,5 @@
-import { bindSocketSession, socketAuthorized } from './sessionGuard.js';
+import { bindSocketSession, socketAuthorized, closeOwnedWebSockets } from './sessionGuard.js';
+import {applicationDrain} from '../applicationDrain.js';
 import { WebSocketServer, type WebSocket } from 'ws';
 import type { Server } from 'node:http';
 import { lookupUser, SESSION_COOKIE_NAME } from '../auth/sessions.js';
@@ -43,6 +44,10 @@ export function attachLobbyWebSocket(server: Server) {
 
   server.on('upgrade', (req, socket, head) => {
     if (!req.url?.startsWith('/ws/lobby')) return;
+    if(applicationDrain.draining){
+      socket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n');
+      socket.destroy();return;
+    }
     if (req.headers.authorization !== undefined) {
       socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
       socket.destroy();
@@ -70,6 +75,7 @@ export function attachLobbyWebSocket(server: Server) {
       handleConnection(ws, user);
     });
   });
+  return ()=>closeOwnedWebSockets(wss);
 }
 
 function handleConnection(ws: WebSocket, user: AuthedUser) {

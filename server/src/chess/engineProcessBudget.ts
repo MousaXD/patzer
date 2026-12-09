@@ -1,6 +1,7 @@
 import {ownerAnalysisAdmission} from './analysisAgentWork.js';
 import { acquireSharedEngineBudget,acquireSharedHttpJob,withEngineOwner } from './sharedEngineBudget.js';
 import { type NativeCgroupBoundary,verifyNativeCgroupWorker } from './nativeCgroupBoundary.js';
+import {applicationDrain} from '../applicationDrain.js';
 // Process-local reservations for every native Stockfish child, including
 // hosted fallback, background analysis, coaching, practice and live play.
 // These account for configured UCI search Threads and transposition Hash,
@@ -57,6 +58,9 @@ export interface EngineProcessLease {
 }
 
 export function acquireEngineProcess(priority: EnginePriority,expectedBoundary?:NativeCgroupBoundary|null): EngineProcessLease | null {
+  // Application shutdown must not start a replacement child. Existing
+  // leases remain charged and retain their normal observed-exit authority.
+  if(applicationDrain.draining)return null;
   if(expectedBoundary!==undefined)verifyNativeCgroupWorker(expectedBoundary);
   // The standard native Stockfish defaults are 1 thread and 16 MiB Hash.
   // Reserve before spawn; live play also reserves its expected 32 MiB
@@ -139,6 +143,7 @@ export async function acquireSharedHttpAnalysis(database:string,owner:number|rea
 export async function runOwnerAnalysis<T>(
   database:string,owner:number|readonly number[],work:()=>Promise<T>,signal:AbortSignal=new AbortController().signal, lane:'interactive'|'background'='interactive',
 ):Promise<T>{
+  applicationDrain.signal.throwIfAborted();
   signal.throwIfAborted();
   const local=ownerAnalysisAdmission.tryAcquire(owner,lane);
   if(!local)throw Error('engine_busy');

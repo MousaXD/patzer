@@ -11,6 +11,7 @@ import { createServer } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
+import WebSocket from 'ws';
 import {databaseSnapshot} from './database-snapshot.mjs';
 
 const root=resolve(import.meta.dirname,'..');
@@ -34,6 +35,7 @@ const sessionSecret='synthetic-session-secret-'+marker;
 const cookieValues=[];
 let output='',overflow=false,closed=false,child;
 let db;
+const drainTimings=[];
 const request=(path,options={})=>fetch(base+path,{...options,redirect:'manual',signal:AbortSignal.timeout(5000)});
 async function boot(database){
   closed=false;
@@ -42,6 +44,7 @@ async function boot(database){
       PATH:process.env.PATH,HOME:scratch,NODE_ENV:'production',HOST:'127.0.0.1',PORT:String(port),DB_PATH:database,
       SESSION_SECRET:sessionSecret,COOKIE_SECURE:'true',TRUST_PROXY:'false',UPDATE_CHECK:'0',CHESSCOM_SYNC_MINUTES:'0',
       OIDC_ISSUER:'',OIDC_CLIENT_ID:'',ENGINE_BACKEND:'local',
+      ...(process.env.PATZER_TEST_STOCKFISH?{STOCKFISH_PATH:resolve(process.env.PATZER_TEST_STOCKFISH)}:{}),
     },stdio:['ignore','pipe','pipe'],
   });
   child.once('exit',()=>{closed=true;});
@@ -56,9 +59,29 @@ async function boot(database){
   }
   assert(ready,'compiled server did not become ready');
 }
-async function stopFixture(){
-  if(child&&!closed){const exited=once(child,'exit');child.kill('SIGTERM');await exited;}
+async function stopFixture(verify=false){
+  if(child&&!closed){
+    const started=performance.now(),previous=output.length;
+    const exited=once(child,'exit');child.kill('SIGTERM');
+    const [code,signal]=await exited;
+    if(verify){
+      assert.equal(code,0);assert.equal(signal,null);
+      assert(output.slice(previous).includes('[shutdown] application_drain_drained'));
+      const elapsed=Math.round(performance.now()-started);
+      assert(elapsed<12_000,'fixture drain exceeded observation budget');
+      drainTimings.push(elapsed);
+    }
+  }
 }
+// Owned loopback clients; wait for an actual authenticated protocol reply.
+async function openSocket(path,cookie,type){
+  const ws=new WebSocket(base.replace('http:','ws:')+path,{headers:{Cookie:cookie}});
+  const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),5000);
+  try{
+    for(;;){const [raw]=await once(ws,'message',{signal:controller.signal});const msg=JSON.parse(raw.toString());if(msg.type===type)return ws;}
+  }catch(error){ws.close();throw error;}finally{clearTimeout(timer);}
+}
+
 try{
   await boot(dbPath);
   assert.equal((await (await request('/api/health')).json()).schema_revision,1);
@@ -159,7 +182,12 @@ try{
   // Boot the restored copy through the actual compiled app, with the same
   // synthetic signing configuration. Restore must invalidate old sessions
   // while preserving committed receipts for an explicitly reauthenticated owner.
-  await stopFixture();await boot(restorePath);
+  await stopFixture(true);
+  // Reconstruct the previous additive index layout on the offline disposable
+  // restored copy, not an existing application database or release image.
+  const legacyLayout=new Database(restorePath);
+  try{legacyLayout.exec('DROP INDEX idx_games_owner_end_id');}finally{legacyLayout.close();}
+  await boot(restorePath);
   const oldSession=await request('/api/auth/me',{headers:{Cookie:cookie}});
   assert.deepEqual(await oldSession.json(),{user:null});
   assert.equal((await request('/api/learn/receipts?'+receiptQuery,{headers:{Cookie:cookie}})).status,401);
@@ -182,10 +210,31 @@ try{
     assert.equal(restoredLive.prepare('SELECT count(*) AS n FROM learn_save_receipts WHERE user_id=?').get(identity.id).n,1);
     assert.equal(restoredLive.prepare('SELECT count(*) AS n FROM opening_save_receipts WHERE user_id=?').get(identity.id).n,1);
     assert.equal(restoredLive.prepare('SELECT count(*) AS n FROM opening_practice_events WHERE user_id=?').get(identity.id).n,1);
+    assert.deepEqual(restoredLive.pragma('index_xinfo(idx_games_owner_end_id)').filter(c=>c.key).map(c=>[c.name,c.desc]),[['user_id',0],['end_time',1],['id',1]]);
     assert.deepEqual(restoredLive.pragma('foreign_key_check'),[]);
     assert.equal(restoredLive.pragma('integrity_check',{simple:true}),'ok');
   }finally{restoredLive.close();}
-  await delay(100);
+  const lobby=await openSocket('/ws/lobby',freshCookie,'lobby_hello');
+  const lobbyClosed=once(lobby,'close');
+  // Optional real-engine check, never a claim about other processes or
+  // aggregate host RSS. Keep an actual bot game open until orderly shutdown.
+  let playClosed;
+  if(process.env.PATZER_TEST_STOCKFISH){
+    const play=await openSocket('/ws/play',freshCookie,'hello');
+    const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),10000);
+    try{
+      const started=once(play,'message',{signal:controller.signal});
+      play.send(JSON.stringify({type:'new_game',difficulty:'easy',color:'white',time_control:'untimed'}));
+      const [raw]=await started;
+      const message=JSON.parse(raw.toString());
+      assert.equal(message.type,'game_started');
+      assert.equal(message.turn,'w');
+      playClosed=once(play,'close');
+    }catch(error){play.close();throw error;}finally{clearTimeout(timer);}
+  }
+  await stopFixture(true);
+  if(playClosed){const [code]=await playClosed;assert.equal(code,1012);}
+  const [lobbyCode]=await lobbyClosed;assert.equal(lobbyCode,1012);
   assert(!overflow,'log capture exceeded bound');
   assert(output.includes('[auth] login_failed reason=invalid_credentials'));
   assert(output.includes('[auth] login_ok user_id='));
@@ -196,8 +245,8 @@ try{
   }
   console.log(JSON.stringify({status:'PASS',node:process.version,abi:process.versions.modules,sqlite,compiledBoot:true,
     productionMode:true,login:true,logout:true,csrf:true,cors:true,secureCookieAttributes:true,walBackup:true,stagedRestore:true,restoredSessionsRevoked:true,restoredLessonReceiptPreserved:true,restoredBoot:true,receiptReplayIdempotent:true,
-    restoredReceiptHistoriesPreserved:true,restoredOpeningReceiptConfirmed:true,applicationLogPrivacy:true,capturedBytes:Buffer.byteLength(output),syntheticValuesChecked:13+cookieValues.length,
-    scope:'sequential disposable loopback compiled processes; no real TLS proxy, external provider, Docker or drain certification'}));
+    additiveIndexRecreated:true,applicationDrain:true,lobbyCloseAcknowledged:true,realBotDrain:!!playClosed,drainMs:drainTimings,restoredReceiptHistoriesPreserved:true,restoredOpeningReceiptConfirmed:true,applicationLogPrivacy:true,capturedBytes:Buffer.byteLength(output),syntheticValuesChecked:13+cookieValues.length,
+    scope:'disposable compiled processes; staged index-layout migration, authenticated lobby close and natural drain; no prior-release image, hard noncooperative shutdown or host fairness certification'}));
 }finally{
   db?.close();
   await stopFixture();

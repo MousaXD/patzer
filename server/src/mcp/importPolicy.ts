@@ -5,6 +5,7 @@ import { sessionBelongsTo, SESSION_COOKIE_NAME } from '../auth/sessions.js';
 import { localImportEnabled, directLocalMcpRequest, readGrantUser, linkedImportAccount, importProviderFor, type ImportProvider } from './grants.js';
 import { AnalysisAdmission } from '../chess/analysisAgentWork.js';
 import type { ImportPermit } from '../chess/importPermit.js';
+import {applicationDrain} from '../applicationDrain.js';
 
 export function parseMcpImport(provider:ImportProvider,body:unknown) {
   return z.object({
@@ -25,7 +26,7 @@ async function readImportBody(c:Context,length:number):Promise<unknown> {
   const body=c.req.raw.body;
   if(!body||length<1)return null;
   const reader=body.getReader();
-  const deadline=AbortSignal.any([c.req.raw.signal,AbortSignal.timeout(5000)]);
+  const deadline=AbortSignal.any([c.req.raw.signal,AbortSignal.timeout(5000),applicationDrain.signal]);
   const abort=()=>{void reader.cancel().catch(()=>undefined);};
   deadline.addEventListener('abort',abort,{once:true});
   const bytes=new Uint8Array(length);
@@ -84,7 +85,7 @@ export function mcpImportPermit(c:Context,owner:number,provider:ImportProvider,u
   const expires=performance.now()+60_000;
   const deadline=AbortSignal.timeout(60_000);
   const controller=new AbortController();
-  const signal=AbortSignal.any([deadline,c.req.raw.signal,controller.signal]);
+  const signal=AbortSignal.any([deadline,c.req.raw.signal,controller.signal,applicationDrain.signal]);
   let denial:Error|undefined;
   let closed=false;
   function assert() {

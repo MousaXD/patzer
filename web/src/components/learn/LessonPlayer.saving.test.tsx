@@ -7,9 +7,9 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { createMemoryRouter, Link, RouterProvider, useNavigate } from 'react-router-dom';
 import type { LessonRef } from '../../learn/content';
 
-const mocks = vi.hoisted(() => ({ post: vi.fn(), get: vi.fn(), owner:17 }));
+const mocks = vi.hoisted(() => ({ post: vi.fn(), get: vi.fn(), owner:17,epoch:0 }));
 vi.mock('../../api', () => ({ api: { post: mocks.post,get:mocks.get } }));
-vi.mock('../../state/auth', () => {const state=()=>({user:{id:mocks.owner,created_at:'fixture',profile:{audience:'beginner',tts_enabled:0}}});return {useAuth:Object.assign(state,{getState:state})};});
+vi.mock('../../state/auth', () => {const state=()=>({sessionEpoch:mocks.epoch,user:{id:mocks.owner,created_at:'fixture',profile:{audience:'beginner',tts_enabled:0}}});return {useAuth:Object.assign(state,{getState:state})};});
 vi.mock('../../i18n', () => ({ default: { language: 'en', exists: () => true, hasResourceBundle: () => true } }));
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({ t: (key: string, options?: { defaultValue?: string }) => options?.defaultValue ?? key }),
@@ -85,7 +85,7 @@ function ack(body:{owner_id:number;operation_id:string;revision:number;stars?:nu
 }
 const accept=async(_url:string,body:Parameters<typeof ack>[0])=>ack(body);
 const finishBody={owner_id:17,revision:0,operation_id:expect.any(String),stars:3};
-afterEach(() => { cleanup();vi.unstubAllGlobals();sessionStorage.clear();localStorage.clear(); mocks.post.mockReset();mocks.get.mockReset();mocks.owner=17; });
+afterEach(() => { cleanup();vi.unstubAllGlobals();sessionStorage.clear();localStorage.clear(); mocks.post.mockReset();mocks.get.mockReset();mocks.owner=17;mocks.epoch=0; });
 
 describe('LessonPlayer saved progress', () => {
   it('shows committed history on a fresh browser only on explicit read, without granting stars or posting',async()=>{
@@ -105,6 +105,21 @@ describe('LessonPlayer saved progress', () => {
     mocks.owner=18;respond({receipts:[{operation_id:'72f55ee1-c95e-4d31-8cc7-1bde437c4c51',revision:4,step:0,flawed:0,best_stars:3,stars_gained:1,verification:'self_reported',recorded_at:'2026-12-09 10:11:12'}]});
     await waitFor(()=>expect(screen.queryByText(/2026-12-09 10:11:12 UTC/)).toBeNull());
     expect(mocks.post).not.toHaveBeenCalled();
+  });
+  it('rejects a late history response from a previous login of the same account',async()=>{
+    let respond!:(value:unknown)=>void;
+    mocks.get.mockImplementationOnce(()=>new Promise(resolve=>{respond=resolve;}));
+    mount();fireEvent.click(await screen.findByRole('button',{name:'Check saved lesson history (read only)'}));
+    mocks.epoch=2;
+    respond({receipts:[{operation_id:'72f55ee1-c95e-4d31-8cc7-1bde437c4c51',revision:4,step:0,flawed:0,best_stars:3,stars_gained:1,verification:'self_reported',recorded_at:'2026-12-09 10:11:12'}]});
+    await waitFor(()=>expect(screen.queryByText(/2026-12-09 10:11:12 UTC/)).toBeNull());
+    expect(mocks.post).not.toHaveBeenCalled();
+  });
+  it.each(['2026-02-31 10:11:12','2026-13-01 00:00:00'])('rejects impossible receipt date %s without changing progress',async(recorded_at)=>{
+    mocks.get.mockResolvedValueOnce({receipts:[{operation_id:'72f55ee1-c95e-4d31-8cc7-1bde437c4c51',revision:4,step:0,flawed:0,best_stars:3,stars_gained:1,verification:'self_reported',recorded_at}]});
+    mount();fireEvent.click(await screen.findByRole('button',{name:'Check saved lesson history (read only)'}));
+    expect(await screen.findByRole('alert')).toBeTruthy();expect(mocks.post).not.toHaveBeenCalled();
+    expect(screen.getByRole('button',{name:'learn.finish'})).toBeTruthy();
   });
   it('does not acknowledge a mismatched lesson receipt and retries the same owner-bound command', async()=>{
     mocks.post.mockResolvedValueOnce({operation_id:'other',owner_id:17,progress:{lesson_id:'board',revision:1,stars:3}});
@@ -203,7 +218,7 @@ describe('LessonPlayer saved progress', () => {
     mocks.get.mockResolvedValueOnce({lessons:[{lesson_id:'board',revision:7,step:0,flawed:0,stars:3,completed_at:'old',updated_at:'new'}]});
     fireEvent.click(reload);
     await screen.findByRole('button',{name:'learn.finish'});
-    expect(mocks.get).toHaveBeenLastCalledWith('/api/learn?owner_id=17');
+    expect(mocks.get).toHaveBeenLastCalledWith('/api/learn?owner_id=17&account_created_at=fixture');
     mocks.post.mockImplementationOnce(async(_url,body)=>ack(body,0));
     fireEvent.click(screen.getByRole('button',{name:'learn.finish'}));
     await screen.findByText('learn.lessonDone');

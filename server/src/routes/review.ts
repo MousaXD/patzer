@@ -10,6 +10,7 @@ import { isReviewSourceUnchanged, saveReviewIfFresh, type ReviewCacheSource } fr
 import { checkReviewAnalysisSource, reviewSourceDigest } from '../coach/reviewSource.js';
 import type { AnalysisResult } from '../types.js';
 import { canonicalAnalysis, parseAnalysisPayload } from '../chess/analysisEvidence.js';
+import {applicationDrain} from '../applicationDrain.js';
 
 const router = new Hono();
 router.use('*', requireAuth);
@@ -121,9 +122,12 @@ router.post('/:id/review', async (c) => {
   const authorized=()=>!!cookie&&sessionBelongsTo(cookie,user.id);
 
   return streamSSE(c, async (stream) => {
+    const release=applicationDrain.enter();
+    if(!release)return;
     const controller = new AbortController();
     const onRequestAbort = () => controller.abort();
     c.req.raw.signal.addEventListener('abort', onRequestAbort, { once: true });
+    applicationDrain.signal.addEventListener('abort',onRequestAbort,{once:true});
     stream.onAbort(onRequestAbort);
     let obsolete = false;
     const assertStillCurrent = () => {
@@ -177,6 +181,8 @@ router.post('/:id/review', async (c) => {
     } finally {
       clearInterval(watch);
       c.req.raw.signal.removeEventListener('abort', onRequestAbort);
+      applicationDrain.signal.removeEventListener('abort',onRequestAbort);
+      release();
     }
   });
 });

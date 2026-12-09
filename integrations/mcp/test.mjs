@@ -107,11 +107,13 @@ try {
   }
   const tool=(name,args)=>({method:'tools/call',params:{name,arguments:args}});
   const game=tool('get_game',{game_id:42});
-  await test('explicit legacy opt-in restores analysis and SSE review tools',async()=>{
+  await test('explicit legacy opt-in restores analysis but does not advertise blocked prose generation',async()=>{
     const [list,analyzed,review]=await run([{method:'tools/list'},tool('analyze_game',{game_id:42}),tool('generate_game_review',{game_id:42})],{PATZER_ALLOW_LEGACY_TOOLS:'true'});
-    assert.equal(list.tools.length,8);
+    assert.equal(list.tools.length,7);
+    assert.ok(!list.tools.some(t=>t.name==='generate_game_review'));
     assert.equal(JSON.parse(analyzed.content[0].text).analysis.accuracy_white,90);
-    assert.equal(JSON.parse(review.content[0].text).review.summary,'Good game');
+    assert.equal(review.isError,true);assert.match(review.content[0].text,/legacy_mcp_review_generation_unavailable/);
+    assert.ok(!calls.includes('/api/games/42/review'));
   });
   await test('legacy missing purpose and unconfirmed refresh make zero upstream calls',async()=>{
     const before=calls.length;
@@ -231,6 +233,7 @@ try {
         tool('analyze_position',{fen:'8/8/8/8/8/8/4k3/6K1 w - - 0 1',purpose:'live'}),tool('analyze_game',{game_id:42}),
       ],{...grantEnv,PATZER_MCP_GRANT_SCOPE:'local_analysis'});
       assert.deepEqual(list.tools.map(t=>t.name),['analyze_game','analyze_position']);
+      assert.equal(list.tools[0].inputSchema.properties.force.const,false);
       assert.ok([read,write,force,missing,invalid].every(r=>r.isError));
       assert.equal(JSON.parse(result.content[0].text).analysis.accuracy_white,90);
       assert.deepEqual(calls.slice(before),['/api/mcp-grants/identity','/api/analyze']);

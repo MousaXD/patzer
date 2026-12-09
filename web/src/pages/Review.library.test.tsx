@@ -792,6 +792,49 @@ describe('Review library with large histories', () => {
     expect(document.activeElement?.getAttribute('href')).toBe('/review/601');
   },60_000);
 
+  it('keeps focus on a newly selected control while an evicted cursor group restores', async () => {
+    let holdRestore=false;
+    let releaseRestore:()=>void=()=>{};
+    let beganRestore:()=>void=()=>{};
+    const release=new Promise<void>(resolve=>{releaseRestore=resolve;});
+    const began=new Promise<void>(resolve=>{beganRestore=resolve;});
+    mocks.get.mockImplementation(async(url:string)=>{
+      if(!url.startsWith('/api/games?'))return {total:800,classified:0,unclassified:800,openings:[]};
+      const params=new URLSearchParams(url.split('?')[1]);
+      const cursor=params.get('cursor');
+      if(cursor==='page-160'&&holdRestore){beganRestore();await release;}
+      const offset=cursor?Number(cursor.slice(5)):0;
+      return {games:Array.from({length:40},(_,i)=>makeGame(offset+i+1)),total:800,
+        offset:0,has_more:offset+40<800,next_cursor:offset+40<800?`page-${offset+40}`:null};
+    });
+    mount();
+    await screen.findByText('40 of 800 games');
+    for(let n=80;n<=800;n+=40){
+      const more=screen.getByRole('button',{name:'Load more games'});
+      more.focus();fireEvent.click(more);
+      await screen.findByText(`${n} of 800 games`);
+      await waitFor(()=>expect(document.querySelector(`a[href="/review/${n}"]`),`last card for ${n}`).toBeTruthy());
+    }
+    for(const start of [400,200]){
+      fireEvent.click(screen.getAllByRole('button',{name:'Previous loaded games'})[0]!);
+      await screen.findByText(`Showing loaded games ${start+1}–${start+200}`);
+    }
+    holdRestore=true;
+    const previous=screen.getAllByRole('button',{name:'Previous loaded games'})[0]!;
+    previous.focus();
+    fireEvent.click(previous);
+    await began;
+    const search=screen.getByRole('searchbox');
+    search.focus();
+    expect(document.activeElement).toBe(search);
+    await act(async()=>releaseRestore());
+    await screen.findByText('Showing loaded games 1–200');
+    await waitFor(()=>expect(document.querySelector('a[href="/review/1"]')).toBeTruthy());
+    expect(document.activeElement).toBe(search);
+    expect(document.querySelectorAll('a[href^="/review/"]')).toHaveLength(200);
+    expect(screen.queryByRole('alert')).toBeNull();
+  },60_000);
+
   it('restores keyboard focus when a live cursor returns an empty final page', async () => {
     mocks.get.mockImplementation(async (url: string) => {
       const params = new URLSearchParams(url.split('?')[1] ?? '');
