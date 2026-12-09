@@ -18,11 +18,13 @@ try{
   const {saveFixtureAnalysis}=await import('../server/test/fixtures/admittedAnalysis.ts');
   const {id:owner}=db.prepare("SELECT id FROM users WHERE username='cohort-fixture'").get();
   const other=Number(db.prepare("INSERT INTO users(username,password_hash,role) VALUES('other-fixture','unused','user')").run().lastInsertRowid);
+  for(const id of [owner,other])db.prepare('INSERT INTO durable_analysis_owner_backoff(owner_id,until_ms) VALUES(?,?)').run(id,Date.now()+3600_000);
   const insert=db.prepare(`INSERT INTO games(user_id,source,pgn,result,white,black,user_color,eco,time_class,end_time) VALUES(?,?,'1. e4 e5 *',?,'Fixture','Same','white','C20','rapid',?)`);
   const first=Number(insert.run(owner,'chesscom','win','2026-01-01T00:00:00Z').lastInsertRowid);
   saveFixtureAnalysis(db,first);
   insert.run(owner,'chesscom','draw','2026-01-01T23:59:59Z');
-  insert.run(owner,'chesscom',null,'2026-01-01T12:00:00Z');
+  const invalid=Number(insert.run(owner,'chesscom',null,'2026-01-01T12:00:00Z').lastInsertRowid);
+  db.prepare("UPDATE games SET pgn='1. e4 e5 2. e5 *' WHERE id=?").run(invalid);
   insert.run(owner,'chesscom','loss','2026-01-02T00:00:00Z');
   insert.run(owner,'lichess','loss','2026-01-01T12:00:00Z');
   insert.run(other,'chesscom','loss','2026-01-01T12:00:00Z');
@@ -34,6 +36,7 @@ try{
   await page.waitForURL(url=>url.pathname!=='/login');
   await page.goto(base+'/insights');
   const card=page.getByRole('region',{name:'Compare a game cohort'});await card.waitFor();
+  await page.getByText('4 legal standard-start replays · 1 excluded among games without a recorded custom start',{exact:true}).waitFor();
   const source=card.getByLabel('Game source',{exact:true}),speed=card.getByLabel('Game speed',{exact:true});
   await source.focus();await page.keyboard.press('Tab');assert(await speed.evaluate(el=>document.activeElement===el));
   await source.selectOption('chesscom');await speed.selectOption('rapid');
@@ -46,6 +49,8 @@ try{
   await card.getByText('Known-result score: 75% · Measured accuracy: 100%',{exact:true}).waitFor();
   assert(await card.getByText('2 known results · 1 unknown · W/D/L 1/1/0',{exact:true}).isVisible());
   assert(await card.getByText('1 admitted analyses · 1 measured accuracy · 0 unverified · 2 missing',{exact:true}).isVisible());
+  assert(await card.getByText('2 legal standard-start replays · 1 excluded among games without a recorded custom start',{exact:true}).isVisible());
+  assert(await card.getByText('2 with stored ECO and known side · ECO is not a verified variation',{exact:true}).isVisible());
   const cdp=await page.context().newCDPSession(page);
   const ax=(await cdp.send('Accessibility.getFullAXTree')).nodes.filter(n=>!n.ignored);
   assert(ax.some(n=>n.role?.value==='combobox'&&n.name?.value==='Game source'));
@@ -62,6 +67,8 @@ try{
   await card.getByLabel('Until UTC date (exclusive)').fill('2026-01-01');await submit.click();
   await card.getByRole('alert').waitFor();
   assert.equal(await card.getByText('Known-result score: 0% · Measured accuracy: —',{exact:true}).count(),0);
-  console.log(JSON.stringify({status:'PASS',scope:'actual authenticated cohort workflow',owner_isolation:true,provider_qualification:true,utc_boundary:true,known_outcome_score:true,measured_accuracy:true,stale_selection_cleared:true,invalid_range_alert:true,keyboard:true,ax_names:true,mobile_width:390,submit_height:buttonSize.height}));
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM analyses').get().n,1);
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM auto_analysis_jobs').get().n,0);
+  console.log(JSON.stringify({status:'PASS',scope:'actual authenticated cohort workflow',owner_isolation:true,provider_qualification:true,utc_boundary:true,known_outcome_score:true,measured_accuracy:true,opening_population:{lifetime:4,selected:2,excluded:1},stale_selection_cleared:true,invalid_range_alert:true,keyboard:true,ax_names:true,mobile_width:390,submit_height:buttonSize.height}));
 }catch(e){console.error(e);status=1;}
 finally{await browser?.close();rmSync(dir,{recursive:true,force:true});process.exit(status);}

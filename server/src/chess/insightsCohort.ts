@@ -1,7 +1,8 @@
 import { db } from '../db.js';
-import { CURRENT_USER_EVIDENCE_SQL, USER_ANALYSIS_COLUMNS, type UserAnalysisRow } from './currentUserAnalysis.js';
+import { CURRENT_USER_EVIDENCE_SQL, USER_ANALYSIS_COLUMNS } from './currentUserAnalysis.js';
 import { personalAnalysisSummary, PHASES } from './personalAnalysisSummary.js';
 import { SCORING_VERSION } from './classifier.js';
+import { OpeningPopulationAccumulator,OPENING_METADATA_COLUMNS,OPENING_SOURCE_SQL,type OpeningAnalysisRow } from './openingExposure.js';
 
 export const SOURCES = ['chesscom','lichess','played','imported','pvp'] as const;
 export const TIME_CLASSES = ['bullet','blitz','rapid','daily','classical','correspondence','other'] as const;
@@ -107,12 +108,14 @@ export function cohortInsights(owner:number,filter:CohortFilter){
   return db.transaction(()=>{
     const population=cohortPopulation(owner,filter);
     const {where,values}=cohortSelection(owner,filter);
-    const rows=db.prepare(`SELECT ${USER_ANALYSIS_COLUMNS} FROM games g JOIN analyses a ON a.game_id=g.id
-      WHERE ${where} AND ${eligible} AND (${CURRENT_USER_EVIDENCE_SQL}) ORDER BY g.end_time DESC,g.id DESC`).iterate(...values) as IterableIterator<UserAnalysisRow>;
+    const openingExposure=new OpeningPopulationAccumulator(db);
+    const rows=db.prepare(`SELECT ${USER_ANALYSIS_COLUMNS},${OPENING_METADATA_COLUMNS} FROM games g LEFT JOIN analyses a ON a.game_id=g.id AND (${CURRENT_USER_EVIDENCE_SQL})
+      WHERE ${where} AND ${OPENING_SOURCE_SQL} ORDER BY g.end_time DESC,g.id DESC`).iterate(...values) as IterableIterator<OpeningAnalysisRow>;
     let admitted=0,measured=0,accuracySum=0,evaluatedActorMoves=0;
     const phases={opening:{sum:0,n:0},middlegame:{sum:0,n:0},endgame:{sum:0,n:0}};
     for(const row of rows){
-      const s=personalAnalysisSummary(row,db);if(!s)continue;
+      const s=row.analysis_generation===null?null:personalAnalysisSummary(row,db);
+      openingExposure.observe(row,s);if(!s)continue;
       admitted++;evaluatedActorMoves+=Object.values(s.quality).reduce((a,b)=>a+b,0);
       if(s.accuracy!==null){measured++;accuracySum+=s.accuracy;}
       for(const p of PHASES){const a=s.phaseAccuracy[p];if(a!==undefined){phases[p].sum+=a;phases[p].n++;}}
@@ -121,6 +124,7 @@ export function cohortInsights(owner:number,filter:CohortFilter){
       semantics:{population:'saved_games_without_recorded_custom_start',date_basis:'utc_end_time_inclusive_from_exclusive_until',
         opening_origin:'stored_eco_not_verified_variation',rating_origin:'not_included',scoring_version:SCORING_VERSION},
       coverage:cohortCoverage(population,admitted,measured,evaluatedActorMoves),
+      opening_population:openingExposure.finish(population.no_recorded_custom_start).coverage,
       ...cohortRates(population,measured,accuracySum),
       phase_accuracy:Object.fromEntries(PHASES.map(p=>[p,{samples:phases[p].n,accuracy:phases[p].n?round(phases[p].sum/phases[p].n):null}])),
       truncated:false};

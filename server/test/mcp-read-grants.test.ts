@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Hono } from 'hono';
 import { Chess } from 'chess.js';
+import Database from 'better-sqlite3';
 import { SCORING_VERSION } from '../src/chess/classifier.js';
 import { recalculateAnalysisFromMoves } from '../src/chess/accuracyBackfill.js';
 import { analysisSourceHash, loadAnalysisGameSource } from '../src/chess/analysisSource.js';
@@ -57,6 +58,7 @@ beforeAll(async () => {
   app.route('/api/games', reviews);
   app.route('/api/mcp-read', (await import('../src/routes/mcpReads.js')).default);
   app.route('/api/insights/v2',(await import('../src/routes/insightsV2.js')).default);
+  app.route('/api/openings',(await import('../src/routes/openings.js')).default);
   // Negative controls for routes that otherwise bypass requireAuth or use
   // admin-cookie authentication. Any execution is a test failure.
   app.post('/api/analyze', requireAuth, async (c) => { effects++; return c.json({ ok: true, owner: c.get('user').id, body: await c.req.json() }); });
@@ -75,6 +77,56 @@ beforeAll(async () => {
 });
 
 describe('explicit learning aggregates',()=>{
+  it('reconciles legal opening exposure, stored ECO grouping and admitted accuracy across authenticated REST and MCP',async()=>{
+    const {saveFixtureAnalysis}=await import('./fixtures/admittedAnalysis.js');
+    const fen=new Chess().fen();
+    const insert=db.prepare(`INSERT INTO games(id,user_id,source,pgn,eco,user_color,result,start_fen) VALUES(?,?,'imported',?,?,?,?,?)`);
+    const add=(id:number,pgn:string,side:string|null='white',result:string|null='win',eco='C20',start:string|null=null,owner=1)=>insert.run(id,owner,pgn,eco,side,result,start);
+    add(101,'1. e4 e5 *');add(102,'1. e4 e5 *','white','draw');
+    add(103,'1. e4 {Example [FEN "not a header"]} e5 *','white',null);
+    add(104,'1. e4 e5 2. e5 *');add(105,'*');
+    add(106,`[SetUp "1"]\n[FEN "${fen}"]\n\n1. e4 *`);
+    add(107,`[Event "Fixture"] [ fen "${fen}" ]\n\n1. e4 *`);
+    add(108,'1. e4 *','white','win','C20',fen);
+    add(109,'1. d4 d5 *',null,'loss');add(110,'1. d4 d5 *','white','win','X00');
+    add(111,'1. e4 *');db.prepare("UPDATE games SET pgn=CAST(? AS TEXT) WHERE id=111").run(Buffer.from([0x31,0x2e,0x20,0x65,0x34,0x20,0x7b,0xff,0x7d,0x20,0x2a]));
+    add(112,'1. e4 e5 *','black','loss');add(113,'1. e4 {'+'x'.repeat(256000)+'} *');
+    add(114,'1. e4 *','white','win','C20',null,2);
+    saveFixtureAnalysis(db,101);saveFixtureAnalysis(db,106);saveFixtureAnalysis(db,112);
+    db.prepare("UPDATE analyses SET moves_json='[]' WHERE game_id=112").run();
+    const grant=await (await req('/api/mcp-grants','POST',{Cookie:ownerCookie},{include_learning:true})).json() as Grant;
+    const writer=new Database(db.name);
+    const browser={Cookie:ownerCookie};
+    const read=async(path:string,headers:Record<string,string>=browser)=>{const res=await req(path,'GET',headers);expect(res.status).toBe(200);return await res.json();};
+    try{
+      const before=db.prepare('SELECT id,source_revision,pgn FROM games ORDER BY id').all();
+      const life=await read('/api/insights/v2') as {opening_repertoire:Record<string,unknown>[]};
+      const population={scope:'legal_standard_start_main_line',legal_replay:7,excluded_no_custom_start:6,known_side:6,stored_eco:5,grouped:4,known_result:6};
+      expect(life).toMatchObject({games_total:14,games_eligible:13,opening_population:population,opening_repertoire:[
+        {eco:'C20',color:'white',played:3,wins:1,draws:1,losses:0,results_known:2,other_results:1,score_pct_known_results:75,analyzed_games:1,accuracy_games:1,avg_accuracy:100},
+        {eco:'C20',color:'black',played:1,wins:0,losses:1,analyzed_games:0,accuracy_games:0,avg_accuracy:null}
+      ]});
+      expect(await read('/api/openings/tree')).toMatchObject({total_games:7,root:{unknown_side:1,results_known:6}});
+      expect(await read('/api/openings/tree?eco=C20&color=white')).toMatchObject({total_games:3,root:{wins:1,draws:1,other_results:1,accuracy_games:1,avg_accuracy:100}});
+      expect(await read('/api/openings/trainer/repertoire')).toMatchObject({white:{exposure_games:5},black:{exposure_games:1}});
+      expect(await read('/api/insights/v2/cohort')).toMatchObject({opening_population:population});
+      expect(await read('/api/insights/v2/cohort?eco=C20&player_color=white')).toMatchObject({opening_population:{legal_replay:3,grouped:3,excluded_no_custom_start:6}});
+      const mcp=await req('/api/mcp-read/learning','GET',bearer(grant));expect(mcp.status).toBe(200);
+      expect(await mcp.json()).toMatchObject({insights:{opening_population:population,opening_repertoire:life.opening_repertoire.map(({name:_,...row}:Record<string,unknown>)=>row)}});
+      expect(await read('/api/openings/tree?eco=C20',{Cookie:otherCookie})).toMatchObject({total_games:1});
+      expect(db.prepare('SELECT id,source_revision,pgn FROM games ORDER BY id').all()).toEqual(before);
+      // Change source bytes and then return to the same legal moves; cache
+      // must not retain prior positive/negative exposure across revisions.
+      writer.prepare("UPDATE games SET pgn='1. illegal *' WHERE id=102").run();
+      expect(await read('/api/openings/tree?eco=C20&color=white')).toMatchObject({total_games:2});
+      expect(await read('/api/insights/v2')).toMatchObject({opening_population:{legal_replay:6,excluded_no_custom_start:7}});
+      writer.prepare("UPDATE games SET pgn='1. e4 e5 *' WHERE id=102").run();
+      expect(await read('/api/insights/v2')).toMatchObject({opening_population:population});
+      writer.prepare("UPDATE games SET eco='B00' WHERE id=102").run();
+      expect(await read('/api/openings/tree?eco=C20&color=white')).toMatchObject({total_games:2});
+      expect(await read('/api/insights/v2')).toMatchObject({opening_population:population,opening_repertoire:[{eco:'C20',played:2},{eco:'B00',played:1},{eco:'C20',played:1}]});
+    }finally{writer.close();db.prepare('DELETE FROM games WHERE id BETWEEN 101 AND 114').run();await req('/api/mcp-grants/'+grant.id,'DELETE',{Cookie:ownerCookie});}
+  });
   it('exposes the exact REST cohort under existing consent, without accepting other owner or mixed-mode selectors',async()=>{
     const ordinary=await issue(),grant=await (await req('/api/mcp-grants','POST',{Cookie:ownerCookie},{include_learning:true})).json() as Grant;
     const path='/api/mcp-read/learning?cohort=1&source=imported&player_color=white';

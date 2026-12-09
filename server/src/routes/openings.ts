@@ -11,7 +11,7 @@ import { openingReceipt } from '../chess/openingReceipts.js';
 
 import { Hono } from 'hono';
 import { z } from 'zod';
-import { Chess } from 'chess.js';
+import { openingPrefix,openingSourceShape,OPENING_SOURCE_SQL,OPENING_PREFIX_PLIES,STANDARD_OPENING_FEN,type OpeningSource } from '../chess/openingExposure.js';
 import { db } from '../db.js';
 import { requireAuth } from '../auth/middleware.js';
 import { sessionBelongsTo } from '../auth/sessions.js';
@@ -27,7 +27,6 @@ import type { Color } from '../types.js';
 const router = new Hono();
 router.use('*', requireAuth);
 
-const MAX_PLY = 20;
 const MAX_CHILDREN = 8;
 
 interface MutableNode {
@@ -67,7 +66,7 @@ interface TreeNode {
   children: TreeNode[];
 }
 
-const standardFen = new Chess().fen();
+const standardFen = STANDARD_OPENING_FEN;
 
 function makeNode(san: string, ply: number, fen: string): MutableNode {
   // EPD lookup is cheap (Map.get); attach eco/name on first creation so
@@ -122,26 +121,20 @@ function finalize(node: MutableNode): TreeNode {
 function* treeGames(userId: number,eco:string|null=null,color:Color|null=null) {
   const evidence = db.prepare(`SELECT ${USER_ANALYSIS_COLUMNS} FROM analyses a JOIN games g ON g.id=a.game_id
     WHERE g.id=? AND g.user_id=? AND (${CURRENT_USER_EVIDENCE_SQL})`);
-  const rows = db.prepare(`SELECT g.id,g.pgn,CAST(g.pgn AS BLOB) AS pgn_bytes,g.user_color,g.result
-    FROM games g WHERE g.user_id=? AND g.start_fen IS NULL AND typeof(g.pgn)='text'
-    AND length(CAST(g.pgn AS BLOB))<=256000
+  const rows = db.prepare(`SELECT g.id,g.user_id AS owner_id,g.source_revision,g.start_fen,g.pgn,CAST(g.pgn AS BLOB) AS pgn_bytes,g.user_color,g.result
+    FROM games g WHERE g.user_id=? AND ${OPENING_SOURCE_SQL}
     AND (? IS NULL OR g.eco=?) AND (? IS NULL OR g.user_color=?)
     ORDER BY g.end_time DESC,g.id DESC`)
-    .iterate(userId,eco,eco,color,color) as IterableIterator<{id:number;pgn:string;pgn_bytes:Buffer;user_color:Color|null;result:string|null}>;
+    .iterate(userId,eco,eco,color,color) as IterableIterator<OpeningSource&{user_color:Color|null;result:string|null}>;
   for (const row of rows) {
-    if (!row.pgn_bytes.equals(Buffer.from(row.pgn,'utf8')) || /^\s*\[(?:SetUp\s+"1"|FEN\s+")/m.test(row.pgn)) continue;
+    if(!openingSourceShape(row))continue;
     const candidate = evidence.get(row.id,userId) as UserAnalysisRow|undefined;
     const admitted = candidate ? admitUserAnalysis(candidate) : null;
-    if (admitted?.status === 'valid' && admitted.analysis.moves[0]?.fen_before === standardFen) {
-      yield {row,analysis:admitted.analysis,moves:admitted.analysis.moves.slice(0,MAX_PLY).map(m=>({san:m.san,fen:m.fen_after}))};
+    if(admitted?.status==='valid'&&admitted.analysis.moves[0]?.fen_before===standardFen){
+      yield {row,analysis:admitted.analysis,moves:admitted.analysis.moves.slice(0,OPENING_PREFIX_PLIES).map(m=>({san:m.san,fen:m.fen_after}))};
       continue;
     }
-    try {
-      const board=new Chess();board.loadPgn(row.pgn,{strict:false});
-      const history=board.history({verbose:true});
-      if (!history.length || history[0]?.before!==standardFen) continue;
-      yield {row,analysis:null,moves:history.slice(0,MAX_PLY).map(m=>({san:m.san,fen:m.after}))};
-    } catch { /* invalid PGN is not repertoire exposure */ }
+    const moves=openingPrefix(db,row);if(moves)yield {row,analysis:null,moves};
   }
 }
 

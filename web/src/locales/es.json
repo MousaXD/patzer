@@ -915,6 +915,8 @@
   },
   "insights": {
     "cohort": {
+      "openingReplay": "{{legal}} partidas reproducibles legalmente desde la posición inicial · {{excluded}} excluidas entre las partidas sin inicio personalizado registrado",
+      "openingGroups": "{{grouped}} con ECO almacenado y color conocido · ECO no es una variante verificada",
       "title": "Comparar un grupo de partidas",
       "help": "Compara un grupo seleccionado con las cifras históricas anteriores. Las fechas usan el final de partida en UTC; la fecha final queda excluida. ECO es un código guardado, no una variante verificada.",
       "population": "{{saved}} guardadas · {{eligible}} sin posición inicial personalizada registrada",

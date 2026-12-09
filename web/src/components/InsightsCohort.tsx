@@ -5,7 +5,16 @@ import { api } from '../api';
 
 export type CohortCoverage={saved_total:number;no_recorded_custom_start:number;known_result:number;unknown_result:number;player_color_known:number;eco_recognized:number;identified_opponent:number;stored_analysis:number;current_analysis:number;measured_player_accuracy:number;evaluated_actor_moves:number;wins:number;draws:number;losses:number;unverified_analysis:number;missing_analysis:number};
 export type CohortRates={score_pct_known_results:number|null;avg_accuracy:number|null};
-type CohortResult=CohortRates&{coverage:CohortCoverage;as_of_utc:string};
+export type OpeningPopulation={scope:'legal_standard_start_main_line';legal_replay:number;excluded_no_custom_start:number;known_side:number;stored_eco:number;grouped:number;known_result:number};
+type CohortResult=CohortRates&{coverage:CohortCoverage;as_of_utc:string;opening_population?:OpeningPopulation};
+
+export function OpeningCoverage({data}:{data:OpeningPopulation}){
+  const {t}=useTranslation();
+  return <div className="space-y-1 text-xs text-chesscom-600 dark:text-chesscom-300">
+    <p>{t('insights.cohort.openingReplay',{defaultValue:'{{legal}} legal standard-start replays · {{excluded}} excluded among games without a recorded custom start',legal:data.legal_replay,excluded:data.excluded_no_custom_start})}</p>
+    <p>{t('insights.cohort.openingGroups',{defaultValue:'{{grouped}} with stored ECO and known side · ECO is not a verified variation',grouped:data.grouped})}</p>
+  </div>;
+}
 
 export function MetricRates({data}:{data:CohortRates}){
   const {t}=useTranslation();
@@ -54,6 +63,7 @@ export default function InsightsCohort({owner}:{owner:number}){
     {submitted!==null&&<div aria-live="polite" aria-busy={query.isFetching} className="space-y-2">
       {query.isFetching?<p role="status" className="text-xs">{t('insights.cohort.loading',{defaultValue:'Measuring selected games…'})}</p>:query.isError?<p role="alert" className="text-xs text-mistake">{t('insights.cohort.error',{defaultValue:'Could not measure this selection. Check the date range and retry.'})}</p>:query.data&&<>
         <MetricCoverage data={query.data.coverage}/>
+        {query.data.opening_population&&<OpeningCoverage data={query.data.opening_population}/>}
         <MetricRates data={query.data}/>
         <p className="text-xs text-chesscom-500">{t('insights.cohort.descriptive',{defaultValue:'These are descriptive samples, not proof of skill or improvement.'})}</p>
       </>}

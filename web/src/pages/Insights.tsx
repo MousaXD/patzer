@@ -15,7 +15,7 @@ import ClassificationIcon from '../components/ClassificationIcon';
 import { movePrefixFromFen } from '../components/review/moveHistoryModel';
 import { buildActivityGrid } from '../lib/insightsActivity';
 import { condenseRatingHistory, ratingHistorySeries } from '../lib/ratingHistory';
-import InsightsCohort,{MetricCoverage,MetricRates,type CohortCoverage} from '../components/InsightsCohort';
+import InsightsCohort,{MetricCoverage,MetricRates,OpeningCoverage,type CohortCoverage,type OpeningPopulation} from '../components/InsightsCohort';
 
 type Achievement = {
   id: string;
@@ -47,6 +47,7 @@ interface InsightsV2 {
   rating_trajectory_counts?: Record<string,number>;
   time_class_stats: Record<string, { games: number; results_known?:number; other_results?:number; wins: number; draws: number; losses: number; analyzed_games?: number; accuracy_games?: number; avg_accuracy: number | null }>;
   opening_repertoire: OpeningRow[];
+  opening_population?:OpeningPopulation;
   mistake_taxonomy: {
     hung_pieces: number; back_rank: number; missed_mate: number;
     opening_pitfalls: number; endgame_drift: number;
@@ -168,7 +169,7 @@ export default function Insights() {
       {/* Mistake taxonomy + Opening repertoire */}
       <div className="grid gap-4 lg:grid-cols-[1.1fr_1fr]">
         {data.games_analyzed > 0 && <MistakeTaxonomyCard data={data.mistake_taxonomy} />}
-        <OpeningRepertoireCard data={data.opening_repertoire} />
+        <OpeningRepertoireCard data={data.opening_repertoire} population={data.opening_population} />
       </div>
     </div>
   );
@@ -781,7 +782,7 @@ function MistakeTaxonomyCard({ data }: { data: InsightsV2['mistake_taxonomy'] })
 }
 
 /* ───── Opening repertoire ────────────────────────────────────────────── */
-function OpeningRepertoireCard({ data }: { data: OpeningRow[] }) {
+function OpeningRepertoireCard({ data,population }: { data: OpeningRow[];population?:OpeningPopulation }) {
   const { t } = useTranslation();
   if (data.length === 0) {
     return (
@@ -790,6 +791,7 @@ function OpeningRepertoireCard({ data }: { data: OpeningRow[] }) {
           <BookOpen className="h-4 w-4 text-gold-500" />
           <h2 className="text-xs font-semibold uppercase tracking-wider text-chesscom-500">{t('insights.openings', { defaultValue: 'Top openings' })}</h2>
         </div>
+        {population&&<OpeningCoverage data={population}/>}
         <div className="py-6 text-center text-xs text-chesscom-400">—</div>
       </section>
     );
@@ -800,6 +802,7 @@ function OpeningRepertoireCard({ data }: { data: OpeningRow[] }) {
         <BookOpen className="h-4 w-4 text-gold-500" />
         <h2 className="text-xs font-semibold uppercase tracking-wider text-chesscom-500">{t('insights.openings', { defaultValue: 'Top openings' })}</h2>
       </div>
+      {population&&<div className="px-4 py-2"><OpeningCoverage data={population}/></div>}
       <div className="overflow-x-auto">
       <table className="w-full min-w-[28rem] text-xs">
         <thead className="bg-chesscom-50/50 text-[11px] uppercase tracking-wide text-chesscom-500 dark:bg-chesscom-900/40">

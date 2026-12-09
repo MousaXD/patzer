@@ -18,15 +18,16 @@ import { Hono } from 'hono';
 import { learningRetention } from '../chess/learningRetention.js';
 import { db } from '../db.js';
 import { requireAuth } from '../auth/middleware.js';
-import { USER_ANALYSIS_COLUMNS, CURRENT_USER_EVIDENCE_SQL, type UserAnalysisRow } from '../chess/currentUserAnalysis.js';
+import { USER_ANALYSIS_COLUMNS, CURRENT_USER_EVIDENCE_SQL } from '../chess/currentUserAnalysis.js';
 import { personalAnalysisSummary, PHASES, emptyQuality, emptyTaxonomy, type PatternKey,type PatternExample } from '../chess/personalAnalysisSummary.js';
 import { cohortPopulation,cohortCoverage,cohortInsights,cohortRates,parseCohort } from '../chess/insightsCohort.js';
+import { OpeningPopulationAccumulator,OPENING_METADATA_COLUMNS,OPENING_SOURCE_SQL,type OpeningAnalysisRow } from '../chess/openingExposure.js';
 import type { Classification, GamePhase, Color } from '../types.js';
 
 const router = new Hono();
 router.use('*', requireAuth);
 
-interface AnalysisRow extends UserAnalysisRow {
+interface AnalysisRow extends OpeningAnalysisRow {
   end_time: string | null;
   time_class: string | null;
   eco: string | null;
@@ -121,14 +122,14 @@ export function lifetimeInsights(userId:number) {
       };
     }
 
-    // Every current-version analysis contributes to overall mistake taxonomy,
-    // phase accuracy and move quality. Stream rows to bound Node memory: the
-    // previous LIMIT 200/500 silently excluded older analyzed games.
+    // One streaming snapshot covers all bounded standard-start candidates
+    // and current-version analysis. Unadmitted rows can supply legal opening
+    // exposure only, never measured accuracy, personal patterns or puzzles.
     const rows = db.prepare(`
       SELECT ${USER_ANALYSIS_COLUMNS}, g.end_time, g.time_class,
-             g.eco, g.opening_name AS game_opening_name, g.white, g.black
-      FROM analyses a JOIN games g ON g.id = a.game_id
-      WHERE g.user_id = ? AND (${CURRENT_USER_EVIDENCE_SQL}) AND g.start_fen IS NULL
+             ${OPENING_METADATA_COLUMNS}, g.white, g.black
+      FROM games g LEFT JOIN analyses a ON g.id = a.game_id AND (${CURRENT_USER_EVIDENCE_SQL})
+      WHERE g.user_id = ? AND ${OPENING_SOURCE_SQL}
       ORDER BY g.end_time DESC, g.id DESC
     `).iterate(userId) as IterableIterator<AnalysisRow>;
     let analyzedCount = 0;
@@ -143,26 +144,10 @@ export function lifetimeInsights(userId:number) {
     type Example=PatternExample&{game_id:number;source_revision:number;analysis_generation:number;analysis_epoch:number};
     const patterns=Object.fromEntries(Object.keys(tax).map(key=>[key,{affected_games:0,eligible_games:0,tagged_moves:0,eligible_user_moves:0,opportunity_moves:key==='opening_pitfalls'||key==='endgame_drift'?0:null,examples:[] as Example[],practice_example:null as Example|null}])) as Record<PatternKey,{affected_games:number;eligible_games:number;tagged_moves:number;eligible_user_moves:number;opportunity_moves:number|null;examples:Example[];practice_example:Example|null}>;
 
-    // Opening repertoire counts ALL games with an ECO, including imported
-    // Chess.com games that have not been individually analyzed by Stockfish.
-    // Only the accuracy average requires a current-version analysis.
-    const openingRows = db.prepare(`
-      SELECT g.eco, COALESCE(MIN(NULLIF(g.opening_name, '')), g.eco) AS name,
-             g.user_color AS color, COUNT(*) AS played,
-             SUM(CASE WHEN g.result='win' THEN 1 ELSE 0 END) AS wins,
-             SUM(CASE WHEN g.result='draw' THEN 1 ELSE 0 END) AS draws,
-             SUM(CASE WHEN g.result='loss' THEN 1 ELSE 0 END) AS losses
-      FROM games g
-      WHERE g.user_id = ? AND g.start_fen IS NULL
-        AND g.eco IS NOT NULL AND g.user_color IN ('white', 'black')
-      GROUP BY g.eco, g.user_color
-      ORDER BY played DESC, g.eco ASC
-      LIMIT 10
-    `).all(userId) as {
-      eco: string; name: string; color: Color; played: number;
-      wins: number; draws: number; losses: number;
-    }[];
-    const openingEvidence = new Map(openingRows.map(e=>[JSON.stringify([e.eco,e.color]),{analyzed:0,measured:0,sum:0}]));
+    // Opening exposure uses the same exact standard-start replay as the
+    // tree/trainer. Stored ECO groups are metadata, not verified variations.
+    // Only measured accuracy requires an admitted current analysis.
+    const openingExposure=new OpeningPopulationAccumulator(db);
 
 
     // Phase accuracy avg over the user's side
@@ -179,7 +164,8 @@ export function lifetimeInsights(userId:number) {
     const accTrend: { t: string; acc: number; result: string | null }[] = [];
 
     for (const r of rows) {
-      const summary=personalAnalysisSummary(r,db);
+      const summary=r.analysis_generation===null?null:personalAnalysisSummary(r,db);
+      openingExposure.observe(r,summary);
       if (!summary) continue;
       analyzedCount++;
       const {accuracy}=summary;
@@ -192,11 +178,6 @@ export function lifetimeInsights(userId:number) {
           tc.accuracy_games++;
           timeAccuracySums.set(timeKey,(timeAccuracySums.get(timeKey)??0)+accuracy);
         }
-      }
-      const opening=openingEvidence.get(JSON.stringify([r.eco,r.user_color]));
-      if (opening) {
-        opening.analyzed++;
-        if (accuracy!==null) {opening.measured++;opening.sum+=accuracy;}
       }
       if (r.user_color !== 'white' && r.user_color !== 'black') continue;
       for (const phase of PHASES) {
@@ -236,16 +217,7 @@ export function lifetimeInsights(userId:number) {
     for (const [key,tc] of Object.entries(time_class_stats)) {
       if (tc.accuracy_games) tc.avg_accuracy=Math.round((timeAccuracySums.get(key)!/tc.accuracy_games)*10)/10;
     }
-    const opening_repertoire = openingRows.map(e=>{
-      const measured=openingEvidence.get(JSON.stringify([e.eco,e.color]))!;
-      return {
-        eco:e.eco,name:e.name,color:e.color,played:e.played,wins:e.wins,draws:e.draws,losses:e.losses,
-        results_known:e.wins+e.draws+e.losses,other_results:e.played-e.wins-e.draws-e.losses,
-        score_pct_known_results:e.wins+e.draws+e.losses?Math.round(1000*(e.wins+e.draws/2)/(e.wins+e.draws+e.losses))/10:null,
-        analyzed_games:measured.analyzed,accuracy_games:measured.measured,
-        avg_accuracy:measured.measured?Math.round(measured.sum/measured.measured*10)/10:null,
-      };
-    });
+    const {coverage:opening_population,top:opening_repertoire}=openingExposure.finish(population.no_recorded_custom_start);
 
     return {
       games_total: population.saved_total,
@@ -260,6 +232,7 @@ export function lifetimeInsights(userId:number) {
       retention:learningRetention(userId),
       time_class_stats,
       opening_repertoire,
+      opening_population,
       mistake_taxonomy: tax,
       pattern_evidence:{version:1,denominator:"admitted_no_recorded_custom_start_measured_actor_moves",semantics:{
         hung_pieces:"high_centipawn_cost_not_material_proof",back_rank:"board_signature_not_proven_tactical_weakness",
