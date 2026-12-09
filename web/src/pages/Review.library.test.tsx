@@ -626,6 +626,21 @@ describe('Review library with large histories', () => {
     expect(screen.queryByRole('button',{name:'Load more games'})).toBeNull();
   });
 
+  it('restores keyboard focus when a live cursor returns an empty final page', async () => {
+    mocks.get.mockImplementation(async (url: string) => {
+      const params = new URLSearchParams(url.split('?')[1] ?? '');
+      if (params.has('cursor')) return {games: [], total: 40, has_more: false, next_cursor: null};
+      return {games: Array.from({length: 40}, (_, i) => makeGame(i + 1)), total: 41, has_more: true, next_cursor: 'last-page'};
+    });
+    mount();
+    const more = await screen.findByRole('button', {name: 'Load more games'});
+    more.focus();
+    await act(async () => { fireEvent.click(more, {detail: 0}); });
+    await waitFor(() => expect(screen.queryByRole('button', {name: 'Load more games'})).toBeNull());
+    expect(document.activeElement?.getAttribute('href')).toBe('/review/1');
+    expect(document.querySelectorAll('a[href^="/review/"]')).toHaveLength(40);
+  });
+
   it('preserves loaded games when a later page fails and retries only that page', async () => {
     let failSecondPage = true;
     mocks.get.mockImplementation(async (url: string) => {
@@ -655,6 +670,31 @@ describe('Review library with large histories', () => {
     await waitFor(() => {
       expect(mocks.get.mock.calls.some(([url]) => String(url).includes('q=Alekhine'))).toBe(true);
     }, { timeout: 3000 });
+  });
+
+  it('cancels obsolete filter requests and expires inactive library pages', async () => {
+    let oldSignal: AbortSignal | undefined;
+    let settleOld!: (value: unknown) => void;
+    mocks.get.mockImplementation((url: string, options?: RequestInit) => {
+      if (!url.startsWith('/api/games?')) return Promise.resolve({total:0,classified:0,unclassified:0,openings:[]});
+      const params = new URLSearchParams(url.split('?')[1]);
+      if (!params.has('source')) {
+        oldSignal = options?.signal ?? undefined;
+        return new Promise(resolve => { settleOld = resolve; });
+      }
+      return Promise.resolve({games:[makeGame(2)],total:1,has_more:false});
+    });
+    const {queryClient} = mount();
+    await waitFor(() => expect(oldSignal).toBeDefined());
+    const oldQuery = queryClient.getQueryCache().findAll({queryKey:['games','library',7]})[0]!;
+    expect(oldQuery.gcTime).toBe(60_000);
+    fireEvent.change(screen.getByRole('combobox',{name:'Game source'}),{target:{value:'lichess'}});
+    await waitFor(() => expect(document.querySelector('a[href="/review/2"]')).toBeTruthy());
+    expect(oldSignal?.aborted).toBe(true);
+    await act(async () => settleOld({games:[makeGame(1)],total:1,has_more:false}));
+    expect(document.querySelector('a[href="/review/1"]')).toBeNull();
+    expect(oldQuery.state.data).toBeUndefined();
+    expect(document.querySelector('a[href="/review/2"]')).toBeTruthy();
   });
 
   it('shows real opening coverage and opens an exact, shareable list without stale filters', async () => {

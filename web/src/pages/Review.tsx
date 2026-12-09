@@ -311,8 +311,11 @@ export default function Review() {
     // Never reuse another account's cached library after a logout/login.
     queryKey: ['games', 'library', user?.id, { bookmarkedOnly, q, filterSignature }],
     enabled: user?.id != null,
+    // Keep recent filter history available for Back, but release inactive pages
+    // sooner than the global cache default. Active windows are never evicted.
+    gcTime: 60_000,
     initialPageParam: { offset: 0, limit: PAGE_SIZE } as PageRequest,
-    queryFn: ({ pageParam }) => {
+    queryFn: ({ pageParam, signal }) => {
       const params = new URLSearchParams({ limit: String(pageParam.limit) });
       if (pageParam.cursor) params.set('cursor', pageParam.cursor);
       else if (pageParam.offset) params.set('offset', String(pageParam.offset));
@@ -325,7 +328,7 @@ export default function Review() {
       if (toDate) params.set('to_date', toDate);
       if (selectedOpening) params.set('opening', selectedOpening);
       if (selectedOpponent) params.set('opponent', selectedOpponent);
-      return api.get<GamePage>(`/api/games?${params.toString()}`);
+      return api.get<GamePage>(`/api/games?${params.toString()}`, { signal });
     },
     getNextPageParam: (lastPage, _pages, lastRequest): PageRequest | undefined => {
       if (typeof lastPage.has_more === 'boolean') {
@@ -654,6 +657,12 @@ export default function Review() {
     const start = requested.start;
     if (games.length < start || (games.length === start && !hasNextPage)) {
       pageRequestRef.current = null;
+      // A live cursor may reach an empty final page after games are removed.
+      // The continuation button then disappears without mounting a new card.
+      // Return keyboard users to the current group, unless they moved away.
+      if (requested.keyboard && (document.activeElement === document.body || document.activeElement === requested.trigger)) {
+        (firstVisibleGameRef.current ?? searchInputRef.current)?.focus();
+      }
       return;
     }
     if (games.length === start) return;
