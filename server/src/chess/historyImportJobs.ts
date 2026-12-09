@@ -310,7 +310,7 @@ async function processHistory(row:Row,lease:ProviderClaim,job:HistoryStatus,mont
         WHERE job_id=? AND token=?`)
         .run(status.state,JSON.stringify(status),failures,retry?Date.now()+(capacityBusy?5000:Math.min(3600000,60000*2**(failures-1))):0,Number(retry),Number(retry),row.job_id,lease.token);
     }).immediate();
-    console.warn('[history-import]',row.provider,row.owner_id,error instanceof Error?error.message:error);
+    console.warn('[history-import]',row.provider,row.owner_id,publicError(error,row.provider));
   }finally{permit.close();}
 }
 
@@ -327,11 +327,11 @@ function kickProvider(provider:Provider){
             ()=>finishAutomaticImport(db,work.job,work.interval));
         }catch(e){
           failAutomaticImport(db,work.job);
-          console.warn('[chesscom-sync]',work.job.owner,e instanceof Error?e.message:e);
+          console.warn('[chesscom-sync]',work.job.owner,publicError(e,'chesscom'));
         }finally{permit.close();}
       }
     }
-  })().catch(e=>console.error('[history-import]',provider,e)).finally(()=>{delete running[provider];});
+  })().catch(()=>console.error('[history-import]',provider,'worker_failed')).finally(()=>{delete running[provider];});
   return running[provider]!;
 }
 export function kickHistoryImports(){

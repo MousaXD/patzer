@@ -5,8 +5,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { createMemoryRouter, Link, RouterProvider, useSearchParams } from 'react-router-dom';
 
-const mocks = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn() }));
+const mocks = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn(), studyDay: '2026-11-12' }));
 vi.mock('../api', () => ({ api: { get: mocks.get, post: mocks.post } }));
+vi.mock('../lib/openingTrainer', async (original) => ({
+  ...await original<typeof import('../lib/openingTrainer')>(),
+  localDay: () => mocks.studyDay,
+}));
 vi.mock('../state/auth', () => ({ useAuth: Object.assign(() => ({ user: { id: 17, profile: { board_theme: 'green' } } }),{getState:()=>({user:{id:17}})}) }));
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string, options?: { defaultValue?: string }) => options?.defaultValue ?? key }) }));
 vi.mock('../lib/sounds', () => ({ soundForMove: vi.fn(), inferMoveFlagsFromSan: vi.fn() }));
@@ -27,12 +31,15 @@ function Harness() {
   const [params, setParams] = useSearchParams();
   return <>
     <Link to="/">Global Home</Link>
+    <Link to="/train?tab=puzzles&daily=1">Daily shortcut</Link>
     <TacticsPuzzles daily={params.get('daily') === '1'} onLeaveDaily={() => setParams({ tab: 'puzzles' })} />
   </>;
 }
 
+let currentClient: QueryClient;
 function mount(daily = false) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  currentClient = client;
   const router = createMemoryRouter([
     { path: '/train', element: <Harness /> },
     { path: '/', element: <div>Home reached</div> },
@@ -42,6 +49,7 @@ function mount(daily = false) {
 }
 
 beforeEach(() => {
+  mocks.studyDay = '2026-11-12';
   mocks.get.mockImplementation((url: string) => {
     if (url === '/api/tactics/stats') return Promise.resolve(stats);
     if (url.startsWith('/api/tactics/next')) return Promise.resolve({ puzzle });
@@ -49,9 +57,101 @@ beforeEach(() => {
     throw new Error(`Unexpected API GET: ${url}`);
   });
 });
-afterEach(() => { cleanup(); vi.clearAllMocks(); });
+afterEach(() => { cleanup(); vi.resetAllMocks(); });
 
 describe('Lichess tactic puzzle attempt persistence', () => {
+  it('pins a server recall offer across midnight and a same-puzzle refetch, including an exact failed-save retry', async () => {
+    const oldOffer = { day: '2026-11-12', digest: 'a'.repeat(64), offer: 'b'.repeat(64), cutoff_utc: '2026-11-12 00:00:00' };
+    const newOffer = { ...oldOffer, day: '2026-11-13', offer: 'c'.repeat(64), cutoff_utc: '2026-11-13 00:00:00' };
+    let reads = 0;
+    mocks.get.mockImplementation((url: string) => {
+      if (url === '/api/tactics/stats') return Promise.resolve(stats);
+      if (url.includes('recall=1')) {
+        reads++;
+        return Promise.resolve({ puzzle, recall: reads === 1 ? oldOffer : newOffer, recall_enabled: true });
+      }
+      return Promise.resolve({ puzzle });
+    });
+    mocks.post.mockRejectedValueOnce(new Error('offline'))
+      .mockImplementationOnce((_url, body) => Promise.resolve({ rated: false, rating_before: 1200,
+        rating_after: 1200, verification: 'self_reported', operation_id: body.operation_id,
+        recall_day: oldOffer.day, recall_counted: true, due_on: '2026-11-14' }));
+
+    mount();
+    fireEvent.click(await screen.findByRole('button', { name: 'Unrated recall' }));
+    await waitFor(() => expect(reads).toBe(1));
+    mocks.studyDay = '2026-11-13';
+    await currentClient.invalidateQueries({ queryKey: ['tactics-next'] });
+    await waitFor(() => expect(reads).toBe(2));
+    fireEvent.click(await screen.findByRole('button', { name: 'train.puzzles.solution' }));
+    await screen.findByRole('alert');
+    expect(mocks.post.mock.calls[0]?.[1]).toMatchObject({ owner_id: 17, recall: oldOffer });
+    await currentClient.invalidateQueries({ queryKey: ['tactics-next'] });
+    await waitFor(() => expect(reads).toBe(3));
+    expect(mocks.post).toHaveBeenCalledTimes(1); // refetch never auto-submits
+    fireEvent.click(screen.getByRole('button', { name: 'Retry saving' }));
+    await waitFor(() => expect(mocks.post).toHaveBeenCalledTimes(2));
+    expect(mocks.post.mock.calls[1]).toEqual(mocks.post.mock.calls[0]);
+    await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
+    expect(screen.getByText(/Unrated recall saved/)).toBeTruthy();
+  });
+
+  it('keeps a daily assignment and in-flight acknowledgment pinned across a midnight refetch, then fetches a fresh day on return', async () => {
+    let dailyReads = 0;
+    let acknowledge!: (data: unknown) => void;
+    mocks.get.mockImplementation((url: string) => {
+      if (url === '/api/tactics/stats') return Promise.resolve(stats);
+      if (url.startsWith('/api/tactics/daily')) {
+        dailyReads++;
+        const day = dailyReads === 1 ? '2026-11-12' : '2026-11-13';
+        return Promise.resolve({ day, puzzle, done: null, streak: 0, timezone: 'UTC' });
+      }
+      return Promise.resolve({ puzzle });
+    });
+    mocks.post.mockImplementation((_url, body) => new Promise(resolve => {
+      acknowledge = data => resolve({ ...data as object, operation_id: body.operation_id,
+        verification: 'self_reported' });
+    }));
+
+    mount(true);
+    fireEvent.click(await screen.findByRole('button', { name: 'train.puzzles.solution' }));
+    await waitFor(() => expect(mocks.post).toHaveBeenCalledTimes(1));
+    expect(mocks.post.mock.calls[0]?.[1]).toMatchObject({ daily: '2026-11-12' });
+    mocks.studyDay = '2026-11-13';
+    await currentClient.invalidateQueries({ queryKey: ['tactics-daily-play'] });
+    await waitFor(() => expect(dailyReads).toBe(2));
+    expect(mocks.post).toHaveBeenCalledTimes(1);
+
+    acknowledge({ rated: true, rating_before: 1200, rating_after: 1142,
+      day: '2026-11-12', daily_counted: false });
+    expect(await screen.findByText(/This study day already has a recorded result/)).toBeTruthy();
+    expect(mocks.post).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getAllByRole('button', { name: 'train.puzzles.daily.more' })[0]!);
+    fireEvent.click(screen.getByRole('link', { name: 'Daily shortcut' }));
+    await waitFor(() => expect(mocks.get.mock.calls.some(([url]) =>
+      typeof url === 'string' && url.includes('/api/tactics/daily?today=2026-11-13'))).toBe(true));
+  });
+
+  it('fetches current daily state on same-day reentry without automatically saving',async()=>{
+    let dailyReads=0;
+    mocks.get.mockImplementation((url:string)=>{
+      if(url==='/api/tactics/stats')return Promise.resolve(stats);
+      if(url.startsWith('/api/tactics/daily')){
+        dailyReads++;
+        return Promise.resolve({day:'2026-11-12',puzzle,done:dailyReads>1?{solved:true}:null,streak:dailyReads>1?1:0});
+      }
+      return Promise.resolve({puzzle});
+    });
+    mount(true);
+    await screen.findByRole('button',{name:'train.puzzles.solution'});
+    expect(dailyReads).toBe(1);
+    fireEvent.click(screen.getAllByRole('button',{name:'train.puzzles.daily.more'})[0]!);
+    await screen.findByRole('button',{name:'Unrated recall'});
+    fireEvent.click(screen.getByRole('link',{name:'Daily shortcut'}));
+    await screen.findByText('train.puzzles.daily.already');
+    expect(dailyReads).toBe(2);
+    expect(mocks.post).not.toHaveBeenCalled();
+  });
   it('loads a fresh recall assignment after a definitive stale rejection rather than resending the old offer',async()=>{
     const offer={day:'2026-12-09',digest:'a'.repeat(64),offer:'b'.repeat(64),cutoff_utc:'2026-12-09 00:00:00'};
     let recallReads=0;

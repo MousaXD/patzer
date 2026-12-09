@@ -65,17 +65,24 @@ export default function TacticsPuzzles({ daily = false, onLeaveDaily }: { daily?
       return { userId: user?.id ?? null, ids: [...new Set([...ids, id])].slice(-100) };
     });
   }
-  useEffect(() => { setAttemptBusy(false); }, [user?.id, daily, theme, run]);
-  // Keep the currently displayed assignment while a tab crosses midnight.
-  // A return to the daily page fetches the account's new study day.
-  const [todayKey] = useState(localDay);
+  // A new visit (even on the same local day) must not reuse the previous
+  // visit's pinned offer or cache key. Account incarnation is part of it.
+  const visitScope=JSON.stringify([user?.id,user?.created_at,daily]);
+  const [visit,setVisit]=useState({scope:visitScope,number:0});
+  const visitNumber=visit.scope===visitScope?visit.number:visit.number+1;
+  if(visit.scope!==visitScope)setVisit({scope:visitScope,number:visitNumber});
+  useEffect(() => { setAttemptBusy(false); }, [visitNumber, theme, run]);
+  // Do not roll over a displayed assignment mid-attempt, but recompute the
+  // browser's day hint when the account changes or daily mode is re-entered.
+  // The server's returned day remains authoritative for any attempt receipt.
+  const todayKey = useMemo(() => localDay(), [visitNumber, run]);
   const { data: stats } = useQuery({
     queryKey: [...STATS_KEY, user?.id],
     enabled: user?.id != null,
     queryFn: () => api.get<Stats>('/api/tactics/stats'),
   });
   const { data: today, isLoading: dailyLoading, isError: dailyError, refetch: retryDaily } = useQuery({
-    queryKey: ['tactics-daily-play', user?.id, todayKey, run],
+    queryKey: ['tactics-daily-play', user?.id, todayKey, run,visitNumber,user?.created_at],
     queryFn: () => api.get<Daily>(`/api/tactics/daily?today=${todayKey}&timezone=${encodeURIComponent(browserStudyTimezone())}`),
     enabled: daily && user?.id != null,
     staleTime: Infinity,
@@ -83,7 +90,7 @@ export default function TacticsPuzzles({ daily = false, onLeaveDaily }: { daily?
     refetchOnWindowFocus: false,
   });
   const { data: next, isLoading, isError, refetch: retryNext } = useQuery({
-    queryKey: ['tactics-next', user?.id, theme, run, skipParam,recallMode],
+    queryKey: ['tactics-next', user?.id, theme, run, skipParam,recallMode,visitNumber,user?.created_at],
     queryFn: () => {
       const search = new URLSearchParams();
       if(recallMode)search.set('recall','1');
@@ -96,37 +103,56 @@ export default function TacticsPuzzles({ daily = false, onLeaveDaily }: { daily?
     gcTime: 0,
     refetchOnWindowFocus: false,
   });
-  const data = daily ? today : next;
+  // A refetch/invalidation can deliver a different day or recall offer for
+  // the *same puzzle id*. Keep the first server assignment for this visible
+  // run, including while a save is in flight; only an explicit reload, mode/
+  // filter switch, account switch or new daily entry replaces the assignment.
+  // This preserves the first operation's offer rather than silently charging
+  // a newer study day after midnight. The server still validates every offer.
+  const dailySlot = useRef<{ key: string; value: Daily | undefined } | null>(null);
+  const dailyIdentity = JSON.stringify([visitScope,visitNumber,todayKey,run]);
+  if (dailySlot.current?.key !== dailyIdentity) dailySlot.current = { key: dailyIdentity, value: today };
+  else if (!dailySlot.current.value?.puzzle && today !== undefined) dailySlot.current.value = today;
+  const assignedToday = dailySlot.current.value;
+
+  const nextSlot = useRef<{ key: string; value: typeof next } | null>(null);
+  const nextIdentity = JSON.stringify([visitScope,visitNumber,theme,run,skipParam,recallMode]);
+  if (nextSlot.current?.key !== nextIdentity) nextSlot.current = { key: nextIdentity, value: next };
+  else if (!nextSlot.current.value?.puzzle && next !== undefined) nextSlot.current.value = next;
+  const assignedNext = nextSlot.current.value;
+
+  const data = daily ? assignedToday : assignedNext;
   const loading = user?.id == null || (daily ? dailyLoading : isLoading);
 
-  if (daily && dailyError) return (
+  if (daily && dailyError && !assignedToday) return (
     <div role="alert" className="card flex flex-col items-center gap-3 p-8 text-center">
       <p className="text-sm text-chesscom-600 dark:text-chesscom-200">{t('train.puzzles.loadError')}</p>
       <button type="button" onClick={() => void retryDaily()} className="btn-primary text-sm">{t('common.retry', { defaultValue: 'Retry' })}</button>
     </div>
   );
 
-  if (daily && today) {
+  if (daily && assignedToday) {
+    const dailyStatus=today?.day===assignedToday.day&&today?.puzzle?.id===assignedToday.puzzle?.id?today:assignedToday;
     return (
       <div className="space-y-3">
         <div className="card flex flex-wrap items-center justify-between gap-2 p-3">
           <div className="text-sm font-semibold text-chesscom-900 dark:text-chesscom-100">{t('train.puzzles.daily.title')}</div>
           <div className="flex items-center gap-3 text-xs text-chesscom-500">
-            {today.streak > 0 && <span className="flex items-center gap-1"><Flame className="h-3.5 w-3.5 text-gold-600" />{t('home.dailyStreak', { count: today.streak })}</span>}
+            {dailyStatus.streak > 0 && <span className="flex items-center gap-1"><Flame className="h-3.5 w-3.5 text-gold-600" />{t('home.dailyStreak', { count: dailyStatus.streak })}</span>}
             <button onClick={onLeaveDaily} className="underline-offset-2 hover:underline">{t('train.puzzles.daily.more')}</button>
           </div>
         </div>
-        {today.timezone&&<p className="px-1 text-xs text-chesscom-500">{t('train.puzzles.studyCalendar',{defaultValue:'Study day {{day}} · {{zone}} (fixed account timezone)',day:today.day,zone:today.timezone})}</p>}
-        {today.done && <div className="px-1 text-xs text-chesscom-500">{t('train.puzzles.daily.already')}</div>}
-        {!today.puzzle && (
+        {assignedToday.timezone&&<p className="px-1 text-xs text-chesscom-500">{t('train.puzzles.studyCalendar',{defaultValue:'Study day {{day}} · {{zone}} (fixed account timezone)',day:assignedToday.day,zone:assignedToday.timezone})}</p>}
+        {dailyStatus.done && <div className="px-1 text-xs text-chesscom-500">{t('train.puzzles.daily.already')}</div>}
+        {!assignedToday.puzzle && (
           <div className="card flex flex-col items-center gap-2 p-10 text-center">
             <Trophy className="h-8 w-8 text-gold-500" />
             <div className="text-base font-semibold">{t('train.puzzles.allDone')}</div>
           </div>
         )}
-        {today.puzzle && (
-          <Puzzle key={`${user?.id}:${today.day}:${today.puzzle.id}-${run}`} puzzle={today.puzzle} stats={stats ?? null} daily={today.day}
-            onNext={() => onLeaveDaily?.()} onLeaveUnsaved={() => { skipUnsaved(today.puzzle!.id); onLeaveDaily?.(); }}
+        {assignedToday.puzzle && (
+          <Puzzle key={`${visitNumber}:${assignedToday.day}:${assignedToday.puzzle.id}-${run}`} puzzle={assignedToday.puzzle} stats={stats ?? null} daily={assignedToday.day}
+            onNext={() => onLeaveDaily?.()} onLeaveUnsaved={() => { skipUnsaved(assignedToday.puzzle!.id); onLeaveDaily?.(); }}
             onReload={() => setRun(r=>r+1)}
             onBusyChange={setAttemptBusy} />
         )}
@@ -145,7 +171,7 @@ export default function TacticsPuzzles({ daily = false, onLeaveDaily }: { daily?
       </div>
 
       {loading && <div role="status" className="card p-10 text-center text-sm text-chesscom-500">{t('common.loading')}</div>}
-      {!daily && isError && (
+      {!daily && isError && !assignedNext && (
         <div role="alert" className="card flex flex-col items-center gap-3 p-8 text-center">
           <p className="text-sm text-chesscom-600 dark:text-chesscom-200">{t('train.puzzles.loadError')}</p>
           <button type="button" onClick={() => void retryNext()} className="btn-primary text-sm">{t('common.retry', { defaultValue: 'Retry' })}</button>
@@ -158,7 +184,7 @@ export default function TacticsPuzzles({ daily = false, onLeaveDaily }: { daily?
             : <Trophy className="h-8 w-8 text-gold-500" aria-hidden="true" />}
           <div className="text-base font-semibold">{skipped.length > 0
             ? t('train.mine.sessionSkippedTitle', { defaultValue: 'No more unskipped puzzles in this session' })
-            : recallMode?next?.recall_enabled?t('train.puzzles.recallEmpty',{defaultValue:'No recall puzzles due in this selection.'}):t('train.puzzles.recallDisabled',{defaultValue:'Enable spaced recall in Settings to review earlier misses.'}):t('train.puzzles.allDone')}</div>
+            : recallMode?assignedNext?.recall_enabled?t('train.puzzles.recallEmpty',{defaultValue:'No recall puzzles due in this selection.'}):t('train.puzzles.recallDisabled',{defaultValue:'Enable spaced recall in Settings to review earlier misses.'}):t('train.puzzles.allDone')}</div>
           {skipped.length > 0 && (
             <>
               <p className="max-w-md text-center text-sm text-chesscom-600 dark:text-chesscom-300">
@@ -176,7 +202,7 @@ export default function TacticsPuzzles({ daily = false, onLeaveDaily }: { daily?
         </div>
       )}
       {data?.puzzle && (
-        <Puzzle key={`${user?.id}:${data.puzzle.id}-${run}`} puzzle={data.puzzle} stats={stats ?? null} recall={recallMode?next?.recall??undefined:undefined}
+        <Puzzle key={`${visitNumber}:${data.puzzle.id}-${run}`} puzzle={data.puzzle} stats={stats ?? null} recall={recallMode?assignedNext?.recall??undefined:undefined}
           onNext={() => setRun((r) => r + 1)}
           onReload={() => setRun(r=>r+1)}
           onLeaveUnsaved={() => { skipUnsaved(data.puzzle!.id); setRun((r) => r + 1); }}

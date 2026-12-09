@@ -62,6 +62,23 @@ const lichessGame = (id:number) => ({
 });
 
 describe('full-history import API', () => {
+  it('keeps private provider error payloads out of worker logs while retaining the durable failure status',async()=>{
+    const {kickHistoryImports}=await import('../src/chess/historyImportJobs.js');
+    await kickHistoryImports();
+    const warn=vi.spyOn(console,'warn').mockImplementation(()=>{});
+    const fake=vi.fn(async()=>{throw Error('fixture-private-provider-payload\nfixture-private-pgn');});
+    vi.stubGlobal('fetch',fake);
+    try{
+      await start('chesscom');await kickHistoryImports();
+      expect(await finished('chesscom')).toMatchObject({state:'error',error:'chesscom_unavailable',imported:0,completed:0});
+      expect(fake).toHaveBeenCalled();
+      const logged=warn.mock.calls.flat().join(' ');
+      expect(logged).toContain('[history-import]');
+      expect(logged).not.toContain('fixture-private-provider-payload');
+      expect(logged).not.toContain('fixture-private-pgn');
+      expect(logged).toContain('chesscom_unavailable');
+    }finally{warn.mockRestore();}
+  });
   it('defers an occupied local Lichess lane without losing the durable job or consuming a failure',async()=>{
     const {streamAllGames}=await import('../src/chess/lichess.js');
     const {kickHistoryImports}=await import('../src/chess/historyImportJobs.js');

@@ -1,0 +1,33 @@
+// Offline structural guard: never triggers a workflow or builds an image.
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+
+const release=readFileSync('.github/workflows/release.yml','utf8');
+const ci=readFileSync('.github/workflows/ci.yml','utf8');
+const releaseJobs=release.split(/^  (?=verify:|regression:|publish:)/m);
+const job=name=>{
+  const fragment=releaseJobs.find(s=>s.startsWith(`${name}:\n`));
+  assert(fragment,`missing ${name} release job`);
+  return fragment;
+};
+const verify=job('verify'),regression=job('regression'),publish=job('publish');
+assert.match(publish,/needs: \[verify, regression\]/);
+for(const [name,body] of [['verify',verify],['regression',regression],['publish',publish]]){
+  assert.match(body,/git rev-parse HEAD\)" = "\$GITHUB_SHA"/,`${name} must check the exact revision`);
+  assert.match(body,/git rev-parse "\$GITHUB_REF\^\{commit\}"/,`${name} must peel the triggering tag to its commit`);
+  assert.match(body,/persist-credentials: false/,`${name} must not retain checkout credentials`);
+}
+for(const command of ['npm run test:e2e','npm run test:resume','npm run test:oidc','npm run test:ui',
+  'npm run test:resume-ui','scripts/verify-review-integration.sh','scripts/test-review-migration.mjs',
+  'integrations/mcp/test.mjs','integrations/mcp/transport.test.mjs'])
+  assert(regression.includes(command),`release regression is missing ${command}`);
+assert.match(regression,/node-version: 22/);
+assert.match(verify,/node: \['20', '22'\]/);
+assert.match(verify,/node scripts\/check-release-contract\.mjs/);
+assert.match(ci,/node scripts\/check-release-contract\.mjs/);
+for(const [name,body] of [['ci',ci],['release',regression]]){
+  assert.match(body,/--save-exact playwright@1\.56\.1/,`${name} browser QA must use the pinned version`);
+  assert.doesNotMatch(body,/--no-fund playwright\s*\n/,`${name} must not float Playwright`);
+}
+assert.match(publish,/push: true/, 'publication must remain explicitly dependent on gated publish job');
+console.log('PASS: exact-head tagged release, regression prerequisite, and pinned browser QA contract');

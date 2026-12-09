@@ -32,6 +32,9 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Check release prerequisites
+        run: node scripts/check-release-contract.mjs
+
       - name: Typecheck (server + web + tests)
         run: npm run typecheck
 
@@ -72,7 +75,7 @@ jobs:
       # binary from node_modules, so it goes into its own prefix and is linked in.
       - name: Install playwright + Chromium
         run: |
-          npm install --prefix "$RUNNER_TEMP/pw" --no-audit --no-fund playwright
+          npm install --prefix "$RUNNER_TEMP/pw" --no-audit --no-fund --save-exact playwright@1.56.1
           ln -sfn "$RUNNER_TEMP/pw/node_modules/playwright" node_modules/playwright
           "$RUNNER_TEMP/pw/node_modules/.bin/playwright" install --with-deps chromium
 
