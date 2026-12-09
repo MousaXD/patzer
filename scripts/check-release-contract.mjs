@@ -100,7 +100,7 @@ console.log('PASS: non-publishing CI image identity and disposable-volume smoke 
 const marathonImage=marathon.split(/^  image:\n/m)[1];
 assert(marathonImage,'Marathon image job missing');
 assert.match(marathon,/branches: \[marathon\/audits-20261208\]/);
-for(const path of ['Dockerfile','.dockerignore','docker-compose*.yml','scripts/check-compose-contract.mjs','scripts/check-docker-image.sh','scripts/docker-runtime-probe.mjs'])
+for(const path of ['Dockerfile','.dockerignore','docker-compose*.yml','scripts/check-compose-contract.mjs','scripts/check-docker-image.sh','scripts/docker-runtime-probe.mjs','scripts/check-docker-offline-learning.sh','scripts/docker-offline-learning-probe.mjs'])
   assert(marathon.includes("'"+path+"'"),'Marathon image changes must trigger verification: '+path);
 assert.match(marathonImage,/platform: \[linux\/amd64\]/);
 assert.doesNotMatch(marathonImage,/linux\/arm64|docker\/setup-qemu-action/);
@@ -115,3 +115,13 @@ assert.match(marathonImage,/\.Os\}\}\/\{\{\.Architecture/);
 assert.match(marathonImage,/bash scripts\/check-docker-image\.sh "\$image"/);
 assert.doesNotMatch(marathonImage,/push: true|docker\/login-action|secrets\./);
 console.log('PASS: exact-branch non-publishing AMD64-only candidate image contract');
+
+// No-model journey uses the same locally built immutable image and disposable network-none runtime.
+assert.match(marathonImage,/bash scripts\/check-docker-offline-learning\.sh "\$image"/);
+assert.match(ciDocker,/bash scripts\/check-docker-offline-learning\.sh /);
+const offlineProbe=readFileSync('scripts/check-docker-offline-learning.sh','utf8');
+assert.match(offlineProbe,/--pull never --network none --restart no/);
+assert.match(offlineProbe,/--env ENGINE_BACKEND=local/);
+assert.match(offlineProbe,/docker exec -i "\$id" node --input-type=module - < "\$probe"/);
+assert.doesNotMatch(offlineProbe,/--privileged|--volumes-from|--publish|docker pull|docker push/);
+console.log('PASS: bounded offline no-model image journey contract');

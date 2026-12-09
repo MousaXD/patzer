@@ -18,6 +18,8 @@ on:
       - 'scripts/check-compose-contract.mjs'
       - 'scripts/check-docker-image.sh'
       - 'scripts/docker-runtime-probe.mjs'
+      - 'scripts/check-docker-offline-learning.sh'
+      - 'scripts/docker-offline-learning-probe.mjs'
       - 'scripts/check-release-contract.mjs'
 permissions:
   contents: read
@@ -126,3 +128,4 @@ jobs:
           test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")" = "$GITHUB_SHA"
           test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")" = "${{ matrix.platform }}"
           bash scripts/check-docker-image.sh "$image"
+          bash scripts/check-docker-offline-learning.sh "$image"

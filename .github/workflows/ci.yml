@@ -147,3 +147,5 @@ jobs:
         run: node scripts/check-compose-contract.mjs
       - name: Fresh and reused-volume image smoke
         run: bash scripts/check-docker-image.sh "$(docker image inspect --format '{{.Id}}' patzer:ci)"
+      - name: Offline learning on the exact candidate
+        run: bash scripts/check-docker-offline-learning.sh "$(docker image inspect --format '{{.Id}}' patzer:ci)"
