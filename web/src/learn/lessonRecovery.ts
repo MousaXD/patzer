@@ -1,5 +1,6 @@
 // Only the dispatched head is retained. Unsent queued steps are not a
 // durable claim. Stored input is never auto-submitted and contains no cookie.
+import {clearDispatchedAttempt,retainDispatchedAttempt,restoreDispatchedAttempts} from '../lib/dispatchedAttemptRecovery';
 export type LessonResult={stars:number}|{step:number;flawed:number};
 export type LessonCommand=LessonResult&{owner_id:number;revision:number;operation_id:string};
 export type LessonScope={owner:number;incarnation:string;lesson:string};
@@ -14,7 +15,7 @@ export function validLessonCommand(value:unknown,scope:LessonScope):value is Les
   return keys==='operation_id,owner_id,revision,stars'?integer(d.stars,1,3):
     keys==='flawed,operation_id,owner_id,revision,step'&&integer(d.step,0,60)&&integer(d.flawed,0,d.step as number);
 }
-export function restoreLessonCommand(scope:LessonScope|null):LessonCommand|null{
+function restoreSessionLessonCommand(scope:LessonScope|null):LessonCommand|null{
   if(!scope)return null;
   try{
     const raw=sessionStorage.getItem(slot(scope));
@@ -24,16 +25,22 @@ export function restoreLessonCommand(scope:LessonScope|null):LessonCommand|null{
       validLessonCommand(data.command,scope)?data.command:null;
   }catch{return null;}
 }
+const durableScope=(scope:LessonScope)=>({owner:scope.owner,incarnation:scope.incarnation,subject:scope.lesson});
+export function restoreLessonCommand(scope:LessonScope|null):LessonCommand|null{
+  if(!scope)return null;
+  return restoreDispatchedAttempts('lesson',durableScope(scope),(value):value is LessonCommand=>validLessonCommand(value,scope),1024)[0]??restoreSessionLessonCommand(scope);
+}
 export function retainLessonCommand(scope:LessonScope|null,command:LessonCommand):boolean{
   if(!scope||!validLessonCommand(command,scope))return false;
   try{
     sessionStorage.setItem(slot(scope),JSON.stringify({scope,command}));
-    return true;
-  }catch{return false;}
+  }catch{/* preserve best-effort same-tab fallback */}
+  return retainDispatchedAttempt('lesson',durableScope(scope),command,(value):value is LessonCommand=>validLessonCommand(value,scope),1024);
 }
 export function clearLessonCommand(scope:LessonScope|null,command:LessonCommand){
   if(!scope)return;
+  clearDispatchedAttempt('lesson',durableScope(scope),command);
   try{
-    if(restoreLessonCommand(scope)?.operation_id===command.operation_id)sessionStorage.removeItem(slot(scope));
+    if(JSON.stringify(restoreSessionLessonCommand(scope))===JSON.stringify(command))sessionStorage.removeItem(slot(scope));
   }catch{/* storage unavailable; no promise of reload recovery */}
 }

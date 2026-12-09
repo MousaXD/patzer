@@ -6,8 +6,8 @@
  * A separate key per operation preserves concurrent tabs' unconfirmed saves.
  */
 
-export type DispatchedScope={owner:number;incarnation:string};
-export type DispatchedKind='personal'|'tactics';
+export type DispatchedScope={owner:number;incarnation:string;subject?:string};
+export type DispatchedKind='personal'|'tactics'|'lesson';
 type Operation={owner_id:number;operation_id:string};
 const OPERATION=/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const MAX_OPERATIONS=32;
@@ -15,10 +15,11 @@ const MAX_KEYS_TO_SCAN=4096;
 
 function validScope(scope:DispatchedScope|null):scope is DispatchedScope{
   return !!scope&&Number.isSafeInteger(scope.owner)&&scope.owner>0&&
-    typeof scope.incarnation==='string'&&scope.incarnation.length>0&&scope.incarnation.length<=128;
+    typeof scope.incarnation==='string'&&scope.incarnation.length>0&&scope.incarnation.length<=128&&
+    (scope.subject===undefined||(typeof scope.subject==='string'&&scope.subject.length>0&&scope.subject.length<=128));
 }
 const prefix=(kind:DispatchedKind,scope:DispatchedScope)=>
-  `patzer.${kind}.pending.v2:`+JSON.stringify([scope.owner,scope.incarnation])+':';
+  `patzer.${kind}.pending.v2:`+JSON.stringify(scope.subject===undefined?[scope.owner,scope.incarnation]:[scope.owner,scope.incarnation,scope.subject])+':';
 const slot=(kind:DispatchedKind,scope:DispatchedScope,command:Operation)=>prefix(kind,scope)+command.operation_id;
 const validOperation=(scope:DispatchedScope,command:Operation)=>
   command.owner_id===scope.owner&&typeof command.operation_id==='string'&&OPERATION.test(command.operation_id);
@@ -61,7 +62,7 @@ export function restoreDispatchedAttempts<T extends Operation>(
       try{value=JSON.parse(raw);}catch{continue;}
       if(!value||typeof value!=='object'||Array.isArray(value))continue;
       const {scope:s,command}=value as {scope?:DispatchedScope;command?:unknown};
-      if(s?.owner!==scope.owner||s.incarnation!==scope.incarnation||
+      if(s?.owner!==scope.owner||s.incarnation!==scope.incarnation||s.subject!==scope.subject||
         !validate(command,scope)||!validOperation(scope,command)||key!==slot(kind,scope,command))continue;
       found.push(command);
     }

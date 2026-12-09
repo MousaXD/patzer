@@ -84,7 +84,7 @@ function ack(body:{owner_id:number;operation_id:string;revision:number;stars?:nu
 }
 const accept=async(_url:string,body:Parameters<typeof ack>[0])=>ack(body);
 const finishBody={owner_id:17,revision:0,operation_id:expect.any(String),stars:3};
-afterEach(() => { cleanup();sessionStorage.clear(); mocks.post.mockReset();mocks.get.mockReset();mocks.owner=17; });
+afterEach(() => { cleanup();sessionStorage.clear();localStorage.clear(); mocks.post.mockReset();mocks.get.mockReset();mocks.owner=17; });
 
 describe('LessonPlayer saved progress', () => {
   it('does not acknowledge a mismatched lesson receipt and retries the same owner-bound command', async()=>{
@@ -108,6 +108,8 @@ describe('LessonPlayer saved progress', () => {
     await screen.findByRole('alert');
     const command=mocks.post.mock.calls[0]![1];
     original.unmount();
+    // A genuinely new tab has no previous session storage.
+    sessionStorage.clear();
     const recovered=mount();
     const retry=await screen.findByRole('button',{name:'Retry saving'});
     expect(mocks.post).toHaveBeenCalledTimes(1);
@@ -278,9 +280,11 @@ describe('LessonPlayer saved progress', () => {
     expect(router.state.location.search).toBe('?lesson=board');
     expect(onOpenLesson).toHaveBeenCalledExactlyOnceWith('rook'); // attempted, but blocked
     saved();
-    await waitFor(() => expect(router.state.location.search).toBe('?lesson=rook'));
+    await waitFor(() => {
+      expect(router.state.location.search).toBe('?lesson=rook');
+      expect(screen.queryByRole('alertdialog')).toBeNull();
+    });
     expect(onOpenLesson).toHaveBeenCalledTimes(1);
-    expect(screen.queryByRole('alertdialog')).toBeNull();
   });
 
   it('lets a player retry a failed result before leaving the course, or cancel with Escape', async () => {

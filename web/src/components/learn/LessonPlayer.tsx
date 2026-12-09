@@ -371,12 +371,15 @@ export default function LessonPlayer({ refInfo, resume, revision=0, totalStars, 
         throw Error('invalid_progress');
       if(pending)clearLessonCommand(scope,pending);
       queue?.dispose();dispatched.current=null;
-      setRecovered(null);setVolatile(false);setConfirmed(retryRecovered);
+      // Another tab may have independently dispatched a command for this
+      // lesson. Resolve one operation at a time; never overwrite or rebase it.
+      const remaining=restoreLessonCommand(scope);
+      setRecovered(remaining);setVolatile(false);setConfirmed(retryRecovered);
       progressRevision.current=r;
       const index=row&&row.step<steps.length?row.step:0;
       setIndex(index);setFlawed(index?row!.flawed:0);setResumed(index>0);setSolved(null);setFinished(null);setGained(null);setRun(n=>n+1);
       if(blocker.state==='blocked')blocker.reset();
-      setQueueGeneration(n=>n+1);setSaveError('');setSaveStatus('idle');
+      setQueueGeneration(n=>n+1);setSaveError('');setSaveStatus(remaining?'error':'idle');
       void qc.invalidateQueries({queryKey:[...LEARN_QUERY_KEY,owner]});
     }catch(error){
       if(stillOwner()&&queue===savesRef.current){
@@ -508,7 +511,10 @@ export default function LessonPlayer({ refInfo, resume, revision=0, totalStars, 
     {confirmed&&<p role="status" className="mx-auto mb-3 max-w-[980px] text-sm">{t('learn.recoveryConfirmed',{defaultValue:'Previous save confirmed. Current lesson progress loaded.'})}</p>}
     {volatile&&saveStatus!=='idle'&&<p className="mx-auto mb-3 max-w-[980px] text-sm">{t('learn.recoveryVolatile',{defaultValue:'Browser storage is unavailable; this retry is retained only while the lesson remains open.'})}</p>}
   </>;
-  const leaveDialog = blocker.state === 'blocked' && (
+  // The router may publish its new location before React has committed its
+  // blocker transition. Once the exact save is acknowledged, there is no
+  // longer an unsaved-exit decision to present, even during that transition.
+  const leaveDialog = saveStatus !== 'idle' && blocker.state === 'blocked' && (
     <div role="presentation" className="fixed inset-0 z-[70] flex items-center justify-center bg-black/55 p-4" onClick={() => blocker.reset()}>
       <div role="alertdialog" aria-modal="true" aria-labelledby="lesson-leave-title" aria-describedby="lesson-leave-desc"
         className="card w-full max-w-md space-y-3 p-5 shadow-lift sm:p-6"
