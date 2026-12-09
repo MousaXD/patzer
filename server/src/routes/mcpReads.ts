@@ -3,7 +3,7 @@ import { Hono } from 'hono';
 import { readGrantUser } from '../mcp/grants.js';
 import { computeProgress,type GoalRow } from '../chess/goals.js';
 import { lifetimeInsights } from './insightsV2.js';
-import { cohortInsights,parseCohort } from '../chess/insightsCohort.js';
+import { cohortInsights,parseCohort,cohortSelection } from '../chess/insightsCohort.js';
 import { personalPracticeStats,blindPracticePrompt,revealBlindPractice } from './train.js';
 import { studyCalendar } from '../chess/studyCalendar.js';
 import { studyDay,dailyDone,dailyStreak,statsOf } from '../chess/tactics.js';
@@ -13,6 +13,7 @@ import { requireAuth } from '../auth/middleware.js';
 import { admitStoredAnalysis } from '../chess/analysisSource.js';
 import type { StoredAnalysisRow } from '../chess/analysisSource.js';
 import type { AnalysisGameSource } from '../chess/analysisSource.js';
+import { parseGamePage,gamePageCursor,gamePageBefore } from '../mcp/gamePage.js';
 import { completedReplay as replay, loadBoundedGame } from '../mcp/completedGame.js';
 import { MAX_ANALYSIS_JSON, MAX_ENGINE_PROVENANCE_JSON } from '../chess/analysisEvidence.js';
 
@@ -94,27 +95,38 @@ router.get('/learning',c=>{
   })();
 });
 
-router.get('/games', (c) => {
-  const raw = c.req.query('limit') ?? '20';
-  const limit = safeId(raw);
-  if (limit === null || limit > 100) return c.json({ error: 'invalid_input' }, 400);
-  // Bound replay work as well as output. Invalid rows within the scan window
-  // are omitted, not replaced with unverified game metadata.
-  const rows = db.prepare(`SELECT id, pgn, start_fen, user_color, result, source_revision, analysis_epoch,
-      opponent_rating_before, user_rd_before, source, end_time IS NOT NULL AS finalized FROM games
-      WHERE user_id = ? AND result IN ('win','loss','draw')
-        AND length(CAST(pgn AS BLOB)) <= 256000
-        AND (start_fen IS NULL OR length(CAST(start_fen AS BLOB)) <= 128)
-        ORDER BY id DESC LIMIT ?`)
-    .all(c.get('user').id, limit + 1) as (AnalysisGameSource & { analysis_epoch:number; id: number; source: string; finalized: number })[];
-  const games = rows.slice(0, limit).flatMap(row => {
-    const game = replay(row);
-    return game ? [{ id: row.id, result: row.result, player_color: game.player_color,
-      total_plies: game.total_plies, source_revision: row.source_revision }] : [];
+router.get('/games', (c) => db.transaction(() => {
+  const owner=c.get('user').id;
+  const query=parseGamePage(new URL(c.req.url).searchParams);
+  if(!query)return c.json({error:'invalid_input'},400);
+  const {limit,filter,cursor}=query;
+  const before=cursor?gamePageBefore(owner,filter,cursor):null;
+  if(cursor&&before===null)return c.json({error:'invalid_cursor'},400);
+  const selection=cohortSelection(owner,filter);
+  const clauses=[selection.where,"g.result IN ('win','loss','draw')",
+    'length(CAST(g.pgn AS BLOB)) <= 256000',
+    '(g.start_fen IS NULL OR length(CAST(g.start_fen AS BLOB)) <= 128)'];
+  const values=selection.values;
+  if(filter.result){clauses.push('g.result=?');values.push(filter.result);}
+  if(before!==null){clauses.push('g.id<?');values.push(before);}
+  // Advance over the candidate window, not only the rows that replay.
+  // A page of entirely invalid rows still permits progress to older games.
+  const rows=db.prepare(`SELECT g.id,g.pgn,g.start_fen,g.user_color,g.result,g.source_revision,g.analysis_epoch,
+      g.opponent_rating_before,g.user_rd_before,g.source,g.end_time IS NOT NULL AS finalized FROM games g
+      WHERE ${clauses.join(' AND ')} ORDER BY g.id DESC LIMIT ?`)
+    .all(...values,limit+1) as (AnalysisGameSource & {analysis_epoch:number;id:number;source:string;finalized:number})[];
+  const window=rows.slice(0,limit);
+  const games=window.flatMap(row=>{
+    const game=replay(row);
+    return game?[{id:row.id,result:row.result,player_color:game.player_color,
+      total_plies:game.total_plies,source_revision:row.source_revision}]:[];
   });
-  return c.json({ ...envelope, games, limit, has_more: rows.length > limit,
-    omitted_in_window: Math.min(rows.length, limit) - games.length });
-});
+  const hasMore=rows.length>limit;
+  return c.json({...envelope,games,limit,has_more:hasMore,
+    omitted_in_window:window.length-games.length,
+    next_cursor:hasMore&&window.length?gamePageCursor(owner,filter,window.at(-1)!.id):null,
+    order:'saved_id_desc',filter_basis:'stored_metadata_and_verified_completed_replay'});
+})());
 
 function project(id: number, owner: number) {
   const snapshot = db.transaction(() => {

@@ -357,6 +357,75 @@ describe('local revocable MCP read grant', () => {
     expect((await req('/api/mcp-read/games/11', 'GET', bearer(grant))).status).toBe(401);
   });
 
+  it('paginates filtered completed games through invalid windows with owner-bound cursors and no writes',async()=>{
+    const ins=db.prepare("INSERT INTO games(id,user_id,source,pgn,white,black,result,user_color,end_time,time_class) VALUES(?,?,?,?,?,?,?,?,?,?)");
+    const add=(id:number,owner=1,pgn='1. e4 e5 1-0',source='chesscom',end='2026-11-05T12:00:00Z',result='win')=>
+      ins.run(id,owner,source,pgn,'Private owner','Opponent',result,'white',end,'blitz');
+    add(101);add(102,1,'1. e4 *');add(103,1,'broken pgn');add(104);
+    add(105,2);add(106,1,'1. e4 e5 1-0','lichess');
+    add(107,1,'1. e4 e5 1-0','chesscom','2026-12-01T00:00:00Z');
+    add(108,1,'1. e4 e5 1-0','chesscom','2026-11-05T12:00:00Z','loss');
+    const grant=await issue(),other=await issue(otherCookie);
+    const filter='source=chesscom&opponent=OPPONENT&time_class=blitz&player_color=white&from_utc=2026-11-01&until_utc=2026-12-01&result=win';
+    const path='/api/mcp-read/games?'+filter+'&limit=1';
+    try{
+      const before=db.prepare('SELECT * FROM games ORDER BY id').all();
+      const first=await (await req(path,'GET',bearer(grant))).json() as {games:{id:number}[];next_cursor:string;has_more:boolean};
+      expect(first).toMatchObject({games:[{id:104}],has_more:true,omitted_in_window:0});
+      expect(first.next_cursor).toMatch(/^[A-Za-z0-9_-]+\.[a-f0-9]{64}$/);
+      expect(await (await req(path,'GET',{Cookie:ownerCookie})).json()).toEqual(first);
+      expect(db.prepare('SELECT * FROM games ORDER BY id').all()).toEqual(before);
+      for(const headers of [bearer(grant),{Cookie:ownerCookie}]){
+        expect((await req(path+'&cursor='+first.next_cursor.slice(0,-1)+(first.next_cursor.endsWith('a')?'b':'a'),'GET',headers)).status).toBe(400);
+        expect((await req(path.replace('result=win','result=draw')+'&cursor='+first.next_cursor,'GET',headers)).status).toBe(400);
+        for(const bad of ['&limit=2','&owner_id=2','&source=lichess','&cursor=bad','&extra=1'])expect((await req(path+bad,'GET',headers)).status).toBe(400);
+      }
+      expect((await req(path+'&cursor='+first.next_cursor,'GET',bearer(other))).status).toBe(400);
+      expect((await req(path+'&cursor='+first.next_cursor,'GET',{Cookie:otherCookie})).status).toBe(400);
+      add(109); // newer insertion must not appear in an existing descending walk
+      const empty=await (await req(path.replace('limit=1','limit=2')+'&cursor='+first.next_cursor,'GET',bearer(grant))).json() as {games:unknown[];next_cursor:string;has_more:boolean};
+      expect(empty).toMatchObject({games:[],has_more:true,omitted_in_window:2});
+      const last=await (await req(path+'&cursor='+empty.next_cursor,'GET',bearer(grant))).json();
+      expect(last).toMatchObject({games:[{id:101}],has_more:false,next_cursor:null,omitted_in_window:0});
+      expect(JSON.stringify([first,empty,last])).not.toContain('Private owner');
+      expect(JSON.stringify([first,empty,last])).not.toContain('Opponent');
+      const fresh=await (await req(path,'GET',bearer(grant))).json();
+      expect(fresh).toMatchObject({games:[{id:109}]});
+    }finally{
+      db.prepare('DELETE FROM games WHERE id BETWEEN 101 AND 109').run();
+      for(const [g,cookie] of [[grant,ownerCookie],[other,otherCookie]] as const)await req('/api/mcp-grants/'+g.id,'DELETE',{Cookie:cookie});
+    }
+  });
+
+  it('walks a 1000-candidate synthetic library in bounded windows without dropping older valid games',async()=>{
+    const insert=db.prepare("INSERT INTO games(id,user_id,source,pgn,result,user_color) VALUES(?,?, 'lichess',?,'win','white')");
+    db.transaction(()=>{
+      for(let i=0;i<1000;i++)insert.run(10000+i,1,i>=400&&i<500?'1. e4 *':'1. e4 e5 1-0');
+      for(let i=0;i<20;i++)insert.run(11000+i,2,'1. e4 e5 1-0');
+    })();
+    const grant=await issue();
+    try{
+      let cursor:string|null=null;const ids:number[]=[];let pages=0,omitted=0;
+      const before=db.prepare('SELECT COUNT(*) AS n FROM games').get();
+      do{
+        const r=await req('/api/mcp-read/games?source=lichess&limit=100'+(cursor?'&cursor='+cursor:''),'GET',bearer(grant));
+        expect(r.status).toBe(200);
+        const page=await r.json() as {games:{id:number}[];omitted_in_window:number;next_cursor:string|null;has_more:boolean};
+        expect(page.games.length+page.omitted_in_window).toBe(100);
+        expect(page.has_more).toBe(page.next_cursor!==null);
+        ids.push(...page.games.map(g=>g.id));omitted+=page.omitted_in_window;
+        cursor=page.next_cursor;pages++;
+        expect(pages).toBeLessThanOrEqual(10);
+      }while(cursor);
+      expect(pages).toBe(10);expect(omitted).toBe(100);
+      expect(ids).toEqual(Array.from({length:1000},(_,i)=>10999-i).filter(id=>id<10400||id>=10500));
+      expect(db.prepare('SELECT COUNT(*) AS n FROM games').get()).toEqual(before);
+    }finally{
+      db.prepare('DELETE FROM games WHERE id BETWEEN 10000 AND 11019').run();
+      await req('/api/mcp-grants/'+grant.id,'DELETE',{Cookie:ownerCookie});
+    }
+  });
+
   it('projects only completed owner games, omits hostile strings and admits current evidence only', async () => {
     const pgn = '[Event "HOSTILE_HEADER"]\n[Result "1-0"]\n\n1. e4 {HOSTILE_COMMENT} e5 1-0';
     db.prepare(`INSERT INTO games (id,user_id,source,pgn,white,black,result,user_color,notes)

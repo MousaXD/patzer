@@ -76,7 +76,7 @@ const defs = [
   { name:'get_practice_prompt',description:'Read a blind position from an explicitly selected owned completed game and current saved exercise. No answer, evaluation, notes, new analysis or practice credit. Requires learning opt-in; use get_practice_reveal only after the learner explicitly requests the answer.',inputSchema:{type:'object',properties:{game_id:{type:'integer',minimum:1,maximum:2147483647},ply:{type:'integer',minimum:1,maximum:2048},source_revision:{type:'integer',minimum:0,maximum:Number.MAX_SAFE_INTEGER},analysis_generation:{type:'integer',minimum:1,maximum:Number.MAX_SAFE_INTEGER},analysis_epoch:{type:'integer',minimum:1,maximum:Number.MAX_SAFE_INTEGER}},required:['game_id','ply','source_revision','analysis_generation','analysis_epoch'],additionalProperties:false}},
   {name:'get_practice_reveal',description:'After the learner explicitly requests the answer, reveal the saved solution for the exact current blind exercise reference. Optional reported UCI move is compared to the saved root or legal mate, not independently graded. No engine work, attempt writes or practice credit. Requires learning consent.',inputSchema:{type:'object',properties:{game_id:{type:'integer',minimum:1,maximum:2147483647},ply:{type:'integer',minimum:1,maximum:2048},source_revision:{type:'integer',minimum:0,maximum:Number.MAX_SAFE_INTEGER},analysis_generation:{type:'integer',minimum:1,maximum:Number.MAX_SAFE_INTEGER},analysis_epoch:{type:'integer',minimum:1,maximum:Number.MAX_SAFE_INTEGER},exercise_ref:{type:'string',pattern:'^[a-f0-9]{64}$'},confirm_reveal:{type:'boolean',const:true},answer_uci:{type:'string',pattern:'^[a-h][1-8][a-h][1-8][qrbn]?$'}},required:['game_id','ply','source_revision','analysis_generation','analysis_epoch','exercise_ref','confirm_reveal'],additionalProperties:false}},
   { name: 'get_learning_summary', description: 'Read bounded owner learning aggregates and current admitted evidence. Requires explicit learning grant consent; no game positions, notes or new analysis.', inputSchema: { type: 'object', properties: {}, additionalProperties: false } },
-  { name: 'list_games', description: 'List a bounded recent window of your completed saved games. Read only; invalid records may be omitted.', inputSchema: { type: 'object', properties: { limit: { type: 'integer', minimum: 1, maximum: 100, description: 'Maximum recent candidates to scan' } }, additionalProperties: false } },
+  { name: 'list_games', description: 'List a bounded page of your completed saved games in descending saved-ID order. Filters use stored metadata; only legal completed replay is returned. Follow next_cursor even if games is empty. Keep filters unchanged between pages. No analysis or writes.', inputSchema: { type: 'object', properties: { ...cohortProperties, result:{type:'string',enum:['win','loss','draw']}, cursor:{type:'string',pattern:'^[A-Za-z0-9_-]{5,100}\\.[a-f0-9]{64}$'}, limit: { type: 'integer', minimum: 1, maximum: 100, description: 'Maximum candidates to replay per page' } }, additionalProperties: false } },
   { name: 'get_game', description: 'Retrieve bounded replay and current validated evidence for a completed saved game. No notes or PGN comments.', inputSchema: { type: 'object', properties: { game_id: { type: 'integer', minimum: 1, maximum: 2147483647 } }, required: ['game_id'], additionalProperties: false } },
   { name: 'analyze_game', description: 'Run or retrieve Stockfish analysis for a saved game. Can use significant CPU. Legacy forced refresh requires separate explicit confirmation.', inputSchema: { type: 'object', properties: { game_id: { type: 'integer', minimum: 1, maximum: 2147483647 }, depth: { type: 'integer', minimum: 8, maximum: 22, default: 16 }, force: { type: 'boolean', default: false }, confirm_force: { type: 'boolean', description: 'Explicit confirmation of a legacy forced refresh; not available to scoped grants' } }, required: ['game_id'], additionalProperties: false } },
   { name: 'analyze_position', description: 'Analyze a FEN for independent study or post-game review only; never during competitive play. Declare purpose explicitly.', inputSchema: { type: 'object', properties: { fen: { type: 'string', minLength: 10, maxLength: 128 }, purpose: { type: 'string', enum: ['study','post_game'] }, depth: { type: 'integer', minimum: 8, maximum: 22, default: 16 }, lines: { type: 'integer', minimum: 1, maximum: 5, default: 3 } }, required: ['fen','purpose'], additionalProperties: false } },
@@ -120,8 +120,9 @@ function checkArgs(n, a) {
     if(a.confirm_reveal!==true||typeof a.exercise_ref!=='string'||!/^[a-f0-9]{64}$/.test(a.exercise_ref))fail('Explicit reveal confirmation and exercise reference required');
     if(a.answer_uci!==undefined&&(typeof a.answer_uci!=='string'||!/^[a-h][1-8][a-h][1-8][qrbn]?$/.test(a.answer_uci)))fail('Invalid reported move');
   }
-  if(n==='get_game_cohort'){
+  if(n==='get_game_cohort'||n==='list_games'){
     for(const [key,value] of Object.entries(a)){
+      if(n==='list_games'&&['limit','cursor','result'].includes(key))continue;
       const rule=cohortProperties[key];
       if(rule.enum&&!rule.enum.includes(value))fail('Invalid cohort '+key);
       if(rule.type==='string'&&typeof value!=='string')fail('Invalid cohort '+key);
@@ -136,7 +137,11 @@ function checkArgs(n, a) {
     if(a.opponent_user_id&&a.source!=='pvp')fail('Local opponent requires pvp source');
     if(a.from_utc&&a.until_utc&&a.from_utc>=a.until_utc)fail('UTC date range is empty or reversed');
   }
-  if (n==='list_games') {if(a.limit!==undefined) integer(a.limit,'limit',1,100); }
+  if(n==='list_games'){
+    if(a.limit!==undefined)integer(a.limit,'limit',1,100);
+    if(a.result!==undefined&&!['win','loss','draw'].includes(a.result))fail('Invalid result');
+    if(a.cursor!==undefined&&(typeof a.cursor!=='string'||!/^[A-Za-z0-9_-]{5,100}\.[a-f0-9]{64}$/.test(a.cursor)))fail('Invalid cursor');
+  }
 }
 function revoke(message) {
   revoked = true;
@@ -222,7 +227,7 @@ async function callTool(n,a,signal) {
     case 'get_practice_prompt': return forward('/api/mcp-read/learning?'+new URLSearchParams({practice_game_id:String(gameId(a)),practice_ply:String(a.ply),source_revision:String(a.source_revision),analysis_generation:String(a.analysis_generation),analysis_epoch:String(a.analysis_epoch)}));
     case 'get_practice_reveal': return forward('/api/mcp-read/learning?'+new URLSearchParams({practice_game_id:String(gameId(a)),practice_ply:String(a.ply),source_revision:String(a.source_revision),analysis_generation:String(a.analysis_generation),analysis_epoch:String(a.analysis_epoch),practice_reveal:'1',exercise_ref:a.exercise_ref,...(a.answer_uci===undefined?{}:{answer_uci:a.answer_uci})}));
     case 'get_learning_summary': return forward('/api/mcp-read/learning');
-    case 'list_games': { const p=new URLSearchParams();if(a.limit!==undefined)p.set('limit',String(a.limit));return forward(`/api/mcp-read/games${p.size?'?'+p:''}`); }
+    case 'list_games': { const p=new URLSearchParams(a);return forward(`/api/mcp-read/games${p.size?'?'+p:''}`); }
     case 'get_game': return forward(`/api/mcp-read/games/${gameId(a)}`);
     case 'get_game_review': return forward(`/api/mcp-read/games/${gameId(a)}/review`);
     case 'generate_game_review': return forward(`/api/games/${gameId(a)}/review`,'POST',{});

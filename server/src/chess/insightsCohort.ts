@@ -54,7 +54,7 @@ const recognizedEco="g.eco GLOB '[A-E][0-9][0-9]'";
 const recognizedOpponent=`((g.source IN ('chesscom','lichess') AND length(trim(${actorName})) BETWEEN 2 AND 40 AND trim(${actorName}) NOT GLOB '*[^A-Za-z0-9_-]*') OR (g.source='pvp' AND g.opponent_user_id IS NOT NULL))`;
 const knownResult="g.result IN ('win','draw','loss')";
 const eligible='g.start_fen IS NULL';
-function selection(owner:number,filter:CohortFilter){
+export function cohortSelection(owner:number,filter:CohortFilter){
   const clauses=['g.user_id=?'];const values:(string|number)[]=[owner];
   const eq=(column:string,value:string|number|undefined)=>{if(value!==undefined){clauses.push(column+'=?');values.push(value);}};
   eq('g.source',filter.source);eq("COALESCE(NULLIF(g.time_class,''),'other')",filter.time_class);
@@ -69,7 +69,7 @@ function selection(owner:number,filter:CohortFilter){
 // These are metadata counts, not a claim that every recorded PGN is legal or
 // that a stored ECO is independently corroborated. Never infer unknown actors.
 export function cohortPopulation(owner:number,filter:CohortFilter={}){
-  const {where,values}=selection(owner,filter);
+  const {where,values}=cohortSelection(owner,filter);
   return db.prepare(`SELECT COUNT(*) AS saved_total,
     COUNT(CASE WHEN ${eligible} THEN 1 END) AS no_recorded_custom_start,
     COUNT(CASE WHEN ${eligible} AND ${knownResult} THEN 1 END) AS known_result,
@@ -106,7 +106,7 @@ export function cohortRates(population:ReturnType<typeof cohortPopulation>,measu
 export function cohortInsights(owner:number,filter:CohortFilter){
   return db.transaction(()=>{
     const population=cohortPopulation(owner,filter);
-    const {where,values}=selection(owner,filter);
+    const {where,values}=cohortSelection(owner,filter);
     const rows=db.prepare(`SELECT ${USER_ANALYSIS_COLUMNS} FROM games g JOIN analyses a ON a.game_id=g.id
       WHERE ${where} AND ${eligible} AND (${CURRENT_USER_EVIDENCE_SQL}) ORDER BY g.end_time DESC,g.id DESC`).iterate(...values) as IterableIterator<UserAnalysisRow>;
     let admitted=0,measured=0,accuracySum=0,evaluatedActorMoves=0;

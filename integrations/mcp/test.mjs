@@ -36,6 +36,7 @@ const mock=http.createServer(async(req,res)=>{
   if(req.url==='/api/mcp-read/learning?practice_game_id=42&practice_ply=3&source_revision=0&analysis_generation=1&analysis_epoch=1'&&learningConsent&&req.headers.authorization){res.setHeader('content-type','application/json');res.end('{"scope":"blind_saved_position"}');return;}
   if(req.url==='/api/mcp-read/learning?practice_game_id=42&practice_ply=3&source_revision=0&analysis_generation=1&analysis_epoch=1&practice_reveal=1&exercise_ref='+'a'.repeat(64)+'&answer_uci=e2e4'&&learningConsent&&req.headers.authorization){res.setHeader('content-type','application/json');res.end('{"scope":"saved_practice_reveal","practice_credit":"none"}');return;}
   if(req.url==='/api/auth/me') {res.setHeader('content-type','application/json');res.end(JSON.stringify({user:sessionUser}));return;}
+  if(req.url==='/api/mcp-read/games?source=chesscom&result=win&limit=1&cursor=abcde.'+'b'.repeat(64)) {res.setHeader('content-type','application/json');res.end('{\"games\":[{\"id\":41}],\"next_cursor\":null}');return;}
   if(req.url==='/api/mcp-read/games?limit=2') {res.setHeader('content-type','application/json');res.end('{"games":[{"id":42}]}');return;}
   if(req.url==='/api/mcp-read/games/42') {if(denyGame){res.writeHead(401);res.end('{}');return;}res.setHeader('content-type','application/json');res.end('{"id":42,"pgn":"1. e4 e5"}');return;}
   if(req.url==='/api/analyze') {res.setHeader('content-type','application/json');res.end('{"analysis":{"accuracy_white":90}}');return;}
@@ -63,6 +64,19 @@ try {
     assert.equal(calls.length,before);
   });
   await test('lists saved games via session auth',async()=>{const response=await (await rpc('tools/call',{name:'list_games',arguments:{limit:2}})).json();assert.deepEqual(JSON.parse(response.result.content[0].text).games,[{id:42}]);});
+  await test('list discovery, filters and cursor dispatch preserve scope',async()=>{
+    const args={source:'chesscom',result:'win',limit:1,cursor:'abcde.'+'b'.repeat(64)};
+    const before=calls.length;
+    const bad=await (await rpc('tools/call',{name:'list_games',arguments:{...args,owner_id:2}})).json();
+    assert.equal(bad.result.isError,true);assert.equal(calls.length,before);
+    const badCursor=await (await rpc('tools/call',{name:'list_games',arguments:{...args,cursor:'bad'}})).json();
+    assert.equal(badCursor.result.isError,true);assert.equal(calls.length,before);
+    const list=(await (await rpc('tools/list')).json()).result.tools.find(t=>t.name==='list_games');
+    assert.ok(new RegExp(list.inputSchema.properties.cursor.pattern).test(args.cursor));
+    const good=await (await rpc('tools/call',{name:'list_games',arguments:args})).json();
+    assert.deepEqual(JSON.parse(good.result.content[0].text),{games:[{id:41}],next_cursor:null});
+    assert.deepEqual(calls.slice(before),['/api/auth/me','/api/mcp-read/games?source=chesscom&result=win&limit=1&cursor='+args.cursor]);
+  });
   await test('fetch game',async()=>{const game=await(await rpc('tools/call',{name:'get_game',arguments:{game_id:42}})).json();assert.equal(JSON.parse(game.result.content[0].text).id,42);});
   await test('invalid arguments are rejected without API side effect',async()=>{const resp=await(await rpc('tools/call',{name:'get_game',arguments:{game_id:-5}})).json();assert.equal(resp.result.isError,true);});
   await test('rejects cross origin calls',async()=>{const res=await fetch(url,{method:'POST',headers:{authorization:auth,'content-type':'application/json',origin:'https://evil.example'},body:'{}'});assert.equal(res.status,403);});
