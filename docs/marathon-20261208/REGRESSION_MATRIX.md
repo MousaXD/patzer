@@ -298,3 +298,27 @@ Application `1bb5d95b8b59315d6a2754b82c2e1ab8760843b7`; parent `83f3480df6b6638c
 | Historical d8/d12 | PASS execution and canonical aggregate assertions; 13/21 and 16/21 proposed label agreement, not independent accuracy certification |
 
 All final gates above passed. Shared-budget, provider recovery, timezone and heavy-scale diagnostics not rerun on this exact revision. Earlier retained evidence remains distinct. No independent certification. No production data/deployment.
+
+
+## Phase 1s — practice retention and lifetime coverage
+
+Application `0db0afd82f69ff5049c3ed4975200e9d5c8cc9b7`; parent `89ee403276a3875201b945558f8d81b890753c0e`. Evidence `/tmp/patzer-phase1s.fng66e/`; exact candidate patch SHA256 `dc931671a9f5cc7fc89bf898205b76285da2b81aade97357ca1fe774ba1260b7`; final-regression.sh, validate-frozen.sh, gates.tsv, application.sha, resources.log and individual logs.
+
+| Gate | Observed |
+|---|---|
+| Initial focused | FAIL 98/99; reappearing position incorrectly revived old queue state |
+| Corrected/preflight focused | PASS 99/99 then 100/100 |
+| Final focused | PASS 101/101, 9 files, 8.47s |
+| Final TypeScript | PASS |
+| Final build | PASS; existing chunk-size warning |
+| Actual authenticated Chromium | PASS prior probe plus real personal practice solve, canonical receipt, retained event, saved-evidence post-solve coaching |
+| Migration/backup/rollback/restart | PASS including legacy rows and new event retention |
+| Full final | PASS 1811/1811, 181 files, 161.73s |
+| Shared engine budget | PASS actual process/PID/reserve gates plus synthetic retained-unknown controls; attached RSS 313884/251080 KiB, not enforced cap |
+| Import recovery | PASS six actual cross-process/loopback fixture gates, real lease expiry and takeover, owner/MCP service, revoked session exclusion, durable global capacity |
+| Insights 30 games / 1200 plies | PASS all nine oracle/owner scenarios and corruption control; peak RSS 133240 KiB |
+| Insights 300 games / 12000 plies | PASS all nine oracle/owner scenarios and corruption control; peak RSS 160956 KiB |
+| UTC timestamp Dubai | PASS selected test; 6 unrelated tests skipped by filter |
+| UTC timestamp Los Angeles | PASS selected test; 6 unrelated tests skipped by filter |
+
+All final frozen gates pass. Cold signed/legacy/rotated Insights times: 29/484/7ms at 30 games and 87/3226/2927ms at 300 games; library-first order distinct. No SLA claim. Phase 1r historical diagnostics retained separately (not rerun for 1s). No heavy 10k real-analysis run, production data, live upstream, model inference, independent verification, main merge or deployment. Previous native safety-blocked operation not attempted. Original acceptance ledger and audits byte-identical.

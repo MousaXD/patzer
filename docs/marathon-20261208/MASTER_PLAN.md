@@ -94,3 +94,8 @@ Application `6918ba42112ba6f35acb7ee90962b09e29c50381` advances PZ-028 after pub
 ## Phase 1r — saved-evidence coaching and review navigation
 
 Frozen coaching/navigation milestone follows Phase 1q. Continue on integrated branch with Training event/receipt retention, fixed-window progress and lifetime Insights semantics; no criterion relaxation. Keep native containment limits, provider fairness, scale, runtime compatibility, MCP and independent acceptance in scope. No main merge or deployment.
+
+
+## Phase 1s — practice retention and lifetime coverage
+
+Continue only on integrated branch, with frozen practice retention and lifetime coverage application `0db0afd82f69ff5049c3ed4975200e9d5c8cc9b7`. Next unresolved dependent work includes stable daily assignment and timezone/travel/streak semantics, validated alternative replay receipts, wider learning recall, remaining actor/account/source fences and metric dictionary/filters, MCP read parity and sustainable bounded load. Native fail-closed lifecycle unknown reservations stay charged; do not bypass previously blocked operation. Retain independent acceptance, native ABI/old-volume recovery and comprehensive accessibility gates. No heavy 10k real-analysis benchmark, main merge or deployment.

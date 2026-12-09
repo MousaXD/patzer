@@ -164,3 +164,8 @@ PZ-028 partial advancement: note-specific CAS/revision/floor, two-session confli
 ## Phase 1r — saved-evidence coaching and review navigation
 
 Partial PZ-029/030/031/037/042 progress: saved evidence coach and local report, starting-position score/timeline navigation, actual mover and nullable identity, exact saved practice source. Still open: live Play external inference policy, all-consumer account-switch coverage, independent classifier calibration, full neutral report and broader practice quality/retention. Original 63 rows unchanged (17 IMPLEMENTED / 13 IN PROGRESS / 33 OPEN / 0 independently VERIFIED).
+
+
+## Phase 1s — practice retention and lifetime coverage
+
+Partial PZ-032/034/038/039/041/042 advancement: outcome-independent measured time-class coverage; practice events and legacy displacement archive, idempotent receipts, monotonic per-puzzle day, exact canonical sequence vs self-report, fresh-queue vs historic credit separation, account/source guards, fixed-window distinct objectives. Local focused and full regressions plus actual authenticated browser/migration evidence; not independent acceptance. Remaining: alternative replay proof and terminal cases, stable timezone daily assignment and separate daily/rated credit (PZ-040), wider recall, direct goal links/filters and evidence of learning, all-consumer account/session guards, complete metric dictionary/cohorts, native containment and cross-source fairness, MCP parity, independent scoring and accessibility verification, sustained-scale and runtime/deployment compatibility. Retain 17 IMPLEMENTED / 13 IN PROGRESS / 33 OPEN / 0 independently VERIFIED; original rows unchanged.
