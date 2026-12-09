@@ -14,6 +14,25 @@ let createSession:typeof import('../src/auth/sessions.js')['createSession'];
 let cookieName:string;
 const fen=new Chess().fen(), today='2026-11-12';
 
+// Deterministic legal full-length trajectories, with synthetic (not engine)
+// scores. Reuse a small repertoire to measure long-row admission and queue
+// traversal without relying on external games or providers.
+function longHistoryCorpus():string[]{
+  const result:string[]=[];
+  for(let seed=1;result.length<12&&seed<=100;seed++){
+    const board=new Chess();board.move('e4');board.move('e5');
+    let state=seed;
+    while(board.history().length<80&&!board.isGameOver()){
+      const moves=board.moves({verbose:true});
+      state=(Math.imul(state,1664525)+1013904223)>>>0;
+      board.move(moves[state%moves.length]!);
+    }
+    if(board.history().length===80&&!board.isGameOver())result.push(board.pgn());
+  }
+  if(result.length!==12)throw Error('full-length synthetic corpus incomplete');
+  return result;
+}
+
 beforeAll(async()=>{
   ({db}=await import('../src/db.js'));
   router=(await import('../src/routes/train.js')).default;
@@ -23,6 +42,8 @@ beforeAll(async()=>{
 afterAll(()=>{db?.close();rmSync(temp,{recursive:true,force:true});});
 
 describe('exact queue traversal and source-versioned summary reuse',()=>{
+  const fullLength=process.env.PATZER_TEST_TRAIN_SCALE_FULL_LENGTH==='1';
+  const corpus=fullLength?longHistoryCorpus():['1. e4 e5 *'];
   const sizes=process.env.PATZER_TEST_TRAIN_SCALE_10K==='1'?[100,1000,10000]:[100,1000];
   for(const size of sizes)it(`preserves review priority, exhaustion and fresh-source discovery across ${size} saved games and attempts`,async()=>{
     const owner=size, base=size*10;
@@ -30,13 +51,13 @@ describe('exact queue traversal and source-versioned summary reuse',()=>{
     db.prepare('INSERT INTO profiles(user_id,display_name) VALUES (?,?)').run(owner,'Learner');
     const cookie=`${cookieName}=${encodeURIComponent(createSession(owner))}`;
     const game=db.prepare(`INSERT INTO games(id,user_id,source,pgn,white,black,result,end_time,user_color)
-      VALUES (?,?,'chesscom','1. e4 e5 *','Me','Opponent','loss','2026-11-11','white')`);
+      VALUES (?,?,'chesscom',?,'Me','Opponent','loss','2026-11-11','white')`);
     const attempt=db.prepare(`INSERT INTO puzzle_attempts(user_id,game_id,ply,fen,solution_uci,solved,due_on,last_day)
       VALUES (?,?,1,?,'d2d4',?,?,?)`);
     db.transaction(()=>{
       for(let i=1;i<=size;i++){
         const id=base+i;
-        game.run(id,owner);
+        game.run(id,owner,corpus[i%corpus.length]);
         saveFixtureAnalysis(db,id,i<=4?{scores:[600,0,0],best:{1:'d4'}}:{});
         // Three real due rows, one deliberately stale due row, and a large
         // historical solved population that must not enter the due queue.
@@ -72,6 +93,6 @@ describe('exact queue traversal and source-versioned summary reuse',()=>{
     expect(await stats.json()).toMatchObject({total:size,current_total:3,current_solved:0,outdated_attempts:size-3,due:3});
     expect(db.prepare('SELECT * FROM puzzle_attempts WHERE user_id=? ORDER BY id').all(owner)).toEqual(before);
     expect(db.prepare('SELECT COUNT(*) AS n FROM personal_practice_events WHERE user_id=?').get(owner)).toEqual({n:0});
-    console.log(JSON.stringify({synthetic_games:size,attempts:size,plies_per_game:2,first_exhausted_ms:Math.round(firstMs),warm_exhausted_ms:Math.round(warmMs),eight_reads_ms:Math.round(performance.now()-start),oracle:'PASS'}));
-  },120_000);
+    console.log(JSON.stringify({synthetic_games:size,attempts:size,plies_per_game:fullLength?80:2,corpus_size:corpus.length,first_exhausted_ms:Math.round(firstMs),warm_exhausted_ms:Math.round(warmMs),reads_and_stats_ms:Math.round(performance.now()-start),max_rss_kib:process.resourceUsage().maxRSS,oracle:'PASS'}));
+  },fullLength?600_000:120_000);
 });
