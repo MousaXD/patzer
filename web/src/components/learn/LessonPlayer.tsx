@@ -19,6 +19,7 @@ import { LogoMark } from '../Logo';
 import LessonIcon, { PieceIcon } from './LessonIcon';
 import { api } from '../../api';
 import { operationId } from '../../lib/operationId';
+import {restoreLessonCommand,retainLessonCommand,clearLessonCommand,type LessonResult as Result,type LessonCommand as Command,type LessonScope} from '../../learn/lessonRecovery';
 import { invalidateLearningProjections } from '../../lib/learningQueries';
 import { useAuth } from '../../state/auth';
 import i18n from '../../i18n';
@@ -262,7 +263,13 @@ export default function LessonPlayer({ refInfo, resume, revision=0, totalStars, 
   // With the best result and the star total from before this run: saving
   // updates both props, and the end screen shows what this run changed.
   const [finished, setFinished] = useState<null | { stars: 1 | 2 | 3; totalBefore: number }>(null);
-  const [saveStatus, setSaveStatus] = useState<ProgressSaveStatus>('idle');
+  const owner=user?.id;
+  const incarnation=user?.created_at;
+  const scope:LessonScope|null=owner!=null&&typeof incarnation==='string'&&incarnation.length>0?{owner,incarnation,lesson:lesson.id}:null;
+  const [recovered,setRecovered]=useState(()=>restoreLessonCommand(scope));
+  const [confirmed,setConfirmed]=useState(false);
+  const [volatile,setVolatile]=useState(false);
+  const [saveStatus, setSaveStatus] = useState<ProgressSaveStatus>(recovered?'error':'idle');
   const [saveError,setSaveError]=useState('');
   const [reloading,setReloading]=useState(false);
   const [queueGeneration,setQueueGeneration]=useState(0);
@@ -286,13 +293,19 @@ export default function LessonPlayer({ refInfo, resume, revision=0, totalStars, 
   // order so an older response can never overwrite the next step or final
   // stars. Keep a failed write queued for explicit retry instead of silently
   // treating an unsaved run as persisted.
-  type Result={stars:number}|{step:number;flawed:number};
-  type Command=Result&{owner_id:number;revision:number;operation_id:string};
   type Ack={owner_id:number;operation_id:string;verification:string;stars_gained:number;progress:{lesson_id:string;revision:number;step:number;flawed:number;stars:number;completed_at:string|null;updated_at:string}};
   const savesRef=useRef<LessonProgressQueue<Result>|null>(null);
-  const owner=user?.id;
-  const incarnation=user?.created_at;
+  const dispatched=useRef<Command|null>(null);
   const stillOwner=()=>{const active=useAuth.getState().user;return owner!=null&&active?.id===owner&&active.created_at===incarnation;};
+  function validateAck(ack:Ack,command:Command){
+    const p=ack?.progress;
+    if(ack?.owner_id!==owner||ack.operation_id!==command.operation_id||ack.verification!=='self_reported'||
+      !p||p.lesson_id!==lesson.id||p.revision!==command.revision+1||
+      !Number.isInteger(p.stars)||p.stars<0||p.stars>3||!Number.isInteger(ack.stars_gained)||ack.stars_gained<0||ack.stars_gained>p.stars||
+      ('stars' in command?(p.step!==0||p.flawed!==0||p.stars<command.stars||!p.completed_at||ack.stars_gained>command.stars):(p.step!==command.step||p.flawed!==command.flawed||ack.stars_gained!==0)))
+      throw Error('missing_acknowledgement');
+    return p;
+  }
   useEffect(()=>{
     let live=true;
     const same=()=>live&&stillOwner();
@@ -303,15 +316,12 @@ export default function LessonPlayer({ refInfo, resume, revision=0, totalStars, 
       if(!same()||owner==null)throw Error('account_changed');
       let command=commands.get(result);
       if(!command){command={...result,owner_id:owner,revision:progressRevision.current,operation_id:operationId()};commands.set(result,command);}
+      dispatched.current=command;setVolatile(!retainLessonCommand(scope,command));
       try{
         const ack=await api.post<Ack>('/api/learn/'+lesson.id,command);
         if(!same())throw Error('account_changed');
-        const p=ack?.progress;
-        if(ack?.owner_id!==owner||ack.operation_id!==command.operation_id||ack.verification!=='self_reported'||
-          !p||p.lesson_id!==lesson.id||p.revision!==command.revision+1||
-          !Number.isInteger(p.stars)||p.stars<0||p.stars>3||!Number.isInteger(ack.stars_gained)||ack.stars_gained<0||ack.stars_gained>p.stars||
-          ('stars' in command?(p.step!==0||p.flawed!==0||p.stars<command.stars||!p.completed_at||ack.stars_gained>command.stars):(p.step!==command.step||p.flawed!==command.flawed||ack.stars_gained!==0)))
-          throw Error('missing_acknowledgement');
+        const p=validateAck(ack,command);
+        clearLessonCommand(scope,command);dispatched.current=null;setVolatile(false);
         progressRevision.current=p.revision;
         if('stars' in command)setGained(ack.stars_gained);
         setSaveError('');
@@ -327,32 +337,58 @@ export default function LessonPlayer({ refInfo, resume, revision=0, totalStars, 
     savesRef.current=saves;
     return()=>{live=false;saves.dispose();if(savesRef.current===saves)savesRef.current=null;};
   },[lesson.id,owner,incarnation,qc,queueGeneration]);
-  const save=useCallback((body:Result)=>savesRef.current?.enqueue(body),[]);
+  const save=useCallback((body:Result)=>{setConfirmed(false);savesRef.current?.enqueue(body);},[]);
   const conflict=saveError==='stale_lesson'||saveError==='lesson_client_update_required'||saveError==='operation_conflict';
   // A definitive conflict cannot be fixed by replaying with a new revision.
   // Discard only on explicit request and after an owner-bound current read.
-  async function reloadLesson(){
-    if(reloading||!stillOwner()||owner==null)return;
+  // A restored command might have committed before reload, and newer
+  // progress may already exist. Retry exactly, then read current progress.
+  // Do not celebrate the historical receipt as a new star award.
+  const recovering=useRef(false);
+  async function reloadLesson(retryRecovered=false){
+    if(recovering.current||reloading||!stillOwner()||owner==null)return;
     const queue=savesRef.current;
-    setReloading(true);
+    const pending=recovered??dispatched.current;
+    recovering.current=true;setReloading(true);
     try{
+      let floor=Math.max(progressRevision.current,pending?.revision??0);
+      if(retryRecovered&&recovered){
+        const ack=await api.post<Ack>('/api/learn/'+lesson.id,recovered);
+        if(!stillOwner()||queue!==savesRef.current)return;
+        floor=Math.max(floor,validateAck(ack,recovered).revision);
+        progressRevision.current=floor;
+        setSaveError('');
+        void invalidateLearningProjections(qc,owner);
+      }
       const response=await api.get<{lessons:Ack['progress'][]}>('/api/learn?owner_id='+owner);
       if(!stillOwner()||queue!==savesRef.current)return;
       if(!Array.isArray(response?.lessons))throw Error('invalid_progress');
       const row=response.lessons.find(r=>r.lesson_id===lesson.id);
       const r=row?.revision??0;
-      if(!Number.isSafeInteger(r)||r<progressRevision.current||(saveError==='stale_lesson'&&r===progressRevision.current)||row&&(!Number.isInteger(row.step)||row.step<0||!Number.isInteger(row.flawed)||row.flawed<0||row.flawed>row.step))
+      if(!Number.isSafeInteger(r)||r<floor||(!retryRecovered&&saveError==='stale_lesson'&&r<=(pending?.revision??floor))||
+        row&&(!Number.isInteger(row.step)||row.step<0||!Number.isInteger(row.flawed)||row.flawed<0||row.flawed>row.step||
+          !Number.isInteger(row.stars)||row.stars<0||row.stars>3))
         throw Error('invalid_progress');
-      queue?.dispose();
+      if(pending)clearLessonCommand(scope,pending);
+      queue?.dispose();dispatched.current=null;
+      setRecovered(null);setVolatile(false);setConfirmed(retryRecovered);
       progressRevision.current=r;
       const index=row&&row.step<steps.length?row.step:0;
       setIndex(index);setFlawed(index?row!.flawed:0);setResumed(index>0);setSolved(null);setFinished(null);setGained(null);setRun(n=>n+1);
       if(blocker.state==='blocked')blocker.reset();
       setQueueGeneration(n=>n+1);setSaveError('');setSaveStatus('idle');
       void qc.invalidateQueries({queryKey:[...LEARN_QUERY_KEY,owner]});
-    }catch{if(stillOwner()&&queue===savesRef.current)setSaveError('stale_lesson');}
-    finally{if(stillOwner())setReloading(false);}
+    }catch(error){
+      if(stillOwner()&&queue===savesRef.current){
+        const message=error instanceof Error?error.message:'save_failed';
+        // Keep a restored exact retry available even if the current GET
+        // fails; a definitive POST conflict must use explicit discard.
+        if(retryRecovered)setSaveError(message);
+        else if(!recovered)setSaveError('stale_lesson');
+      }
+    }finally{recovering.current=false;if(stillOwner()&&queue===savesRef.current)setReloading(false);}
   }
+  function retrySave(){if(recovered)void reloadLesson(true);else savesRef.current?.retry();}
 
   // Patzer uses a data router. Block *all* in-app route changes while writes
   // are unacknowledged, not just this lesson's Back/Next buttons: the shared
@@ -389,7 +425,7 @@ export default function LessonPlayer({ refInfo, resume, revision=0, totalStars, 
   }, [user]);
 
   function advance() {
-    if (!solved || conflict || reloading) return;
+    if (!solved || conflict || reloading || recovered) return;
     const nextFlawed = flawed + (isTask(step) && !solved.clean ? 1 : 0);
     setFlawed(nextFlawed);
     setSolved(null);
@@ -455,11 +491,12 @@ export default function LessonPlayer({ refInfo, resume, revision=0, totalStars, 
   const saveNotice = saveStatus === 'error' ? (
     <div role="alert" className="card mx-auto mb-3 flex w-full max-w-[980px] flex-wrap items-center justify-between gap-3 border border-amber-500/40 p-3 text-sm">
       <p className="min-w-0 flex-1 text-chesscom-700 dark:text-chesscom-200">
-        {conflict?t('learn.progressConflict',{defaultValue:'This lesson changed in another session. Load saved progress to discard the unsaved run; it will not overwrite the newer result.'}):t('learn.saveFailed', { defaultValue: "Your latest lesson progress couldn't be saved. Retry before leaving, or recent work may be lost." })}
+        {recovered&&!conflict?t('learn.recoveredCommand',{defaultValue:'A dispatched save from this lesson is unconfirmed. Retry that exact save or load current progress. Steps not yet sent may be lost.'}):conflict?t('learn.progressConflict',{defaultValue:'This lesson changed in another session. Load saved progress to discard the unsaved run; it will not overwrite the newer result.'}):t('learn.saveFailed', { defaultValue: "Your latest lesson progress couldn't be saved. Retry before leaving, or recent work may be lost." })}
       </p>
-      <button type="button" disabled={reloading} onClick={()=>conflict?void reloadLesson():savesRef.current?.retry()} className="btn-primary min-h-11 text-sm">
+      <button type="button" disabled={reloading} onClick={()=>conflict?void reloadLesson():retrySave()} className="btn-primary min-h-11 text-sm">
         {conflict?t('learn.reloadProgress',{defaultValue:'Discard unsaved run and load saved progress'}):t('learn.retrySave',{defaultValue:'Retry saving'})}
       </button>
+      {recovered&&!conflict&&<button type="button" disabled={reloading} onClick={()=>void reloadLesson()} className="btn-secondary min-h-11 text-sm">{t('learn.reloadProgress',{defaultValue:'Discard unsaved run and load saved progress'})}</button>}
     </div>
   ) : finished && saveStatus === 'saving' ? (
     <div role="status" className="mx-auto mb-3 w-full max-w-[980px] text-center text-xs text-chesscom-500">
@@ -467,6 +504,10 @@ export default function LessonPlayer({ refInfo, resume, revision=0, totalStars, 
     </div>
   ) : null;
 
+  const recoveryFeedback=<>
+    {confirmed&&<p role="status" className="mx-auto mb-3 max-w-[980px] text-sm">{t('learn.recoveryConfirmed',{defaultValue:'Previous save confirmed. Current lesson progress loaded.'})}</p>}
+    {volatile&&saveStatus!=='idle'&&<p className="mx-auto mb-3 max-w-[980px] text-sm">{t('learn.recoveryVolatile',{defaultValue:'Browser storage is unavailable; this retry is retained only while the lesson remains open.'})}</p>}
+  </>;
   const leaveDialog = blocker.state === 'blocked' && (
     <div role="presentation" className="fixed inset-0 z-[70] flex items-center justify-center bg-black/55 p-4" onClick={() => blocker.reset()}>
       <div role="alertdialog" aria-modal="true" aria-labelledby="lesson-leave-title" aria-describedby="lesson-leave-desc"
@@ -495,7 +536,7 @@ export default function LessonPlayer({ refInfo, resume, revision=0, totalStars, 
             {t('learn.stayForSave', { defaultValue: 'Stay here' })}
           </button>
           {saveStatus === 'error' && !conflict && (
-            <button type="button" className="btn-secondary min-h-11 flex-1 text-sm" onClick={() => savesRef.current?.retry()}>
+            <button type="button" className="btn-secondary min-h-11 flex-1 text-sm" onClick={retrySave}>
               {t('learn.retrySave', { defaultValue: 'Retry saving' })}
             </button>
           )}
@@ -510,7 +551,7 @@ export default function LessonPlayer({ refInfo, resume, revision=0, totalStars, 
   if (finished) {
     return (
       <>
-      {saveNotice}
+      {saveNotice}{recoveryFeedback}
       <LessonDone
         refInfo={refInfo}
         stars={finished.stars}
@@ -579,7 +620,7 @@ export default function LessonPlayer({ refInfo, resume, revision=0, totalStars, 
       initial={{ opacity: 0, y: 6 }}
       animate={{ opacity: 1, y: 0 }}
       onClick={advance}
-      disabled={conflict||reloading}
+      disabled={conflict||reloading||!!recovered}
       className="btn-primary w-full py-3 text-base"
       autoFocus
     >
@@ -591,7 +632,7 @@ export default function LessonPlayer({ refInfo, resume, revision=0, totalStars, 
 
   return (
     <>
-    {saveNotice}
+    {saveNotice}{recoveryFeedback}
     <FrameContext.Provider value={{ header, next: nextButton || null, speakText }}>
       <div key={`${run}-${index}`}>
         {step.type === 'info' && <InfoView step={step} {...common} />}

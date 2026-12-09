@@ -5,6 +5,7 @@
 import { db } from './db.js';
 import { createHash } from 'node:crypto';
 import { sessionBelongsTo } from './auth/sessions.js';
+import { CURRENT_LESSON_IDS } from './lessonCatalog.js';
 
 export interface LessonProgress {
   lesson_id: string;
@@ -71,12 +72,13 @@ function getProgress(userId: number, lessonId: string): LessonProgress | null {
   `).get(userId, lessonId) as LessonProgress | undefined) ?? null;
 }
 
-/** For the achievements: finished lessons and stars held. */
+/** Current curriculum credit only; retired/unknown progress and prior unlocks remain stored. */
 export function learnTotals(userId: number): { lessons: number; stars: number } {
   const row = db.prepare(`
     SELECT COUNT(*) AS lessons, COALESCE(SUM(stars), 0) AS stars
     FROM learn_progress WHERE user_id = ? AND completed_at IS NOT NULL
-  `).get(userId) as { lessons: number; stars: number };
+      AND lesson_id IN (${CURRENT_LESSON_IDS.map(()=>'?').join(',')})
+  `).get(userId,...CURRENT_LESSON_IDS) as { lessons: number; stars: number };
   return { lessons: row.lessons, stars: row.stars };
 }
 

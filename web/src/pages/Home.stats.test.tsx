@@ -60,6 +60,15 @@ beforeEach(() => {
 afterEach(() => { cleanup(); vi.clearAllMocks(); });
 
 describe('Home statistics failure', () => {
+  it('uses current curriculum credit rather than retired lesson history on Home',async()=>{
+    mocks.get.mockResolvedValue({games:[],goals:[],achievements:[],total:0,wins:0,losses:0,draws:0});
+    mocks.learnProgress.mockResolvedValue({lessons:[{lesson_id:'retired-lesson',stars:3,completed_at:'old'},{lesson_id:'board',stars:2,completed_at:'new'}],totals:{lessons:1,stars:2}});
+    mount();
+    const region=screen.getByRole('region',{name:'Continue improving'});
+    const tile=await within(region).findByRole('link',{name:/learn.nav/});
+    await waitFor(()=>expect(tile.textContent).toContain('learn.levelShort · 2'));
+    expect(tile.textContent).not.toContain('· 5');
+  });
   it('counts saved games but computes win rate only over recognized results',async()=>{
     mocks.get.mockImplementation((url:string)=>Promise.resolve(url==='/api/stats/me'?{total:3,saved_total:4,results_known:2,other_results:2,wins:1,losses:1,draws:0,avg_accuracy:80,accuracy_games:1,streak:null}:url.startsWith('/api/games')?{games:[]}:url==='/api/plan'?{goals:[]}:url==='/api/achievements'?{achievements:[]}:{puzzle:null,done:null,streak:0}));
     mount();await waitFor(()=>expect(document.querySelectorAll('[data-home-stat]')).toHaveLength(3));

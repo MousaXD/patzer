@@ -64,6 +64,34 @@ describe('learn progress', () => {
     expect(learn.learnTotals(ME)).toEqual({ lessons: 2, stars: 5 });
   });
 
+  it('preserves retired history but excludes it from current curriculum achievement credit',async()=>{
+    const {createSession,SESSION_COOKIE_NAME}=await import('../src/auth/sessions.js');
+    const route=(await import('../src/routes/achievements.js')).default;
+    const lessons=(await import('../src/routes/learn.js')).default;
+    const owner=3;
+    db.prepare("INSERT INTO users(id,username,password_hash,role) VALUES(3,'curriculum-fixture','x','user')").run();
+    db.prepare("INSERT INTO profiles(user_id,display_name) VALUES(3,'Curriculum')").run();
+    const cookie=SESSION_COOKIE_NAME+'='+createSession(owner);
+    const read=()=>route.request('/',{headers:{Cookie:cookie}});
+    const list=()=>lessons.request('/?owner_id=3',{headers:{Cookie:cookie}});
+    const retired=learn.saveFinished(owner,'retired-lesson',3);
+    for(let i=0;i<34;i++)learn.saveFinished(owner,'unknown-'+i,3);
+    const first=await read();expect(first.status).toBe(200);
+    const awards=(await first.json() as {achievements:{id:string;progress:number;unlocked:boolean}[]}).achievements;
+    for(const id of ['first_lesson','eager_student','star_collector']){
+      expect(awards.find(a=>a.id===id)).toMatchObject({progress:0,unlocked:false});
+    }
+    expect(learn.listProgress(owner)).toContainEqual(retired);
+    const oldDate='2026-10-01 01:02:03';
+    db.prepare('INSERT INTO achievements_unlocked(user_id,achievement_id,unlocked_at) VALUES(?,?,?)').run(owner,'eager_student',oldDate);
+    learn.saveFinished(owner,'board',2);
+    const latest=await read();
+    const now=(await latest.json() as {achievements:{id:string;progress:number;unlocked:boolean;unlocked_at:string}[]}).achievements;
+    expect(now.find(a=>a.id==='first_lesson')).toMatchObject({progress:1,unlocked:true});
+    expect(now.find(a=>a.id==='eager_student')).toMatchObject({progress:1,unlocked:true,unlocked_at:oldDate});
+    expect(now.find(a=>a.id==='star_collector')).toMatchObject({progress:2,unlocked:false});
+    expect(await (await list()).json()).toMatchObject({lessons:expect.arrayContaining([retired]),totals:{lessons:1,stars:2}});
+  });
   it('accepts only content-style lesson ids', () => {
     expect(learn.LESSON_ID.test('mate-in-one')).toBe(true);
     for (const bad of ['', 'Rook', 'rook_1', '-rook', 'rook-', '../x', 'a b']) {

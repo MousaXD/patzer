@@ -879,6 +879,9 @@
     "share": "Copiar enlace a la posición"
   },
   "learn": {
+    "recoveredCommand": "Un guardado enviado de esta lección aún no está confirmado. Reintenta exactamente ese guardado o carga el progreso actual. Los pasos aún no enviados pueden perderse.",
+    "recoveryConfirmed": "Guardado anterior confirmado. Se cargó el progreso actual de la lección.",
+    "recoveryVolatile": "El almacenamiento del navegador no está disponible; el reintento solo se conserva mientras la lección esté abierta.",
     "progressConflict": "Esta lección cambió en otra sesión. Carga el progreso guardado para descartar el intento sin guardar; no se sobrescribirá el resultado más reciente.",
     "reloadProgress": "Descartar el intento sin guardar y cargar el progreso",
     "starsSnapshot": "Estrellas de esta sesión de aprendizaje; abre el curso para ver el total actual.",
@@ -935,6 +938,7 @@
     }
   },
   "insights": {
+    "ratingSource": "Historial local de PvP clasificatorio · fechas en UTC",
     "cohort": {
       "openRepertoire": "Explorar el repertorio de estas partidas",
       "openingReplay": "{{legal}} partidas reproducibles legalmente desde la posición inicial · {{excluded}} excluidas entre las partidas sin inicio personalizado registrado",

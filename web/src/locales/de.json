@@ -1161,6 +1161,9 @@
     }
   },
   "learn": {
+    "recoveredCommand": "Eine gesendete Speicherung dieser Lektion ist unbestätigt. Wiederhole genau diese Speicherung oder lade den aktuellen Fortschritt. Noch nicht gesendete Schritte können verloren gehen.",
+    "recoveryConfirmed": "Vorherige Speicherung bestätigt. Aktueller Lernfortschritt geladen.",
+    "recoveryVolatile": "Der Browserspeicher ist nicht verfügbar. Der erneute Versuch bleibt nur bei geöffneter Lektion erhalten.",
     "progressConflict": "Diese Lektion wurde in einer anderen Sitzung geändert. Lade den gespeicherten Fortschritt, um den ungespeicherten Durchlauf zu verwerfen. Das neuere Ergebnis bleibt erhalten.",
     "reloadProgress": "Ungespeicherten Durchlauf verwerfen und Fortschritt laden",
     "starsSnapshot": "Sternestand dieser Lernsitzung. Öffne den Kurs für den aktuellen Gesamtstand.",
@@ -1285,6 +1288,7 @@
     }
   },
   "insights": {
+    "ratingSource": "Lokale gewertete PvP-Partien · Datumsangaben in UTC",
     "cohort": {
       "openRepertoire": "Repertoire dieser Partien ansehen",
       "openingReplay": "{{legal}} legale Partieverläufe aus der Grundstellung · {{excluded}} ausgeschlossen unter Partien ohne gespeicherte Sonderstartstellung",

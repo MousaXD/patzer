@@ -253,6 +253,7 @@ describe('Insights data states', () => {
     });
     mount();
     expect(await screen.findByText('Rating trajectory')).toBeTruthy();
+    expect(screen.getByText('Local rated PvP history · dates in UTC')).toBeTruthy();
     expect(screen.getByText('+48 since first recorded rating')).toBeTruthy();
     expect(screen.getByText('3 recorded ratings', { exact: false })).toBeTruthy();
     expect(screen.getByText('One rating recorded — no trend to compare')).toBeTruthy();

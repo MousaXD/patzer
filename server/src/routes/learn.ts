@@ -5,7 +5,7 @@ import { z } from 'zod';
 import { requireAuth } from '../auth/middleware.js';
 import { sessionBelongsTo } from '../auth/sessions.js';
 import { db } from '../db.js';
-import { LESSON_ID, MAX_STEPS, listProgress, recordLessonCommand } from '../learnProgress.js';
+import { LESSON_ID, MAX_STEPS, listProgress, learnTotals, recordLessonCommand } from '../learnProgress.js';
 
 const router = new Hono();
 router.use('*', requireAuth);
@@ -18,7 +18,7 @@ router.get('/', (c) => {
   return db.transaction(()=>{
     const cookie=c.get('authenticatedCookie');
     if(!cookie||!sessionBelongsTo(cookie,me.id))return c.json({error:'session_revoked'},409);
-    return c.json({ lessons: listProgress(me.id) });
+    return c.json({ lessons: listProgress(me.id), totals: learnTotals(me.id) });
   })();
 });
 

@@ -290,7 +290,7 @@ function LearnTile() {
     return <ActivityStatusTile label={t('learn.nav')} loading={isPending} retry={() => void refetch()} Icon={GraduationCap} />;
   }
   const progress = new Map((data?.lessons ?? []).map((r) => [r.lesson_id, r]));
-  const stars = [...progress.values()].reduce((s, r) => s + r.stars, 0);
+  const stars = data?.totals?.stars??(cur?[...progress.values()].filter(r=>!!r.completed_at&&cur.byId.has(r.lesson_id)).reduce((s,r)=>s+r.stars,0):null);
   const next = cur ? suggestedLesson(cur, progress) : null;
   const started = next ? canResumeLesson(next, progress.get(next.lesson.id)) : false;
   return (
@@ -299,9 +299,9 @@ function LearnTile() {
       <div className="min-w-0 flex-1">
         <div className="flex min-w-0 flex-wrap items-baseline justify-between gap-x-[8px] gap-y-[4px]">
           <Kicker>{t('learn.nav')}</Kicker>
-          <span className="flex items-center gap-0.5 font-mono text-[11px] tabular-nums text-ui-mutedText">
+          {stars!==null&&<span className="flex items-center gap-0.5 font-mono text-[11px] tabular-nums text-ui-mutedText">
             {t('learn.levelShort', { n: levelOf(stars).level })} · <Star className="h-3 w-3 fill-gold-500 text-gold-600" />{stars}
-          </span>
+          </span>}
         </div>
         <Title>{next ? tl(`${next.lesson.id}.title`) : cur ? t('learn.allDone') : t('learn.nav')}</Title>
         <Sub>{next ? (started ? t('home.learnResume') : t('home.learnNext')) : t('home.learnDesc')}</Sub>

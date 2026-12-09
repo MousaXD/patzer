@@ -1161,6 +1161,9 @@
     }
   },
   "learn": {
+    "recoveredCommand": "A dispatched save from this lesson is unconfirmed. Retry that exact save or load current progress. Steps not yet sent may be lost.",
+    "recoveryConfirmed": "Previous save confirmed. Current lesson progress loaded.",
+    "recoveryVolatile": "Browser storage is unavailable; this retry is retained only while the lesson remains open.",
     "progressConflict": "This lesson changed in another session. Load saved progress to discard the unsaved run; it will not overwrite the newer result.",
     "reloadProgress": "Discard unsaved run and load saved progress",
     "starsSnapshot": "Lesson-session star snapshot; open the course for current totals.",
@@ -1285,6 +1288,7 @@
     }
   },
   "insights": {
+    "ratingSource": "Local rated PvP history · dates in UTC",
     "cohort": {
       "openRepertoire": "Explore this cohort’s repertoire",
       "openingReplay": "{{legal}} legal standard-start replays · {{excluded}} excluded among games without a recorded custom start",

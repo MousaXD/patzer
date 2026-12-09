@@ -55,7 +55,7 @@ describe.each([['de',de],['es',es],['ru',ru],['bg',bg]] as const)('%s study cale
 
 describe.each([['de',de],['es',es],['ru',ru],['bg',bg]] as const)('%s lesson recovery labels',(lang,locale)=>{
   it('localizes conflict recovery, star scope and self-reported evidence',()=>{
-    for(const key of ['progressConflict','reloadProgress','starsSnapshot','selfReportedResult'] as const){
+    for(const key of ['progressConflict','reloadProgress','starsSnapshot','selfReportedResult','recoveredCommand','recoveryConfirmed','recoveryVolatile'] as const){
       expect(locale.learn[key].trim().length,lang+':'+key).toBeGreaterThan(0);
       expect(locale.learn[key]).not.toEqual(en.learn[key]);
     }

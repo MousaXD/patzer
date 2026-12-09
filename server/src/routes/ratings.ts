@@ -31,14 +31,24 @@ router.get('/history', (c) => {
   const tc = c.req.query('time_class') as TimeClass | undefined;
   const rawLimit = Number(c.req.query('limit') ?? 30);
   const limit = Math.max(1, Math.min(200, Number.isFinite(rawLimit) ? Math.trunc(rawLimit) : 30));
+  return db.transaction(()=>{
   const rows = tc
-    ? db.prepare(`SELECT game_id, time_class, rating_before, rating_after, created_at
+    ? db.prepare(`SELECT game_id, time_class, rating_before, rating_after,
+                    strftime('%Y-%m-%dT%H:%M:%fZ',created_at) AS created_at
                   FROM rating_history WHERE user_id = ? AND time_class = ?
-                  ORDER BY created_at DESC LIMIT ?`).all(me.id, tc, limit) as HistoryRow[]
-    : db.prepare(`SELECT game_id, time_class, rating_before, rating_after, created_at
+                    AND julianday(created_at) IS NOT NULL
+                  ORDER BY julianday(created_at) DESC,id DESC LIMIT ?`).all(me.id, tc, limit) as HistoryRow[]
+    : db.prepare(`SELECT game_id, time_class, rating_before, rating_after,
+                    strftime('%Y-%m-%dT%H:%M:%fZ',created_at) AS created_at
                   FROM rating_history WHERE user_id = ?
-                  ORDER BY created_at DESC LIMIT ?`).all(me.id, limit) as HistoryRow[];
-  return c.json({ history: rows });
+                    AND julianday(created_at) IS NOT NULL
+                  ORDER BY julianday(created_at) DESC,id DESC LIMIT ?`).all(me.id, limit) as HistoryRow[];
+  // Unparseable legacy dates remain stored, but cannot be placed on a
+  // timeline. Expose the excluded count rather than inventing instants.
+  const invalid=(tc?db.prepare('SELECT COUNT(*) n FROM rating_history WHERE user_id=? AND time_class=? AND julianday(created_at) IS NULL').get(me.id,tc):
+    db.prepare('SELECT COUNT(*) n FROM rating_history WHERE user_id=? AND julianday(created_at) IS NULL').get(me.id)) as {n:number};
+  return c.json({history:rows,rating_origin:'local_rating_history',excluded_invalid_dates:invalid.n});
+  })();
 });
 
 function shape(time_class: TimeClass, row: RatingRow | null) {

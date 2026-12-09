@@ -84,7 +84,7 @@ function ack(body:{owner_id:number;operation_id:string;revision:number;stars?:nu
 }
 const accept=async(_url:string,body:Parameters<typeof ack>[0])=>ack(body);
 const finishBody={owner_id:17,revision:0,operation_id:expect.any(String),stars:3};
-afterEach(() => { cleanup(); mocks.post.mockReset();mocks.get.mockReset();mocks.owner=17; });
+afterEach(() => { cleanup();sessionStorage.clear(); mocks.post.mockReset();mocks.get.mockReset();mocks.owner=17; });
 
 describe('LessonPlayer saved progress', () => {
   it('does not acknowledge a mismatched lesson receipt and retries the same owner-bound command', async()=>{
@@ -100,6 +100,54 @@ describe('LessonPlayer saved progress', () => {
     fireEvent.click(screen.getByRole('button',{name:'Retry saving'}));
     expect(await screen.findByText('learn.lessonDone')).toBeTruthy();
     expect(mocks.post.mock.calls[1]).toEqual(mocks.post.mock.calls[0]);
+  });
+  it('recovers the exact dispatched command after remount without automatic submission, and reads current progress before editing',async()=>{
+    mocks.post.mockRejectedValueOnce(Error('lost acknowledgement'));
+    const original=mount();
+    fireEvent.click(await screen.findByRole('button',{name:'learn.finish'}));
+    await screen.findByRole('alert');
+    const command=mocks.post.mock.calls[0]![1];
+    original.unmount();
+    const recovered=mount();
+    const retry=await screen.findByRole('button',{name:'Retry saving'});
+    expect(mocks.post).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText('learn.lessonDone')).toBeNull();
+    mocks.post.mockResolvedValueOnce(ack(command));
+    mocks.get.mockRejectedValueOnce(Error('offline current read'));
+    fireEvent.click(retry);
+    await waitFor(()=>expect(mocks.get).toHaveBeenCalledTimes(1));
+    await waitFor(()=>expect(retry).toHaveProperty('disabled',false));
+    expect(mocks.post.mock.calls[1]![1]).toEqual(command);
+    expect(screen.queryByText('learn.lessonDone')).toBeNull();
+    mocks.post.mockResolvedValueOnce(ack(command));
+    mocks.get.mockResolvedValueOnce({lessons:[{...ack(command).progress,revision:3,stars:3}]});
+    fireEvent.click(retry);
+    await screen.findByText('Previous save confirmed. Current lesson progress loaded.');
+    expect(mocks.post.mock.calls[2]![1]).toEqual(command);
+    expect(screen.queryByText('learn.starsGained')).toBeNull();
+    recovered.unmount();mount();
+    expect(await screen.findByRole('button',{name:'learn.finish'})).toBeTruthy();
+    expect(screen.queryByRole('button',{name:'Retry saving'})).toBeNull();
+  });
+  it('keeps a recovered command isolated from another owner and discards only after a successful current read',async()=>{
+    mocks.post.mockRejectedValueOnce(Error('offline'));
+    const original=mount();
+    fireEvent.click(await screen.findByRole('button',{name:'learn.finish'}));
+    await screen.findByRole('alert');original.unmount();
+    mocks.owner=18;const other=mount();
+    await screen.findByRole('button',{name:'learn.finish'});
+    expect(screen.queryByRole('button',{name:'Retry saving'})).toBeNull();other.unmount();
+    mocks.owner=17;const recovered=mount();
+    const discard=await screen.findByRole('button',{name:'Discard unsaved run and load saved progress'});
+    mocks.get.mockRejectedValueOnce(Error('offline'));fireEvent.click(discard);
+    await waitFor(()=>expect(discard).toHaveProperty('disabled',false));
+    expect(screen.getByRole('button',{name:'Retry saving'})).toBeTruthy();
+    mocks.get.mockResolvedValueOnce({lessons:[]});fireEvent.click(discard);
+    await screen.findByRole('button',{name:'learn.finish'});
+    expect(mocks.post).toHaveBeenCalledTimes(1);
+    recovered.unmount();mount();
+    await screen.findByRole('button',{name:'learn.finish'});
+    expect(screen.queryByRole('button',{name:'Retry saving'})).toBeNull();
   });
   it('requires an explicit current read after conflict, keeps a failed reload retryable and uses the newer revision only for a new run',async()=>{
     mocks.post.mockRejectedValueOnce(Error('stale_lesson'));

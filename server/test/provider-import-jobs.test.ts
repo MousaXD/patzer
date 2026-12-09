@@ -268,6 +268,55 @@ describe('provider lane and durable recurring import',()=>{
       expect(enqueueRecentImport(db,link,t+9,replacement)).toBeTruthy();
     }finally{vi.unstubAllEnvs();}
   });
+  it('retires only the revoked same-scope grant ticket and admits a live replacement without inheriting its turn',async()=>{
+    const {createSession}=await import('../src/auth/sessions.js');
+    const {issueImportGrant}=await import('../src/mcp/grants.js');
+    vi.stubEnv('PATZER_LOCAL_MCP_IMPORTS','true');
+    try{
+      const signed=createSession(1),link=captureImportLink(db,1,'chesscom')!;
+      // Two real grants share the same owner, session, provider, and link epoch.
+      // Revoking A must not invalidate B or transfer A's queued position to B.
+      const grantA=issueImportGrant(signed,1,3600,'chesscom')!;
+      const grantB=issueImportGrant(signed,1,3600,'chesscom')!;
+      expect(grantA.id).not.toBe(grantB.id);
+      const a={kind:'grant' as const,grant_id:grantA.id};
+      const b={kind:'grant' as const,grant_id:grantB.id};
+      const ticketA=enqueueRecentImport(db,link,t,a)!;
+      expect(ticketA).toBeTruthy();
+      expect(other.transaction(()=>readyManualOwner(other,'chesscom',t+1)).immediate()).toBe(1);
+      const leasesBefore=other.prepare('SELECT * FROM provider_import_leases').all();
+      const serviceBefore=other.prepare('SELECT * FROM provider_import_owner_service').all();
+      const turnsBefore=other.prepare('SELECT * FROM provider_import_owner_turns').all();
+
+      // Even before revocation, B cannot claim A's exact token or queue a
+      // second same-owner waiter while A remains live.
+      expect(claimRecentImport(other,link,ticketA.token,()=>{},t+2,undefined,b)).toBeNull();
+      expect(enqueueRecentImport(other,link,t+2,b)).toBeNull();
+      expect(other.prepare('SELECT token FROM provider_import_waiters WHERE owner_id=1').get()).toEqual({token:ticketA.token});
+
+      // A separate database connection revokes A while B is still valid.
+      expect(other.prepare('DELETE FROM mcp_import_grants WHERE id=?').run(grantA.id).changes).toBe(1);
+      expect(other.prepare('SELECT id FROM mcp_import_grants WHERE id=?').get(grantB.id)).toEqual({id:grantB.id});
+      expect(claimRecentImport(db,link,ticketA.token,()=>{},t+3,undefined,a)).toBeNull();
+      expect(claimRecentImport(other,link,ticketA.token,()=>{},t+3,undefined,b)).toBeNull();
+      expect(other.transaction(()=>readyManualOwner(other,'chesscom',t+3)).immediate()).toBeUndefined();
+
+      // Re-admission occurs before A's original deadline; cleaning up A's
+      // stale ticket cannot remove or claim the replacement.
+      const ticketB=enqueueRecentImport(other,link,t+4,b)!;
+      expect(ticketB).toBeTruthy();
+      expect(ticketB.token).not.toBe(ticketA.token);
+      cancelRecentImport(db,ticketA.token);
+      expect(db.prepare('SELECT token FROM provider_import_waiters WHERE owner_id=1').get()).toEqual({token:ticketB.token});
+      expect(claimRecentImport(db,link,ticketA.token,()=>{},t+5,undefined,b)).toBeNull();
+      expect(db.transaction(()=>readyManualOwner(db,'chesscom',t+5)).immediate()).toBe(1);
+      expect(db.prepare('SELECT waiter_token,grant_id FROM provider_import_waiter_bindings WHERE waiter_token=?').get(ticketB.token))
+        .toEqual({waiter_token:ticketB.token,grant_id:grantB.id});
+      expect(other.prepare('SELECT * FROM provider_import_leases').all()).toEqual(leasesBefore);
+      expect(other.prepare('SELECT * FROM provider_import_owner_service').all()).toEqual(serviceBefore);
+      expect(other.prepare('SELECT * FROM provider_import_owner_turns').all()).toEqual(turnsBefore);
+    }finally{vi.unstubAllEnvs();}
+  });
   it('retires legacy unbound waiters without inventing authority or touching provider service history',()=>{
     db.prepare('INSERT INTO provider_import_waiters(owner_id,provider,token,deadline) VALUES(?,?,?,?)').run(1,'chesscom','old-fixture-waiter',t+1500);
     const before=db.prepare('SELECT * FROM provider_import_owner_service').all();

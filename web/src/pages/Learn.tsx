@@ -30,7 +30,7 @@ export interface LessonProgress {
   updated_at: string;
 }
 
-export const fetchLearnProgress = (owner?:number) => api.get<{ lessons: LessonProgress[] }>('/api/learn'+(owner===undefined?'':'?owner_id='+owner));
+export const fetchLearnProgress = (owner?:number) => api.get<{ lessons: LessonProgress[];totals?:{lessons:number;stars:number} }>('/api/learn'+(owner===undefined?'':'?owner_id='+owner));
 
 /** Curriculum + lesson texts in the current language, loaded on demand. */
 export function useLearnContent(): { cur: Curriculum | null; failed: boolean; retry: () => void } {
@@ -100,7 +100,7 @@ export default function Learn() {
   const progress = useMemo(() => new Map((data?.lessons ?? []).map((r) => [r.lesson_id, r])), [data]);
   // Only lessons that still exist count (a lesson could be renamed one day).
   const totalStars = useMemo(
-    () => (cur ? [...progress.values()].filter((p) => cur.byId.has(p.lesson_id)).reduce((s, p) => s + p.stars, 0) : 0),
+    () => (cur ? [...progress.values()].filter((p) => !!p.completed_at&&cur.byId.has(p.lesson_id)).reduce((s, p) => s + p.stars, 0) : 0),
     [cur, progress],
   );
 

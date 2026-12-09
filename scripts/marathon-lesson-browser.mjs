@@ -52,11 +52,18 @@ try{
   await retry.waitFor();
   const bounds=await retry.boundingBox();assert(bounds&&bounds.height>=44);
   assert.equal(receipts(),1);assert.equal(seen.length,1);assert.equal(seen[0].owner_id,owner);assert.equal(seen[0].revision,0);
+  // Full document reload: retained exact head, not a mounted queue.
+  page.once('dialog',dialog=>dialog.accept());
+  await page.reload();
+  await retry.waitFor();
+  assert.equal(seen.length,1,'reload must not auto-submit retained input');
+  assert(await page.getByText('A dispatched save from this lesson is unconfirmed.',{exact:false}).isVisible());
   const replay=page.waitForResponse(r=>r.url().endsWith('/api/learn/board')&&r.status()===200);
   await retry.focus();await retry.press('Enter');
   assert.deepEqual(await (await replay).json(),lost[0]);
   await retry.waitFor({state:'hidden'});
   assert.deepEqual(seen[0],seen[1]);assert.equal(receipts(),1);
+  await page.getByText('Previous save confirmed. Current lesson progress loaded.',{exact:true}).waitFor();
   await send('board',1,{step:0,flawed:0});
   await next.focus();await next.press('Enter');
   const conflict=page.getByRole('alert').filter({hasText:'This lesson changed in another session.'});
@@ -110,7 +117,7 @@ try{
   await cdp.detach();
   const achievement=await page.request.get(base+'/api/achievements');
   assert.equal(achievement.status(),200);assert.equal((await achievement.json()).achievements.find(x=>x.id==='star_collector').progress,2);
-  console.log(JSON.stringify({status:'PASS',viewport:390,keyboard:true,retry_target_height:bounds.height,real_commit_lost_ack:true,exact_step_retry:true,stale_conflict:true,explicit_reload:true,
+  console.log(JSON.stringify({status:'PASS',viewport:390,keyboard:true,retry_target_height:bounds.height,real_commit_lost_ack:true,exact_step_retry:true,document_reload_recovery:true,no_automatic_resubmit:true,stale_conflict:true,explicit_reload:true,
     actual_quiz_wrong_then_right:true,self_reported_stars:2,exact_finish_retry:true,receipt_count:count,first_completion_preserved:true,achievement_stars:2,ax_label:true}));
 }catch(e){console.error(e);status=1;}
 finally{await browser?.close();rmSync(dir,{recursive:true,force:true});process.exit(status);}

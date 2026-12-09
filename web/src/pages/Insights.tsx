@@ -579,7 +579,7 @@ function RatingTrajectoryCard({ data,counts }: { data: InsightsV2['rating_trajec
   // it rather than leaving a tiny dot glued to the chart's left edge.
   const xScale = (t: number) => tMin === tMax ? W / 2 : padX + ((t - tMin) / (tMax - tMin)) * (W - 2 * padX);
   const yScale = (r: number) => H - padY - ((r - min) / (max - min)) * (H - 2 * padY);
-  const date = (t: string | number) => new Date(t).toLocaleDateString(i18n.language, { month: 'short', day: 'numeric', year: 'numeric' });
+  const date = (t: string | number) => new Date(t).toLocaleDateString(i18n.language, { month: 'short', day: 'numeric', year: 'numeric',timeZone:'UTC' });
 
   return (
     <section className="card p-4">
@@ -605,7 +605,7 @@ function RatingTrajectoryCard({ data,counts }: { data: InsightsV2['rating_trajec
               <path d={path} fill="none" stroke={colors[s.key]} strokeWidth={1.5} />
               {s.plotPoints.map((p, i) => (
                 <circle key={i} cx={xScale(new Date(p.t).getTime())} cy={yScale(p.r)} r={s.plotPoints.length === 1 ? 3.6 : 2.5} fill={colors[s.key]}>
-                  <title>{`${t(`players.tc.${s.key}`)} ${p.r} · ${new Date(p.t).toLocaleDateString()}`}</title>
+                  <title>{`${t(`players.tc.${s.key}`)} ${p.r} · ${date(p.t)}`}</title>
                 </circle>
               ))}
             </g>
@@ -617,6 +617,9 @@ function RatingTrajectoryCard({ data,counts }: { data: InsightsV2['rating_trajec
         {tMin !== tMax && <span>{date(tMax)}</span>}
       </div>
       <p className="mt-3 text-xs leading-relaxed text-chesscom-500">
+        {t('insights.ratingSource',{defaultValue:'Local rated PvP history · dates in UTC'})}
+      </p>
+      <p className="mt-1 text-xs leading-relaxed text-chesscom-500">
         {t('insights.ratingExplanation', { defaultValue: 'Only recorded rating updates appear here. Changes compare the first and last recorded value in each time class.' })}
       </p>
       {condensed && (
