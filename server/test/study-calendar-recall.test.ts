@@ -1,4 +1,5 @@
-import {afterAll,beforeAll,describe,expect,it} from 'vitest';
+import {afterAll,beforeAll,describe,expect,it,vi} from 'vitest';
+import Database from 'better-sqlite3';
 import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -63,6 +64,45 @@ describe('study calendar and durable opt-in recall',()=>{
     try{expect((await post(tr,'/calendar',cmd(3,before!.timezone,1,false),3)).status).toBe(500);}
     finally{db.exec('DROP TRIGGER fail_calendar_receipt');}
     expect(calendar.studyCalendar(3)).toEqual(before);
+  });
+  it('returns one coherent calendar snapshot when another connection commits between row and transition reads',async()=>{
+    const owner=9;
+    db.exec("INSERT INTO users(id,username,password_hash,role) VALUES(9,'study-snapshot','x','user'); INSERT INTO profiles(user_id,display_name) VALUES(9,'Study')");
+    const cookie=SESSION_COOKIE_NAME+'='+createSession(owner);
+    const request=()=>tr.request('/calendar?owner_id=9',{headers:{Cookie:cookie}});
+    const now=new Date();
+    calendar.changeStudyCalendar(owner,cmd(owner,'UTC',0,false),now);
+    const old=calendar.studyCalendar(owner,now)!;
+    const next=calendar.shiftDay(old.day,1),zone='America/Los_Angeles';
+    const effective=calendar.studyCutoff(next,zone);
+    const writer=new Database(db.name);
+    let injected=false;
+    const prepare=db.prepare.bind(db);
+    // Inject a real second-connection commit immediately after the first
+    // SELECT. Both reads still use SQLite; no SQL result is fabricated.
+    const spy=vi.spyOn(db,'prepare').mockImplementation(((sql:string)=>{
+      const statement=prepare(sql);
+      if(sql.startsWith('SELECT timezone,revision,recall_enabled FROM tactics_study_calendar')){
+        const read=statement.get.bind(statement);
+        vi.spyOn(statement,'get').mockImplementation((...args:unknown[])=>{
+          const row=read(...args);
+          if(!injected){
+            injected=true;
+            writer.transaction(()=>{
+              writer.prepare('UPDATE tactics_study_calendar SET revision=2,recall_enabled=1 WHERE user_id=?').run(owner);
+              writer.prepare('INSERT INTO study_timezone_transitions(user_id,revision,previous_day,first_day,timezone,effective_at) VALUES(?,?,?,?,?,?)').run(owner,2,old.day,next,zone,effective);
+            }).immediate();
+          }
+          return row;
+        });
+      }
+      return statement;
+    }) as typeof db.prepare);
+    try{
+      const result=await request();expect(result.status).toBe(200);expect(injected).toBe(true);
+      expect(await result.json()).toEqual({calendar:old});
+    }finally{spy.mockRestore();writer.close();}
+    expect(await (await request()).json()).toMatchObject({calendar:{revision:2,recall_enabled:true,pending:{revision:2,timezone:zone,first_day:next,effective_at:effective}}});
   });
   it('widens recall intervals, ignores premature and duplicate attempts, resets on relapse',()=>{
     let state:RecallState|null=null,day='2026-01-01';

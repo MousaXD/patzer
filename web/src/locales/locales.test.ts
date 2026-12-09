@@ -43,6 +43,16 @@ describe.each([['de',de],['es',es],['ru',ru],['bg',bg]] as const)('%s exact coho
   });
 });
 
+describe.each([['de',de],['es',es],['ru',ru],['bg',bg]] as const)('%s study calendar recovery labels',(lang,locale)=>{
+  it('localizes all calendar settings controls and preserves transition placeholders',()=>{
+    for(const key of ["studyCalendar", "studyPolicy", "loadStudyCalendar", "pendingStudyZone", "studyZone", "recallOptIn", "retryStudySave", "saveStudyCalendar", "discardStudyRetry", "reloadStudyCalendar", "pendingStudyRetry", "studySaved", "studyNewer", "studyReloadRequired", "studyVolatile", "studySaveError"] as const){
+      expect(locale.settings[key]?.trim().length,lang+':'+key).toBeGreaterThan(0);
+      expect(locale.settings[key],key).not.toEqual(en.settings[key]);
+      expect(placeholders(locale.settings[key])).toEqual(placeholders(en.settings[key]));
+    }
+  });
+});
+
 // Practice is a safety-sensitive, accessible journey: missing translations
 // otherwise silently display English controls in a non-English exercise.
 // Validate all five supported locales and the interpolated move metadata.

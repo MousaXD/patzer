@@ -246,7 +246,7 @@ export default function Settings() {
       )}
 
       {/* Profile */}
-      {user&&<StudyCalendarSettings key={user.id} owner={user.id}/>}
+      {user&&<StudyCalendarSettings key={JSON.stringify([user.id,user.created_at])} owner={user.id}/>}
       <section className="card overflow-hidden">
         <div className="section-header">
           <div className="section-icon bg-accent-500/15 text-accent-600"><UserIcon className="h-4 w-4" /></div>

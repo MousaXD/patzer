@@ -36,6 +36,12 @@ function transitions(userId:number,now:Date){
  * change can extend today's study day; an extreme eastbound shift may skip
  * a calendar label. That skipped label is not a completion. */
 export function studyCalendar(userId:number,now=new Date()):StudyCalendar|null{
+  // The calendar row and its active/pending transition rows form one
+  // revisioned projection. A concurrent worker must not splice a newer
+  // transition into an older row. Reuse the caller's mutation/read snapshot.
+  return db.inTransaction?readCalendar(userId,now):db.transaction(()=>readCalendar(userId,now))();
+}
+function readCalendar(userId:number,now:Date):StudyCalendar|null{
   const row=db.prepare('SELECT timezone,revision,recall_enabled FROM tactics_study_calendar WHERE user_id=?').get(userId) as CalendarRow|undefined;
   if(!row)return null;
   const {active,pending}=transitions(userId,now);

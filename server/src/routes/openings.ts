@@ -16,7 +16,6 @@ import { z } from 'zod';
 import { OpeningReplayMemo,OPENING_SOURCE_SQL,STANDARD_OPENING_FEN,type OpeningSource } from '../chess/openingExposure.js';
 import { db } from '../db.js';
 import { requireAuth } from '../auth/middleware.js';
-import { sessionBelongsTo } from '../auth/sessions.js';
 import { admitUserAnalysis, scoredChoice, USER_ANALYSIS_COLUMNS, CURRENT_USER_EVIDENCE_SQL, type UserAnalysisRow } from '../chess/currentUserAnalysis.js';
 import { personalAnalysisSummary } from '../chess/personalAnalysisSummary.js';
 import { lookupOpeningByEpd, fenToEpd } from '../chess/openings.js';
@@ -379,9 +378,7 @@ router.post('/trainer/miss', async (c) => {
   const d = parsed.data;
   if (d.operation_id && d.owner_id === undefined) return c.json({error:'invalid_input'},400);
   if (d.owner_id !== undefined && d.owner_id !== me.id) return c.json({error:'account_changed'},409);
-  const result = openingReceipt(me.id,d.operation_id,['miss',d],() => {
-    const cookie=c.get('authenticatedCookie');
-    if(!cookie||!sessionBelongsTo(cookie,me.id))return {status:409,body:{error:'session_revoked'}};
+  const result = openingReceipt(me.id,c.get('authenticatedCookie'),d.operation_id,['miss',d],() => {
     const calendar=studyCalendar(me.id);
     // Drills submit queue additions, not signed review answers. Stamp the
     // authoritative calendar at commit; receipt replay never changes it.
@@ -444,9 +441,7 @@ router.post('/trainer/review/:id', async (c) => {
     return c.json({error:'invalid_input'},400);
   }
   if (d.owner_id !== undefined && d.owner_id !== me.id) return c.json({error:'account_changed'},409);
-  const result = openingReceipt(me.id,d.operation_id,['review',id,d],() => {
-    const cookie=c.get('authenticatedCookie');
-    if(!cookie||!sessionBelongsTo(cookie,me.id))return {status:409,body:{error:'session_revoked'}};
+  const result = openingReceipt(me.id,c.get('authenticatedCookie'),d.operation_id,['review',id,d],() => {
     const calendar=studyCalendar(me.id);
     const today=d.study_day??todayOf(me.id,d.today);
     const row=reviewRow(me.id,id,today);

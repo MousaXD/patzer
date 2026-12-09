@@ -86,12 +86,14 @@ router.post('/attempt', async (c) => {
 });
 
 router.get('/calendar',c=>{
+  c.header('Cache-Control','private, no-store');
   const me=c.get('user');
   if(c.req.query('owner_id')!==String(me.id))return c.json({error:'account_changed'},409);
   return c.json({calendar:studyCalendar(me.id)});
 });
 const calendarSchema=z.object({owner_id:z.number().int().positive().safe(),operation_id:z.string().uuid(),revision:z.number().int().nonnegative().safe(),timezone:z.string().min(1).max(128),recall_enabled:z.boolean()}).strict();
 router.post('/calendar',async c=>{
+  c.header('Cache-Control','private, no-store');
   const me=c.get('user');
   const parsed=calendarSchema.safeParse(await c.req.json().catch(()=>null));
   if(!parsed.success)return c.json({error:'invalid_input'},400);

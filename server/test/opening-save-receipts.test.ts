@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import Database from 'better-sqlite3';
 import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -41,6 +42,37 @@ describe('opening mutation receipts',()=>{
     db.prepare('DELETE FROM opening_misses WHERE user_id=1').run();
     expect((await miss(d)).status).toBe(200);
     expect(row()).toBeUndefined();
+  });
+  it('rechecks originating session before returning a committed receipt after body parsing',async()=>{
+    const original=makeMiss();
+    const committed=await miss(original);
+    expect(committed.status).toBe(200);
+    const review=reviewBody(),path='/trainer/review/'+row()!.id;
+    const saved=await post(path,review);
+    expect(saved.status).toBe(200);
+    const expected=await saved.json();
+    const writer=new Database(db.name);
+    try{
+      const before=db.prepare('SELECT * FROM opening_save_receipts ORDER BY operation_id').all();
+      const queue=row();
+      for(const [route,body] of [['/trainer/miss',original],[path,review],['/trainer/miss',makeMiss()]] as const){
+        const session=createSession(1);
+        let entered!:()=>void, controller!:ReadableStreamDefaultController<Uint8Array>;
+        const ready=new Promise<void>(resolve=>{entered=resolve;});
+        const stream=new ReadableStream<Uint8Array>({start(c){controller=c;},pull(){entered();}},{highWaterMark:0});
+        const pending=openings.request(route,{method:'POST',headers:{Cookie:SESSION_COOKIE_NAME+'='+encodeURIComponent(session),'Content-Type':'application/json'},body:stream,duplex:'half'} as RequestInit&{duplex:'half'});
+        await ready; // authenticated request is awaiting bytes, no timing guess
+        writer.prepare('DELETE FROM sessions WHERE token=?').run(session.split('.')[0]);
+        controller.enqueue(new TextEncoder().encode(JSON.stringify(body)));controller.close();
+        const denied=await pending;
+        expect(denied.status).toBe(409);
+        expect(await denied.json()).toEqual({error:'session_revoked'});
+      }
+      expect(row()).toEqual(queue);
+      expect(db.prepare('SELECT * FROM opening_save_receipts ORDER BY operation_id').all()).toEqual(before);
+      expect(await (await post(path,review)).json()).toEqual(expected);
+      expect(await (await miss(original)).json()).toEqual({ok:true});
+    }finally{writer.close();}
   });
   it('rolls back the queue update when receipt insert fails and retries once',async()=>{
     const d=makeMiss();
