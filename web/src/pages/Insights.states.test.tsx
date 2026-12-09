@@ -34,6 +34,23 @@ function mount() {
 afterEach(() => { cleanup(); vi.clearAllMocks(); });
 
 describe('Insights data states', () => {
+  it('shows only acknowledged study-day learning events with explicit excluded scopes',async()=>{
+    mocks.get.mockImplementation((url:string)=>Promise.resolve(url==='/api/achievements'?{achievements:[]}:{
+      games_total:1,games_analyzed:0,personal_puzzle_positions:false,activity_heatmap:[],rating_trajectory:{},time_class_stats:{},opening_repertoire:[],mistake_taxonomy:{},phase_accuracy:{opening:0,middlegame:0,endgame:0},accuracy_trend:[],
+      retention:{scope:'recorded_practice',study_day:'2026-11-12',timezone:'UTC',
+        personal:{counted:1,checked_lines:1,checked_alternatives:0},
+        tactics:{scheduled:0,due:0,events:{counted:1,verified_solves:0}},
+        openings:{scheduled:0,events:{counted:1,first_answer_correct:0,corrected_after_retry:0}},
+        activity:{scope:'counted_study_day_receipts',since:'2026-10-16',through:'2026-11-12',window_days:28,
+          days:[{day:'2026-11-12',personal:1,openings:2,tactics_daily:1,tactics_recall:0}]}}
+    }));
+    mount();
+    const summary=await screen.findByText('Study-day activity (past 28 days)');
+    fireEvent.click(summary);
+    expect(screen.getByText(/Regular tactics without an assigned study day are excluded/)).toBeTruthy();
+    const row=screen.getByText('2026-11-12').closest('tr');
+    expect(row?.textContent).toContain('2026-11-121210');
+  });
   it('measures an explicit provider-qualified UTC cohort on demand and clears obsolete results on edit',async()=>{
     const coverage={saved_total:5,no_recorded_custom_start:4,known_result:2,unknown_result:2,player_color_known:3,eco_recognized:2,identified_opponent:2,stored_analysis:2,current_analysis:1,measured_player_accuracy:1,evaluated_actor_moves:4,wins:1,draws:1,losses:0,unverified_analysis:1,missing_analysis:2};
     const selected={...coverage,saved_total:2,no_recorded_custom_start:2,known_result:0,unknown_result:2,wins:0,draws:0,stored_analysis:0,current_analysis:0,measured_player_accuracy:0,unverified_analysis:0,missing_analysis:2};
@@ -166,6 +183,9 @@ describe('Insights data states', () => {
       pattern_evidence:{version:1,categories:{hung_pieces:{affected_games:affected,eligible_games:4,tagged_moves:6,eligible_user_moves:50,examples:[example],practice_example:example}}}
     }));
     mount();expect(await screen.findByText(affected+' of 4 measured games · 6 of 50 measured player moves tagged.')).toBeTruthy();
+    expect(screen.getByRole('link',{name:'Practice a saved example'}).getAttribute('href')).toBe('/train?game_id=12&ply=3&source_revision=2&analysis_generation=4&analysis_epoch=5');
+    expect(screen.getByRole('link',{name:'Review supporting game'}).getAttribute('href')).toBe('/review/12?ply=3');
+    expect(screen.getByText(affected+' / 4 measured games · 6 tagged moves')).toBeTruthy();
     const cta=screen.queryByRole('link',{name:'Practice a matching position'});
     if(affected===1){expect(cta).toBeNull();expect(screen.getByText(/not enough evidence/)).toBeTruthy();}
     else expect(cta?.getAttribute('href')).toBe('/train?game_id=12&ply=3&source_revision=2&analysis_generation=4&analysis_epoch=5');

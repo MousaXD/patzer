@@ -1,5 +1,5 @@
 import { db } from '../db.js';
-import { studyCalendar } from './studyCalendar.js';
+import { shiftDay, studyCalendar } from './studyCalendar.js';
 import { tacticsRecallSummary } from './tactics.js';
 import { openingPracticeSummary } from './openingTrainer.js';
 
@@ -24,11 +24,38 @@ export function personalPracticeEventCounts(owner:number){
     retention:{counted:events.total,checked_lines,checked_alternatives,first_failures:{move,hint,reveal,unknown}}};
 }
 
+/** Sparse, owner-scoped history of actual acknowledged study-day events.
+ * Regular unrated tactics attempts have only a UTC event timestamp, so they
+ * are deliberately excluded rather than assigned a guessed local study day. */
+export function learningDayActivity(owner:number,throughDay:string){
+  const since=shiftDay(throughDay,-27);
+  type DayRow={day:string;personal:number;openings:number;tactics_daily:number;tactics_recall:number};
+  const days=db.prepare(`SELECT day,
+    SUM(personal) AS personal,SUM(openings) AS openings,
+    SUM(tactics_daily) AS tactics_daily,SUM(tactics_recall) AS tactics_recall
+    FROM (
+      SELECT study_day AS day,COUNT(*) AS personal,0 AS openings,0 AS tactics_daily,0 AS tactics_recall
+        FROM personal_practice_events WHERE user_id=? AND counted=1 AND study_day BETWEEN ? AND ? GROUP BY study_day
+      UNION ALL
+      SELECT study_day AS day,0,COUNT(*),0,0
+        FROM opening_practice_events WHERE user_id=? AND counted=1 AND study_day BETWEEN ? AND ? GROUP BY study_day
+      UNION ALL
+      SELECT day,0,0,COUNT(*),0
+        FROM tactics_daily_completions WHERE user_id=? AND day BETWEEN ? AND ? GROUP BY day
+      UNION ALL
+      SELECT recall_day AS day,0,0,0,COUNT(*)
+        FROM tactics_practice_receipts WHERE user_id=? AND recall_counted=1 AND recall_day BETWEEN ? AND ? GROUP BY recall_day
+    ) GROUP BY day ORDER BY day DESC LIMIT 28`).all(
+    owner,since,throughDay,owner,since,throughDay,owner,since,throughDay,owner,since,throughDay) as DayRow[];
+  return {scope:'counted_study_day_receipts' as const,since,through:throughDay,window_days:28,days};
+}
+
 /** Historical observations, not a mastery or playing-strength estimate.
  * No raw positions, attempts, external text or additional engine work. */
 export function learningRetention(owner:number){
   const calendar=studyCalendar(owner);
   const personal=personalPracticeEventCounts(owner).retention;
   return {scope:'recorded_practice' as const,study_day:calendar?.day??null,timezone:calendar?.timezone??null,
+    activity:learningDayActivity(owner,calendar?.day??new Date().toISOString().slice(0,10)),
     personal,tactics:tacticsRecallSummary(owner),openings:openingPracticeSummary(owner)};
 }

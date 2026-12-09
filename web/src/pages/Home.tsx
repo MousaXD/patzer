@@ -183,9 +183,9 @@ function Hero({ displayName, avatar, stats, tagline, loading, error, retry }: {
           ) : hasGames ? (
             <div className="mt-5 flex flex-wrap items-baseline gap-x-5 gap-y-1 text-sm text-white/75">
               <StatInline value={savedGames.toLocaleString()} label={t('home.statSavedGames', { defaultValue: 'saved games' })} />
-              <StatInline value={winPct===null?'—':`${winPct}%`} label={t('home.statKnownWinRate', { defaultValue: 'win rate (known results)' })} />
+              <StatInline value={winPct===null?'—':`${winPct}%`} label={t('home.statKnownWinRate', { defaultValue: 'win rate (known results, all starts)' })} />
               {stats!.avg_accuracy != null && (
-                <StatInline value={`${stats!.avg_accuracy}%`} label={stats!.accuracy_games===undefined?t('home.statAccuracy',{defaultValue:'accuracy'}):t('home.statMeasuredAccuracy',{defaultValue:'accuracy ({{count}} measured games)',count:stats!.accuracy_games})} />
+                <StatInline value={`${stats!.avg_accuracy}%`} label={stats!.accuracy_games===undefined?t('home.statAccuracy',{defaultValue:'accuracy'}):t('home.statMeasuredAccuracy',{defaultValue:'accuracy ({{count}} measured games, all starts)',count:stats!.accuracy_games})} />
               )}
               {stats!.streak && (
                 <StatInline

@@ -60,6 +60,14 @@ router.get('/me', (c) => {
     draws: counts.draws ?? 0,
     avg_accuracy,
     accuracy_games: accN,
+    // Home includes every saved starting position. Insights v2 intentionally
+    // uses only games without a recorded custom start; a different average
+    // there is a different sample, not conflicting evidence.
+    measurement_scope: {
+      saved: 'all_saved_games',
+      known_results: 'all_saved_known_outcomes_including_custom_starts',
+      accuracy: 'current_admitted_player_side_all_saved_starts',
+    },
     streak: streakKind ? { kind: streakKind, count: streak } : null,
   });
   })();

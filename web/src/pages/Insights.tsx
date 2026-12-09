@@ -34,7 +34,9 @@ interface OpeningRow { eco: string; name: string; color: Color; played: number; 
 type PatternExample={game_id:number;ply:number;san:string;source_revision:number;analysis_generation:number;analysis_epoch:number;practice_available:boolean};
 interface InsightsV2 {
   pattern_evidence?:{version:number;denominator:string;categories:Record<string,{affected_games:number;eligible_games:number;tagged_moves:number;eligible_user_moves:number;opportunity_moves?:number|null;examples:PatternExample[];practice_example:PatternExample|null}>};
-  retention?:{scope:string;study_day:string|null;timezone:string|null;personal:{counted:number;checked_lines:number;checked_alternatives:number;first_failures?:{move:number;hint:number;reveal:number;unknown:number}};tactics:{scheduled:number;due:number;events:{counted:number;verified_solves:number}};openings:{scheduled:number;events:{counted:number;first_answer_correct:number;corrected_after_retry:number}}};
+  retention?:{scope:string;study_day:string|null;timezone:string|null;
+    activity?:{scope:'counted_study_day_receipts';since:string;through:string;window_days:number;days:{day:string;personal:number;openings:number;tactics_daily:number;tactics_recall:number}[]};
+    personal:{counted:number;checked_lines:number;checked_alternatives:number;first_failures?:{move:number;hint:number;reveal:number;unknown:number}};tactics:{scheduled:number;due:number;events:{counted:number;verified_solves:number}};openings:{scheduled:number;events:{counted:number;first_answer_correct:number;corrected_after_retry:number}}};
   games_total: number;
   games_eligible?: number;
   games_analyzed: number;
@@ -168,7 +170,7 @@ export default function Insights() {
 
       {/* Mistake taxonomy + Opening repertoire */}
       <div className="grid gap-4 lg:grid-cols-[1.1fr_1fr]">
-        {data.games_analyzed > 0 && <MistakeTaxonomyCard data={data.mistake_taxonomy} />}
+        {data.games_analyzed > 0 && <MistakeTaxonomyCard data={data.mistake_taxonomy} evidence={data.pattern_evidence} />}
         <OpeningRepertoireCard data={data.opening_repertoire} population={data.opening_population} />
       </div>
     </div>
@@ -186,6 +188,15 @@ function RetentionCard({data}:{data:NonNullable<InsightsV2['retention']>}){
       <div><p className="font-semibold">{t('insights.tacticsRecall',{defaultValue:'Unrated tactics recall'})}</p><p>{data.tactics.events.verified_solves} {t('insights.checkedSolves',{defaultValue:'checked solves'})} · {data.tactics.due} {t('insights.due',{defaultValue:'due'})}</p><Link to="/train?tab=puzzles" className="underline">{t('insights.openTactics',{defaultValue:'Open tactics'})}</Link></div>
       <div><p className="font-semibold">{t('insights.openingRecall',{defaultValue:'Opening recall'})}</p><p>{data.openings.events.first_answer_correct} {t('insights.firstAnswer',{defaultValue:'correct first answers'})} · {data.openings.events.corrected_after_retry} {t('insights.assisted',{defaultValue:'correct after retry'})}</p><Link to="/openings?tab=trainer" className="underline">{t('insights.openOpeningTrainer',{defaultValue:'Opening trainer'})}</Link></div>
     </div>
+    {data.activity&&<details className="text-xs text-chesscom-600 dark:text-chesscom-300">
+      <summary className="cursor-pointer font-medium">{t('insights.activityDays',{defaultValue:'Study-day activity (past {{count}} days)',count:data.activity.window_days})}</summary>
+      <p className="mt-2 text-chesscom-500">{t('insights.activityScope',{defaultValue:'Counted personal practice, opening attempts, daily tactics and opt-in tactics recall, grouped by recorded study day. Regular tactics without an assigned study day are excluded.'})}</p>
+      {data.activity.days.length===0?<p className="mt-2">{t('insights.noStudyDayActivity',{defaultValue:'No counted study-day events in this window.'})}</p>:
+        <div className="mt-2 max-h-60 overflow-auto"><table className="w-full min-w-[22rem] text-left tabular-nums">
+          <thead><tr><th className="py-1 pr-2">{t('insights.studyDay',{defaultValue:'Study day'})}</th><th className="px-2">{t('insights.personalShort',{defaultValue:'Personal'})}</th><th className="px-2">{t('insights.openingsShort',{defaultValue:'Openings'})}</th><th className="px-2">{t('insights.dailyShort',{defaultValue:'Daily tactics'})}</th><th className="pl-2">{t('insights.recallShort',{defaultValue:'Recall'})}</th></tr></thead>
+          <tbody>{data.activity.days.map(day=><tr key={day.day} className="border-t border-chesscom-200 dark:border-chesscom-700"><th className="py-1 pr-2 font-medium">{day.day}</th><td className="px-2">{day.personal}</td><td className="px-2">{day.openings}</td><td className="px-2">{day.tactics_daily}</td><td className="pl-2">{day.tactics_recall}</td></tr>)}</tbody>
+        </table></div>}
+    </details>}
   </section>;
 }
 
@@ -739,7 +750,7 @@ function AccuracyTrendCard({ data }: { data: InsightsV2['accuracy_trend'] }) {
 }
 
 /* ───── Mistake taxonomy ──────────────────────────────────────────────── */
-function MistakeTaxonomyCard({ data }: { data: InsightsV2['mistake_taxonomy'] }) {
+function MistakeTaxonomyCard({ data,evidence }: { data: InsightsV2['mistake_taxonomy'];evidence?:InsightsV2['pattern_evidence'] }) {
   const { t } = useTranslation();
   const buckets: { key: keyof InsightsV2['mistake_taxonomy']; label: string; desc: string }[] = [
     { key: 'hung_pieces', label: t('insights.tax.hung', { defaultValue: 'High-cost mistakes' }), desc: t('insights.tax.hungDesc', { defaultValue: 'Moves losing ≥2 pawns of engine evaluation, not necessarily material.' }) },
@@ -758,12 +769,16 @@ function MistakeTaxonomyCard({ data }: { data: InsightsV2['mistake_taxonomy'] })
           <AlertTriangle className="h-4 w-4 text-mistake" />
           <h2 className="text-xs font-semibold uppercase tracking-wider text-chesscom-500">{t('insights.taxonomy', { defaultValue: 'Mistake taxonomy' })}</h2>
         </div>
-        <Link to="/train" className="text-xs font-medium text-board-dark hover:underline">{t('insights.trainCta', { defaultValue: 'Train these →' })}</Link>
+        <Link to="/train" className="text-xs font-medium text-board-dark hover:underline">{t('insights.explorePractice', { defaultValue: 'Explore practice' })}</Link>
       </div>
       <div className="space-y-1.5">
         {buckets.sort((a, b) => data[b.key] - data[a.key]).map((b) => {
           const v = data[b.key];
           const pct = (v / max) * 100;
+          const support=evidence?.categories[b.key];
+          const example=support?.practice_example;
+          const first=support?.examples[0];
+          const exercise=example?'/train?'+new URLSearchParams({game_id:String(example.game_id),ply:String(example.ply),source_revision:String(example.source_revision),analysis_generation:String(example.analysis_generation),analysis_epoch:String(example.analysis_epoch)}).toString():null;
           return (
             <div key={b.key} className="grid grid-cols-[1fr_auto] items-center gap-2">
               <div className="min-w-0">
@@ -775,6 +790,11 @@ function MistakeTaxonomyCard({ data }: { data: InsightsV2['mistake_taxonomy'] })
                   <div className="h-full bg-mistake/70" style={{ width: `${pct}%` }} />
                 </div>
                 <div className="mt-0.5 break-words text-[11px] leading-relaxed text-chesscom-600 dark:text-chesscom-300">{b.desc}</div>
+                {v>0&&support&&<p className="mt-1 text-[11px] text-chesscom-500">{t('insights.taxonomyCoverage',{defaultValue:'{{games}} / {{eligible}} measured games · {{moves}} tagged moves',games:support.affected_games,eligible:support.eligible_games,moves:support.tagged_moves})}</p>}
+                {v>0&&(exercise||first)&&<div className="mt-1 flex flex-wrap gap-3 text-xs">
+                  {exercise&&<Link to={exercise} className="text-board-dark underline underline-offset-2">{t('insights.practiceTaggedExample',{defaultValue:'Practice a saved example'})}</Link>}
+                  {first&&<Link to={`/review/${first.game_id}?ply=${first.ply}`} className="text-chesscom-600 underline underline-offset-2 dark:text-chesscom-300">{t('insights.reviewTaggedExample',{defaultValue:'Review supporting game'})}</Link>}
+                </div>}
               </div>
             </div>
           );

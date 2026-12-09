@@ -547,6 +547,7 @@
     "notesUseSaved": "Use saved version",
     "notesKeepMine": "Save my draft instead",
     "notesSaveFailed": "Could not save your notes. Your draft is still here; try again.",
+    "notesRecovered": "Recovered your unsaved draft from this tab. Review it, then retry saving.",
     "notesLeaveTitle": "Notes not saved yet",
     "notesLeaveSaving": "Saving your private notes before leaving this game…",
     "notesRetrySave": "Retry save",
@@ -578,7 +579,7 @@
     "localReportSource": "Local report from saved engine evidence",
     "modelReportSource": "Model-assisted report requested; some sections may use local fallback.",
     "legacyReportSource": "Older report — generation mode not recorded.",
-    "reportUnknownSide": "A personal report requires an identified player side. You can still review both sides of the game.",
+    "reportUnknownSide": "Player color is unknown. The local report describes White and Black without assigning either side to you.",
     "generateReport": "Write local report",
     "gameChanged": "The game changed. Reanalyze it to generate an updated report.",
     "reanalysisRequired": "The engine analysis no longer matches this game. Reanalyze the game before writing a report.",
@@ -686,6 +687,10 @@
   },
   "coach": {
     "savedEvidence": "Saved engine evidence",
+    "savedStale": "The saved analysis changed. Reanalyze the game to refresh this explanation.",
+    "savedUnavailable": "The saved move explanation is unavailable. Retry using the current analysis.",
+    "savedIncomplete": "The saved explanation did not finish. Retry to load verified move evidence.",
+    "savedRetry": "Retry saved explanation",
     "title": "Coach",
     "askExplain": "Why was this move {{cls}}?",
     "askHint": "Give me a hint",
@@ -1594,11 +1599,15 @@
     "expired": "Expired",
     "daysLeft": "{{n}}d left",
     "endsToday": "ends today",
+    "analysisMeasurement": "Progress counts analyses made during this plan week while their current, verified game analysis remains available. Older saved games can qualify.",
+    "openingMeasurement": "Progress counts recorded games with this stored ECO and player color, based on game end time. An ECO tag does not prove an exact variation.",
+    "streakMeasurement": "Progress counts recorded wins in game end-time order; unrated and imported results may qualify.",
+    "puzzleMeasurement": "Progress counts distinct recorded solved puzzle positions during this plan week. A completed attempt is historical practice, not proof of mastery.",
     "cta": {
       "puzzles_solve": "Train",
       "opening_play": "Play",
       "review_games": "Review",
-      "accuracy": "Play",
+      "accuracy": "Review",
       "win_streak": "Play"
     },
     "goal": {
@@ -1615,8 +1624,8 @@
         "description": "Run Stockfish over your latest games to spot recurring mistakes."
       },
       "accuracy": {
-        "title": "Score {{minAccuracy}}%+ accuracy in {{target}} games",
-        "description": "Focus on accuracy: play {{target}} games where you stay above {{minAccuracy}}% on your side."
+        "title": "Analyze {{target}} games with {{minAccuracy}}%+ measured accuracy",
+        "description": "Analyze saved or newly played games this week. Each counts while its current, verified analysis measures at least {{minAccuracy}}% on your side."
       },
       "win_streak": {
         "title": "Get a {{target}}-game win streak",
@@ -1651,8 +1660,8 @@
   },
   "home": {
     "statSavedGames": "saved games (all starts)",
-    "statKnownWinRate": "win rate (known results)",
-    "statMeasuredAccuracy": "accuracy ({{count}} measured games)",
+    "statKnownWinRate": "win rate (known results, all starts)",
+    "statMeasuredAccuracy": "accuracy ({{count}} measured games, all starts)",
     "greeting": "Hi, {{name}}!",
     "playTitle": "Play",
     "playDesc": "Play a bot or challenge a friend",

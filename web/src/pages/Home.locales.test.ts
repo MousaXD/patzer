@@ -14,6 +14,7 @@ const homeKeys = [
   'learnNext', 'learnResume', 'learnDesc', 'unreviewed', 'opponent',
   'streak.win', 'streak.loss', 'streak.draw',
   'outcome.win', 'outcome.loss', 'outcome.draw',
+  'statKnownWinRate', 'statMeasuredAccuracy',
 ] as const;
 
 function lookup(source: Record<string, unknown>, key: string): unknown {
@@ -32,6 +33,7 @@ describe('shared homepage locale coverage', () => {
         expect((value as string).trim().length, language + ' empty home.' + key).toBeGreaterThan(0);
       }
       expect(messages.common.retry.trim().length, language + ' missing common.retry').toBeGreaterThan(0);
+      expect(String(lookup(messages.home,'statMeasuredAccuracy'))).toContain('{{count}}');
       if (language !== 'en') {
         for (const key of ['continue', 'statsUnavailable', 'gamesUnavailable']) {
           expect(lookup(messages.home, key), language + ' untranslated home.' + key)

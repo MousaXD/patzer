@@ -38,7 +38,7 @@ const CTA_HREF: Record<GoalKind, { href: string; label: string }> = {
   puzzles_solve: { href: '/train', label: 'Train' },
   opening_play:  { href: '/play',  label: 'Play' },
   review_games:  { href: '/review', label: 'Review' },
-  accuracy:      { href: '/play',  label: 'Play' },
+  accuracy:      { href: '/review', label: 'Review' },
   win_streak:    { href: '/play',  label: 'Play' },
 };
 
@@ -239,6 +239,13 @@ function GoalCard({ goal }: { goal: PlanGoal }) {
   const eco=goal.metadata?.eco,color=goal.metadata?.color;
   const openingScope=goal.kind==='opening_play'&&typeof eco==='string'&&/^[A-E][0-9]{2}$/.test(eco)&&(color==='white'||color==='black')
     ? '/openings?'+new URLSearchParams({eco,color}).toString():null;
+  const measurement=goal.kind==='accuracy'||goal.kind==='review_games'
+    ? t('plan.analysisMeasurement',{defaultValue:'Progress counts analyses made during this plan week while their current, verified game analysis remains available. Older saved games can qualify.'})
+    : goal.kind==='opening_play'
+      ? t('plan.openingMeasurement',{defaultValue:'Progress counts recorded games with this stored ECO and player color, based on game end time. An ECO tag does not prove an exact variation.'})
+      : goal.kind==='win_streak'
+        ? t('plan.streakMeasurement',{defaultValue:'Progress counts recorded wins in game end-time order; unrated and imported results may qualify.'})
+        : t('plan.puzzleMeasurement',{defaultValue:'Progress counts distinct recorded solved puzzle positions during this plan week. A completed attempt is historical practice, not proof of mastery.'});
 
   return (
     <div className={`card relative overflow-hidden p-4 ${borderTone}`}>
@@ -254,6 +261,7 @@ function GoalCard({ goal }: { goal: PlanGoal }) {
             {completed && <Check className="h-4 w-4 shrink-0 text-gold-600" />}
           </div>
           <p className="mt-0.5 text-xs text-chesscom-600 dark:text-chesscom-300">{text.description}</p>
+          <p className="mt-2 text-[11px] leading-relaxed text-chesscom-500">{measurement}</p>
         </div>
       </div>
 

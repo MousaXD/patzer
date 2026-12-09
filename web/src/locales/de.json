@@ -547,6 +547,7 @@
     "notesUseSaved": "Gespeicherte Version verwenden",
     "notesKeepMine": "Stattdessen meinen Entwurf speichern",
     "notesSaveFailed": "Die Notizen konnten nicht gespeichert werden. Dein Entwurf bleibt erhalten; versuche es erneut.",
+    "notesRecovered": "Dein ungespeicherter Entwurf aus diesem Tab wurde wiederhergestellt. Prüfe ihn und speichere ihn erneut.",
     "notesLeaveTitle": "Notizen noch nicht gespeichert",
     "notesLeaveSaving": "Deine privaten Notizen werden vor dem Verlassen dieser Partie gespeichert…",
     "notesRetrySave": "Erneut speichern",
@@ -578,7 +579,7 @@
     "localReportSource": "Lokaler Bericht aus gespeicherten Engine-Daten",
     "modelReportSource": "Modellgestützter Bericht angefordert; manche Abschnitte können lokal erstellt sein.",
     "legacyReportSource": "Älterer Bericht — Erstellungsmodus nicht gespeichert.",
-    "reportUnknownSide": "Ein persönlicher Bericht erfordert eine bekannte Spielerseite. Beide Seiten können weiterhin analysiert werden.",
+    "reportUnknownSide": "Die Spielerseite ist unbekannt. Der lokale Bericht beschreibt Weiß und Schwarz, ohne dir eine Seite zuzuordnen.",
     "generateReport": "Lokalen Bericht schreiben",
     "gameChanged": "Die Partie hat sich geändert. Analysiere sie erneut, um einen aktuellen Bericht zu erstellen.",
     "reanalysisRequired": "Die Engine-Analyse passt nicht mehr zu dieser Partie. Bitte erneut analysieren.",
@@ -686,6 +687,10 @@
   },
   "coach": {
     "savedEvidence": "Gespeicherte Engine-Daten",
+    "savedStale": "Die gespeicherte Analyse hat sich geändert. Analysiere die Partie erneut, um die Erklärung zu aktualisieren.",
+    "savedUnavailable": "Die gespeicherte Zugerklärung ist nicht verfügbar. Versuche es mit der aktuellen Analyse erneut.",
+    "savedIncomplete": "Die gespeicherte Erklärung wurde nicht abgeschlossen. Lade die geprüften Zugdaten erneut.",
+    "savedRetry": "Gespeicherte Erklärung erneut laden",
     "title": "Coach",
     "askExplain": "Warum war dieser Zug „{{cls}}“?",
     "askHint": "Gib mir einen Tipp",
@@ -1594,11 +1599,15 @@
     "expired": "Abgelaufen",
     "daysLeft": "noch {{n}} T.",
     "endsToday": "endet heute",
+    "analysisMeasurement": "Der Fortschritt zählt Analysen aus dieser Planwoche, solange die aktuelle, verifizierte Partieanalyse verfügbar ist. Auch ältere gespeicherte Partien können zählen.",
+    "openingMeasurement": "Der Fortschritt zählt aufgezeichnete Partien mit diesem gespeicherten ECO und dieser Spielerfarbe nach dem Partie-Endzeitpunkt. Ein ECO-Kürzel belegt keine genaue Variante.",
+    "streakMeasurement": "Der Fortschritt zählt aufgezeichnete Siege in zeitlicher Reihenfolge der Partieenden; auch ungewertete und importierte Ergebnisse können zählen.",
+    "puzzleMeasurement": "Der Fortschritt zählt unterschiedliche gespeicherte gelöste Aufgabenpositionen aus dieser Planwoche. Ein abgeschlossener Versuch ist Trainingshistorie, kein Nachweis von Beherrschung.",
     "cta": {
       "puzzles_solve": "Trainieren",
       "opening_play": "Spielen",
       "review_games": "Analysieren",
-      "accuracy": "Spielen",
+      "accuracy": "Analysieren",
       "win_streak": "Spielen"
     },
     "goal": {
@@ -1615,8 +1624,8 @@
         "description": "Lass Stockfish über deine letzten Partien laufen, um wiederkehrende Fehler zu finden."
       },
       "accuracy": {
-        "title": "Erreiche in {{target}} Partien mindestens {{minAccuracy}} % Genauigkeit",
-        "description": "Achte auf Genauigkeit: Spiele {{target}} Partien, in denen du über {{minAccuracy}} % bleibst."
+        "title": "Analysiere {{target}} Partien mit mindestens {{minAccuracy}} % gemessener Genauigkeit",
+        "description": "Analysiere in dieser Woche gespeicherte oder neue Partien. Jede zählt, solange ihre aktuelle, verifizierte Analyse für deine Seite mindestens {{minAccuracy}} % misst."
       },
       "win_streak": {
         "title": "Gewinne {{target}} Partien in Folge",
@@ -1651,8 +1660,8 @@
   },
   "home": {
     "statSavedGames": "gespeicherte Partien (alle Startstellungen)",
-    "statKnownWinRate": "Siegquote (bekannte Ergebnisse)",
-    "statMeasuredAccuracy": "Genauigkeit ({{count}} gemessene Partien)",
+    "statKnownWinRate": "Siegquote (bekannte Ergebnisse, alle Startpositionen)",
+    "statMeasuredAccuracy": "Genauigkeit ({{count}} gemessene Partien, alle Startpositionen)",
     "greeting": "Hallo, {{name}}!",
     "playTitle": "Spielen",
     "playDesc": "Gegen einen Bot spielen oder einen Freund herausfordern",

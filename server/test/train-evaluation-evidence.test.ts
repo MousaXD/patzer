@@ -242,7 +242,8 @@ describe('personal puzzle alternative evidence', () => {
     };
     const proof=await post('/check',{...snapshot,step:0,uci:'f7g7'});
     expect(proof.status).toBe(200);
-    expect(proof.body).toMatchObject({ok:true,operation_id,alternative_kind:'terminal_mate'});
+    const mateBoard=new Chess('7k/5Q2/6K1/8/8/8/8/8 w - - 0 1');mateBoard.move('Qg7#');
+    expect(proof.body).toMatchObject({ok:true,operation_id,alternative_kind:'terminal_mate',completion_scope:'position_solved',result_fen:mateBoard.fen()});
     expect(mocks.create).not.toHaveBeenCalled();
     const attempt={...snapshot,solved:true,attempted_uci:'f7g7',played_line:['f7g7'],alternative_receipt:(proof.body as {alternative_receipt:string}).alternative_receipt};
     expect((await post('/attempt',{...attempt,operation_id:randomUUID()})).status).toBe(409);
@@ -251,7 +252,7 @@ describe('personal puzzle alternative evidence', () => {
     expect(await post('/attempt',{...attempt,today:yesterday})).toMatchObject({status:409,body:{error:'invalid_alternative_receipt'}});
     const saved=await post('/attempt',attempt);
     expect(saved.status).toBe(200);
-    expect(saved.body).toMatchObject({counted:true,done:true,verification:'verified_alternative',alternative_kind:'terminal_mate',operation_id});
+    expect(saved.body).toMatchObject({counted:true,done:true,verification:'verified_alternative',completion_scope:'position_solved',alternative_kind:'terminal_mate',operation_id});
     expect(await post('/attempt',attempt)).toEqual(saved);
     const event=db.prepare('SELECT played_line_json,alternative_kind,event_version FROM personal_practice_events WHERE operation_id=?').get(operation_id);
     expect(event).toEqual({played_line_json:'["f7g7"]',alternative_kind:'terminal_mate',event_version:2});

@@ -13,6 +13,7 @@ import { Target, RotateCcw, ArrowRight, Lightbulb, Check, X, Trophy, BookOpen, Z
 import BetaBadge from '../components/BetaBadge';
 import TacticsPuzzles from '../components/TacticsPuzzles';
 import ChessBoard from '../components/ChessBoard';
+import KeyboardChessMove from '../components/KeyboardChessMove';
 import { api } from '../api';
 import { useAuth } from '../state/auth';
 import { localDay } from '../lib/openingTrainer';
@@ -263,7 +264,7 @@ type Status = 'play' | 'checking' | 'unavailable' | 'wrong' | 'solved' | 'shown'
 type AlternativeKind='terminal_mate'|'terminal_draw'|'engine_estimate';
 interface AlternativeReceipt {operation_id:string;alternative_receipt:string;alternative_kind:AlternativeKind;today?:string}
 type FirstFailure={kind:'move'|'hint'|'reveal';step:number;prefix:string[]};
-interface AttemptResult { counted: boolean; done: boolean; due_on: string | null; operation_id:string; verification:'canonical_line'|'self_reported'|'verified_alternative';alternative_kind?:AlternativeKind;first_failure?:FirstFailure&{move_legal?:boolean} }
+interface AttemptResult { counted: boolean; done: boolean; due_on: string | null; operation_id:string; verification:'canonical_line'|'self_reported'|'verified_alternative';completion_scope?:'canonical_line_completed'|'position_solved'|'unverified';alternative_kind?:AlternativeKind;first_failure?:FirstFailure&{move_legal?:boolean} }
 interface AttemptPayload {
   game_id: number; ply: number; source_revision: number; analysis_generation: number; analysis_epoch?: number;
   evidence_digest?:string;study_day?:string;study_offer?:string;
@@ -620,7 +621,7 @@ function OwnPuzzle({ puzzle, assignmentDay, onNext, onLeaveUnsaved }: { puzzle: 
     const checkDay=checkRef.current.today;
     setTrying(tried);
     setStatus('checking');
-    api.post<{ ok: boolean | null; engine?: boolean }&Partial<AlternativeReceipt>>('/api/train/check', {
+    api.post<{ ok: boolean | null; engine?: boolean;completion_scope?:string;result_fen?:string }&Partial<AlternativeReceipt>>('/api/train/check', {
       game_id: puzzle.game_id, ply: puzzle.ply,
       source_revision: puzzle.source_revision, analysis_generation: puzzle.analysis_generation, analysis_epoch: puzzle.analysis_epoch,evidence_digest:puzzle.evidence_digest,
       step: n, uci,owner_id:user?.id,operation_id:checkOperation,today:checkDay,study_day:puzzle.study_day,study_offer:puzzle.study_offer,
@@ -629,7 +630,7 @@ function OwnPuzzle({ puzzle, assignmentDay, onNext, onLeaveUnsaved }: { puzzle: 
         if(!currentOwner())return;
         if (r?.engine === false || (r?.ok !== true && r?.ok !== false)) { unavailable(); return; }
         if (r.ok === false) { wrong(uci); return; }
-        if(r.operation_id!==checkOperation||!r.alternative_receipt||!r.alternative_kind||!['terminal_mate','terminal_draw','engine_estimate'].includes(r.alternative_kind)){unavailable();return;}
+        if(r.operation_id!==checkOperation||!r.alternative_receipt||!r.alternative_kind||!['terminal_mate','terminal_draw','engine_estimate'].includes(r.alternative_kind)||r.completion_scope!=='position_solved'||r.result_fen!==tried.fen){unavailable();return;}
         soundForMove(inferMoveFlagsFromSan(tried.san));
         setTrying(null);
         setAlt({...tried,kind:r.alternative_kind});
@@ -704,6 +705,7 @@ function OwnPuzzle({ puzzle, assignmentDay, onNext, onLeaveUnsaved }: { puzzle: 
           arrows={arrows as never}
           resetKey={boardKey}
         />
+        <KeyboardChessMove fen={boardFen} enabled={yourTurn} onMove={onMove} />
       </div>
 
       <aside className="min-w-0 space-y-3 lg:w-[340px] lg:shrink-0">
@@ -725,6 +727,14 @@ function OwnPuzzle({ puzzle, assignmentDay, onNext, onLeaveUnsaved }: { puzzle: 
             <span className={`badge ${tagTone(puzzle.classification)}`}>{puzzle.classification}</span>
             {puzzle.centipawn_loss > 0 && <span>−{(puzzle.centipawn_loss / 100).toFixed(1)} pawn equivalent</span>}
           </div>
+          {puzzle.exercise && <p className="mt-2 text-xs text-chesscom-500" role="note">
+            {puzzle.exercise.kind==='mate_in_one'
+              ? t('train.mine.mateInOneEvidence',{defaultValue:'The saved move checkmates on this board.'})
+              : puzzle.exercise.kind==='saved_continuation'
+                ? t('train.mine.savedContinuationEvidence',{defaultValue:'Replay {{count}} of your moves from a legal saved engine line.',count:puzzle.exercise.player_moves})
+                : t('train.mine.bestMoveEvidence',{defaultValue:'Find the saved engine move in this position.'})}{' '}
+            {t('train.mine.notUniqueEvidence',{defaultValue:'Other correct moves may exist; this line does not prove uniqueness.'})}
+          </p>}
         </div>
 
         <div className={`card p-4 ${status === 'wrong' ? 'border-move-mistake bg-move-mistake/5' : finished && status === 'solved' ? 'border-board-dark bg-board-dark/5' : ''}`}>

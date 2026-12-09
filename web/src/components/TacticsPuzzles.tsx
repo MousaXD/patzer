@@ -12,6 +12,7 @@ import { useBlocker, type BlockerFunction } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { ArrowRight, Check, Eye, Flame, Lightbulb, RotateCcw, Trophy, TrendingDown, TrendingUp, X, Zap } from 'lucide-react';
 import ChessBoard from './ChessBoard';
+import KeyboardChessMove from './KeyboardChessMove';
 import { api } from '../api';
 import { useAuth } from '../state/auth';
 import { soundForMove, inferMoveFlagsFromSan } from '../lib/sounds';
@@ -615,6 +616,7 @@ function Puzzle({ puzzle, stats, daily, recall,onNext,onReload, onLeaveUnsaved, 
           arrows={arrows as never}
           resetKey={boardKey}
         />
+        <KeyboardChessMove fen={pos.fen} enabled={yourTurn} onMove={onMove} />
       </div>
 
       <aside className="space-y-3 lg:w-[340px]">

@@ -106,8 +106,8 @@ function pickSeedGoals(userId: number): SeedSpec[] {
   if (analyzedCount >= 1) {
     seeds.push({
       kind: 'accuracy',
-      title: 'Score 75%+ accuracy in 5 games',
-      description: 'Focus on accuracy: play 5 games where you stay above 75% on your side.',
+      title: 'Analyze 5 games with 75%+ measured accuracy',
+      description: 'Analyze five saved or newly played games this week. Count each only while its current, verified analysis measures at least 75% on your side.',
       target: 5,
       metadata: { min_accuracy: 75 },
     });

@@ -2,7 +2,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { MAX_OWN_MOVES, afterTry, isDue, nextDay, positionAfter, puzzleLine } from '../src/chess/gamePuzzles.js';
+import { MAX_OWN_MOVES, afterTry, isDue, nextDay, positionAfter, puzzleLine, puzzleEvidence } from '../src/chess/gamePuzzles.js';
 import { saveFixtureAnalysis } from './fixtures/admittedAnalysis.js';
 
 // The routes open the real database on import, so point it at a throwaway
@@ -21,6 +21,16 @@ const backRankAnalysis = { scores: [2000, 0], best: { 1: 'Qxd8+' }, pv: { 1: ['Q
 const checksAnalysis = { scores: [900, 100], best: { 1: 'Qe4+' } };
 
 describe('the solution line', () => {
+  it('labels only legally replayed evidence, without inventing unique solutions',()=>{
+    expect(puzzleEvidence(BACK_RANK,['d2d8','f6d8','d1d8'])).toEqual({
+      kind:'saved_continuation',terminal:'checkmate',player_moves:2,line_plies:3,
+      evidence:'current_analysis_legal_replay',uniqueness:'not_established',
+    });
+    expect(puzzleEvidence('7k/5Q2/6K1/8/8/8/8/8 w - - 0 1',['f7g7'])).toMatchObject({kind:'mate_in_one',terminal:'checkmate'});
+    expect(puzzleEvidence(BACK_RANK,['d2d5'])).toMatchObject({kind:'best_move_review',terminal:null});
+    expect(puzzleEvidence(BACK_RANK,['d2d8','f6d8'])).toBeNull();
+    expect(puzzleEvidence(BACK_RANK,['d2d8','f6d8','a1a8'])).toBeNull();
+  });
   it('goes on while the engine line goes on with forcing moves', () => {
     const line = puzzleLine(BACK_RANK, 'd2d8', ['Qxd8+', 'Qxd8', 'Rxd8#', 'h6']);
     expect(line.uci).toEqual(['d2d8', 'f6d8', 'd1d8']);
@@ -156,6 +166,7 @@ describe('/api/train', () => {
   it('serves the whole line', async () => {
     const next = await call<Next>(`/next?today=${today}`);
     expect(next.puzzle).toMatchObject({ game_id: 1, ply: 1, line: ['d2d8', 'f6d8', 'd1d8'], line_san: ['Qxd8+', 'Qxd8', 'Rxd8#'], review: false });
+    expect(next.puzzle).toMatchObject({exercise:{kind:'saved_continuation',terminal:'checkmate',player_moves:2,uniqueness:'not_established'}});
     expect(next.puzzle).toMatchObject(stamp());
     expect(next.due).toBe(0);
   });

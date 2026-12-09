@@ -11,6 +11,8 @@ import { ArrowRight, Check, Eye, GitBranch, GraduationCap, Lightbulb, Repeat, Ro
 import ChessBoard from './ChessBoard';
 import { api } from '../api';
 import { operationId } from '../lib/operationId';
+import { clearOpeningPending, openingRecoveryScope, restoreOpeningPending, retainOpeningPending,
+  type OpeningMissBody, type OpeningReviewBody, type OpeningPending, type OpeningRecoveryScope } from '../lib/openingSaveRecovery';
 import { invalidateLearningProjections } from '../lib/learningQueries';
 import { useAuth } from '../state/auth';
 import { soundForMove, inferMoveFlagsFromSan } from '../lib/sounds';
@@ -72,8 +74,9 @@ function useMounted() {
   useEffect(() => { mounted.current=true; return () => { mounted.current=false; }; },[]);
   return mounted;
 }
-function sameOwner(owner: number | undefined) {
-  return owner !== undefined && useAuth.getState().user?.id === owner;
+function sameOwner(owner: number | undefined, incarnation?:string) {
+  const active=useAuth.getState().user;
+  return owner !== undefined && active?.id === owner && active.created_at === incarnation;
 }
 
 
@@ -97,7 +100,7 @@ type Mode =
 
 export default function OpeningTrainer(props: OpeningTrainerProps) {
   const { user } = useAuth();
-  return <OpeningTrainerSession key={user?.id ?? 'guest'} {...props} />;
+  return <OpeningTrainerSession key={JSON.stringify([user?.id,user?.created_at])} {...props} />;
 }
 
 interface OpeningTrainerProps {
@@ -113,6 +116,13 @@ interface OpeningTrainerProps {
 function OpeningTrainerSession({ repertoirePrefix,repertoireScope='', onClearRepertoire, startLine, onStartLineUsed }: OpeningTrainerProps) {
   const { user } = useAuth();
   const { t } = useTranslation();
+  const recoveryScope=openingRecoveryScope(user);
+  const recoveryKey=recoveryScope?JSON.stringify([recoveryScope.owner,recoveryScope.incarnation]):'';
+  const [recoveryGeneration,setRecoveryGeneration]=useState(0);
+  const [recoveredAck,setRecoveredAck]=useState(false);
+  // Read only on mounting a new account or after an explicit resolution; a
+  // live request is not treated as a recovered command in the same session.
+  const recovered=useMemo(()=>restoreOpeningPending(recoveryScope),[recoveryKey,recoveryGeneration]);
   const [mode, setMode] = useState<Mode>({ kind: 'pick' });
   const { data: info, isLoading, isError, refetch } = useQuery({ queryKey: trainerQueryKey(user?.id), queryFn: () => fetchTrainer(user?.id) });
 
@@ -133,6 +143,9 @@ function OpeningTrainerSession({ repertoirePrefix,repertoireScope='', onClearRep
   // One branch after the other, each starting just before the other move.
   const startBranches = (drills: DrillLine[], total = drills.length) =>
     setMode({ kind: 'drill', line: drills[0]!, queue: drills.slice(1), total, run: Date.now(), phase: 'test' });
+
+  if(recoveryScope&&recovered.length)return <OpeningRecoveryPanel scope={recoveryScope} commands={recovered}
+    onResolved={(acknowledged)=>{setRecoveredAck(acknowledged);setRecoveryGeneration(n=>n+1);}}/>;
 
   if (mode.kind === 'drill') {
     const { line, queue, total } = mode;
@@ -159,6 +172,8 @@ function OpeningTrainerSession({ repertoirePrefix,repertoireScope='', onClearRep
   if (isError || !info) return <div className="card p-10 text-center text-sm text-move-mistake"><p role="alert">{t('openings.trainer.loadError')}</p><button type="button" className="btn-secondary mt-3" onClick={()=>void refetch()}>{t('common.retry',{defaultValue:'Retry'})}</button></div>;
 
   return (
+    <>
+    {recoveredAck&&<p role="status" className="mb-3 text-sm text-chesscom-500">{t('openings.trainer.recoveryConfirmed',{defaultValue:'Previous opening save acknowledged. The current review queue is available below.'})}</p>}
     <Picker
       info={info}
       repertoirePrefix={repertoirePrefix}
@@ -167,7 +182,75 @@ function OpeningTrainerSession({ repertoirePrefix,repertoireScope='', onClearRep
       onStart={(line) => setMode({ kind: 'drill', line, run: Date.now(), phase: 'ask' })}
       onReview={startReview}
     />
+    </>
   );
+}
+
+/** Closed-tab recovery for dispatched writes only. Every retry replays the
+ * original owner, day, revision and operation ID; no fresh practice credit is
+ * inferred from an old acknowledgement, and nothing posts on mount. */
+function OpeningRecoveryPanel({scope,commands,onResolved}:{scope:OpeningRecoveryScope;commands:OpeningPending[];onResolved:(acknowledged:boolean)=>void}){
+  const {t}=useTranslation();
+  const qc=useQueryClient();
+  const mounted=useMounted();
+  const inFlight=useRef(false);
+  const [busy,setBusy]=useState<string|null>(null);
+  const [error,setError]=useState<string|null>(null);
+  const guard=useSaveGuard(busy!==null,scope.owner);
+  const current=()=>sameOwner(scope.owner,scope.incarnation);
+  async function retry(pending:OpeningPending){
+    if(inFlight.current||!current())return;
+    inFlight.current=true;setBusy(pending.body.operation_id);setError(null);
+    try{
+      if(pending.kind==='miss'){
+        const result=await api.post<{ok:boolean}>('/api/openings/trainer/miss',pending.body);
+        if(!result||result.ok!==true)throw Error('missing_acknowledgement');
+      }else{
+        const result=await api.post<ReviewAnswer|ReviewRetry>(`/api/openings/trainer/review/${pending.id}`,pending.body);
+        if(!result||!(('retry' in result&&result.retry===true&&result.correct===false)||
+          (!('retry' in result)&&typeof result.correct==='boolean'&&typeof result.expected_san==='string'&&
+            /^[a-h][1-8][a-h][1-8][nbrq]?$/.test(result.expected_uci)&&Number.isInteger(result.streak)&&typeof result.learned==='boolean')))
+          throw Error('missing_acknowledgement');
+      }
+      if(!mounted.current||!current())return;
+      clearOpeningPending(scope,pending);
+      void qc.invalidateQueries({queryKey:[...TRAINER_QUERY_KEY,scope.owner]});
+      void qc.invalidateQueries({queryKey:['opening-trainer-review',scope.owner]});
+      void invalidateLearningProjections(qc,scope.owner);
+      onResolved(true);
+    }catch(e){
+      if(mounted.current&&current())setError(e instanceof Error?e.message:'save_failed');
+    }finally{
+      inFlight.current=false;
+      if(mounted.current&&current())setBusy(null);
+    }
+  }
+  function dismiss(pending:OpeningPending){
+    if(inFlight.current||!current())return;
+    clearOpeningPending(scope,pending);
+    onResolved(false);
+  }
+  return <section className="card mx-auto max-w-2xl space-y-3 p-5" role="region"
+    aria-label={t('openings.trainer.recoveryRegion',{defaultValue:'Previous opening saves'})}>
+    <h2 className="text-base font-semibold">{t('openings.trainer.recoveryTitle',{defaultValue:'Previous opening practice has unconfirmed saves'})}</h2>
+    <p className="text-sm text-chesscom-600 dark:text-chesscom-300">{t('openings.trainer.recoveryDetail',{defaultValue:'These exact commands were already sent from this account, possibly before a tab was closed. Retry to confirm their server receipts. Nothing is sent automatically, and a returned receipt is not new practice.'})}</p>
+    {commands.map(pending=><div key={pending.body.operation_id} className="space-y-2 border-t border-chesscom-200 pt-3 dark:border-chesscom-700">
+      <p className="text-xs">{pending.kind==='miss'
+        ?t('openings.trainer.recoveryMiss',{defaultValue:'Missed move in {{name}} · original study day {{day}}',name:pending.body.line_name||'—',day:pending.body.today})
+        :t('openings.trainer.recoveryReview',{defaultValue:'Review item {{id}} · original study day {{day}} · revision {{revision}}',id:pending.id,day:pending.body.study_day??pending.body.today,revision:pending.body.revision})}</p>
+      <div className="flex flex-wrap gap-2">
+        <button type="button" disabled={busy!==null} onClick={()=>void retry(pending)} className="btn-primary min-h-11 text-sm">
+          {busy===pending.body.operation_id?t('openings.trainer.recoverySaving',{defaultValue:'Checking original save…'}):t('openings.trainer.recoveryRetry',{defaultValue:'Retry original save'})}
+        </button>
+        <button type="button" disabled={busy!==null} onClick={()=>dismiss(pending)} className="btn-secondary min-h-11 text-sm">
+          {t('openings.trainer.recoveryDismiss',{defaultValue:'Continue without confirmation'})}
+        </button>
+      </div>
+    </div>)}
+    {error&&<p role="alert" className="text-sm text-move-mistake">{t('openings.trainer.recoveryError',{defaultValue:'The original save is still unconfirmed ({{reason}}). Retry or continue without confirmation.',reason:error})}</p>}
+    <p className="text-xs text-chesscom-500">{t('openings.trainer.recoveryHistory',{defaultValue:'Continuing removes only this browser retry. It never deletes server history or reopens a completed attempt.'})}</p>
+    {guard.notice}
+  </section>;
 }
 
 // ---- Choosing a line -----------------------------------------------------
@@ -384,11 +467,14 @@ function Drill({ line, phase: startPhase, due, onRestart, onExit, onReview, onBr
   const start = line.branch?.at ?? 0;
   const [ply, setPly] = useState(start);
   // Keep each logical miss's original payload until acknowledged.
-  type MissSave = { body: { moves:string[]; color:Side; line_name:string; today:string; operation_id:string; owner_id:number }; status:'pending'|'error'|'saved' };
+  type MissSave = { body: OpeningMissBody; status:'pending'|'error'|'saved' };
   const savesRef = useRef(new Map<number,MissSave>());
   const [saves, setSaves] = useState<MissSave[]>([]);
   const mounted = useMounted();
   const owner = user?.id;
+  const incarnation=user?.created_at;
+  const recoveryScope=openingRecoveryScope(user);
+  const [volatile,setVolatile]=useState(false);
   const missedCount = saves.filter(s => s.status === 'saved').length;
   const pendingCount = saves.filter(s => s.status === 'pending').length;
   const failedCount = saves.filter(s => s.status === 'error').length;
@@ -424,29 +510,33 @@ function Drill({ line, phase: startPhase, due, onRestart, onExit, onReview, onBr
   }, [hint, watching, userTurn, fen, line.moves, ply]);
 
   function publishSaves() {
-    if (mounted.current && sameOwner(owner)) setSaves(Array.from(savesRef.current.values()));
+    if (mounted.current && sameOwner(owner,incarnation)) setSaves(Array.from(savesRef.current.values()));
   }
 
   async function persistMiss(at: number, save: MissSave) {
-    if (!mounted.current || !sameOwner(owner)) return;
+    if (!mounted.current || !sameOwner(owner,incarnation)) return;
+    const pending:OpeningPending={kind:'miss',body:save.body};
+    if(!retainOpeningPending(recoveryScope,pending))setVolatile(true);
     savesRef.current.set(at,{...save,status:'pending'});
     publishSaves();
     try {
       const result = await api.post<{ok:boolean}>('/api/openings/trainer/miss',save.body);
       if (result?.ok !== true) throw new Error('missing_acknowledgement');
+      if(!mounted.current||!sameOwner(owner,incarnation))return;
+      clearOpeningPending(recoveryScope,pending);
       savesRef.current.set(at,{...save,status:'saved'});
-      if (mounted.current && sameOwner(owner) && owner!==undefined) {
+      if (owner!==undefined) {
         void qc.invalidateQueries({queryKey:[...TRAINER_QUERY_KEY,owner]});
         void invalidateLearningProjections(qc,owner);
       }
     } catch {
-      savesRef.current.set(at,{...save,status:'error'});
+      if(mounted.current&&sameOwner(owner,incarnation))savesRef.current.set(at,{...save,status:'error'});
     }
     publishSaves();
   }
 
   function miss(at: number) {
-    if (savesRef.current.has(at) || owner === undefined || !sameOwner(owner)) return;
+    if (savesRef.current.has(at) || owner === undefined || !sameOwner(owner,incarnation)) return;
     void persistMiss(at,{body:{moves:line.moves.slice(0,at+1),color:line.color,line_name:line.name,
       today:localDay(),operation_id:operationId(),owner_id:owner},status:'pending'});
   }
@@ -620,6 +710,7 @@ function Drill({ line, phase: startPhase, due, onRestart, onExit, onReview, onBr
 
         {status}
         {pendingCount > 0 && <div role="status" className="card p-3 text-sm">{t('openings.trainer.savingMisses',{defaultValue:'Saving missed moves…'})}</div>}
+        {volatile&&(pendingCount>0||failedCount>0)&&<p role="status" className="text-xs text-chesscom-500">{t('openings.trainer.recoveryUnavailable',{defaultValue:'Browser recovery storage is unavailable. A closed tab may lose these exact retries; the server may already have saved them.'})}</p>}
         {failedCount > 0 && (
           <div role="alert" className="card space-y-2 border-move-mistake p-3 text-sm">
             <p>{t('openings.trainer.missSaveFailed',{defaultValue:'Some missed moves were not confirmed. Retry to add them to your review queue.'})}</p>
@@ -679,6 +770,8 @@ function Review({ learnedAfter, onExit }: { learnedAfter: number; onExit: () => 
   const qc = useQueryClient();
   const lineName = useLineName();
   const owner = user?.id;
+  const incarnation=user?.created_at;
+  const recoveryScope=openingRecoveryScope(user);
   const [today] = useState(localDay);
   const mounted = useMounted();
   // One snapshot of today's queue per session — answering reschedules items,
@@ -701,9 +794,10 @@ function Review({ learnedAfter, onExit }: { learnedAfter: number; onExit: () => 
   // the move is given away.
   const [tried, setTried] = useState(false);
   const [busy, setBusy] = useState(false);
-  type ReviewCommand = { id:number; body: ({uci:string;first?:boolean}|{reveal:true}) & {today:string;operation_id:string;owner_id:number;revision:number;study_day?:string;study_offer?:string} };
+  type ReviewCommand = { id:number; body: OpeningReviewBody };
   const command = useRef<ReviewCommand|null>(null);
   const inFlight = useRef(false);
+  const [volatile,setVolatile]=useState(false);
   const [saveError, setSaveError] = useState<string|null>(null);
   const guard = useSaveGuard(busy || (saveError !== null && saveError !== 'stale_review'),owner);
   const [counted, setCounted] = useState(0);
@@ -728,14 +822,18 @@ function Review({ learnedAfter, onExit }: { learnedAfter: number; onExit: () => 
   }, [missed, replayed, answer]);
 
   async function persistReview(cmd: ReviewCommand) {
-    if (inFlight.current || !mounted.current || !sameOwner(owner)) return;
+    if (inFlight.current || !mounted.current || !sameOwner(owner,incarnation)) return;
     inFlight.current=true;
+    const pending:OpeningPending={kind:'review',id:cmd.id,body:cmd.body};
+    if(!retainOpeningPending(recoveryScope,pending))setVolatile(true);
     setBusy(true); setSaveError(null);
     try {
       const r=await api.post<ReviewAnswer | ReviewRetry>(`/api/openings/trainer/review/${cmd.id}`,cmd.body);
-      if (!mounted.current || !sameOwner(owner)) return;
+      if (!mounted.current || !sameOwner(owner,incarnation)) return;
       if (r && 'retry' in r && r.retry === true && r.correct === false) {
+        clearOpeningPending(recoveryScope,pending);
         command.current=null;
+        setVolatile(false);
         setTried(true);
         setBoardKey(k=>k+1);
         void invalidateLearningProjections(qc,cmd.body.owner_id);
@@ -744,7 +842,9 @@ function Review({ learnedAfter, onExit }: { learnedAfter: number; onExit: () => 
       if (!r || 'retry' in r || typeof r.correct !== 'boolean' || typeof r.expected_san !== 'string'
         || !/^[a-h][1-8][a-h][1-8][nbrq]?$/.test(r.expected_uci) || !Number.isInteger(r.streak)
         || typeof r.learned !== 'boolean') throw new Error('missing_acknowledgement');
+      clearOpeningPending(recoveryScope,pending);
       command.current=null;
+      setVolatile(false);
       setAnswer(r);
       setCounted(n=>n+1);
       setRevealed('reveal' in cmd.body);
@@ -755,17 +855,21 @@ function Review({ learnedAfter, onExit }: { learnedAfter: number; onExit: () => 
       void qc.invalidateQueries({queryKey:[...TRAINER_QUERY_KEY,owner]});
       void invalidateLearningProjections(qc,cmd.body.owner_id);
     } catch (err) {
-      if (mounted.current && sameOwner(owner)) {
+      if (mounted.current && sameOwner(owner,incarnation)) {
+        if(err instanceof Error&&err.message==='stale_review'){
+          clearOpeningPending(recoveryScope,pending);
+          setVolatile(false);
+        }
         setSaveError(err instanceof Error ? err.message : 'save_failed');
         setBoardKey(k=>k+1);
       }
     } finally {
       inFlight.current=false;
-      if (mounted.current && sameOwner(owner)) setBusy(false);
+      if (mounted.current && sameOwner(owner,incarnation)) setBusy(false);
     }
   }
   function submit(body: {uci:string;first?:boolean}|{reveal:true}) {
-    if (!item || command.current || owner === undefined || !sameOwner(owner)) return;
+    if (!item || command.current || owner === undefined || !sameOwner(owner,incarnation)) return;
     command.current={id:item.id,body:{...body,today,operation_id:operationId(),owner_id:owner,revision:item.revision,study_day:item.study_day,study_offer:item.study_offer}};
     void persistReview(command.current);
   }
@@ -804,19 +908,19 @@ function Review({ learnedAfter, onExit }: { learnedAfter: number; onExit: () => 
   // "I don't play this any more": out of the queue for good. Not offered once
   // the answer is settled — the auto-advance would move on a second time.
   async function remove() {
-    if (!item || inFlight.current || command.current || !sameOwner(owner)) return;
+    if (!item || inFlight.current || command.current || !sameOwner(owner,incarnation)) return;
     inFlight.current=true;
     setBusy(true);
     try {
       await api.del(`/api/openings/trainer/review/${item.id}?owner_id=${owner}&revision=${item.revision}`);
-      if (mounted.current && sameOwner(owner)) {
+      if (mounted.current && sameOwner(owner,incarnation)) {
         void qc.invalidateQueries({queryKey:[...TRAINER_QUERY_KEY,owner]});
         if(owner!==undefined)void invalidateLearningProjections(qc,owner);
         next();
       }
-    } catch { if (mounted.current && sameOwner(owner)) setSaveError('remove_failed'); } finally {
+    } catch { if (mounted.current && sameOwner(owner,incarnation)) setSaveError('remove_failed'); } finally {
       inFlight.current=false;
-      if (mounted.current && sameOwner(owner)) setBusy(false);
+      if (mounted.current && sameOwner(owner,incarnation)) setBusy(false);
     }
   }
 
@@ -914,6 +1018,7 @@ function Review({ learnedAfter, onExit }: { learnedAfter: number; onExit: () => 
         )}
 
         {busy && <div role="status" className="card p-3 text-sm">{t('openings.trainer.savingAnswer',{defaultValue:'Saving review answer…'})}</div>}
+        {volatile&&(busy||!!saveError)&&<p role="status" className="text-xs text-chesscom-500">{t('openings.trainer.recoveryUnavailable',{defaultValue:'Browser recovery storage is unavailable. A closed tab may lose these exact retries; the server may already have saved them.'})}</p>}
         {saveError && (
           <div role="alert" className="card space-y-2 border-move-mistake p-3 text-sm">
             <p>{saveError === 'stale_review'

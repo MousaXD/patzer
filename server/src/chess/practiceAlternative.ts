@@ -12,6 +12,8 @@ export interface AlternativeEvidence {
   study_day:string;
   study_calendar_revision:number|null;
   line:string[];
+  /** The board after the actual checked line, not the saved engine PV. */
+  result_fen?:string;
   depth:number|null;
   // Mover-perspective scores; a depth-limited comparison is an estimate,
   // never proof of equal minimax value or completing the canonical line.

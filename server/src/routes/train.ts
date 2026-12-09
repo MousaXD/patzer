@@ -23,7 +23,7 @@ import { validRawScore } from '../chess/engineScore.js';
 import { createAnalysisEngine, type AnalysisEngine } from '../chess/engine.js';
 import { studyCalendar,previousStudyDay,studyOffer,validStudyOffer,type StudyCalendar } from '../chess/studyCalendar.js';
 import { dayOf } from '../chess/openingTrainer.js';
-import { afterRecallTry, recallDue, isPuzzleMove, positionAfter, puzzleLine, type RecallState } from '../chess/gamePuzzles.js';
+import { afterRecallTry, recallDue, isPuzzleMove, positionAfter, puzzleLine, puzzleEvidence, type RecallState } from '../chess/gamePuzzles.js';
 import { USER_ANALYSIS_COLUMNS, CURRENT_USER_EVIDENCE_SQL, admitUserAnalysis, scoredChoice, type UserAnalysisRow } from '../chess/currentUserAnalysis.js';
 import { evidenceDigest, personalAnalysisSummary } from '../chess/personalAnalysisSummary.js';
 import { signAlternative,readAlternative,type AlternativeEvidence,type AlternativeKind } from '../chess/practiceAlternative.js';
@@ -99,6 +99,8 @@ function toPuzzle(r: PuzzleCandidate, m: AnalyzedMove, review: boolean,calendar:
   if (!eligibleMove(m, r)) return null;
   const line = safePuzzleLine(m);
   if (!line) return null;
+  const exercise=puzzleEvidence(m.fen_before,line.uci);
+  if(!exercise)return null;
   const digest=evidenceDigest(r,true);
   return {
     game_id: r.game_id,
@@ -119,6 +121,7 @@ function toPuzzle(r: PuzzleCandidate, m: AnalyzedMove, review: boolean,calendar:
     // The whole solution: yours, theirs, yours … (UCI and SAN).
     line: line.uci,
     line_san: line.san,
+    exercise,
     classification: m.classification,
     centipawn_loss: m.centipawn_loss,
     eval_before_cp: m.eval_before_cp,
@@ -413,7 +416,7 @@ router.post('/attempt', async (c) => {
       const receipt=db.prepare('SELECT request_hash,counted,done,due_on,verification,alternative_kind,first_failure_json FROM personal_practice_events WHERE user_id=? AND operation_id=?').get(me.id,operation_id) as {request_hash:string;counted:number;done:number;due_on:string|null;verification:string;alternative_kind:AlternativeKind|null;first_failure_json:string|null}|undefined;
       if(receipt){
         if(receipt.request_hash!==requestHash)return c.json({error:'operation_conflict'},409);
-        return c.json({counted:!!receipt.counted,done:!!receipt.done,due_on:receipt.due_on,verification:receipt.alternative_kind?'verified_alternative':receipt.verification,...(receipt.alternative_kind?{alternative_kind:receipt.alternative_kind}:{}),...(receipt.first_failure_json?{first_failure:JSON.parse(receipt.first_failure_json)}:{}),operation_id});
+        return c.json({counted:!!receipt.counted,done:!!receipt.done,due_on:receipt.due_on,verification:receipt.alternative_kind?'verified_alternative':receipt.verification,completion_scope:receipt.alternative_kind?'position_solved':receipt.verification==='canonical_line'?'canonical_line_completed':'unverified',...(receipt.alternative_kind?{alternative_kind:receipt.alternative_kind}:{}),...(receipt.first_failure_json?{first_failure:JSON.parse(receipt.first_failure_json)}:{}),operation_id});
       }
     }
     const found = loadPuzzleMove(me.id, game_id, ply);
@@ -456,7 +459,8 @@ router.post('/attempt', async (c) => {
     if(parsed.data.alternative_receipt){
       const proof=readAlternative(parsed.data.alternative_receipt);
       const digest=evidenceDigest(game,true);
-      if(!proof||!digest||!solved||!operation_id||!played_line||proof.owner_id!==me.id||proof.game_id!==game_id||proof.ply!==ply||proof.operation_id!==operation_id||proof.source_digest!==digest||proof.study_day!==binding.day||proof.study_calendar_revision!==binding.revision||JSON.stringify(proof.line)!==JSON.stringify(played_line.map(u=>u.toLowerCase()))||proof.line.at(-1)!==attempted_uci?.toLowerCase())return c.json({error:'invalid_alternative_receipt'},409);
+      if(!proof||!digest||!solved||!operation_id||!played_line||proof.owner_id!==me.id||proof.game_id!==game_id||proof.ply!==ply||proof.operation_id!==operation_id||proof.source_digest!==digest||proof.study_day!==binding.day||proof.study_calendar_revision!==binding.revision||JSON.stringify(proof.line)!==JSON.stringify(played_line.map(u=>u.toLowerCase()))||proof.line.at(-1)!==attempted_uci?.toLowerCase()||
+        (proof.result_fen!==undefined&&positionAfter(move.fen_before,proof.line,proof.line.length)!==proof.result_fen))return c.json({error:'invalid_alternative_receipt'},409);
       alternative=proof;
     }
     const verified=!alternative&&played_line!==undefined&&solved&&played_line.length===canonical.length&&played_line.every((u,i)=>u.toLowerCase()===canonical[i]);
@@ -510,7 +514,7 @@ router.post('/attempt', async (c) => {
       db.prepare(`INSERT INTO personal_practice_events(user_id,game_id,ply,source_revision,analysis_generation,analysis_epoch,fen,solution_uci,attempted_uci,study_day,played_line_json,reported_solved,verification,counted,done,due_on,operation_id,request_hash,alternative_kind,alternative_evidence_json,event_version,recall_stage,expected_line_json,evidence_digest,study_calendar_revision,first_failure_kind,first_failure_json)
         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(me.id,game_id,ply,game.source_revision,game.analysis_generation,game.current_analysis_epoch,move.fen_before,move.best_move_uci!.toLowerCase(),attempted_uci?.toLowerCase()??null,today,alternative?JSON.stringify(alternative.line):verified?JSON.stringify(canonical):null,Number(solved),verification,Number(next.counts),next.solved,next.due_on,operation_id??null,operation_id?requestHash:null,alternative?.kind??null,alternative?JSON.stringify(alternative):null,failureContext?4:next.recall_stage!=null?3:alternative?2:1,next.recall_stage??null,JSON.stringify(canonical),evidenceDigest(game,true),calendar?.revision??null,failureContext?.kind??null,failureContext?JSON.stringify(failureContext):null);
     }
-    return c.json({ counted: next.counts, done: next.solved === 1, due_on: next.due_on, ...(operation_id?{verification:alternative?'verified_alternative':verification,...(alternative?{alternative_kind:alternative.kind}:{}),...(failureContext?{first_failure:failureContext}:{}),operation_id}:{}) });
+    return c.json({ counted: next.counts, done: next.solved === 1, due_on: next.due_on, ...(operation_id?{verification:alternative?'verified_alternative':verification,completion_scope:alternative?'position_solved':verified?'canonical_line_completed':'unverified',...(alternative?{alternative_kind:alternative.kind}:{}),...(failureContext?{first_failure:failureContext}:{}),operation_id}:{}) });
   }).immediate();
 });
 
@@ -579,6 +583,7 @@ router.post('/check', async (c) => {
   const want = after(expected);
   if (!want) return c.json({ ok: null, engine: false, error: 'evaluation_unavailable' });
   if (!alt) return c.json({ ok: false });
+  const alternativeFen=alt.fen();
   function accepted(kind:AlternativeKind,observed?:{expected_cp:number|null;alternate_cp:number|null;expected_mate:number|null;alternate_mate:number|null}){
     if(!parsed.success||!parsed.data.operation_id)return c.json({ok:true});
     // The exact source and original authorization are checked again within
@@ -590,8 +595,9 @@ router.post('/check', async (c) => {
       if(!sameBinding())return c.json({error:'study_day_stale'},409);
       const digest=evidenceDigest(current.game,true);
       if(!digest)return c.json({ok:null,engine:false,error:'evaluation_unavailable'});
-      const proof:AlternativeEvidence={kind,owner_id:me.id,game_id,ply,operation_id:parsed.data.operation_id!,source_digest:digest,study_day:offeredStudy.day,study_calendar_revision:offeredStudy.revision,line:[...line.slice(0,step),uci],depth:kind==='engine_estimate'?CHECK_DEPTH:null,expected_cp:null,alternate_cp:null,expected_mate:null,alternate_mate:null,...observed};
-      return c.json({ok:true,operation_id:proof.operation_id,alternative_kind:kind,alternative_receipt:signAlternative(proof)});
+      const proof:AlternativeEvidence={kind,owner_id:me.id,game_id,ply,operation_id:parsed.data.operation_id!,source_digest:digest,study_day:offeredStudy.day,study_calendar_revision:offeredStudy.revision,line:[...line.slice(0,step),uci],result_fen:alternativeFen,depth:kind==='engine_estimate'?CHECK_DEPTH:null,expected_cp:null,alternate_cp:null,expected_mate:null,alternate_mate:null,...observed};
+      if(positionAfter(move.fen_before,proof.line,proof.line.length)!==proof.result_fen)return c.json({ok:null,engine:false,error:'evaluation_unavailable'});
+      return c.json({ok:true,completion_scope:'position_solved',result_fen:proof.result_fen,operation_id:proof.operation_id,alternative_kind:kind,alternative_receipt:signAlternative(proof)});
     })();
   }
   if (alt.isCheckmate()) return accepted('terminal_mate');

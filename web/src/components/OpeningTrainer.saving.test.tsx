@@ -14,7 +14,7 @@ vi.mock('./ChessBoard',()=>({default:({onMove,movable}: {onMove:(uci:string)=>vo
 </>}));
 import OpeningTrainer from './OpeningTrainer';
 import { useAuth, type User } from '../state/auth';
-const user=(id:number)=>({id,username:'fixture'+id,role:'user',profile:{board_theme:'green'}} as User);
+const user=(id:number,incarnation='account-'+id)=>({id,created_at:incarnation,username:'fixture'+id,role:'user',profile:{board_theme:'green'}} as User);
 const line={id:'fixture',eco:'A00',name:'Fixture opening',moves:['e4'],color:'white'};
 const item={id:42,revision:7,line_id:null,line_name:'Fixture',color:'white',moves:[],fen:'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1',misses:1,streak:0};
 function mount(){
@@ -31,13 +31,72 @@ beforeEach(()=>{
   throw new Error('unexpected request '+url);
  });
 });
-afterEach(()=>{cleanup();vi.clearAllMocks();useAuth.setState({user:null});});
+afterEach(()=>{cleanup();vi.clearAllMocks();localStorage.clear();sessionStorage.clear();useAuth.setState({user:null});});
 async function drill(){
  fireEvent.click(await screen.findByRole('button',{name:/openings.trainer.lineNames.fixture|Fixture opening/}));
  fireEvent.click(screen.getByRole('button',{name:/openings.trainer.practiseNow/}));
 }
 async function review(){fireEvent.click(await screen.findByRole('button',{name:'openings.trainer.reviewStart'}));await screen.findByRole('button',{name:'Play e4'});}
 describe('opening save acknowledgements',()=>{
+ it('restores a dispatched miss after tab closure, requiring explicit retry of the original command',async()=>{
+  mocks.post.mockImplementationOnce(()=>new Promise(()=>{})).mockResolvedValueOnce({ok:true});
+  mount();await drill();
+  // No command exists merely from selecting or attempting the line.
+  expect(localStorage.length).toBe(0);
+  fireEvent.click(screen.getByRole('button',{name:'openings.trainer.showMove'}));
+  await waitFor(()=>expect(mocks.post).toHaveBeenCalledTimes(1));
+  const first=mocks.post.mock.calls[0];
+  expect(localStorage.length).toBe(1);
+  cleanup();sessionStorage.clear(); // a new tab has no session memory
+  mount();
+  expect(await screen.findByRole('region',{name:'Previous opening saves'})).toBeTruthy();
+  expect(mocks.post).toHaveBeenCalledTimes(1);
+  expect(screen.getByText(/original study day/)).toBeTruthy();
+  fireEvent.click(screen.getByRole('button',{name:'Retry original save'}));
+  await waitFor(()=>expect(mocks.post).toHaveBeenCalledTimes(2));
+  expect(mocks.post.mock.calls[1]).toEqual(first);
+  await screen.findByText(/Previous opening save acknowledged/);
+  expect(localStorage.length).toBe(0);
+ });
+ it('restores the exact failed review receipt with its original revision and first-try flag',async()=>{
+  mocks.post.mockRejectedValueOnce(new Error('offline'))
+    .mockResolvedValueOnce({correct:true,expected_san:'e4',expected_uci:'e2e4',streak:1,learned:false});
+  mount();await review();
+  fireEvent.click(screen.getByRole('button',{name:'Play e4'}));
+  await screen.findByRole('alert');
+  const original=mocks.post.mock.calls[0];
+  expect(original[1]).toMatchObject({revision:7,first:true,uci:'e2e4',owner_id:1,operation_id:expect.any(String)});
+  expect(localStorage.length).toBe(1);
+  cleanup();
+  mount();
+  expect(await screen.findByRole('region',{name:'Previous opening saves'})).toBeTruthy();
+  expect(mocks.post).toHaveBeenCalledTimes(1);
+  fireEvent.click(screen.getByRole('button',{name:'Retry original save'}));
+  await waitFor(()=>expect(mocks.post).toHaveBeenCalledTimes(2));
+  expect(mocks.post.mock.calls[1]).toEqual(original);
+  await screen.findByText(/Previous opening save acknowledged/);
+  expect(localStorage.length).toBe(0);
+ });
+ it('does not expose or replay another incarnation of the same numeric owner and only dismisses browser state',async()=>{
+  mocks.post.mockImplementationOnce(()=>new Promise(()=>{}));
+  mount();await drill();
+  fireEvent.click(screen.getByRole('button',{name:'openings.trainer.showMove'}));
+  await waitFor(()=>expect(mocks.post).toHaveBeenCalledTimes(1));
+  cleanup();
+  useAuth.setState({user:user(1,'recreated-account')});
+  mount();
+  expect(await screen.findByRole('button',{name:/Fixture opening/})).toBeTruthy();
+  expect(screen.queryByRole('region',{name:'Previous opening saves'})).toBeNull();
+  expect(localStorage.length).toBe(1);
+  cleanup();
+  useAuth.setState({user:user(1)});
+  mount();
+  expect(await screen.findByRole('region',{name:'Previous opening saves'})).toBeTruthy();
+  fireEvent.click(screen.getByRole('button',{name:'Continue without confirmation'}));
+  await screen.findByRole('button',{name:/Fixture opening/});
+  expect(mocks.post).toHaveBeenCalledTimes(1);
+  expect(localStorage.length).toBe(0);
+ });
  it('does not claim failed misses are queued; retries the identical operation after completion',async()=>{
   mocks.post.mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce({ok:true});
   mount();await drill();

@@ -21,6 +21,9 @@ export interface GamePuzzle {
   /** The solution: your move, their reply, your move … (UCI / SAN). */
   line: string[];
   line_san: string[];
+  /** Current evidence establishes a legal saved line, never a unique best move. */
+  exercise?: {kind:'mate_in_one'|'saved_continuation'|'best_move_review';terminal:'checkmate'|'draw'|null;
+    player_moves:number;line_plies:number;evidence:'current_analysis_legal_replay';uniqueness:'not_established'};
   classification: string;
   centipawn_loss: number;
   eval_before_cp: number | null;

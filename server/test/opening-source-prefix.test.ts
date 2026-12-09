@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { Chess } from 'chess.js';
-import { importPgnArchive } from '../src/chess/pgnImport.js';
+let importPgnArchive: typeof import('../src/chess/pgnImport.js')['importPgnArchive'];
 import { materializeOpeningPrefixBatch,openingPrefix,prepareOpeningReplay,persistOpeningPrefix,registerOpeningExposureDatabase,OpeningPopulationAccumulator,type OpeningAnalysisRow,type OpeningSource } from '../src/chess/openingExposure.js';
 
 const scratch=mkdtempSync(join(tmpdir(),'patzer-opening-prefix-test-'));
@@ -17,7 +17,9 @@ const source=(database:Database.Database,id:number)=>database.prepare(
 const signed=(id:number)=>db.prepare('SELECT * FROM opening_source_prefixes WHERE game_id=?').get(id) as {game_id:number;source_digest:string;prefix_json:string;signature:string};
 function fresh(key=secret){registerOpeningExposureDatabase(reader,key);}
 beforeAll(async()=>{
+  ({importPgnArchive}=await import('../src/chess/pgnImport.js'));
   ({db}=await import('../src/db.js'));
+  expect(db.name).toBe(join(scratch,'test.db'));
   secret=(await import('../src/config.js')).config.sessionSecret;
   writer=new Database(db.name);reader=new Database(db.name,{readonly:true});
   writer.pragma('foreign_keys=ON');

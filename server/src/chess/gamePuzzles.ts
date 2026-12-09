@@ -76,6 +76,22 @@ export function puzzleLine(fen: string, bestUci: string, pvSan: string[]): { uci
   return { uci, san };
 }
 
+/** Describes only what the current, legally replayed analysis establishes.
+ * A PV is one engine line: neither the reply nor the root is proven unique. */
+export function puzzleEvidence(fen:string,line:readonly string[]) {
+  const board=new Chess(fen);
+  for(const uci of line) {
+    if(board.isGameOver()||!playUci(board,uci))return null;
+  }
+  if(line.length===0||line.length%2===0)return null;
+  // History-dependent repetition and claimable fifty-move draws are not
+  // established by the saved FEN alone.
+  const terminal=board.isCheckmate()?'checkmate':board.isStalemate()||board.isInsufficientMaterial()?'draw':null;
+  const kind=line.length===1&&terminal==='checkmate'?'mate_in_one':line.length>1?'saved_continuation':'best_move_review';
+  return {kind,terminal,player_moves:(line.length+1)/2,line_plies:line.length,
+    evidence:'current_analysis_legal_replay' as const,uniqueness:'not_established' as const};
+}
+
 /** The board after the first `n` moves of a line. */
 export function positionAfter(fen: string, line: string[], n: number): string | null {
   const chess = new Chess(fen);

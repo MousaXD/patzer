@@ -4,6 +4,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { createMemoryRouter, Link, RouterProvider } from 'react-router-dom';
+import { Chess } from 'chess.js';
 
 const mocks = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn(), day:"2026-12-08",owner:17,incarnation:'fixture-account-created' }));
 vi.mock('../api', () => ({ api: { get: mocks.get, post: mocks.post } }));
@@ -38,6 +39,7 @@ const puzzle = {
   eval_before_cp: null, eval_after_cp: null,
   end_time: '2026-11-01', white: 'QA', black: 'Bot', review: true,
 };
+const afterNf3=(()=>{const board=new Chess(puzzle.fen);board.move('Nf3');return board.fen();})();
 
 function mount(path = '/train') {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -65,6 +67,26 @@ beforeEach(() => {
 afterEach(() => { cleanup(); sessionStorage.clear(); vi.resetAllMocks(); });
 
 describe('personal puzzle attempt persistence', () => {
+  it('sends a keyboard-entered legal SAN as the same canonical practice line as dragging',async()=>{
+    mocks.post.mockImplementation((_url,body)=>Promise.resolve({counted:true,done:true,due_on:null,
+      operation_id:body.operation_id,verification:'canonical_line',completion_scope:'canonical_line_completed'}));
+    mount();
+    const input=await screen.findByRole('textbox',{name:'Play a move with your keyboard'});
+    fireEvent.change(input,{target:{value:'e4'}});
+    fireEvent.click(screen.getByRole('button',{name:'Play move'}));
+    await waitFor(()=>expect(mocks.post).toHaveBeenCalledTimes(1));
+    expect(mocks.post.mock.calls[0]).toEqual(['/api/train/attempt',expect.objectContaining({
+      solved:true,attempted_uci:'e2e4',played_line:['e2e4'],
+    })]);
+  });
+  it('does not grade or save an invalid keyboard move',async()=>{
+    mount();
+    const input=await screen.findByRole('textbox',{name:'Play a move with your keyboard'});
+    fireEvent.change(input,{target:{value:'Na9'}});
+    fireEvent.click(screen.getByRole('button',{name:'Play move'}));
+    expect((await screen.findByRole('alert')).textContent).toContain('Enter a legal move');
+    expect(mocks.post).not.toHaveBeenCalled();
+  });
   it('recovers only an actually dispatched exact operation after same-tab reload, without auto-submit or fresh mastery',async()=>{
     let pending!:(result:unknown)=>void;
     mocks.post.mockImplementationOnce(()=>new Promise(resolve=>{pending=resolve;}))
@@ -314,7 +336,7 @@ describe('personal puzzle attempt persistence', () => {
   ])('keeps the first attempt clean and retryable after $label', async ({ response, error }) => {
     if (error) mocks.post.mockRejectedValueOnce(error);
     else mocks.post.mockResolvedValueOnce(response);
-    mocks.post.mockImplementationOnce((_url,body)=>Promise.resolve({ok:true,operation_id:body.operation_id,alternative_receipt:'fixture-receipt',alternative_kind:'engine_estimate'}))
+    mocks.post.mockImplementationOnce((_url,body)=>Promise.resolve({ok:true,operation_id:body.operation_id,alternative_receipt:'fixture-receipt',alternative_kind:'engine_estimate',completion_scope:'position_solved',result_fen:afterNf3}))
       .mockImplementationOnce((_url,body)=>Promise.resolve({counted:true,done:true,due_on:null,operation_id:body.operation_id,verification:body.alternative_receipt?'verified_alternative':body.played_line?'canonical_line':'self_reported',...(body.alternative_receipt?{alternative_kind:'engine_estimate'}:{})}));
     mount();
     fireEvent.click(await screen.findByRole('button', { name: 'Play Nf3' }));
@@ -337,7 +359,7 @@ describe('personal puzzle attempt persistence', () => {
   });
 
   it('retries the receipt for an accepted alternative with the actual attempted move', async () => {
-    mocks.post.mockImplementationOnce((_url,body)=>Promise.resolve({ok:true,operation_id:body.operation_id,alternative_receipt:'fixture-receipt',alternative_kind:'engine_estimate'}))
+    mocks.post.mockImplementationOnce((_url,body)=>Promise.resolve({ok:true,operation_id:body.operation_id,alternative_receipt:'fixture-receipt',alternative_kind:'engine_estimate',completion_scope:'position_solved',result_fen:afterNf3}))
       .mockRejectedValueOnce(new Error('offline'))
       .mockImplementationOnce((_url,body)=>Promise.resolve({counted:true,done:true,due_on:null,operation_id:body.operation_id,verification:body.alternative_receipt?'verified_alternative':body.played_line?'canonical_line':'self_reported',...(body.alternative_receipt?{alternative_kind:'engine_estimate'}:{})}));
     mount();
