@@ -386,3 +386,10 @@ Application `369b3795ce1cf6c048d719b2fc3bb6fc3fbae4bf`, parent published `7d858e
 | Frozen daily Dubai/Los Angeles | PASS 3/3 each, including explicit DST cutoff tests |
 
 All ten final serial gates passed. Other operational/historical gates retain Phase 1r/1s evidence, not new standalone reruns. Cold signed/legacy/rotated Insights: 27/306/8ms (30), 84/2159/1523ms (300); legacy-library-first 7/1520ms. Baseline legacy 484/3226ms; preliminary 292/1889ms; final 37%/33% lower than baseline, timings variable, not SLA. Peak RSS 128068/154076 KiB. Host 97% disk, 14 GiB available, swap 2.7 GiB.
+
+
+## Phase 1u — connected learning objectives
+
+Application `806244a1311d5d8846cb29a65904ed3ec5198b43`, parent published `eed14d00ac2a20ed1e247290e6b8842dec6751f5`; 14 files, 151 insertions / 20 deletions. Evidence `/tmp/patzer-phase1u.d1h6wZ/`; patch SHA256 `123bed6b941e48b1975ceeb7deea001daa5989f82d075afc791a15e80651d58f`. `application.sha`, `candidate.patch`, `run-gate.sh`, `final-regression.sh`, `gates.tsv`, `resources.log` and retained logs.
+
+Initial typecheck failed on unknown test JSON type; corrected typecheck passed. Initial focused 75/76 failed due to duplicate synthetic user ID; corrected fixture and 76/76 passed. Final metadata-cap regression included in frozen full 1823/1823 across 183 files, 161.72s. All six frozen serial gates pass: typecheck, full, build (existing chunk size warning), migration (legacy preservation, rollback and restart, interruption and recovery), authenticated Chromium (actual Review link/exact ply/source stamp, actual board solve and canonical receipt, retained daily/rated separation, two-session notes and existing keyboard/ARIA checks), MCP mock 20/20. Earlier Phase 1t oracle and timezone gates, Phase 1r historical scoring and Phase 1s standalone native/import gates retained as their own revision evidence; not rerun standalone for 1u.
