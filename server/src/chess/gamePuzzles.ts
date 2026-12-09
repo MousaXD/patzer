@@ -98,7 +98,7 @@ export interface QueueState {
  *  for a puzzle never tried. `counts` is false for a second go the same day
  *  (or at a puzzle that's already done) — that's practice, nothing changes. */
 export function afterTry(before: QueueState | null, solved: boolean, today: string): QueueState & { counts: boolean } {
-  if (before && (before.solved === 1 || before.last_day === today)) return { ...before, counts: false };
+  if (before && (before.solved === 1 || (before.last_day !== null && before.last_day >= today))) return { ...before, counts: false };
   return solved
     ? { solved: 1, due_on: null, last_day: today, counts: true }
     : { solved: 0, due_on: nextDay(today), last_day: today, counts: true };

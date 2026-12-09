@@ -104,15 +104,17 @@ router.get('/', (c) => {
              SUM(CASE WHEN g.result='loss' THEN 1 ELSE 0 END) AS losses,
              COUNT(*) AS total
       FROM games g
-      WHERE g.user_id = ? AND g.result IS NOT NULL AND g.start_fen IS NULL
+      WHERE g.user_id = ? AND g.start_fen IS NULL
       GROUP BY COALESCE(NULLIF(g.time_class, ''), 'other')
     `).all(me.id) as TcRow[];
-    const time_class_stats: Record<string, { games: number; analyzed_games: number; accuracy_games: number; wins: number; draws: number; losses: number; avg_accuracy: number | null }> = Object.create(null);
+    const time_class_stats: Record<string, { games: number; results_known:number; other_results:number; analyzed_games: number; accuracy_games: number; wins: number; draws: number; losses: number; avg_accuracy: number | null }> = Object.create(null);
     const timeAccuracySums = new Map<string,number>();
     for (const r of tcRows) {
       const k = r.time_class ?? 'other';
       time_class_stats[k] = {
         games: r.total,
+        results_known:r.wins+r.draws+r.losses,
+        other_results:r.total-r.wins-r.draws-r.losses,
         analyzed_games: 0,
         accuracy_games: 0,
         wins: r.wins,
@@ -182,7 +184,7 @@ router.get('/', (c) => {
       analyzedCount++;
       const {accuracy}=summary;
       const timeKey=r.time_class || 'other';
-      const tc=r.result!==null ? time_class_stats[timeKey] : undefined;
+      const tc=time_class_stats[timeKey];
       if (tc) {
         tc.analyzed_games++;
         if (accuracy!==null) {

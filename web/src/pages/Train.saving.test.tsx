@@ -7,7 +7,7 @@ import { createMemoryRouter, Link, RouterProvider } from 'react-router-dom';
 
 const mocks = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn() }));
 vi.mock('../api', () => ({ api: { get: mocks.get, post: mocks.post } }));
-vi.mock('../state/auth', () => ({ useAuth: () => ({ user: { id: 17, profile: { board_theme: 'green' } } }) }));
+vi.mock('../state/auth', () => ({ useAuth: Object.assign(() => ({ user: { id: 17, profile: { board_theme: 'green' } } }),{getState:()=>({user:{id:17}})}) }));
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string, options?: { defaultValue?: string }) => options?.defaultValue ?? key }) }));
 vi.mock('../lib/sounds', () => ({ soundForMove: vi.fn(), inferMoveFlagsFromSan: vi.fn() }));
 vi.mock('../components/BetaBadge', () => ({ default: () => null }));
@@ -56,6 +56,18 @@ beforeEach(() => {
 afterEach(() => { cleanup(); vi.clearAllMocks(); });
 
 describe('personal puzzle attempt persistence', () => {
+  it('keeps a successful-looking response without the matching receipt retryable', async()=>{
+    mocks.post.mockResolvedValueOnce({counted:true,done:true,due_on:null,operation_id:'wrong',verification:'canonical_line'});
+    mount();
+    fireEvent.click(await screen.findByRole('button',{name:'Play e4'}));
+    await screen.findByRole('alert');
+    expect(screen.queryByText('train.mine.learned')).toBeNull();
+    expect(mocks.post.mock.calls[0]?.[1]).toMatchObject({owner_id:17,played_line:['e2e4'],operation_id:expect.any(String)});
+    mocks.post.mockImplementationOnce((_url,body)=>Promise.resolve({counted:true,done:true,due_on:null,operation_id:body.operation_id,verification:'canonical_line'}));
+    fireEvent.click(screen.getByRole('button',{name:'Retry saving'}));
+    await screen.findByText('train.mine.learned');
+    expect(mocks.post.mock.calls[1]).toEqual(mocks.post.mock.calls[0]);
+  });
   it('continues past an unsaved attempt without relabeling the session as completed, and lets the player retry it', async () => {
     mocks.get.mockImplementation((url: string) => {
       if (url.startsWith('/api/train/next')) {
@@ -131,7 +143,7 @@ describe('personal puzzle attempt persistence', () => {
     if (error) mocks.post.mockRejectedValueOnce(error);
     else mocks.post.mockResolvedValueOnce(response);
     mocks.post.mockResolvedValueOnce({ ok: true })
-      .mockResolvedValueOnce({ counted: true, done: true, due_on: null });
+      .mockImplementationOnce((_url,body)=>Promise.resolve({counted:true,done:true,due_on:null,operation_id:body.operation_id,verification:body.played_line?'canonical_line':'self_reported'}));
     mount();
     fireEvent.click(await screen.findByRole('button', { name: 'Play Nf3' }));
     await screen.findByText(/Move check unavailable/);
@@ -155,7 +167,7 @@ describe('personal puzzle attempt persistence', () => {
   it('retries the receipt for an accepted alternative with the actual attempted move', async () => {
     mocks.post.mockResolvedValueOnce({ ok: true })
       .mockRejectedValueOnce(new Error('offline'))
-      .mockResolvedValueOnce({ counted: true, done: true, due_on: null });
+      .mockImplementationOnce((_url,body)=>Promise.resolve({counted:true,done:true,due_on:null,operation_id:body.operation_id,verification:body.played_line?'canonical_line':'self_reported'}));
     mount();
     fireEvent.click(await screen.findByRole('button', { name: 'Play Nf3' }));
     await screen.findByRole('alert');
@@ -169,7 +181,7 @@ describe('personal puzzle attempt persistence', () => {
 
   it('records an explicitly inferior alternative once, even after a later correct move', async () => {
     mocks.post.mockResolvedValueOnce({ ok: false })
-      .mockResolvedValueOnce({ counted: true, done: false, due_on: '2026-11-13' });
+      .mockImplementationOnce((_url,body)=>Promise.resolve({counted:true,done:false,due_on:'2026-11-13',operation_id:body.operation_id,verification:'self_reported'}));
     mount();
     fireEvent.click(await screen.findByRole('button', { name: 'Play Nf3' }));
     await screen.findByText('train.puzzles.wrong');
@@ -184,7 +196,7 @@ describe('personal puzzle attempt persistence', () => {
 
   it('retries the same failed first attempt instead of changing its outcome', async () => {
     mocks.post.mockRejectedValueOnce(new Error('offline'))
-      .mockResolvedValueOnce({ counted: true, done: false, due_on: '2026-11-13' });
+      .mockImplementationOnce((_url,body)=>Promise.resolve({counted:true,done:false,due_on:'2026-11-13',operation_id:body.operation_id,verification:'self_reported'}));
     mount();
     fireEvent.click(await screen.findByRole('button', { name: 'train.puzzles.hint' }));
     const warning = await screen.findByRole('alert');
@@ -201,7 +213,7 @@ describe('personal puzzle attempt persistence', () => {
 
   it('blocks navigation while saving and does not promise a learned lesson before acknowledgment', async () => {
     let acknowledge!: (result: { counted: boolean; done: boolean; due_on: string | null }) => void;
-    mocks.post.mockImplementation(() => new Promise((resolve) => { acknowledge = resolve; }));
+    mocks.post.mockImplementation(() => new Promise((resolve) => { acknowledge = result=>resolve({...result,operation_id:mocks.post.mock.calls.at(-1)?.[1].operation_id,verification:'canonical_line'}); }));
     const router = mount();
     fireEvent.click(await screen.findByRole('button', { name: 'Play e4' }));
     expect(await screen.findByText('Saving your practice result…')).toBeTruthy();

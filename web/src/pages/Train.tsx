@@ -21,11 +21,13 @@ import { soundForMove, inferMoveFlagsFromSan } from '../lib/sounds';
 import { coachRequest, playedMoveArrow, type GamePuzzle as Puzzle } from '../lib/gamePuzzle';
 import CoachPanel from '../components/CoachPanel';
 import { Tabs } from '../components/ui';
+import { operationId } from '../lib/operationId';
 
 
 interface Stats {
   total: number; solved: number; failed: number; accuracy: number; due: number;
   current_total?: number; current_solved?: number; current_accuracy?: number | null; outdated_attempts?: number;
+  practice_events?: {total:number;solved:number;canonical:number;self_reported:number};
 }
 
 export default function Train() {
@@ -124,6 +126,9 @@ function FromYourGames({ onPuzzles }: { onPuzzles: () => void }) {
               })}
             </p>
           )}
+          {!!stats.practice_events?.total && <p className="text-[11px] text-chesscom-500" role="status">
+            {t('train.mine.retainedPractice',{defaultValue:'Recorded practice: {{solved}} / {{total}} reported solves · {{canonical}} checked solution lines',...stats.practice_events})}
+          </p>}
         </div>
       )}
       {statsError && (
@@ -204,7 +209,7 @@ function FromYourGames({ onPuzzles }: { onPuzzles: () => void }) {
   return (
     <div className="mx-auto w-full min-w-0 max-w-5xl">
       {header}
-      <OwnPuzzle key={`${user.id}:${puzzle.game_id}:${puzzle.ply}:${run}`} puzzle={puzzle}
+      <OwnPuzzle key={`${user.id}:${puzzle.game_id}:${puzzle.ply}:${puzzle.source_revision}:${puzzle.analysis_generation}:${puzzle.analysis_epoch}:${run}`} puzzle={puzzle}
         onNext={() => setRun((r) => r + 1)} onLeaveUnsaved={() => leaveUnsaved(puzzle)} />
     </div>
   );
@@ -215,10 +220,11 @@ function FromYourGames({ onPuzzles }: { onPuzzles: () => void }) {
 // 'shown': "show me" plays the rest of the line.
 type Status = 'play' | 'checking' | 'unavailable' | 'wrong' | 'solved' | 'shown';
 
-interface AttemptResult { counted: boolean; done: boolean; due_on: string | null }
+interface AttemptResult { counted: boolean; done: boolean; due_on: string | null; operation_id:string; verification:'canonical_line'|'self_reported' }
 interface AttemptPayload {
   game_id: number; ply: number; source_revision: number; analysis_generation: number; analysis_epoch?: number;
   solved: boolean; attempted_uci?: string; today: string;
+  owner_id:number;operation_id:string;played_line?:string[];
 }
 type AttemptSaveState = 'idle' | 'pending' | 'saved' | 'error' | 'stale';
 
@@ -246,18 +252,29 @@ function OwnPuzzle({ puzzle, onNext, onLeaveUnsaved }: { puzzle: Puzzle; onNext:
   // The move the engine is looking at stays on the board meanwhile.
   const [trying, setTrying] = useState<{ fen: string; lastMove: [string, string] } | null>(null);
   const [saveState, setSaveState] = useState<AttemptSaveState>('idle');
+  const [receipt,setReceipt]=useState<AttemptResult|null>(null);
+  const active=useRef(false);
+  useEffect(()=>{active.current=true;return ()=>{active.current=false;};},[]);
+  const currentOwner=()=>active.current&&useAuth.getState().user?.id===user?.id;
   // The first try is authoritative. A retry must resend that same attempt,
   // not overwrite a failed first move with a later corrected move.
   const attemptRef = useRef<AttemptPayload | null>(null);
 
   function persist(body: AttemptPayload) {
+    if(!currentOwner()||body.owner_id!==user?.id)return;
     setSaveState('pending');
     void api.post<AttemptResult>('/api/train/attempt', body)
-      .then(() => {
+      .then(result => {
+        if(!currentOwner())return;
+        if(result?.operation_id!==body.operation_id||typeof result.counted!=='boolean'||typeof result.done!=='boolean'||
+          !['canonical_line','self_reported'].includes(result.verification)||!(result.due_on===null||typeof result.due_on==='string'))throw Error('missing_acknowledgement');
+        setReceipt(result);
         setSaveState('saved');
         void qc.invalidateQueries({ queryKey: ['train-stats', user?.id] });
+        void qc.invalidateQueries({ queryKey: ['plan', user?.id] });
       })
       .catch((error: unknown) => {
+        if(!currentOwner())return;
         if (isObsoletePuzzleError(error)) {
           setSaveState('stale');
           void qc.invalidateQueries({ queryKey: ['train-stats', user?.id] });
@@ -292,12 +309,12 @@ function OwnPuzzle({ puzzle, onNext, onLeaveUnsaved }: { puzzle: Puzzle; onNext:
   const done = n >= puzzle.line.length;
   const yourTurn = !done && saveState !== 'stale' && n % 2 === 0 && (status === 'play' || status === 'wrong' || status === 'unavailable');
 
-  function send(solved: boolean, attempted?: string) {
-    if (attemptRef.current) return;
+  function send(solved: boolean, attempted?: string, played_line?:string[]) {
+    if (attemptRef.current || !user || !currentOwner()) return;
     const body: AttemptPayload = {
       game_id: puzzle.game_id, ply: puzzle.ply,
       source_revision: puzzle.source_revision, analysis_generation: puzzle.analysis_generation, analysis_epoch: puzzle.analysis_epoch,
-      solved, attempted_uci: attempted, today: localDay(),
+      solved, attempted_uci: attempted, today: localDay(),owner_id:user.id,operation_id:operationId(),played_line,
     };
     attemptRef.current = body;
     persist(body);
@@ -307,9 +324,9 @@ function OwnPuzzle({ puzzle, onNext, onLeaveUnsaved }: { puzzle: Puzzle; onNext:
     setClean(false);
     send(false, attempted);
   }
-  function solve(attempted: string) {
+  function solve(attempted: string, played_line?:string[]) {
     setStatus('solved');
-    if (clean) send(true, attempted);
+    if (clean) send(true, attempted,played_line);
   }
 
   // The opponent's replies after a short pause — and, after "show me", yours.
@@ -329,14 +346,9 @@ function OwnPuzzle({ puzzle, onNext, onLeaveUnsaved }: { puzzle: Puzzle; onNext:
     if (uci === want) return true;
     // The board sends a promotion with its piece; a missing one means a queen.
     if (want.length === 5 && want.endsWith('q') && uci === want.slice(0, 4)) return true;
-    // Any checkmate is right.
-    const chess = new Chess(pos.fen);
-    try {
-      chess.move({ from: uci.slice(0, 2), to: uci.slice(2, 4), promotion: uci.slice(4, 5) || undefined });
-    } catch {
-      return false;
-    }
-    return chess.isCheckmate();
+    // Alternatives (including immediate mate) must retain their actual board;
+    // they are not completion of the recorded canonical line.
+    return false;
   }
 
   function wrong(uci: string) {
@@ -359,7 +371,7 @@ function OwnPuzzle({ puzzle, onNext, onLeaveUnsaved }: { puzzle: Puzzle; onNext:
       setHint('none');
       if (n + 1 >= puzzle.line.length) {
         setN(puzzle.line.length);
-        solve(n === 0 ? uci : puzzle.line[0]!);
+        solve(n === 0 ? uci : puzzle.line[0]!,[...puzzle.line]);
       } else {
         setStatus('play');
         setN(n + 1);
@@ -383,9 +395,10 @@ function OwnPuzzle({ puzzle, onNext, onLeaveUnsaved }: { puzzle: Puzzle; onNext:
     api.post<{ ok: boolean | null; engine?: boolean }>('/api/train/check', {
       game_id: puzzle.game_id, ply: puzzle.ply,
       source_revision: puzzle.source_revision, analysis_generation: puzzle.analysis_generation, analysis_epoch: puzzle.analysis_epoch,
-      step: n, uci,
+      step: n, uci,owner_id:user?.id,
     })
       .then((r) => {
+        if(!currentOwner())return;
         if (r?.engine === false || (r?.ok !== true && r?.ok !== false)) { unavailable(); return; }
         if (r.ok === false) { wrong(uci); return; }
         soundForMove(inferMoveFlagsFromSan(tried.san));
@@ -395,6 +408,7 @@ function OwnPuzzle({ puzzle, onNext, onLeaveUnsaved }: { puzzle: Puzzle; onNext:
         solve(m.lan);
       })
       .catch((error: unknown) => {
+        if(!currentOwner())return;
         if (isObsoletePuzzleError(error)) {
           setTrying(null);
           setStatus('play');
@@ -511,7 +525,7 @@ function OwnPuzzle({ puzzle, onNext, onLeaveUnsaved }: { puzzle: Puzzle; onNext:
                 <Check className="mt-0.5 h-4 w-4 shrink-0 text-board-dark" />
                 {alt ? t('train.mine.alsoGood', { best: puzzle.line_san[n] ?? puzzle.best_san }) : t('train.correct', { defaultValue: 'Correct!' })}
               </div>
-              {clean && puzzle.review && saveState === 'saved' && <div className="text-xs text-chesscom-500">{t('train.mine.learned')}</div>}
+              {clean && puzzle.review && saveState === 'saved' && receipt?.done && receipt.counted && <div className="text-xs text-chesscom-500">{t('train.mine.learned')}</div>}
             </div>
           )}
           {status === 'shown' && (
@@ -529,6 +543,7 @@ function OwnPuzzle({ puzzle, onNext, onLeaveUnsaved }: { puzzle: Puzzle; onNext:
               {t('train.mine.savingAttempt', { defaultValue: 'Saving your practice result…' })}
             </div>
           )}
+          {saveState==='saved'&&receipt&&!receipt.counted&&<p role="status" className="mt-2 text-xs text-chesscom-500">{t('train.mine.practiceOnly',{defaultValue:'Practice recorded without additional queue or goal credit.'})}</p>}
           {saveState === 'error' && (
             <div role="alert" className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-md border border-move-mistake/40 bg-move-mistake/5 p-3 text-xs">
               <span className="text-chesscom-700 dark:text-chesscom-200">
@@ -553,7 +568,7 @@ function OwnPuzzle({ puzzle, onNext, onLeaveUnsaved }: { puzzle: Puzzle; onNext:
 
           {finished && (
             <div className="mt-2 text-xs text-chesscom-500">
-              {t('train.mine.solution')} <span className="font-mono">{puzzle.line_san.join(' ')}</span>
+              {alt ? t('train.mine.recordedAlternative',{defaultValue:'Recorded engine line (not your played continuation)'}) : t('train.mine.solution')} <span className="font-mono">{puzzle.line_san.join(' ')}</span>
             </div>
           )}
 

@@ -301,6 +301,6 @@ describe('Insights data states', () => {
     const rapidBar = screen.getByRole('img', { name: '10 results: 4 wins, 2 draws, 3 losses, 1 other results' });
     const segments = rapidBar.querySelectorAll<HTMLElement>('div');
     expect(Array.from(segments).map((e) => e.style.width)).toEqual(['40%', '20%', '30%']);
-    expect(screen.getByText('Results count saved games with a recorded outcome. Accuracy is averaged only over games with measured player-side analysis; other outcomes are not losses.')).toBeTruthy();
+    expect(screen.getByText('Includes saved games without a custom start, even if the result is missing. Accuracy uses measured player-side analysis; other outcomes are not losses.')).toBeTruthy();
   });
 });

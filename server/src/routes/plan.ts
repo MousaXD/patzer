@@ -75,7 +75,7 @@ function pickSeedGoals(userId: number): SeedSpec[] {
                 + SUM(CASE WHEN g.result='draw' THEN 0.5 ELSE 0 END))
                / NULLIF(COUNT(*), 0) ) AS score
       FROM games g
-      WHERE g.user_id = ? AND g.eco IS NOT NULL AND g.user_color IS NOT NULL
+      WHERE g.user_id = ? AND g.eco IS NOT NULL AND g.user_color IN ('white','black') AND g.start_fen IS NULL
         AND g.result IN ('win','loss','draw')
       GROUP BY g.eco, g.user_color
       HAVING played >= 3
@@ -88,9 +88,9 @@ function pickSeedGoals(userId: number): SeedSpec[] {
       seeds.push({
         kind: 'opening_play',
         title: `Play 3 games in ${name}`,
-        description: `You've been struggling with ${name} as ${weak.color}. Play it 3 more times this week to break the pattern.`,
+        description: `Your score was ${Math.round(weak.score*100)}% across ${weak.played} recorded results in ${name} as ${weak.color}. Practise it in 3 games this week. Results alone do not identify the cause.`,
         target: 3,
-        metadata: { eco: weak.eco, opening_name: name, color: weak.color },
+        metadata: { eco: weak.eco, opening_name: name, color: weak.color, sample_games:weak.played, sample_score:weak.score },
       });
     }
   }

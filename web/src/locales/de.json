@@ -1325,7 +1325,7 @@
     "tcNoAccuracy": "Genauigkeit nicht gemessen",
     "tcOtherResults_one": "{{count}} sonstiges Ergebnis",
     "tcOtherResults_other": "{{count}} sonstige Ergebnisse",
-    "tcCoverage": "Ergebnisse zählen gespeicherte Partien mit eingetragenem Ausgang. Die Genauigkeit basiert nur auf Partien mit gemessener Analyse der eigenen Züge; sonstige Ergebnisse sind keine Niederlagen.",
+    "tcCoverage": "Berücksichtigt gespeicherte Partien ohne benutzerdefinierte Startstellung, auch ohne Ergebnis. Die Genauigkeit basiert auf gemessenen eigenen Zügen; andere Ergebnisse sind keine Niederlagen.",
     "dayGames_one": "{{date}} — {{count}} Partie",
     "dayGames_other": "{{date}} — {{count}} Partien",
     "dayWins": ", {{wins}} gewonnen",

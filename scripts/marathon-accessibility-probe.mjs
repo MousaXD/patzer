@@ -225,6 +225,22 @@ try{
   await page.getByText('Local report from saved engine evidence',{exact:true}).waitFor({state:'visible'});
   assert.equal(JSON.parse(db.prepare('SELECT prose_json FROM analyses WHERE game_id=?').get(coachId).prose_json).generation_mode,'local');
   observe('saved-coach-review',{syntheticScores:true,actualSession:true,initialScore:true,keyboardEndpoints:true,legalMateWitness:true,localReport:true});
+  await page.goto(base+'/train');
+  const practiceBoard=page.locator('cg-container').first();
+  await practiceBoard.waitFor({state:'visible'});
+  const box=await practiceBoard.boundingBox();assert(box);
+  assert.equal(await page.getByText(/The opponent has an immediate checkmate/).count(),0);
+  const receiptResponse=page.waitForResponse(r=>r.url().endsWith('/api/train/attempt')&&r.request().method()==='POST');
+  for(const sq of ['e2','e4']){
+    await page.mouse.click(box.x+box.width*('abcdefgh'.indexOf(sq[0])+.5)/8,box.y+box.height*(8-Number(sq[1])+.5)/8);
+    await delay(150);
+  }
+  const receipt=await (await receiptResponse).json();assert.equal(receipt.verification,'canonical_line');assert.equal(receipt.counted,true);
+  await page.getByText(/The opponent has an immediate checkmate: Qh4#/).waitFor({state:'visible'});
+  await page.getByText(/Recorded practice: 1 \/ 1 reported solves/).waitFor({state:'visible'});
+  const stored=db.prepare('SELECT game_id,played_line_json,operation_id,counted,verification FROM personal_practice_events WHERE user_id=?').all(user.id);
+  assert.deepEqual(stored,[{game_id:coachId,played_line_json:'["e2e4"]',operation_id:receipt.operation_id,counted:1,verification:'canonical_line'}]);
+  observe('retained-personal-practice',{actualSession:true,actualBoard:true,canonicalReceipt:true,postSolveCoach:true,retainedEvent:true});
   console.log(JSON.stringify({status:'COMPLETE',observations,scope:'selected keyboard/ARIA contracts only; no assistive-technology or WCAG certification'}));
 }catch(e){console.error(e);exit=1;}
 finally{await browser?.close();rmSync(dir,{recursive:true,force:true});process.exit(exit);}

@@ -9,10 +9,12 @@
 // retraining a real pattern you got wrong.
 
 import { Hono } from 'hono';
+import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { Chess } from 'chess.js';
 import { db } from '../db.js';
 import { requireAuth } from '../auth/middleware.js';
+import { sessionBelongsTo } from '../auth/sessions.js';
 import { browserWorkGuard } from '../auth/browserWorkGuard.js';
 import { cpToWinPct, normalizeEval } from '../chess/classifier.js';
 import { runOwnerAnalysis } from '../chess/engineProcessBudget.js';
@@ -282,6 +284,9 @@ const attemptSchema = z.object({
   solved: z.boolean(),
   attempted_uci: uciSchema.optional(),
   today: z.string().max(10).optional(),
+  owner_id: z.number().int().positive().safe().optional(),
+  operation_id: z.string().uuid().optional(),
+  played_line: z.array(uciSchema).min(1).max(5).optional(),
 });
 
 router.post('/attempt', async (c) => {
@@ -290,30 +295,61 @@ router.post('/attempt', async (c) => {
   if (!parsed.success) return c.json({ error: 'invalid_input' }, 400);
   const { game_id, ply, solved, attempted_uci } = parsed.data;
   const today = todayOf(parsed.data.today);
+  const {owner_id,operation_id,played_line}=parsed.data;
+  if(owner_id!==undefined&&owner_id!==me.id)return c.json({error:'account_changed'},409);
+  if(operation_id!==undefined&&owner_id===undefined)return c.json({error:'invalid_input'},400);
+  const requestHash=createHash('sha256').update(JSON.stringify(parsed.data)).digest('hex');
 
   // Acquire the write lock before reading the source/attempt. No other
   // connection can change the validated evidence before this write commits.
   return db.transaction(() => {
+    const cookie=c.get('authenticatedCookie');
+    if(!cookie||!sessionBelongsTo(cookie,me.id))return c.json({error:'analysis_session_revoked'},403);
     const found = loadPuzzleMove(me.id, game_id, ply);
     if (!found) return c.json({ error: 'not_found' }, 404);
     const { game, move } = found;
     if (!matchesSnapshot(game, parsed.data)) return c.json({ error: 'stale_puzzle' }, 409);
+    if(operation_id){
+      const receipt=db.prepare('SELECT request_hash,counted,done,due_on,verification FROM personal_practice_events WHERE user_id=? AND operation_id=?').get(me.id,operation_id) as {request_hash:string;counted:number;done:number;due_on:string|null;verification:string}|undefined;
+      if(receipt){
+        if(receipt.request_hash!==requestHash)return c.json({error:'operation_conflict'},409);
+        return c.json({counted:!!receipt.counted,done:!!receipt.done,due_on:receipt.due_on,verification:receipt.verification,operation_id});
+      }
+    }
+    // A canonical replay is checked against the admitted current line. This
+    // proves only the submitted sequence, not unaided human recall.
+    const canonical=safePuzzleLine(move)!.uci;
+    const verified=played_line!==undefined&&solved&&played_line.length===canonical.length&&played_line.every((u,i)=>u.toLowerCase()===canonical[i]);
+    if(played_line!==undefined&&!verified)return c.json({error:'invalid_practice_line'},400);
+    const verification=verified?'canonical_line':'self_reported';
 
     const before = db.prepare(`
       SELECT game_id, ply, fen, solution_uci, solved, due_on, last_day FROM puzzle_attempts WHERE user_id = ? AND game_id = ? AND ply = ?
     `).get(me.id, game_id, ply) as AttemptRow | undefined;
-    const previous = before && samePuzzle(before, move) ? before : null;
-    const next = afterTry(previous, solved, today);
+    // Preserve current queue semantics: a different position/answer is a
+    // fresh exercise, even if it appeared in an older game revision. The
+    // immutable ledger retains that older learning credit separately.
+    const previous=before&&samePuzzle(before,move)?before:null;
+    if(before?.last_day&&before.last_day>today)return c.json({error:'study_day_before_last_attempt'},409);
+    const next = afterTry(previous??null, solved, today);
+
+    if(before&&(!previous||next.counts)){
+      db.prepare(`INSERT INTO personal_practice_legacy_snapshots(original_attempt_id,user_id,game_id,ply,fen,solution_uci,attempted_uci,solved,due_on,last_day,created_at)
+        SELECT p.id,p.user_id,p.game_id,p.ply,p.fen,p.solution_uci,p.attempted_uci,p.solved,p.due_on,p.last_day,p.created_at FROM puzzle_attempts p
+        WHERE p.user_id=? AND p.game_id=? AND p.ply=? AND NOT EXISTS (
+          SELECT 1 FROM personal_practice_events e WHERE e.user_id=p.user_id AND e.game_id=p.game_id AND e.ply=p.ply
+            AND e.counted=1 AND e.fen=p.fen AND e.solution_uci=p.solution_uci AND e.done=p.solved AND e.study_day IS p.last_day AND e.created_at=p.created_at
+        ) ON CONFLICT(user_id,original_attempt_id,fen,solution_uci,created_at,solved) DO NOTHING`).run(me.id,game_id,ply);
+    }
 
     if (!before) {
       db.prepare(`
         INSERT INTO puzzle_attempts (user_id, game_id, ply, fen, solution_uci, attempted_uci, solved, due_on, last_day)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(me.id, game_id, ply, move.fen_before, move.best_move_uci!.toLowerCase(), attempted_uci?.toLowerCase() ?? null, next.solved, next.due_on, next.last_day);
-    } else if (!previous) {
-      // The old attempt was from another position at this ply. Replace its
-      // identity and retry history atomically instead of inheriting a prior
-      // failed/successful result or violating the unique game/ply constraint.
+    } else if (!samePuzzle(before,move)) {
+      // Switch the current queue projection; the event ledger retains the
+      // old state without reviving it in the new exercise.
       db.prepare(`
         UPDATE puzzle_attempts
         SET fen = ?, solution_uci = ?, attempted_uci = ?, solved = ?, due_on = ?,
@@ -328,7 +364,11 @@ router.post('/attempt', async (c) => {
       `).run(next.solved, next.due_on, next.last_day, attempted_uci?.toLowerCase() ?? null, me.id, game_id, ply);
     }
 
-    return c.json({ counted: next.counts, done: next.solved === 1, due_on: next.due_on });
+    if(next.counts||operation_id){
+      db.prepare(`INSERT INTO personal_practice_events(user_id,game_id,ply,source_revision,analysis_generation,analysis_epoch,fen,solution_uci,attempted_uci,study_day,played_line_json,reported_solved,verification,counted,done,due_on,operation_id,request_hash)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(me.id,game_id,ply,game.source_revision,game.analysis_generation,game.current_analysis_epoch,move.fen_before,move.best_move_uci!.toLowerCase(),attempted_uci?.toLowerCase()??null,today,verified?JSON.stringify(canonical):null,Number(solved),verification,Number(next.counts),next.solved,next.due_on,operation_id??null,operation_id?requestHash:null);
+    }
+    return c.json({ counted: next.counts, done: next.solved === 1, due_on: next.due_on, ...(operation_id?{verification,operation_id}:{}) });
   }).immediate();
 });
 
@@ -347,6 +387,7 @@ const checkSchema = z.object({
   ...snapshotSchema,
   step: z.number().int().min(0).max(8),
   uci: uciSchema,
+  owner_id: z.number().int().positive().safe().optional(),
 });
 
 router.post('/check', async (c) => {
@@ -355,6 +396,7 @@ router.post('/check', async (c) => {
   const parsed = checkSchema.safeParse(await c.req.json().catch(() => ({})));
   if(!guard.check())return c.json({error:'analysis_session_revoked'},403);
   if (!parsed.success) return c.json({ error: 'invalid_input' }, 400);
+  if(parsed.data.owner_id!==undefined&&parsed.data.owner_id!==me.id)return c.json({error:'account_changed'},409);
   const { game_id, ply, step } = parsed.data;
   const uci = parsed.data.uci.toLowerCase();
 
@@ -460,6 +502,10 @@ router.get('/stats', (c) => {
     FROM puzzle_attempts WHERE user_id = ?
   `).get(me.id) as { total: number; solved: number; failed: number };
   const current = currentAttemptCoverage(me.id, today);
+  const events=db.prepare(`SELECT COUNT(*) AS total,COALESCE(SUM(reported_solved),0) AS solved,
+    COALESCE(SUM(CASE WHEN verification='canonical_line' THEN 1 ELSE 0 END),0) AS canonical
+    FROM personal_practice_events WHERE user_id=? AND counted=1`).get(me.id) as {total:number;solved:number;canonical:number};
+  const legacy=db.prepare('SELECT COUNT(*) AS total FROM personal_practice_legacy_snapshots WHERE user_id=?').get(me.id) as {total:number};
   // Recent attempt stream
   const recent = db.prepare(`
     SELECT game_id, ply, solved, attempted_uci, solution_uci, created_at
@@ -478,6 +524,8 @@ router.get('/stats', (c) => {
     current_accuracy: current.total > 0 ? Math.round(((current.solved ?? 0) / current.total) * 100) : null,
     outdated_attempts: (stats.total ?? 0) - current.total,
     due: current.due,
+    practice_events: {...events,self_reported:events.total-events.canonical},
+    legacy_practice_snapshots:legacy.total,
     recent,
   });
 });

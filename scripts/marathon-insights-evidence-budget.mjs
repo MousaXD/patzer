@@ -115,7 +115,7 @@ if (process.argv[2] === '--read') {
       assert.deepEqual(data.phase_samples,Object.fromEntries(phases.map(p=>[p,phaseValues[p].length])));
       assert.deepEqual(data.phase_accuracy,Object.fromEntries(phases.map(p=>[p,round(mean(phaseValues[p]))])));
       assert.equal(data.personal_puzzle_positions,valid.some(x=>x.hasPuzzle));
-      assert.deepEqual(data.time_class_stats.other,{games:count,analyzed_games:valid.length,accuracy_games:measured.length,wins:count,draws:0,losses:0,avg_accuracy:measured.length?round(mean(measured.map(x=>x.personal))):null});
+      assert.deepEqual(data.time_class_stats.other,{games:count,results_known:count,other_results:0,analyzed_games:valid.length,accuracy_games:measured.length,wins:count,draws:0,losses:0,avg_accuracy:measured.length?round(mean(measured.map(x=>x.personal))):null});
       assert.deepEqual(data.accuracy_trend,measured.slice(-50).map(x=>({t:x.time,acc:x.personal,result:'win'})));
       assert.equal(data.rating_trajectory_counts.rapid,count*3);
       const ratings=data.rating_trajectory.rapid;

@@ -30,11 +30,13 @@ beforeAll(async () => {
   // NULL and the literal 'other' are one displayed group, not two groups that
   // may overwrite each other when converted into response-object keys.
   game.run(6, 1, 'win', '2026-11-06T12:00:00Z', 'white', 'other');
+  game.run(7, 1, null, '2026-11-07T12:00:00Z', 'white', 'rapid');
 
   saveFixtureAnalysis(db,1); // measured personal accuracy
   saveFixtureAnalysis(db,2,{book:[1,2]}); // valid, no eligible decisions
   saveFixtureAnalysis(db,3); // unknown actor
   saveFixtureAnalysis(db,5); // other account
+  saveFixtureAnalysis(db,7); // measured even without a known result
 
 });
 
@@ -54,13 +56,13 @@ describe('Insights time-class accuracy coverage', () => {
         analyzed_games: number; accuracy_games: number; avg_accuracy: number | null;
       }>;
     };
-    expect(result.games_total).toBe(5);
+    expect(result.games_total).toBe(6);
     expect(result.time_class_stats.rapid).toEqual({
-      games: 3, wins: 1, draws: 0, losses: 1,
-      analyzed_games: 3, accuracy_games: 1, avg_accuracy: 100,
+      games: 4, wins: 1, draws: 0, losses: 1, results_known:2,other_results:2,
+      analyzed_games: 4, accuracy_games: 2, avg_accuracy: 100,
     });
     expect(result.time_class_stats.other).toEqual({
-      games: 2, wins: 1, draws: 1, losses: 0,
+      games: 2, wins: 1, draws: 1, losses: 0,results_known:2,other_results:0,
       analyzed_games: 0, accuracy_games: 0, avg_accuracy: null,
     });
   });

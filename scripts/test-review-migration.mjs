@@ -51,6 +51,7 @@ try {
     if (legacy) {
       const db = new Database(file);
       db.pragma('foreign_keys=OFF');
+      db.exec('DROP TABLE personal_practice_events; DROP TABLE personal_practice_legacy_snapshots');
       db.exec('DROP TRIGGER trg_games_notes_revision; DROP TRIGGER trg_games_notes_delete; DROP TRIGGER trg_games_notes_insert; DROP TABLE deleted_game_note_floors; ALTER TABLE games DROP COLUMN notes_revision');
       db.exec('DROP TRIGGER trg_games_identity_insert; DROP TRIGGER trg_games_identity_delete; DROP TRIGGER trg_games_source_kind_revision; DROP TABLE deleted_game_identity_floors; DROP TRIGGER trg_games_source_revision; DROP TRIGGER trg_games_owner_revision; DROP TRIGGER trg_games_pair_identity_revision; DROP TABLE finished_analysis_jobs; DROP TRIGGER trg_analysis_epoch_insert; DROP TRIGGER trg_analysis_epoch_update; DROP TRIGGER trg_analysis_epoch_delete; DROP TRIGGER trg_profile_link_floor_delete; DROP TRIGGER trg_profile_link_floor_insert; DROP TABLE profile_link_floors; DROP TABLE history_import_lichess_receipts; DROP TABLE history_import_lichess_ranges; DROP TABLE provider_import_waiters; DROP TABLE provider_import_dispatch; DROP TABLE durable_analysis_owner_backoff; DROP TABLE history_import_months; DROP TABLE provider_import_turns; DROP TABLE provider_import_owner_service; DROP TABLE history_import_jobs; DROP TABLE automatic_import_jobs; DROP TABLE provider_import_leases; DROP TRIGGER trg_profiles_mcp_import_delete; DROP TRIGGER trg_profiles_mcp_import_link_revision; DROP TABLE analysis_personal_summaries; DROP TABLE mcp_import_grants');
       for (const [table, column] of [['profiles', 'mcp_import_link_revision'], ['games', 'analysis_epoch'], ['games', 'source_revision'], ['analyses', 'source_hash'],
@@ -108,6 +109,20 @@ try {
   assert.deepEqual(noteDb.prepare('SELECT * FROM analyses ORDER BY game_id').all(),analysisBefore);
   noteDb.close();
   console.log('PASS: legacy private notes preserved; revision advances independently and survives restart');
+  const practiceFile=join(scratch,'practice-upgrade.db');seed(practiceFile);
+  let practiceDb=new Database(practiceFile);
+  practiceDb.exec('DROP TABLE personal_practice_events; DROP TABLE personal_practice_legacy_snapshots');
+  const oldPractice=practiceDb.prepare('SELECT * FROM puzzle_attempts ORDER BY id').all();practiceDb.close();
+  const practiceBoot=()=>run(['--input-type=module','-e',"const {db}=await import('./server/dist/db.js');db.close();"],{DB_PATH:practiceFile});
+  practiceBoot();practiceDb=new Database(practiceFile);
+  assert.deepEqual(practiceDb.prepare('SELECT * FROM puzzle_attempts ORDER BY id').all(),oldPractice);
+  assert.equal(practiceDb.prepare('SELECT COUNT(*) AS n FROM personal_practice_events').get().n,0);
+  practiceDb.prepare(`INSERT INTO personal_practice_events(user_id,game_id,ply,source_revision,analysis_generation,analysis_epoch,fen,solution_uci,study_day,reported_solved,verification,counted,done) VALUES(1,1,1,0,1,1,?,?,?,1,'self_reported',1,1)`).run(oldPractice[0].fen,oldPractice[0].solution_uci,'2026-12-09');
+  const retainedEvents=practiceDb.prepare('SELECT * FROM personal_practice_events').all();practiceDb.close();
+  practiceBoot();practiceDb=new Database(practiceFile);
+  assert.deepEqual(practiceDb.prepare('SELECT * FROM personal_practice_events').all(),retainedEvents);
+  assert.deepEqual(practiceDb.prepare('SELECT * FROM puzzle_attempts ORDER BY id').all(),oldPractice);practiceDb.close();
+  console.log('PASS: practice-event migration retains legacy rows without inventing events; new observations survive restart');
   const malformed = join(scratch, 'malformed.db');
   seed(malformed);
   let db = new Database(malformed);

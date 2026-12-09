@@ -38,7 +38,7 @@ interface InsightsV2 {
   activity_heatmap: { day: string; games: number; wins: number }[];
   rating_trajectory: Record<string, { t: string; r: number }[]>;
   rating_trajectory_counts?: Record<string,number>;
-  time_class_stats: Record<string, { games: number; wins: number; draws: number; losses: number; analyzed_games?: number; accuracy_games?: number; avg_accuracy: number | null }>;
+  time_class_stats: Record<string, { games: number; results_known?:number; other_results?:number; wins: number; draws: number; losses: number; analyzed_games?: number; accuracy_games?: number; avg_accuracy: number | null }>;
   opening_repertoire: OpeningRow[];
   mistake_taxonomy: {
     hung_pieces: number; back_rank: number; missed_mate: number;
@@ -413,7 +413,7 @@ function TimeClassCard({ data }: { data: InsightsV2['time_class_stats'] }) {
         })}
       </div>
       <p className="mt-3 text-[11px] leading-relaxed text-chesscom-500">
-        {t('insights.tcCoverage', { defaultValue: 'Results count saved games with a recorded outcome. Accuracy is averaged only over games with measured player-side analysis; other outcomes are not losses.' })}
+        {t('insights.tcCoverage', { defaultValue: 'Includes saved games without a custom start, even if the result is missing. Accuracy uses measured player-side analysis; other outcomes are not losses.' })}
       </p>
     </section>
   );

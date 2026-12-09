@@ -69,6 +69,11 @@ describe('the review queue', () => {
     expect(afterTry(missed, true, today)).toMatchObject({ solved: 0, due_on: '2026-10-01', counts: false });
   });
 
+  it('does not credit a backdated attempt after travel to an earlier calendar day', () => {
+    const missed=afterTry(null,false,today);
+    expect(afterTry(missed,true,'2026-09-29')).toEqual({...missed,counts:false});
+  });
+
   it('solved at the first try on a later day is done; missed again, tomorrow again', () => {
     const missed = afterTry(null, false, today);
     expect(isDue(missed, today)).toBe(false);

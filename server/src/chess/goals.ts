@@ -70,12 +70,20 @@ export function computeProgress(db: Database.Database, userId: number, row: Goal
     case 'puzzles_solve': {
       const r = db.prepare(`
         SELECT
-          (SELECT COUNT(*) FROM puzzle_attempts
-            WHERE user_id = ? AND solved = 1 AND datetime(created_at) >= datetime(?) AND datetime(created_at) < datetime(?))
+          (SELECT COUNT(*) FROM (
+            SELECT game_id,ply,fen,solution_uci FROM personal_practice_events
+              WHERE user_id=? AND counted=1 AND reported_solved=1 AND datetime(created_at)>=datetime(?) AND datetime(created_at)<datetime(?)
+            UNION
+            SELECT game_id,ply,fen,solution_uci FROM puzzle_attempts
+              WHERE user_id=? AND solved=1 AND datetime(created_at)>=datetime(?) AND datetime(created_at)<datetime(?)
+            UNION
+            SELECT game_id,ply,fen,solution_uci FROM personal_practice_legacy_snapshots
+              WHERE user_id=? AND solved=1 AND datetime(created_at)>=datetime(?) AND datetime(created_at)<datetime(?)
+          ))
           +
           (SELECT COUNT(*) FROM tactics_attempts
             WHERE user_id = ? AND solved = 1 AND datetime(created_at) >= datetime(?) AND datetime(created_at) < datetime(?)) AS c
-      `).get(userId, row.created_at, row.completes_at,
+      `).get(userId, row.created_at, row.completes_at, userId,row.created_at,row.completes_at,userId,row.created_at,row.completes_at,
         userId, row.created_at, row.completes_at) as { c: number };
       return r.c;
     }
@@ -86,7 +94,7 @@ export function computeProgress(db: Database.Database, userId: number, row: Goal
       if (!eco || !color) return 0;
       const r = db.prepare(`
         SELECT COUNT(*) AS c FROM games
-        WHERE user_id = ? AND eco = ? AND user_color = ?
+        WHERE user_id = ? AND eco = ? AND user_color = ? AND start_fen IS NULL
           AND result IN ('win', 'loss', 'draw') AND end_time IS NOT NULL
           AND datetime(end_time) >= datetime(?) AND datetime(end_time) < datetime(?)
       `).get(userId, eco, color, row.created_at, row.completes_at) as { c: number };

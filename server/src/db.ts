@@ -401,6 +401,52 @@ db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_puzzle_attempts_unique ON puzzle_
 ensureColumn('puzzle_attempts', 'due_on', 'TEXT');
 ensureColumn('puzzle_attempts', 'last_day', 'TEXT');
 
+// Immutable practice observations, independent of the mutable review queue.
+// No fabricated history for pre-upgrade rows; game/account deletion cascades.
+db.exec(`CREATE TABLE IF NOT EXISTS personal_practice_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  game_id INTEGER NOT NULL REFERENCES games(id) ON DELETE CASCADE,
+  ply INTEGER NOT NULL,
+  event_version INTEGER NOT NULL DEFAULT 1,
+  source_revision INTEGER NOT NULL,
+  analysis_generation INTEGER NOT NULL,
+  analysis_epoch INTEGER NOT NULL,
+  fen TEXT NOT NULL,
+  solution_uci TEXT NOT NULL,
+  attempted_uci TEXT,
+  study_day TEXT NOT NULL,
+  played_line_json TEXT,
+  reported_solved INTEGER NOT NULL CHECK(reported_solved IN (0,1)),
+  verification TEXT NOT NULL CHECK(verification IN ('canonical_line','self_reported')),
+  counted INTEGER NOT NULL CHECK(counted IN (0,1)),
+  done INTEGER NOT NULL CHECK(done IN (0,1)),
+  due_on TEXT,
+  operation_id TEXT,
+  request_hash TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE(user_id,operation_id)
+)`);
+db.exec(`CREATE INDEX IF NOT EXISTS idx_personal_practice_events_user ON personal_practice_events(user_id,created_at,id)`);
+db.exec(`CREATE INDEX IF NOT EXISTS idx_personal_practice_events_identity ON personal_practice_events(user_id,game_id,ply,id DESC)`);
+// Preserve displaced pre-ledger queue states without inventing historical
+// analysis stamps or claiming that they were individually verified events.
+db.exec(`CREATE TABLE IF NOT EXISTS personal_practice_legacy_snapshots (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  original_attempt_id INTEGER NOT NULL,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  game_id INTEGER NOT NULL REFERENCES games(id) ON DELETE CASCADE,
+  ply INTEGER NOT NULL,
+  fen TEXT NOT NULL,
+  solution_uci TEXT NOT NULL,
+  attempted_uci TEXT,
+  solved INTEGER NOT NULL,
+  due_on TEXT,
+  last_day TEXT,
+  created_at TEXT NOT NULL,
+  UNIQUE(user_id,original_attempt_id,fen,solution_uci,created_at,solved)
+)`);
+
 // Opening trainer — every move the user missed while practising a line, and
 // when it is due in the daily review queue (see chess/openingTrainer.ts).
 // `moves` is the line up to the position (space-separated SAN) so a review can
