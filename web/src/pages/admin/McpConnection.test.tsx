@@ -49,19 +49,30 @@ describe('Admin → ChatGPT / MCP', () => {
   });
 
   it('ignores a poll invalidated by stop and a subsequent older timestamp', async () => {
-    render(<McpConnection />);
-    await screen.findByText('Tunnel connected');
+    // Freeze the periodic timer and flush the initial render before arming a
+    // deferred poll. The test must prove each request was actually dispatched;
+    // otherwise a skipped refresh can consume the stop-status mock instead.
+    vi.useFakeTimers();
+    await act(async () => { render(<McpConnection />); });
+    expect(screen.getByText('Tunnel connected', {selector:'h2[role=status]'})).toBeTruthy();
+    expect(get).toHaveBeenCalledTimes(1);
     let resolve!: (value: typeof savedStatus) => void;
     get.mockImplementationOnce(() => new Promise(r => { resolve = r; }));
-    fireEvent.click(screen.getByRole('button', { name: 'Refresh status' }));
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Refresh status' })); });
+    expect(get).toHaveBeenCalledTimes(2);
+    const staleSignal = get.mock.calls[1][1].signal as AbortSignal;
     const stopped = { ...savedStatus, connected: false, serviceState: 'inactive', checkedAt: '2026-11-08T19:01:00.000Z' };
     get.mockResolvedValueOnce(stopped);
-    fireEvent.click(screen.getByRole('button', { name: 'Stop tunnel' }));
-    await screen.findByText('Tunnel offline');
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Stop tunnel' })); });
+    expect(post).toHaveBeenCalledWith('/api/admin/mcp/stop', {});
+    expect(staleSignal.aborted).toBe(true);
+    expect(get).toHaveBeenCalledTimes(3);
+    expect(screen.getByText('Tunnel offline', {selector:'h2[role=status]'})).toBeTruthy();
     await act(async () => { resolve(savedStatus); });
-    fireEvent.click(screen.getByRole('button', { name: 'Refresh status' }));
-    await act(async () => {});
-    expect(screen.getByText('Tunnel offline')).toBeTruthy();
+    expect(screen.getByText('Tunnel offline', {selector:'h2[role=status]'})).toBeTruthy();
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Refresh status' })); });
+    expect(get).toHaveBeenCalledTimes(4);
+    expect(screen.getByText('Tunnel offline', {selector:'h2[role=status]'})).toBeTruthy();
   });
 
   it('offers selectable manual copy on failure and announces successful copy', async () => {
@@ -81,7 +92,7 @@ describe('Admin → ChatGPT / MCP', () => {
   });
   it('renders the saved tunnel without exposing the API key and shows live connectivity', async () => {
     render(<McpConnection />);
-    expect(await screen.findByText('Tunnel connected')).toBeTruthy();
+    expect(await screen.findByText('Tunnel connected', {selector:'h2[role=status]'})).toBeTruthy();
     const field = screen.getByPlaceholderText('tunnel_...') as HTMLInputElement;
     expect(field.value).toBe(savedStatus.tunnelId);
     expect(screen.getByText('Saved privately')).toBeTruthy();

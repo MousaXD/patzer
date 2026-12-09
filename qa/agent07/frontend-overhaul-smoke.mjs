@@ -334,19 +334,36 @@ try {
     await page.getByText('2 / 8', { exact: true }).waitFor({ timeout: 8000 });
     // The new navigation rail contains a Home link at top-left. Clicking
     // body at (3,3) accidentally navigates Home; only clear field focus.
-    await page.evaluate(() => { if (document.activeElement instanceof HTMLElement) document.activeElement.blur(); });
+    await page.evaluate(() => {
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+      window.__patzerPlyKeys=[];
+      window.addEventListener('keydown',e=>window.__patzerPlyKeys.push({key:e.key,prevented:e.defaultPrevented,target:e.target?.tagName}));
+    });
     const expectPly = async (expected) => {
-      await page.waitForFunction(ply => {
-        const actual = new URL(window.location.href).searchParams.get('ply');
-        return ply === 0 ? actual === null : actual === String(ply);
-      }, expected, {timeout: 8000});
-      const current = await page.locator('cg-board').first().isVisible();
-      assert.equal(current,true,'board must remain visible after keyboard navigation');
+      try {
+        // URL replacement is asynchronous and is not a rendered-position
+        // acknowledgement. Check both oracles before the next key event.
+        await page.getByText(`${expected} / 8`, {exact:true}).waitFor({timeout:8000});
+        await page.waitForFunction(ply => {
+          const actual = new URL(window.location.href).searchParams.get('ply');
+          return ply === 0 ? actual === null : actual === String(ply);
+        }, expected, {timeout: 8000});
+        await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve()))));
+        assert.equal(await page.getByText(`${expected} / 8`, {exact:true}).count(),1);
+        const actual=new URL(page.url()).searchParams.get('ply');
+        assert.equal(actual,expected===0?null:String(expected));
+        assert.equal(await page.locator('cg-board').first().isVisible(),true,'board must remain visible after keyboard navigation');
+      } catch(error) {
+        throw Error(`Expected ply ${expected}; URL ${page.url()}; keyboard events ${JSON.stringify(await page.evaluate(()=>window.__patzerPlyKeys))}`,{cause:error});
+      }
     };
     await page.keyboard.press('ArrowLeft'); await expectPly(1);
     await page.keyboard.press('ArrowRight'); await expectPly(2);
     await page.keyboard.press('End'); await expectPly(8);
     await page.keyboard.press('Home'); await expectPly(0);
+    const keys=await page.evaluate(()=>window.__patzerPlyKeys);
+    assert.deepEqual(keys.map(x=>x.key),['ArrowLeft','ArrowRight','End','Home']);
+    assert.ok(keys.every(x=>x.prevented),'Review did not consume navigation keys: '+JSON.stringify(keys));
   });
   await test('Desktop review fills space without clipped or promotional chrome',async()=>{
     await page.setViewportSize({width:1704,height:857});
