@@ -171,6 +171,18 @@ function GameAnalyzerView() {
     ? Number(routeAttempt) : null;
   const practicePly = routePracticePly !== null && Number.isSafeInteger(routePracticePly)
     ? routePracticePly : null;
+  const focusFullReviewAfterPickerRef = useRef(false);
+  // Focus only after React has actually committed the full Review heading.
+  // A requestAnimationFrame scheduled directly after setSearchParams could run
+  // while the blind picker was still mounted, silently losing keyboard focus.
+  useEffect(() => {
+    if (practicePicker || practiceTargetRequested || !focusFullReviewAfterPickerRef.current) return;
+    const heading = document.getElementById('full-game-review-heading');
+    if (heading) {
+      focusFullReviewAfterPickerRef.current = false;
+      heading.focus({ preventScroll: true });
+    }
+  }, [practicePicker, practiceTargetRequested, data]);
   // Blind practice must not compete with a previously started full-game
   // reanalysis, whether entered through the library or from normal Review.
   useEffect(() => {
@@ -883,8 +895,8 @@ function GameAnalyzerView() {
       const next = new URLSearchParams(searchParams);
       next.delete('practice');
       next.delete('practicePly');
+      focusFullReviewAfterPickerRef.current = true;
       setSearchParams(next, { replace: true });
-      requestAnimationFrame(() => document.getElementById('full-game-review-heading')?.focus());
     };
     return <main data-practice-picker="true" className="mx-auto w-full max-w-2xl space-y-4 rounded-xl bg-white p-4 shadow-soft dark:bg-chesscom-800 sm:p-6">
       <Link to="/review" className="btn-ghost text-sm"><ChevronLeft className="h-4 w-4" />Back to saved games</Link>

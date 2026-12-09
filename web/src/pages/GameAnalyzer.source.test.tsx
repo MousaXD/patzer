@@ -82,14 +82,14 @@ function detail(fullmove: number, revision: number, generation: number, cp: numb
 function account(owner: number) {
   useAuth.getState().setUser({ id: owner, profile: { board_theme: 'green' } } as User);
 }
-function mount(initial: ReturnType<typeof detail>) {
+function mount(initial: ReturnType<typeof detail>, initialUrl = `/review/${id}?ply=1`) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
   client.setQueryData(['game', id, initial.game.user_id], initial);
   const router = createMemoryRouter([
     { path: '/review/:id', element: <GameAnalyzer /> },
     { path: '/review', element: <div>Library destination</div> },
   ], {
-    initialEntries: [`/review/${id}?ply=1`],
+    initialEntries: [initialUrl],
   });
   render(<QueryClientProvider client={client}><RouterProvider router={router} /></QueryClientProvider>);
   return client;
@@ -105,6 +105,14 @@ beforeEach(() => {
 afterEach(() => { cleanup(); useAuth.getState().setUser(null); vi.clearAllMocks(); });
 
 describe('render-bound saved review evidence', () => {
+  it('moves keyboard focus to committed Review heading after opening it from the blind picker', async () => {
+    mount(detail(1,0,1,83),`/review/${id}?practice=1`);
+    expect(await screen.findByRole('heading',{name:'practice.pickerHeading'})).toBeTruthy();
+    fireEvent.click(screen.getByRole('button',{name:'practice.openFull'}));
+    await waitFor(()=>expect(document.activeElement?.id).toBe('full-game-review-heading'));
+    expect(document.querySelector('[data-analysis-workspace]')).not.toBeNull();
+    expect(document.querySelector('[data-practice-picker]')).toBeNull();
+  });
   it('downloads byte-identical saved PGN using a connected link and a source-derived filename', async () => {
     const saved = detail(1, 0, 1, 83);
     let downloadedBlob: Blob | null = null;
