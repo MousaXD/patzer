@@ -60,12 +60,15 @@ if(process.argv[2]==='--worker'){
       child.on('message',receive);child.once('exit',exited);
     });
   }
-  async function worker(name,priority){
+  const envelope=process.env.STOCKFISH_REQUIRED_CGROUP;
+  const envelopeMb=process.env.STOCKFISH_MAX_CGROUP_MEMORY_MB;
+  async function worker(name,priority,override={}){
     const child=fork(self,['--worker',priority],{execArgv:['--import','tsx'],
       env:{PATH:process.env.PATH,HOME:process.env.HOME,DB_PATH:join(dir,name+'.db'),
         SESSION_SECRET:'synthetic-capped-native',STOCKFISH_PATH:process.env.PATZER_TEST_STOCKFISH,
         STOCKFISH_MAX_ADDRESS_SPACE_MB:'1024',STOCKFISH_SHARED_BUDGET_DB:ledger,
-        STOCKFISH_MAX_PROCESSES:'2',STOCKFISH_MAX_THREADS:'2',STOCKFISH_MAX_HASH_MB:'48',UPDATE_CHECK:'0',CHESSCOM_SYNC_MINUTES:'0'},
+        STOCKFISH_MAX_PROCESSES:'2',STOCKFISH_MAX_THREADS:'2',STOCKFISH_MAX_HASH_MB:'48',UPDATE_CHECK:'0',CHESSCOM_SYNC_MINUTES:'0',
+        ...(envelope?{STOCKFISH_REQUIRED_CGROUP:envelope,STOCKFISH_MAX_CGROUP_MEMORY_MB:envelopeMb}:{}),...override},
       stdio:['ignore','ignore','inherit','ipc']});
     const w={child,exit:new Promise(resolve=>child.once('exit',resolve))};workers.push(w);
     await message(child,m=>m.ready);return w;
@@ -77,7 +80,9 @@ if(process.argv[2]==='--worker'){
     const match=/^Max address space\s+(\d+)\s+(\d+)\s+bytes\s*$/m.exec(limits);
     assert(match);assert.equal(Number(match[1]),cap);assert.equal(Number(match[2]),cap);
     const status=readFileSync('/proc/'+pid+'/status','utf8');
-    return {pid,soft_bytes:Number(match[1]),hard_bytes:Number(match[2]),rss_kib:Number(/^VmRSS:\s+(\d+)\s+kB$/m.exec(status)?.[1])};
+    const cgroup=readFileSync('/proc/'+pid+'/cgroup','utf8').match(/^0::(.+)$/m)?.[1];
+    if(envelope)assert(cgroup===envelope||cgroup?.startsWith(envelope+'/'));
+    return {pid,soft_bytes:Number(match[1]),hard_bytes:Number(match[2]),rss_kib:Number(/^VmRSS:\s+(\d+)\s+kB$/m.exec(status)?.[1]),cgroup};
   }
   try{
     const a=await worker('a','analysis'),b=await worker('b','analysis'),play=await worker('play','play');
@@ -86,6 +91,24 @@ if(process.argv[2]==='--worker'){
     view=new Database(ledger,{readonly:true});
     const rows=()=>view.prepare('SELECT child_pid,threads,hashMb FROM engine_leases ORDER BY child_pid').all();
     const both=rows();assert.equal(both.length,2);
+    let aggregateEnvelope=null;
+    if(envelope){
+      const root='/sys/fs/cgroup'+envelope;
+      const metadata=JSON.parse(view.prepare('SELECT metadata FROM budget_meta').get().metadata);
+      const memoryMax=Number(readFileSync(root+'/memory.max','utf8').trim());
+      assert(Number.isSafeInteger(memoryMax)&&memoryMax>0&&memoryMax<=Number(envelopeMb)*1024*1024);
+      assert.equal(metadata[4].path,envelope);assert.equal(metadata[4].observedBytes,memoryMax);
+      for(const w of [a,b,play]){
+        const group=readFileSync('/proc/'+w.child.pid+'/cgroup','utf8').match(/^0::(.+)$/m)?.[1];
+        assert(group===envelope||group?.startsWith(envelope+'/'));
+      }
+      const mismatched=await worker('mismatch','analysis',{STOCKFISH_MAX_CGROUP_MEMORY_MB:String(Number(envelopeMb)+1)});
+      assert.equal((await command(mismatched,'start')).error,'engine_shared_budget_mismatch');
+      mismatched.child.send('close');assert.equal(await mismatched.exit,0);
+      assert.equal(rows().length,2);
+      aggregateEnvelope={path:envelope,memory_max_bytes:memoryMax,memory_current_bytes:Number(readFileSync(root+'/memory.current','utf8').trim()),
+        memory_swap_max:readFileSync(root+'/memory.swap.max','utf8').trim(),shared_identity_mismatch_refused:true};
+    }
     assert.deepEqual(both.map(r=>r.child_pid).sort((x,y)=>x-y),[first.pid,bot.pid].sort((x,y)=>x-y));
     assert.equal(both.reduce((n,r)=>n+r.hashMb,0),48);
     assert.equal(both.reduce((n,r)=>n+r.threads,0),2);
@@ -101,7 +124,7 @@ if(process.argv[2]==='--worker'){
     b.child.send('close');assert.equal(await b.exit,0);
     assert.equal(rows().length,0);assert.throws(()=>process.kill(next.pid,0),{code:'ESRCH'});
     console.log(JSON.stringify({status:'PASS',cooperating_worker_pids:[a.child.pid,b.child.pid,play.child.pid],observed_limits:limits,
-      replacement,cancelled,shared_weighted_admission:true,actual_process_exit:true,aggregate_rss_enforced:false}));
+      replacement,cancelled,shared_weighted_admission:true,actual_process_exit:true,aggregate_envelope:aggregateEnvelope,aggregate_rss_enforced:false}));
   }finally{
     for(const w of workers)if(w.child.connected)w.child.send('close');
     await Promise.all(workers.map(w=>w.exit));view?.close();rmSync(dir,{recursive:true,force:true});

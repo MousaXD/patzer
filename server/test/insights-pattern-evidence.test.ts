@@ -7,7 +7,7 @@ const dir=mkdtempSync(join(tmpdir(),'patzer-patterns-'));
 process.env.DB_PATH=join(dir,'test.db');
 const {db}=await import('../src/db.js');
 const {lifetimeInsights}=await import('../src/routes/insightsV2.js');
-const {blindPracticePrompt}=await import('../src/routes/train.js');
+const {blindPracticePrompt,revealBlindPractice}=await import('../src/routes/train.js');
 const pgn='1. f3 e5 2. g4 0-1';
 function add(id:number,owner:number,color:string|null,pgnText=pgn){
   db.prepare("INSERT INTO games(id,user_id,source,pgn,user_color,result,end_time) VALUES(?,?,'imported',?,?,'loss','2026-12-01 00:00:00')").run(id,owner,pgnText,color);
@@ -45,6 +45,20 @@ describe('distinct game evidence and blind practice',()=>{
     expect(blindPracticePrompt(2,1,3)).toBeNull();
     saveFixtureAnalysis(db,1,{scores:[0,-500,0,-700],best:{1:'e4',3:'d4'}});
     expect(blindPracticePrompt(1,1,3)?.exercise_ref).not.toBe(prompt.exercise_ref);
+    expect(db.prepare('SELECT COUNT(*) n FROM personal_practice_events').get()).toEqual(before);
+  });
+  it('invalidates reveal after a same-day calendar revision and does not write learning state',async()=>{
+    const {changeStudyCalendar}=await import('../src/chess/studyCalendar.js');
+    const {randomUUID}=await import('node:crypto');
+    const old=blindPracticePrompt(1,1,3)!;
+    const before=db.prepare('SELECT COUNT(*) n FROM personal_practice_events').get();
+    expect(changeStudyCalendar(1,{owner_id:1,operation_id:randomUUID(),revision:0,timezone:'UTC',recall_enabled:true}).status).toBe(200);
+    expect(revealBlindPractice(1,1,3,old.exercise_ref,'d2d4')).toBeNull();
+    const prompt=blindPracticePrompt(1,1,3)!;
+    expect(revealBlindPractice(1,1,3,prompt.exercise_ref,'d2d4')).toMatchObject({comparison:'matches_saved_root',practice_credit:'none'});
+    expect(revealBlindPractice(2,2,3,prompt.exercise_ref)).toBeNull();
+    expect(changeStudyCalendar(1,{owner_id:1,operation_id:randomUUID(),revision:1,timezone:'UTC',recall_enabled:false}).status).toBe(200);
+    expect(revealBlindPractice(1,1,3,prompt.exercise_ref)).toBeNull();
     expect(db.prepare('SELECT COUNT(*) n FROM personal_practice_events').get()).toEqual(before);
   });
 });

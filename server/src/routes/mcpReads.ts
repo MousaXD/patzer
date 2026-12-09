@@ -4,7 +4,7 @@ import { readGrantUser } from '../mcp/grants.js';
 import { computeProgress,type GoalRow } from '../chess/goals.js';
 import { lifetimeInsights } from './insightsV2.js';
 import { cohortInsights,parseCohort } from '../chess/insightsCohort.js';
-import { personalPracticeStats,blindPracticePrompt } from './train.js';
+import { personalPracticeStats,blindPracticePrompt,revealBlindPractice } from './train.js';
 import { studyCalendar } from '../chess/studyCalendar.js';
 import { studyDay,dailyDone,dailyStreak,statsOf } from '../chess/tactics.js';
 import { db } from '../db.js';
@@ -45,15 +45,24 @@ router.get('/learning',c=>{
     }
     if(keys.length&&!cohortRequested){
       const required=['practice_game_id','practice_ply','source_revision','analysis_generation','analysis_epoch'];
-      if(keys.length!==required.length||required.some(k=>!keys.includes(k)||c.req.queries(k)?.length!==1))return c.json({error:'invalid_input'},400);
+      const reveal=keys.includes('practice_reveal');
+      if(reveal)required.push('practice_reveal','exercise_ref');
+      const allowed=reveal?[...required,'answer_uci']:required;
+      if(required.some(k=>!keys.includes(k))||keys.some(k=>!allowed.includes(k)||c.req.queries(k)?.length!==1))return c.json({error:'invalid_input'},400);
+      if(reveal&&(query.practice_reveal!=='1'||!/^[a-f0-9]{64}$/.test(query.exercise_ref??'')||
+        (query.answer_uci!==undefined&&!/^[a-h][1-8][a-h][1-8][qrbn]?$/.test(query.answer_uci))))return c.json({error:'invalid_input'},400);
       const id=safeId(query.practice_game_id??''),ply=safeId(query.practice_ply??'');
       const revision=query.source_revision==='0'?0:safeId(query.source_revision??'');
       const generation=safeId(query.analysis_generation??''),epoch=safeId(query.analysis_epoch??'');
-      if(id===null||ply===null||ply>2048||revision===null||generation===null||epoch===null)return c.json({error:'invalid_input'},400);
+      if(id===null||id>2147483647||ply===null||ply>2048||revision===null||generation===null||epoch===null)return c.json({error:'invalid_input'},400);
       const game=loadBoundedGame(id,owner);
       const prompt=game&&replay(game)?blindPracticePrompt(owner,id,ply):null;
       if(!prompt)return c.json({error:'not_found'},404);
       if(prompt.source_revision!==revision||prompt.analysis_generation!==generation||prompt.analysis_epoch!==epoch)return c.json({error:'stale_practice_prompt'},409);
+      if(reveal){
+        const result=revealBlindPractice(owner,id,ply,query.exercise_ref!,query.answer_uci);
+        return result?c.json(result):c.json({error:'stale_practice_prompt'},409);
+      }
       return c.json(prompt);
     }
     const size=db.prepare(`SELECT COUNT(*) AS games,COUNT(a.game_id) AS analyses,

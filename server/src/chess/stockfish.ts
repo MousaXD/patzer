@@ -9,6 +9,7 @@ import { getSetting } from '../db.js';
 import type { LocalEngineIdentity, UciSpinOption } from '../types.js';
 import { digestFile, explicitNetworkPaths, fileStamp, localFingerprint, safeNetworkName, type LocalFingerprint } from './localEngineIdentity.js';
 import { nativeEngineLaunch, verifyNativeAddressSpace } from './nativeEngineLimits.js';
+import { requiredNativeCgroup,verifyNativeCgroup,type NativeCgroupBoundary } from './nativeCgroupBoundary.js';
 
 function discoverStockfishPath(): string | null {
   // Only well-known absolute paths and the explicit user hint are accepted.
@@ -102,6 +103,7 @@ export class StockfishEngine {
   private terminating = false;
   private exited: Promise<void> | null = null;
   private lease: EngineProcessLease | null = null;
+  private cgroupBoundary:NativeCgroupBoundary|null=null;
   private buffer = '';
   private waiters: ((line: string) => void)[] = [];
   // Reject callbacks for in-flight evaluate()/bestMove() promises. quit() walks
@@ -233,6 +235,7 @@ export class StockfishEngine {
     this.observations = this.emptyObservations();
     this.selectedNetworks = { eval_file: null, eval_file_small: null };
     const launch = nativeEngineLaunch(this.path);
+    this.cgroupBoundary=requiredNativeCgroup();
     const lease = acquireEngineProcess(this.priority);
     if (!lease) throw new Error('engine_busy');
     this.binaryStamp = fileStamp(this.path);
@@ -284,6 +287,7 @@ export class StockfishEngine {
         return line === 'uciok';
       }, StockfishEngine.HANDSHAKE_TIMEOUT_MS);
       verifyNativeAddressSpace(proc.pid, launch.addressSpaceBytes);
+      verifyNativeCgroup(this.cgroupBoundary,proc.pid);
       this.checkFiles();
       // Stockfish's standard defaults are reserved before spawn. A custom
       // binary advertising a larger default cannot enter service under a
@@ -473,6 +477,8 @@ export class StockfishEngine {
     if (!this.proc || !this.ready) throw new Error('engine_not_ready');
     this.controlActive = true;
     try {
+      try{verifyNativeCgroup(this.cgroupBoundary,this.proc.pid);}
+      catch(error){await this.quit();throw error;}
       return await work();
     } finally {
       this.controlActive = false;
@@ -484,11 +490,14 @@ export class StockfishEngine {
     if (!this.proc || !this.ready) throw new Error('engine_not_ready');
     this.searchActive = true; // acquire synchronously, before any awaited write
     try {
+      try{verifyNativeCgroup(this.cgroupBoundary,this.proc.pid);}
+      catch(error){await this.quit();throw error;}
       return await work();
     } finally {
       this.searchActive = false;
     }
   }
+
 
   private async sendOption(name: string, value: string | number): Promise<void> {
     assertNoNewline(name, 'option name');

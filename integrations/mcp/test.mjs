@@ -34,6 +34,7 @@ const mock=http.createServer(async(req,res)=>{
   if(req.url==='/api/mcp-read/learning'&&learningConsent&&req.headers.authorization){res.setHeader('content-type','application/json');res.end('{"scope":"owner_learning_aggregates"}');return;}
   if(req.url==='/api/mcp-read/learning?cohort=1&source=lichess&opponent=Same&from_utc=2026-01-01&until_utc=2026-02-01'&&learningConsent&&req.headers.authorization){res.setHeader('content-type','application/json');res.end('{"scope":"owner_game_cohort"}');return;}
   if(req.url==='/api/mcp-read/learning?practice_game_id=42&practice_ply=3&source_revision=0&analysis_generation=1&analysis_epoch=1'&&learningConsent&&req.headers.authorization){res.setHeader('content-type','application/json');res.end('{"scope":"blind_saved_position"}');return;}
+  if(req.url==='/api/mcp-read/learning?practice_game_id=42&practice_ply=3&source_revision=0&analysis_generation=1&analysis_epoch=1&practice_reveal=1&exercise_ref='+'a'.repeat(64)+'&answer_uci=e2e4'&&learningConsent&&req.headers.authorization){res.setHeader('content-type','application/json');res.end('{"scope":"saved_practice_reveal","practice_credit":"none"}');return;}
   if(req.url==='/api/auth/me') {res.setHeader('content-type','application/json');res.end(JSON.stringify({user:sessionUser}));return;}
   if(req.url==='/api/mcp-read/games?limit=2') {res.setHeader('content-type','application/json');res.end('{"games":[{"id":42}]}');return;}
   if(req.url==='/api/mcp-read/games/42') {if(denyGame){res.writeHead(401);res.end('{}');return;}res.setHeader('content-type','application/json');res.end('{"id":42,"pgn":"1. e4 e5"}');return;}
@@ -189,6 +190,20 @@ try {
       assert.equal(invalid.isError,true);
       assert.equal(JSON.parse(result.content[0].text).scope,'blind_saved_position');
       assert.deepEqual(calls.slice(before),['/api/mcp-grants/identity','/api/mcp-read/learning?practice_game_id=42&practice_ply=3&source_revision=0&analysis_generation=1&analysis_epoch=1']);
+    }finally{learningConsent=false;}
+  });
+  await test('explicit reference-bound reveal remains learning-consented and read-only',async()=>{
+    const body={game_id:42,ply:3,source_revision:0,analysis_generation:1,analysis_epoch:1,exercise_ref:'a'.repeat(64),confirm_reveal:true,answer_uci:'e2e4'};
+    const command=tool('get_practice_reveal',body),learningEnv={...grantEnv,PATZER_MCP_LEARNING_READS:'true'};
+    const [disabled]=await run([command],grantEnv);assert.equal(disabled.isError,true);
+    const [denied]=await run([command],learningEnv);assert.equal(denied.isError,true);
+    learningConsent=true;const before=calls.length;
+    try{
+      const [list,noConfirm,badRef,badMove,result]=await run([{method:'tools/list'},tool('get_practice_reveal',{...body,confirm_reveal:false}),tool('get_practice_reveal',{...body,exercise_ref:'bad'}),tool('get_practice_reveal',{...body,answer_uci:'e2e4 e7e5'}),command],learningEnv);
+      assert.equal(list.tools.find(t=>t.name==='get_practice_reveal').annotations.readOnlyHint,true);
+      assert([noConfirm,badRef,badMove].every(r=>r.isError));
+      assert.deepEqual(JSON.parse(result.content[0].text),{scope:'saved_practice_reveal',practice_credit:'none'});
+      assert.deepEqual(calls.slice(before),['/api/mcp-grants/identity','/api/mcp-read/learning?practice_game_id=42&practice_ply=3&source_revision=0&analysis_generation=1&analysis_epoch=1&practice_reveal=1&exercise_ref='+'a'.repeat(64)+'&answer_uci=e2e4']);
     }finally{learningConsent=false;}
   });
   await test('exclusive compute grant discovers and dispatches only analysis, never logs in',async()=>{

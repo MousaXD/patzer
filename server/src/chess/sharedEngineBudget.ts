@@ -6,6 +6,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { readFileSync,readlinkSync,lstatSync,statSync,realpathSync,openSync,closeSync,constants } from 'node:fs';
 import { dirname,isAbsolute } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { requiredNativeCgroup } from './nativeCgroupBoundary.js';
 
 export type BudgetResources={processes:number;threads:number;hashMb:number};
 type Allocation=Omit<BudgetResources,'processes'>;
@@ -51,7 +52,11 @@ function openLedger(path:string,cap:BudgetResources):Ledger {
   const parent=identity(process.pid);
   if(parent.state!=='present')throw Error('engine_shared_budget_unavailable');
   const boot=readFileSync('/proc/sys/kernel/random/boot_id','utf8').trim(),ns=readlinkSync('/proc/self/ns/pid');
-  const metadata=JSON.stringify([3,boot,ns,cap]);
+  const boundary=requiredNativeCgroup();
+  // Keep the old v3 identity byte-for-byte when no envelope is requested.
+  // An opted-in ledger binds all cooperating workers to one actual kernel
+  // subtree identity and limit. Use a new empty ledger for that deployment.
+  const metadata=JSON.stringify(boundary?[3,boot,ns,cap,boundary]:[3,boot,ns,cap]);
   if(ledger){
     if(ledger.path!==path||ledger.metadata!==metadata)throw Error('engine_shared_budget_mismatch');
     checkLedger(ledger);return ledger;
@@ -80,7 +85,7 @@ function openLedger(path:string,cap:BudgetResources):Ledger {
         // cannot be upgraded without weakening its original reservations.
         const v1=row.metadata===JSON.stringify([1,boot,ns,cap]);
         const v2=row.metadata===JSON.stringify([2,boot,ns,cap]);
-        if((!v1&&!v2)||db.prepare('SELECT 1 FROM engine_leases LIMIT 1').get()
+        if(boundary||(!v1&&!v2)||db.prepare('SELECT 1 FROM engine_leases LIMIT 1').get()
           ||(tables.some(t=>t.name==='http_jobs')&&db.prepare('SELECT 1 FROM http_jobs LIMIT 1').get()))
           throw Error('engine_shared_budget_mismatch');
         if(v1)db.exec('ALTER TABLE engine_leases ADD COLUMN owner_key TEXT');

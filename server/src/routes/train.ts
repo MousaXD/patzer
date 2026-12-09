@@ -57,6 +57,15 @@ function samePuzzle(attempt: AttemptRow, move: AnalyzedMove): boolean {
 // The browser's calendar day (?today= or { today }), like the opening trainer.
 const todayOf = (userId:number,v: unknown) => studyCalendar(userId)?.day??dayOf(typeof v === 'string' ? v : null);
 
+type StudySelection={today?:string;study_day?:string;study_offer?:string;evidence_digest?:string};
+function practiceStudyBinding(owner:number,ply:number,data:StudySelection,calendar:StudyCalendar|null){
+  if(!calendar)return data.study_day!==undefined||data.study_offer!==undefined?null:{day:dayOf(data.today),revision:null};
+  const day=data.study_day;
+  if(!day||!data.evidence_digest||(day!==calendar.day&&day!==previousStudyDay(owner,calendar.day))||
+    !validStudyOffer(owner,day,data.evidence_digest+':'+ply,data.study_offer,calendar.revision))return null;
+  return {day,revision:calendar.revision};
+}
+
 const GAME_SQL = `
   SELECT ${USER_ANALYSIS_COLUMNS}, g.end_time, g.white, g.black
   FROM analyses a JOIN games g ON g.id = a.game_id
@@ -133,17 +142,46 @@ function loadPuzzleMove(userId: number, gameId: number, ply: number): { game: Pu
 
 // Read-only blind projection of an explicitly selected, current exercise.
 // Caller must establish completed-game eligibility and authorization.
-export function blindPracticePrompt(owner:number,gameId:number,ply:number){
+function blindPracticeEvidence(owner:number,gameId:number,ply:number){
   const found=loadPuzzleMove(owner,gameId,ply);
   if(!found)return null;
   const {game,move}=found,digest=evidenceDigest(game,true);
   if(!digest)return null;
   const calendar=studyCalendar(owner),day=calendar?.day??dayOf();
-  return {schema_version:1,scope:'blind_saved_position',game_id:gameId,ply,
+  const prompt={schema_version:1,scope:'blind_saved_position',game_id:gameId,ply,
     fen:move.fen_before,side_to_move:game.user_color,source_revision:game.source_revision,
     analysis_generation:game.analysis_generation,analysis_epoch:game.current_analysis_epoch,
     study_day:day,exercise_ref:studyOffer(owner,day,'blind-prompt:'+digest+':'+ply,calendar?.revision??null),
     task:'Choose a legal move for the player to move. Explain your reasoning before revealing saved analysis.'};
+  return {prompt,move,digest,calendar};
+}
+export function blindPracticePrompt(owner:number,gameId:number,ply:number){
+  return blindPracticeEvidence(owner,gameId,ply)?.prompt??null;
+}
+/** Deliberately separate reveal. The reported move is not proof of an
+ * unaided attempt; only compare it with the saved root or legal board mate.
+ * Never create practice receipts, update a queue, or invoke an engine. */
+export function revealBlindPractice(owner:number,gameId:number,ply:number,exerciseRef:string,answer?:string){
+  const evidence=blindPracticeEvidence(owner,gameId,ply);
+  if(!evidence)return null;
+  const {prompt,move,digest,calendar}=evidence;
+  if(!validStudyOffer(owner,prompt.study_day,'blind-prompt:'+digest+':'+ply,exerciseRef,calendar?.revision??null))return null;
+  const line=safePuzzleLine(move);
+  if(!line)return null;
+  let comparison:'not_submitted'|'illegal_move'|'matches_saved_root'|'legal_terminal_mate'|'legal_different_move_unverified'='not_submitted';
+  let reportedSan:string|null=null;
+  if(answer!==undefined){
+    const board=new Chess(prompt.fen);
+    try{
+      const played=board.move({from:answer.slice(0,2),to:answer.slice(2,4),promotion:answer.slice(4,5)||undefined});
+      reportedSan=played.san;
+      comparison=played.lan===line.uci[0]?'matches_saved_root':board.isCheckmate()?'legal_terminal_mate':'legal_different_move_unverified';
+    }catch{comparison='illegal_move';}
+  }
+  return {schema_version:1,scope:'saved_practice_reveal',game_id:gameId,ply,source_revision:prompt.source_revision,
+    analysis_generation:prompt.analysis_generation,analysis_epoch:prompt.analysis_epoch,study_day:prompt.study_day,
+    saved_line:{uci:line.uci,san:line.san},reported_move:answer??null,reported_san:reportedSan,comparison,
+    verification_scope:'saved_root_comparison_not_unaided_recall',practice_credit:'none'};
 }
 
 // A historical attempt remains in the database even if its source game
@@ -374,15 +412,13 @@ router.post('/attempt', async (c) => {
     const { game, move } = found;
     if (!matchesSnapshot(game, parsed.data)) return c.json({ error: 'stale_puzzle' }, 409);
     const calendar=studyCalendar(me.id);
-    const today=calendar?(parsed.data.study_day??calendar.day):todayOf(me.id,parsed.data.today);
     // A configured calendar requires the actual offered day and evidence.
     // An old tab opened before configuration cannot be silently credited to
     // a new day or use a pre-change recall policy. Committed receipts above
     // remain replayable after settings changes or reanalysis.
-    if(calendar?(!parsed.data.study_day||!parsed.data.evidence_digest||
-      (today!==calendar.day&&today!==previousStudyDay(me.id,calendar.day))||
-      !validStudyOffer(me.id,today,parsed.data.evidence_digest+':'+ply,parsed.data.study_offer,calendar.revision)):
-      parsed.data.study_day!==undefined||parsed.data.study_offer!==undefined)return c.json({error:'study_day_stale'},409);
+    const binding=practiceStudyBinding(me.id,ply,parsed.data,calendar);
+    if(!binding)return c.json({error:'study_day_stale'},409);
+    const today=binding.day;
     // A canonical replay is checked against the admitted current line. This
     // proves only the submitted sequence, not unaided human recall.
     const canonical=safePuzzleLine(move)!.uci;
@@ -390,7 +426,7 @@ router.post('/attempt', async (c) => {
     if(parsed.data.alternative_receipt){
       const proof=readAlternative(parsed.data.alternative_receipt);
       const digest=evidenceDigest(game,true);
-      if(!proof||!digest||!solved||!operation_id||!played_line||proof.owner_id!==me.id||proof.game_id!==game_id||proof.ply!==ply||proof.operation_id!==operation_id||proof.source_digest!==digest||JSON.stringify(proof.line)!==JSON.stringify(played_line.map(u=>u.toLowerCase()))||proof.line.at(-1)!==attempted_uci?.toLowerCase())return c.json({error:'invalid_alternative_receipt'},409);
+      if(!proof||!digest||!solved||!operation_id||!played_line||proof.owner_id!==me.id||proof.game_id!==game_id||proof.ply!==ply||proof.operation_id!==operation_id||proof.source_digest!==digest||proof.study_day!==binding.day||proof.study_calendar_revision!==binding.revision||JSON.stringify(proof.line)!==JSON.stringify(played_line.map(u=>u.toLowerCase()))||proof.line.at(-1)!==attempted_uci?.toLowerCase())return c.json({error:'invalid_alternative_receipt'},409);
       alternative=proof;
     }
     const verified=!alternative&&played_line!==undefined&&solved&&played_line.length===canonical.length&&played_line.every((u,i)=>u.toLowerCase()===canonical[i]);
@@ -464,6 +500,9 @@ const checkSchema = z.object({
   uci: uciSchema,
   owner_id: z.number().int().positive().safe().optional(),
   operation_id:z.string().uuid().optional(),
+  today:z.string().max(10).optional(),
+  study_day:z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  study_offer:z.string().regex(/^[a-f0-9]{64}$/).optional(),
 });
 
 router.post('/check', async (c) => {
@@ -477,10 +516,16 @@ router.post('/check', async (c) => {
   const { game_id, ply, step } = parsed.data;
   const uci = parsed.data.uci.toLowerCase();
 
-  const found = loadPuzzleMove(me.id, game_id, ply);
+  const {found,binding}=db.transaction(()=>({found:loadPuzzleMove(me.id,game_id,ply),binding:practiceStudyBinding(me.id,ply,parsed.data,studyCalendar(me.id))}))();
   if (!found) return c.json({ error: 'not_found' }, 404);
   const { game, move } = found;
   if (!matchesSnapshot(game, parsed.data)) return c.json({ error: 'stale_puzzle' }, 409);
+  if(!binding)return c.json({error:'study_day_stale'},409);
+  const offeredStudy=binding;
+  const sameBinding=()=>{
+    const current=practiceStudyBinding(me.id,ply,parsed.data,studyCalendar(me.id));
+    return current!==null&&current.day===binding.day&&current.revision===binding.revision;
+  };
   const line = puzzleLine(move.fen_before, move.best_move_uci!, move.best_pv ?? []).uci;
   if (step % 2 !== 0 || step >= line.length) return c.json({ error: 'invalid_input' }, 400);
 
@@ -511,9 +556,10 @@ router.post('/check', async (c) => {
       if(!guard.check())return c.json({error:'analysis_session_revoked'},403);
       const current=loadPuzzleMove(me.id,game_id,ply);
       if(!current||!matchesSnapshot(current.game,parsed.data)||!sameEvidence(game,current.game))return c.json({error:'stale_puzzle'},409);
+      if(!sameBinding())return c.json({error:'study_day_stale'},409);
       const digest=evidenceDigest(current.game,true);
       if(!digest)return c.json({ok:null,engine:false,error:'evaluation_unavailable'});
-      const proof:AlternativeEvidence={kind,owner_id:me.id,game_id,ply,operation_id:parsed.data.operation_id!,source_digest:digest,line:[...line.slice(0,step),uci],depth:kind==='engine_estimate'?CHECK_DEPTH:null,expected_cp:null,alternate_cp:null,expected_mate:null,alternate_mate:null,...observed};
+      const proof:AlternativeEvidence={kind,owner_id:me.id,game_id,ply,operation_id:parsed.data.operation_id!,source_digest:digest,study_day:offeredStudy.day,study_calendar_revision:offeredStudy.revision,line:[...line.slice(0,step),uci],depth:kind==='engine_estimate'?CHECK_DEPTH:null,expected_cp:null,alternate_cp:null,expected_mate:null,alternate_mate:null,...observed};
       return c.json({ok:true,operation_id:proof.operation_id,alternative_kind:kind,alternative_receipt:signAlternative(proof)});
     })();
   }
@@ -535,6 +581,7 @@ router.post('/check', async (c) => {
       guard.assert();
       const fresh=loadPuzzleMove(me.id,game_id,ply);
       if(!fresh||!matchesSnapshot(fresh.game,parsed.data)||!sameEvidence(game,fresh.game))throw Error('stale_puzzle');
+      if(!sameBinding())throw Error('study_day_stale');
       try{
         const mover = new Chess(fen).turn();
         // Win chance for the side that moved, from the engine's view of the
@@ -586,6 +633,7 @@ router.post('/check', async (c) => {
   const current = loadPuzzleMove(me.id, game_id, ply);
   if (!current || !matchesSnapshot(current.game, parsed.data) || !sameEvidence(game, current.game))
     return c.json({ error: 'stale_puzzle' }, 409);
+  if(!sameBinding())return c.json({error:'study_day_stale'},409);
   return verdict === null
     ? c.json({ ok: null, engine: false, error: 'evaluation_unavailable' })
     : verdict?accepted('engine_estimate',observed):c.json({ ok: false });

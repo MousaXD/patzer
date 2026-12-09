@@ -233,7 +233,7 @@ function FromYourGames({ onPuzzles }: { onPuzzles: () => void }) {
 type Status = 'play' | 'checking' | 'unavailable' | 'wrong' | 'solved' | 'shown';
 
 type AlternativeKind='terminal_mate'|'terminal_draw'|'engine_estimate';
-interface AlternativeReceipt {operation_id:string;alternative_receipt:string;alternative_kind:AlternativeKind}
+interface AlternativeReceipt {operation_id:string;alternative_receipt:string;alternative_kind:AlternativeKind;today?:string}
 interface AttemptResult { counted: boolean; done: boolean; due_on: string | null; operation_id:string; verification:'canonical_line'|'self_reported'|'verified_alternative';alternative_kind?:AlternativeKind }
 interface AttemptPayload {
   game_id: number; ply: number; source_revision: number; analysis_generation: number; analysis_epoch?: number;
@@ -274,7 +274,7 @@ function OwnPuzzle({ puzzle, onNext, onLeaveUnsaved }: { puzzle: Puzzle; onNext:
   // The first try is authoritative. A retry must resend that same attempt,
   // not overwrite a failed first move with a later corrected move.
   const attemptRef = useRef<AttemptPayload | null>(null);
-  const checkRef=useRef<{step:number;uci:string;operation_id:string}|null>(null);
+  const checkRef=useRef<{step:number;uci:string;operation_id:string;today:string}|null>(null);
 
   function persist(body: AttemptPayload) {
     if(!currentOwner()||body.owner_id!==user?.id)return;
@@ -331,7 +331,7 @@ function OwnPuzzle({ puzzle, onNext, onLeaveUnsaved }: { puzzle: Puzzle; onNext:
     const body: AttemptPayload = {
       game_id: puzzle.game_id, ply: puzzle.ply,
       source_revision: puzzle.source_revision, analysis_generation: puzzle.analysis_generation, analysis_epoch: puzzle.analysis_epoch,evidence_digest:puzzle.evidence_digest,
-      solved, attempted_uci: attempted, today: localDay(),study_day:puzzle.study_day,study_offer:puzzle.study_offer,owner_id:user.id,operation_id:alternative?.operation_id??operationId(),played_line,alternative_receipt:alternative?.alternative_receipt,
+      solved, attempted_uci: attempted, today: alternative?.today??localDay(),study_day:puzzle.study_day,study_offer:puzzle.study_offer,owner_id:user.id,operation_id:alternative?.operation_id??operationId(),played_line,alternative_receipt:alternative?.alternative_receipt,
     };
     attemptRef.current = body;
     persist(body);
@@ -407,14 +407,15 @@ function OwnPuzzle({ puzzle, onNext, onLeaveUnsaved }: { puzzle: Puzzle; onNext:
       return;
     }
     const tried = { san: m.san, fen: chess.fen(), lastMove: [m.from, m.to] as [string, string] };
-    if(!checkRef.current||checkRef.current.step!==n||checkRef.current.uci!==uci)checkRef.current={step:n,uci,operation_id:operationId()};
+    if(!checkRef.current||checkRef.current.step!==n||checkRef.current.uci!==uci)checkRef.current={step:n,uci,operation_id:operationId(),today:localDay()};
     const checkOperation=checkRef.current.operation_id;
+    const checkDay=checkRef.current.today;
     setTrying(tried);
     setStatus('checking');
     api.post<{ ok: boolean | null; engine?: boolean }&Partial<AlternativeReceipt>>('/api/train/check', {
       game_id: puzzle.game_id, ply: puzzle.ply,
       source_revision: puzzle.source_revision, analysis_generation: puzzle.analysis_generation, analysis_epoch: puzzle.analysis_epoch,evidence_digest:puzzle.evidence_digest,
-      step: n, uci,owner_id:user?.id,operation_id:checkOperation,
+      step: n, uci,owner_id:user?.id,operation_id:checkOperation,today:checkDay,study_day:puzzle.study_day,study_offer:puzzle.study_offer,
     })
       .then((r) => {
         if(!currentOwner())return;
@@ -425,7 +426,7 @@ function OwnPuzzle({ puzzle, onNext, onLeaveUnsaved }: { puzzle: Puzzle; onNext:
         setTrying(null);
         setAlt({...tried,kind:r.alternative_kind});
         setHint('none');
-        solve(m.lan,[...puzzle.line.slice(0,n),m.lan],{operation_id:checkOperation,alternative_receipt:r.alternative_receipt,alternative_kind:r.alternative_kind});
+        solve(m.lan,[...puzzle.line.slice(0,n),m.lan],{operation_id:checkOperation,alternative_receipt:r.alternative_receipt,alternative_kind:r.alternative_kind,today:checkDay});
       })
       .catch((error: unknown) => {
         if(!currentOwner())return;

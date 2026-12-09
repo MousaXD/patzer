@@ -129,11 +129,22 @@ describe('explicit learning aggregates',()=>{
       expect((await req(path(62),'GET',bearer(grant))).status).toBe(404);
       expect((await req(path(61,2),'GET',bearer(grant))).status).toBe(404);
       expect((await req(path(61)+'&practice_ply=4','GET',bearer(grant))).status).toBe(400);
+      const reveal=(id=61,answer='e2e4',ref=String(prompt.exercise_ref))=>path(id)+'&practice_reveal=1&exercise_ref='+ref+'&answer_uci='+answer;
+      expect((await req(reveal(),'GET',bearer(ordinary))).status).toBe(401);
+      expect((await req(reveal(62),'GET',bearer(grant))).status).toBe(404);
+      expect((await req(reveal(61,'e2e4','a'.repeat(64)),'GET',bearer(grant))).status).toBe(409);
+      expect((await req(path(61)+'&exercise_ref='+prompt.exercise_ref,'GET',bearer(grant))).status).toBe(400);
+      expect((await req(reveal()+'&answer_uci=d2d4','GET',bearer(grant))).status).toBe(400);
+      const exact=await req(reveal(),'GET',bearer(grant));expect(exact.status).toBe(200);
+      expect(await exact.json()).toMatchObject({scope:'saved_practice_reveal',saved_line:{uci:['e2e4'],san:['e4']},comparison:'matches_saved_root',practice_credit:'none',verification_scope:'saved_root_comparison_not_unaided_recall',...stamp});
+      expect(await (await req(reveal(61,'d2d4'),'GET',bearer(grant))).json()).toMatchObject({comparison:'legal_different_move_unverified',practice_credit:'none'});
+      expect(await (await req(reveal(61,'e2e5'),'GET',bearer(grant))).json()).toMatchObject({comparison:'illegal_move',practice_credit:'none'});
       const summary=await (await req('/api/mcp-read/learning','GET',bearer(grant))).json() as {insights:{pattern_evidence:{categories:Record<string,{examples:Record<string,unknown>[]}>}}};
       const examples=summary.insights.pattern_evidence.categories.hung_pieces!.examples;
       expect(examples).toHaveLength(1);expect(examples[0]).toMatchObject({game_id:61,ply:3});expect(examples[0]).not.toHaveProperty('san');
       saveFixtureAnalysis(db,61,{scores:[0,0,0,-700],best:{3:'d4'}});
       expect((await req(path(61),'GET',bearer(grant))).status).toBe(409);
+      expect((await req(reveal(),'GET',bearer(grant))).status).toBe(409);
       expect(db.prepare('SELECT COUNT(*) n FROM personal_practice_events').get()).toEqual(before);
     }finally{
       db.prepare('DELETE FROM games WHERE id IN (61,62)').run();

@@ -9,6 +9,8 @@ export interface AlternativeEvidence {
   ply:number;
   operation_id:string;
   source_digest:string;
+  study_day:string;
+  study_calendar_revision:number|null;
   line:string[];
   depth:number|null;
   // Mover-perspective scores; a depth-limited comparison is an estimate,
@@ -18,7 +20,7 @@ export interface AlternativeEvidence {
   expected_mate:number|null;
   alternate_mate:number|null;
 }
-const signature=(payload:string)=>createHmac('sha256',config.sessionSecret).update('patzer-practice-alternative-v1\0').update(payload).digest('hex');
+const signature=(payload:string)=>createHmac('sha256',config.sessionSecret).update('patzer-practice-alternative-v2\0').update(payload).digest('hex');
 export function signAlternative(evidence:AlternativeEvidence):string {
   const body=Buffer.from(JSON.stringify(evidence)).toString('base64url');
   return body+'.'+signature(body);
