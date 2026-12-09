@@ -266,3 +266,18 @@ All intermediate failed logs retained. No weakened deadlines or removed assertio
 | Rating UTC normalization (America/Los_Angeles) | PASS selected regression (1 passed / 6 intentionally unselected) |
 
 All ten frozen serial gate exits zero; final candidate typecheck, build and actual Chromium also zero. Evidence retained for earlier failures. No real-provider SLA, independent representative classifier label set, enforced native RSS/unknown-reservation recovery, universal owner fairness, complete lifetime filters, physical touch/assistive technology, 10k or runtime ABI/Docker restore, cloud/deployment or independent certification. Operational gates not rerun in this checkpoint retain their earlier dated evidence only.
+
+
+## Phase 1q private-note frozen regression
+
+Exact application `6918ba42112ba6f35acb7ee90962b09e29c50381`; evidence `/tmp/patzer-phase1q.E3N5rF/`. `candidate-final.patch` SHA256 `8f65810985e44cc9bb302ae5422114362aece791fa53d3cc18d03ccfec69bbbd`; exact diff compared before application commit. `validate-preflight.sh`, `validate-frozen.sh`, `gates.tsv`, individual logs and resource snapshots retained. Initial focused five files 187/187; preflight typecheck/build/migration/browser exits zero. Final focused five files 189/189, includes actual Hono/SQLite same-revision race with two sessions, owner isolation, same-text lost-ack retry, direct note ABA and deleted-ID reuse, unmodified source/analysis bytes and admitted detail; React refetch conflict, explicit local/saved choice, ordered acknowledgement, missing revision, queued account switch; pure snapshot/conflict and locale tests. Browser real sessions use disposable authenticated API, not a mocked note mutation.
+
+| Exact final frozen gate | Actual result |
+|---|---|
+| TypeScript | PASS |
+| Full regression | PASS 1801/1801, 179 files, 158.82s |
+| Production build | PASS, existing chunk-size warning retained |
+| Migration | PASS including legacy note preservation, independent revision and restart, existing backup and failed-backfill rollback controls |
+| Authenticated Chromium | PASS previous keyboard/ARIA and both-color promotion contracts plus actual two-session private note conflict, preserved draft, blocked navigation, explicit choices, source unchanged, restored editor focus |
+
+All five final frozen gates exit zero. Earlier focused/preflight gates also exit zero. Original eight audit files and 63 rows byte-identical. No independent acceptance; prior operational/historical/scale diagnostics not rerun at this exact revision. No production data, deployment or heavy 10k workload.
