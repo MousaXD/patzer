@@ -4,6 +4,7 @@ import type { Api as CgApi } from 'chessground/api';
 import type { Config } from 'chessground/config';
 import type { Key, Color } from 'chessground/types';
 import { Chess } from 'chess.js';
+import { useTranslation } from 'react-i18next';
 
 interface Props {
   fen: string;
@@ -243,6 +244,7 @@ export default ChessBoard;
 
 export function PromotionPicker({ color, square, orientation, onPick, onCancel, returnFocusRef }:
   { color: 'white' | 'black'; square: string; orientation: 'white' | 'black'; onPick: (p: PieceLetter) => void; onCancel: () => void; returnFocusRef?: RefObject<HTMLElement | null> }) {
+  const { t } = useTranslation();
   const dialogRef = useRef<HTMLDivElement>(null);
   const cancelRef = useRef(onCancel);
   cancelRef.current = onCancel;
@@ -320,9 +322,10 @@ export function PromotionPicker({ color, square, orientation, onPick, onCancel, 
         role="dialog"
         aria-modal="true"
         aria-label="Choose promotion piece"
-        className="absolute z-40 flex gap-1 rounded-xl border border-ink-300 bg-white p-1 shadow-lift dark:border-ink-700 dark:bg-ink-800"
+        className="absolute z-40 flex flex-col gap-1 rounded-xl border border-ink-300 bg-white p-1 shadow-lift dark:border-ink-700 dark:bg-ink-800"
         style={posStyle}
       >
+        <div className="flex gap-1">
         {pieces.map((p) => (
           <button key={p} type="button" aria-label={`Promote to ${names[p]}`} onClick={(e) => { e.stopPropagation(); onPick(p); }}
             className="flex h-12 w-12 items-center justify-center rounded-lg text-3xl transition-colors hover:bg-accent-100 dark:hover:bg-accent-700/30"
@@ -330,6 +333,8 @@ export function PromotionPicker({ color, square, orientation, onPick, onCancel, 
             {symbols[p][color]}
           </button>
         ))}
+        </div>
+        <button type="button" onClick={(e) => { e.stopPropagation(); onCancel(); }} className="min-h-11 rounded-lg px-2 text-sm font-medium hover:bg-accent-100 dark:hover:bg-accent-700/30">{t('common.cancel', {defaultValue:'Cancel'})}</button>
       </div>
     </>
   );

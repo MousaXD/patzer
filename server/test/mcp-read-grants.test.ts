@@ -109,10 +109,11 @@ describe('explicit learning aggregates',()=>{
       const rest=await req('/api/train/stats','GET',{Cookie:ownerCookie});
       expect(rest.status).toBe(200);expect(await rest.json()).toMatchObject({practice_events:{first_failures:expected}});
       const insights=await req('/api/insights/v2','GET',{Cookie:ownerCookie});
-      expect(insights.status).toBe(200);expect(await insights.json()).toMatchObject({retention:{personal:{first_failures:expected}}});
+      expect(insights.status).toBe(200);const lifetime=await insights.json() as {retention:{activity:unknown}};expect(lifetime).toMatchObject({retention:{personal:{first_failures:expected}}});
       const result=await req('/api/mcp-read/learning','GET',bearer(grant));expect(result.status).toBe(200);
-      const data=await result.json();
-      expect(data).toMatchObject({retention:{personal:{first_failures:expected}},personal_practice:{practice_events:{first_failures:expected}}});
+      const data=await result.json() as {retention:{activity:{days:{personal:number}[]}}};
+      expect(data).toMatchObject({retention:{personal:{first_failures:expected},activity:lifetime.retention.activity},personal_practice:{practice_events:{first_failures:expected}}});
+      expect(data.retention.activity.days.some((day:{personal:number})=>day.personal>=4)).toBe(true);
       expect(JSON.stringify(data)).not.toContain('g1f3');
       expect(JSON.stringify(data)).not.toContain('first_failure_json');
       expect(JSON.stringify(data)).not.toContain('attempted_uci');
@@ -578,7 +579,7 @@ describe('local revocable MCP read grant', () => {
         expect(JSON.parse(body)).toMatchObject({
           score_perspective: 'white', evidence_status: 'current', review: null, prose_status: 'not_exposed',
           game: { moves: ['e2e4','e7e5'], total_plies: 2 },
-          analysis: { engine_provenance: null, evaluated_plies: 2 },
+          analysis: { engine_provenance: null, evaluated_plies: 2, accuracy_pct:{white:summary.accuracyWhite,black:summary.accuracyBlack} },
         });
       }
       const descriptor = { version: 1, configured_backend: 'local', actual_backend: 'local',

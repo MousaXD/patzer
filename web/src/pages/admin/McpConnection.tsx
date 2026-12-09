@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Activity, ArrowUpRight, CheckCircle2, CircleHelp, CirclePause, Cloud, Copy, KeyRound, Link2, Loader2, Play, RefreshCw, Save, ShieldCheck, Square, TerminalSquare, Unplug, XCircle } from 'lucide-react';
 import { api } from '../../api';
+import { copyText } from '../../lib/clipboard';
 
 type Status = {
   available: boolean; tunnelClientInstalled: boolean; localMcpCredentialsSaved: boolean;
@@ -28,31 +29,67 @@ export default function McpConnection() {
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [test, setTest] = useState<{ok: boolean; message: string} | null>(null);
-  const [loaded, setLoaded] = useState(false);
+  const loaded = useRef(false);
+  const mounted = useRef(false);
+  const poll = useRef<AbortController | null>(null);
+  const acting = useRef(false);
+  const latest = useRef(-Infinity);
+  const [pollError, setPollError] = useState('');
+  const [copyResult, setCopyResult] = useState<'copied' | 'manual' | null>(null);
+
+  const acceptStatus = useCallback((next: Status) => {
+    const checked = Date.parse(next.checkedAt);
+    if (!Number.isFinite(checked) || checked < latest.current) return;
+    latest.current = checked;
+    setStatus(next);
+    if (!loaded.current) {
+      loaded.current = true;
+      setTunnelId(next.tunnelId || '');
+      setAutoStart(next.autoStart || !next.serviceInstalled);
+    }
+  }, []);
 
   const refresh = useCallback(async () => {
+    if (!mounted.current || poll.current || acting.current) return;
+    const controller = new AbortController();
+    poll.current = controller;
     try {
-      const next = await api.get<Status>('/api/admin/mcp/status');
-      setStatus(next);
-      if (!loaded) {
-        setTunnelId(next.tunnelId || '');
-        setAutoStart(next.autoStart || !next.serviceInstalled);
-        setLoaded(true);
+      const next = await api.get<Status>('/api/admin/mcp/status', { signal: controller.signal });
+      if (!controller.signal.aborted && mounted.current) {
+        acceptStatus(next);
+        setPollError('');
       }
-    } catch (e) { setError(e instanceof Error ? e.message : 'Unable to load MCP status.'); }
-  }, [loaded]);
+    } catch (e) {
+      if (!controller.signal.aborted && mounted.current) setPollError(e instanceof Error ? e.message : 'Unable to load MCP status.');
+    } finally {
+      if (poll.current === controller) poll.current = null;
+    }
+  }, [acceptStatus]);
 
   useEffect(() => {
+    mounted.current = true;
     void refresh();
     const timer = window.setInterval(() => { void refresh(); }, 5000);
-    return () => window.clearInterval(timer);
+    return () => {
+      mounted.current = false;
+      window.clearInterval(timer);
+      poll.current?.abort();
+      poll.current = null;
+    };
   }, [refresh]);
 
   async function action(task: () => Promise<unknown>, success: string) {
+    if (acting.current) return;
+    acting.current = true;
+    poll.current?.abort();
+    poll.current = null;
     setBusy(true); setError(''); setNotice('');
-    try { await task(); setNotice(success); await refresh(); }
+    try { await task(); if (mounted.current) setNotice(success); }
     catch (e) { setError(e instanceof Error ? e.message : 'The request failed.'); }
-    finally { setBusy(false); }
+    finally {
+      acting.current = false;
+      if (mounted.current) { await refresh(); setBusy(false); }
+    }
   }
 
   async function save() {
@@ -63,8 +100,8 @@ export default function McpConnection() {
         ...(password ? { patzerPassword: password } : {}),
         autoStart,
       });
-      setRuntimeKey(''); setPassword(''); setEditingPatzerPassword(false); setStatus(result);
-    }, 'Saved securely. Tunnel service started; status will update automatically.');
+      setRuntimeKey(''); setPassword(''); setEditingPatzerPassword(false); acceptStatus(result);
+    }, 'Configuration saved. Check the service and tunnel readiness above.');
   }
 
   const running = status?.serviceState === 'active';
@@ -77,7 +114,7 @@ export default function McpConnection() {
       <div>
         <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-widest text-amber-600"><Link2 size={15} /> Integrations</div>
         <h1 className="page-h1 mt-1">ChatGPT & MCP connection</h1>
-        <p className="page-sub">Connect Patzer to ChatGPT once. The tunnel starts automatically after login.</p>
+        <p className="page-sub">Connect Patzer to ChatGPT. Automatic startup is optional.</p>
       </div>
       <button className={btn} disabled={busy} onClick={() => void refresh()}><RefreshCw size={15} /> Refresh status</button>
     </header>
@@ -89,12 +126,13 @@ export default function McpConnection() {
             {live ? <Activity size={24} /> : <Unplug size={24} />}
           </div>
           <div>
-            <h2 className="font-semibold">{live ? 'Tunnel connected' : running ? 'Starting / reconnecting' : status?.configured ? 'Tunnel offline' : 'Not configured yet'}</h2>
+            <h2 role="status" className="font-semibold">{live ? 'Tunnel connected' : running ? 'Starting / reconnecting' : status?.configured ? 'Tunnel offline' : status ? 'Not configured yet' : 'Checking tunnel status'}</h2>
             <p className="text-sm text-ink-500">{live ? 'OpenAI tunnel reports ready after a control-plane poll.' : running ? 'Service running; waiting for OpenAI to accept the connection.' : status?.configured ? 'Saved configuration is available. Start the tunnel below.' : 'Finish the one-time connection wizard.'}</p>
           </div>
         </div>
         {status && <span className="text-xs text-ink-400">Live refresh every 5 sec · {new Date(status.checkedAt).toLocaleTimeString()}</span>}
       </div>
+      {pollError && <p role="alert" className="mt-3 text-sm text-amber-600">Status refresh failed: {pollError}. {status ? 'Showing last known status.' : 'Status is unknown.'}</p>}
       <div className="mt-5 grid gap-3 border-t border-ink-200 pt-4 text-sm dark:border-ink-700 sm:grid-cols-2">
         <div className="flex items-center justify-between gap-3"><span>Patzer MCP credentials</span><StateLabel ok={!!status?.localMcpCredentialsSaved}>{status?.localMcpCredentialsSaved ? 'Saved' : 'Missing'}</StateLabel></div>
         <div className="flex items-center justify-between gap-3"><span>OpenAI API key</span><StateLabel ok={!!status?.runtimeKeySaved}>{status?.runtimeKeySaved ? 'Saved privately' : 'Missing'}</StateLabel></div>
@@ -122,7 +160,7 @@ export default function McpConnection() {
       <div className="space-y-5">
         <div>
           <label htmlFor="mcp-tunnel-id" className="label mb-1 block">1. Secure MCP tunnel ID</label>
-          <input id="mcp-tunnel-id" className={field} spellCheck={false} autoComplete="off" value={tunnelId} onChange={(e) => setTunnelId(e.target.value)} placeholder="tunnel_..." />
+          <input id="mcp-tunnel-id" className={field} spellCheck={false} autoComplete="off" value={tunnelId} onChange={(e) => { setTunnelId(e.target.value); setCopyResult(null); }} placeholder="tunnel_..." />
           <p className="mt-1 text-xs text-ink-500">Create a tunnel in <a className="underline" href="https://platform.openai.com/settings/organization/tunnels" target="_blank" rel="noreferrer">OpenAI Platform <ArrowUpRight size={12} className="inline" /></a>. Reuse your existing ID if already connected.</p>
         </div>
         <div>
@@ -157,8 +195,10 @@ export default function McpConnection() {
       <p className="text-sm text-ink-500">Once this page reports <strong>Tunnel connected</strong>, open your personal ChatGPT account, add your custom MCP integration using the same tunnel ID, and select no additional MCP authentication. If you already added it, you don't need to add it again.</p>
       <div className="mt-4 flex flex-wrap gap-2">
         <a className={btn} href="https://chatgpt.com/plugins" target="_blank" rel="noreferrer"><ArrowUpRight size={16} /> ChatGPT Plugins</a>
-        <button className={btn} disabled={!tunnelId} onClick={() => void navigator.clipboard.writeText(tunnelId)}><Copy size={16} /> Copy tunnel ID</button>
+        <button className={btn} disabled={!tunnelId.trim()} onClick={async () => setCopyResult(await copyText(tunnelId.trim()) ? 'copied' : 'manual')}><Copy size={16} /> Copy tunnel ID</button>
       </div>
+      {copyResult === 'copied' && <p role="status" className="mt-2 text-sm">Tunnel ID copied.</p>}
+      {copyResult === 'manual' && <div className="mt-2 space-y-2"><p role="status" className="text-sm">Clipboard unavailable. Select and copy the tunnel ID manually.</p><input className={field} aria-label="Tunnel ID for manual copy" readOnly value={tunnelId.trim()} onFocus={(e) => e.currentTarget.select()} /></div>}
       <div className="mt-4 flex items-start gap-2 rounded-lg bg-ink-100 p-3 text-xs text-ink-600 dark:bg-ink-800 dark:text-ink-300">
         <CircleHelp size={16} className="shrink-0" /><span>Patzer can verify the local MCP service and the tunnel's connection to OpenAI. It cannot verify whether your personal ChatGPT account has installed or selected the plugin. Test it by asking ChatGPT to list your latest Patzer games.</span>
       </div>

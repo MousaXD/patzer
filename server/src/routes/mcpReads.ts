@@ -157,6 +157,7 @@ function project(id: number, owner: number) {
     : admitStoredAnalysis(snapshot.game, snapshot.analysis);
   const analysis = evidence.status === 'valid' ? evidence.analysis : null;
   const provenance = analysis?.engine_provenance;
+  const coverage = analysis ? accuracyCoverage(analysis.moves) : null;
   // Summarize validated coverage rather than returning the entire timeline.
   // A current source is not a claim that an unknown historical build is known.
   const searched = provenance?.positions.filter(p => p.kind === 'search') ?? [];
@@ -195,7 +196,11 @@ function project(id: number, owner: number) {
     analysis: evidence.status === 'valid' ? { ...evidence.stamp, analysis_epoch:snapshot.game.analysis_epoch, depth: evidence.analysis.depth,
       engine_provenance: engine, total_plies: evidence.analysis.moves.length,
       evaluated_plies: evidence.analysis.moves.filter(m=>m.eval_before_cp!==null&&m.eval_after_cp!==null).length,
-      accuracy_coverage: accuracyCoverage(evidence.analysis.moves),
+      accuracy_coverage: coverage!,
+      accuracy_pct: {
+        white: coverage!.white.available ? evidence.analysis.accuracy_white : null,
+        black: coverage!.black.available ? evidence.analysis.accuracy_black : null,
+      },
       score_coverage: evidence.analysis.moves.every(m=>m.eval_before_cp!==null&&m.eval_after_cp!==null) ? 'complete' : 'partial', key_moments: moments } : null };
 }
 

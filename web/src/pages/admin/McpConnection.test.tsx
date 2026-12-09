@@ -1,9 +1,10 @@
 // @vitest-environment happy-dom
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { get, post } = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn() }));
+const { get, post, copyText } = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn(), copyText: vi.fn() }));
 vi.mock('../../api', () => ({ api: { get, post } }));
+vi.mock('../../lib/clipboard', () => ({ copyText }));
 import McpConnection from './McpConnection';
 
 const savedStatus = {
@@ -22,13 +23,62 @@ const savedStatus = {
 };
 
 beforeEach(() => {
-  vi.clearAllMocks();
+  vi.resetAllMocks();
   get.mockResolvedValue(savedStatus);
   post.mockResolvedValue(savedStatus);
 });
-afterEach(cleanup);
+afterEach(() => { cleanup(); vi.useRealTimers(); });
 
 describe('Admin → ChatGPT / MCP', () => {
+  it('skips overlapping status requests and aborts the active poll on unmount', async () => {
+    vi.useFakeTimers();
+    let resolve!: (value: typeof savedStatus) => void;
+    get.mockImplementationOnce(() => new Promise(r => { resolve = r; }));
+    const { unmount } = render(<McpConnection />);
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh status' }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(15000); });
+    expect(get).toHaveBeenCalledTimes(1);
+    await act(async () => { resolve(savedStatus); });
+    expect(get).toHaveBeenCalledTimes(1);
+    get.mockImplementationOnce(() => new Promise(() => {}));
+    await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+    expect(get).toHaveBeenCalledTimes(2);
+    const signal = get.mock.calls[1][1].signal as AbortSignal;
+    unmount();
+    expect(signal.aborted).toBe(true);
+  });
+
+  it('ignores a poll invalidated by stop and a subsequent older timestamp', async () => {
+    render(<McpConnection />);
+    await screen.findByText('Tunnel connected');
+    let resolve!: (value: typeof savedStatus) => void;
+    get.mockImplementationOnce(() => new Promise(r => { resolve = r; }));
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh status' }));
+    const stopped = { ...savedStatus, connected: false, serviceState: 'inactive', checkedAt: '2026-11-08T19:01:00.000Z' };
+    get.mockResolvedValueOnce(stopped);
+    fireEvent.click(screen.getByRole('button', { name: 'Stop tunnel' }));
+    await screen.findByText('Tunnel offline');
+    await act(async () => { resolve(savedStatus); });
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh status' }));
+    await act(async () => {});
+    expect(screen.getByText('Tunnel offline')).toBeTruthy();
+  });
+
+  it('offers selectable manual copy on failure and announces successful copy', async () => {
+    copyText.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    await act(async () => { render(<McpConnection />); });
+    const button = screen.getByRole('button', { name: 'Copy tunnel ID' });
+    expect(button.hasAttribute('disabled')).toBe(false);
+    await act(async () => { fireEvent.click(button); });
+    expect(copyText).toHaveBeenNthCalledWith(1, savedStatus.tunnelId);
+    const manual = screen.getByRole('textbox', { name: 'Tunnel ID for manual copy' }) as HTMLInputElement;
+    expect(manual.value).toBe(savedStatus.tunnelId);
+    expect(manual.readOnly).toBe(true);
+    await act(async () => { fireEvent.click(button); });
+    expect(copyText).toHaveBeenNthCalledWith(2, savedStatus.tunnelId);
+    expect(screen.getByText('Tunnel ID copied.')).toBeTruthy();
+    expect(screen.queryByRole('textbox', { name: 'Tunnel ID for manual copy' })).toBeNull();
+  });
   it('renders the saved tunnel without exposing the API key and shows live connectivity', async () => {
     render(<McpConnection />);
     expect(await screen.findByText('Tunnel connected')).toBeTruthy();

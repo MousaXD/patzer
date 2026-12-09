@@ -109,8 +109,13 @@ describe('ChessBoard opt-in analysis mode', () => {
     const knight=screen.getByRole('button',{name:'Promote to Knight'});
     expect(document.activeElement).toBe(queen);
     fireEvent.keyDown(queen,{key:'Tab',shiftKey:true});
+    const cancel=screen.getByRole('button',{name:'Cancel'});
+    expect(document.activeElement).toBe(cancel);
+    fireEvent.keyDown(cancel,{key:'Tab',shiftKey:true});
     expect(document.activeElement).toBe(knight);
     fireEvent.keyDown(knight,{key:'Tab'});
+    expect(document.activeElement).toBe(cancel);
+    fireEvent.keyDown(cancel,{key:'Tab'});
     expect(document.activeElement).toBe(queen);
     rerender(<><button>Transport</button><ChessBoard fen={fen} analysisMode orientation={orientation} onMove={onMove}/></>);
     fireEvent.keyDown(queen,{key:'Escape'});
@@ -119,6 +124,11 @@ describe('ChessBoard opt-in analysis mode', () => {
     expect(onMove).not.toHaveBeenCalled();
     expect(fakeApi.set).toHaveBeenCalledWith(expect.objectContaining({fen,turnColor:_color,movable:expect.objectContaining({color:_color,dests:expect.any(Map)})}));
     expect(fakeApi.selectSquare).toHaveBeenCalledWith(null);
+    act(()=>after(from,to));
+    fireEvent.click(screen.getByRole('button',{name:'Cancel'}));
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(document.activeElement).toBe(transport);
+    expect(onMove).not.toHaveBeenCalled();
     act(()=>after(from,to));
     fireEvent.click(screen.getByRole('button',{name:'Promote to Rook'}));
     expect(onMove).toHaveBeenCalledExactlyOnceWith(from+to+'r');
