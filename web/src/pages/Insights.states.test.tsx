@@ -133,6 +133,19 @@ describe('Insights data states', () => {
     expect(screen.queryByText(/material lost/i)).toBeNull();
   });
 
+  it.each([1,3])('distinguishes one-game repetition from %i affected games and opens a stamped practice target only when supported',async(affected)=>{
+    const example={game_id:12,ply:3,san:'g4',source_revision:2,analysis_generation:4,analysis_epoch:5,practice_available:true};
+    mocks.get.mockImplementation((url:string)=>Promise.resolve(url==='/api/achievements'?{achievements:[]}:{
+      games_total:4,games_analyzed:4,personal_puzzle_positions:true,activity_heatmap:[],rating_trajectory:{},time_class_stats:{},opening_repertoire:[],accuracy_trend:[],phase_accuracy:{opening:0,middlegame:0,endgame:0},
+      mistake_taxonomy:{hung_pieces:6,one_move_blunders:0,back_rank:0,missed_mate:0,opening_pitfalls:0,endgame_drift:0,promising_to_losing:0},
+      pattern_evidence:{version:1,categories:{hung_pieces:{affected_games:affected,eligible_games:4,tagged_moves:6,eligible_user_moves:50,examples:[example],practice_example:example}}}
+    }));
+    mount();expect(await screen.findByText(affected+' of 4 measured games · 6 of 50 measured player moves tagged.')).toBeTruthy();
+    const cta=screen.queryByRole('link',{name:'Practice a matching position'});
+    if(affected===1){expect(cta).toBeNull();expect(screen.getByText(/not enough evidence/)).toBeTruthy();}
+    else expect(cta?.getAttribute('href')).toBe('/train?game_id=12&ply=3&source_revision=2&analysis_generation=4&analysis_epoch=5');
+  });
+
   it('does not disguise a failed statistics request as no games', async () => {
     let offline = true;
     mocks.get.mockImplementation((url: string) => {

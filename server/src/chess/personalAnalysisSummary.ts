@@ -5,7 +5,7 @@ import type Database from 'better-sqlite3';
 import { createHash,createHmac,timingSafeEqual } from 'node:crypto';
 import { admitUserAnalysis, hasMeasuredAccuracy, measuredUserAccuracy, USER_ANALYSIS_COLUMNS,EVIDENCE_TEXT_COLUMNS,CURRENT_USER_EVIDENCE_SQL,type UserAnalysisRow } from './currentUserAnalysis.js';
 import { phaseFor, hasBackRankSignature } from './phases.js';
-import { isPuzzleMove, puzzleLine } from './gamePuzzles.js';
+import { isPuzzleMove } from './gamePuzzles.js';
 import { CLASSIFICATION_ORDER,SCORING_VERSION } from './classifier.js';
 import type { Classification, GamePhase, AnalysisResult } from '../types.js';
 
@@ -15,7 +15,9 @@ export const emptyTaxonomy = () => ({
   hung_pieces:0, back_rank:0, missed_mate:0, opening_pitfalls:0,
   endgame_drift:0, one_move_blunders:0, promising_to_losing:0,
 });
-type Taxonomy = ReturnType<typeof emptyTaxonomy>;
+export type Taxonomy = ReturnType<typeof emptyTaxonomy>;
+export type PatternKey=keyof Taxonomy;
+export type PatternExample={ply:number;san:string;side:"white"|"black";practice_available:boolean};
 export interface PersonalSummary {
   readonly accuracy: number | null;
   readonly completeScores: boolean;
@@ -29,6 +31,7 @@ export interface PersonalSummary {
   readonly phaseQuality: Readonly<Record<GamePhase,Readonly<Record<Classification,number>>>>;
   readonly quality: Readonly<Record<Classification,number>>;
   readonly taxonomy: Readonly<Taxonomy>;
+  readonly patternExamples:Readonly<Partial<Record<PatternKey,Readonly<PatternExample>>>>;
   readonly legacyHung: number;
   readonly hasPuzzle: boolean;
   readonly brilliant: readonly Readonly<{ply:number;san:string;move_number:number;side:'white'|'black'}>[];
@@ -94,6 +97,7 @@ function deriveValidated(row:PersonalEvidenceInput,analysis:AnalysisResult):Pers
   const phaseQuality={opening:emptyQuality(),middlegame:emptyQuality(),endgame:emptyQuality()};
   const quality=emptyQuality(),taxonomy=emptyTaxonomy();
   const brilliant:{ply:number;san:string;move_number:number;side:'white'|'black'}[]=[];
+  const patternExamples:Partial<Record<PatternKey,Readonly<PatternExample>>>={};
   let legacyHung=0,hasPuzzle=false;
   const color=row.user_color;
   if(color==='white'||color==='black') {
@@ -110,19 +114,28 @@ function deriveValidated(row:PersonalEvidenceInput,analysis:AnalysisResult):Pers
       quality[m.classification]++;
       phaseQuality[phase][m.classification]++;
       if(m.centipawn_loss>=200) legacyHung++;
-      if(!hasPuzzle && isPuzzleMove(m,color)) {
-        try {hasPuzzle=puzzleLine(m.fen_before,m.best_move_uci!,m.best_pv).uci.length>0;} catch { /* unavailable */ }
-      }
+      // Admission already proves the exact legal first root and the PV.
+      // The personal exercise service can always serve at least that root.
+      const puzzleAvailable=()=>isPuzzleMove(m,color);
+      let playable:boolean|undefined;
+      if(!hasPuzzle){playable=puzzleAvailable();hasPuzzle=playable;}
+      const tag=(key:PatternKey)=>{
+        taxonomy[key]++;
+        if(!patternExamples[key]?.practice_available){
+          playable??=puzzleAvailable();
+          if(!patternExamples[key]||playable)patternExamples[key]=Object.freeze({ply:m.ply,san:m.san,side:color,practice_available:playable});
+        }
+      };
       if(m.classification==='brilliant'&&brilliant.length<10) brilliant.push(Object.freeze({ply:m.ply,san:m.san,move_number:Number(m.fen_before.split(' ')[5]),side:color}));
       if(m.classification==='blunder'||m.classification==='mistake') {
-        if(m.centipawn_loss>=200) taxonomy.hung_pieces++;
-        if(m.classification==='blunder'&&hasBackRankSignature(m.fen_after,color)) taxonomy.back_rank++;
-        if(phase==='opening') taxonomy.opening_pitfalls++;
-        if(phase==='endgame') taxonomy.endgame_drift++;
-        if(m.classification==='blunder'&&m.centipawn_loss>=300&&Math.abs(m.eval_before_cp)<200) taxonomy.one_move_blunders++;
+        if(m.centipawn_loss>=200) tag('hung_pieces');
+        if(m.classification==='blunder'&&hasBackRankSignature(m.fen_after,color)) tag('back_rank');
+        if(phase==='opening') tag('opening_pitfalls');
+        if(phase==='endgame') tag('endgame_drift');
+        if(m.classification==='blunder'&&m.centipawn_loss>=300&&Math.abs(m.eval_before_cp)<200) tag('one_move_blunders');
       }
-      if(m.classification==='miss') taxonomy.missed_mate++;
-      if(m.eval_before_cp*sign>=150&&m.eval_after_cp*sign<=50) taxonomy.promising_to_losing++;
+      if(m.classification==='miss') tag('missed_mate');
+      if(m.eval_before_cp*sign>=150&&m.eval_after_cp*sign<=50) tag('promising_to_losing');
     }
   }
   for(const phase of PHASES) Object.freeze(phaseQuality[phase]);
@@ -130,7 +143,7 @@ function deriveValidated(row:PersonalEvidenceInput,analysis:AnalysisResult):Pers
     accuracy, completeScores, library,
     nonempty:moves.length>0,phaseAccuracy:Object.freeze(phaseAccuracy),
     phaseQuality:Object.freeze(phaseQuality),quality:Object.freeze(quality),
-    taxonomy:Object.freeze(taxonomy),legacyHung,hasPuzzle,brilliant:Object.freeze(brilliant),
+    taxonomy:Object.freeze(taxonomy),patternExamples:Object.freeze(patternExamples),legacyHung,hasPuzzle,brilliant:Object.freeze(brilliant),
   });
 }
 
@@ -138,7 +151,7 @@ function deriveValidated(row:PersonalEvidenceInput,analysis:AnalysisResult):Pers
 // database-only edit cannot bless arbitrary evidence or a forged summary:
 // the signature uses the installation's separately stored session secret,
 // domain-separated from session/grant signatures. Rotation causes cold misses.
-export const PERSONAL_SUMMARY_DOMAIN='patzer-personal-evidence-v6';
+export const PERSONAL_SUMMARY_DOMAIN='patzer-personal-evidence-v7';
 const registered=new WeakMap<Database.Database,{secret:string}>();
 const signedReaders=new WeakMap<Database.Database,Database.Statement>();
 export function registerPersonalSummaryDatabase(db:Database.Database,secret:string) {
@@ -153,6 +166,8 @@ function freezeSummary(value:PersonalSummary):PersonalSummary {
   for(const phase of PHASES) Object.freeze(value.phaseQuality[phase]);
   Object.freeze(value.brilliant);Object.freeze(value.phaseQuality);Object.freeze(value.phaseAccuracy);
   Object.freeze(value.quality);Object.freeze(value.taxonomy);
+  for(const example of Object.values(value.patternExamples))Object.freeze(example);
+  Object.freeze(value.patternExamples);
   return Object.freeze(value);
 }
 function signedSummary(db:Database.Database,row:PersonalEvidenceInput,digest:string):PersonalSummary|null {

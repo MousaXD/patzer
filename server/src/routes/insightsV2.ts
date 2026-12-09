@@ -19,7 +19,7 @@ import { learningRetention } from '../chess/learningRetention.js';
 import { db } from '../db.js';
 import { requireAuth } from '../auth/middleware.js';
 import { USER_ANALYSIS_COLUMNS, CURRENT_USER_EVIDENCE_SQL, type UserAnalysisRow } from '../chess/currentUserAnalysis.js';
-import { personalAnalysisSummary, PHASES, emptyQuality, emptyTaxonomy } from '../chess/personalAnalysisSummary.js';
+import { personalAnalysisSummary, PHASES, emptyQuality, emptyTaxonomy, type PatternKey,type PatternExample } from '../chess/personalAnalysisSummary.js';
 import type { Classification, GamePhase, Color } from '../types.js';
 
 const router = new Hono();
@@ -142,6 +142,8 @@ export function lifetimeInsights(userId:number) {
 
     // Taxonomy buckets — every bucket counts user-side moves only.
     const tax = emptyTaxonomy();
+    type Example=PatternExample&{game_id:number;source_revision:number;analysis_generation:number;analysis_epoch:number};
+    const patterns=Object.fromEntries(Object.keys(tax).map(key=>[key,{affected_games:0,eligible_games:0,tagged_moves:0,eligible_user_moves:0,opportunity_moves:key==='opening_pitfalls'||key==='endgame_drift'?0:null,examples:[] as Example[],practice_example:null as Example|null}])) as Record<PatternKey,{affected_games:number;eligible_games:number;tagged_moves:number;eligible_user_moves:number;opportunity_moves:number|null;examples:Example[];practice_example:Example|null}>;
 
     // Opening repertoire counts ALL games with an ECO, including imported
     // Chess.com games that have not been individually analyzed by Stockfish.
@@ -206,7 +208,26 @@ export function lifetimeInsights(userId:number) {
         accTrend.push({t:r.end_time,acc:accuracy,result:r.result});
       personalPuzzlePositions ||= summary.hasPuzzle;
       for(const key of Object.keys(quality) as Classification[]) quality[key]+=summary.quality[key];
-      for(const key of Object.keys(tax) as (keyof typeof tax)[]) tax[key]+=summary.taxonomy[key];
+      const measuredMoves=Object.values(summary.quality).reduce((a,b)=>a+b,0);
+      for(const key of Object.keys(tax) as PatternKey[]){
+        const n=summary.taxonomy[key],pattern=patterns[key];tax[key]+=n;
+        if(measuredMoves>0)pattern.eligible_games++;
+        pattern.eligible_user_moves+=measuredMoves;
+        if(pattern.opportunity_moves!==null){
+          const phase=key==='opening_pitfalls'?'opening':'endgame';
+          pattern.opportunity_moves+=Object.values(summary.phaseQuality[phase]).reduce((a,b)=>a+b,0);
+        }
+        pattern.tagged_moves+=n;
+        if(n>0){
+          pattern.affected_games++;
+          const example=summary.patternExamples[key];
+          if(example){
+            const stamped={...example,game_id:r.game_id,source_revision:r.current_source_revision,analysis_generation:r.analysis_generation!,analysis_epoch:r.current_analysis_epoch};
+            if(pattern.examples.length<10)pattern.examples.push(stamped);
+            if(!pattern.practice_example&&example.practice_available)pattern.practice_example=stamped;
+          }
+        }
+      }
       for(const move of summary.brilliant.slice(0,BRILLIANT_LIST-brilliant.length)) {
         brilliant.push({game_id:r.game_id,...move,end_time:r.end_time,opponent:r.user_color==='white'?r.black:r.white});
       }
@@ -237,6 +258,13 @@ export function lifetimeInsights(userId:number) {
       time_class_stats,
       opening_repertoire,
       mistake_taxonomy: tax,
+      pattern_evidence:{version:1,denominator:"admitted_no_recorded_custom_start_measured_actor_moves",semantics:{
+        hung_pieces:"high_centipawn_cost_not_material_proof",back_rank:"board_signature_not_proven_tactical_weakness",
+        missed_mate:"classifier_miss_not_proven_forced_mate",opening_pitfalls:"mistake_or_blunder_in_opening_phase",
+        endgame_drift:"mistake_or_blunder_in_endgame_phase",one_move_blunders:"high_cost_blunder_from_near_equal_score",
+        promising_to_losing:"player_perspective_score_drop_from_advantage_to_at_most_small_advantage"
+      },categories:patterns},
+      rating_origin:"local_rating_history",
       phase_accuracy: {
         opening: phaseAcc.opening.n ? Math.round((phaseAcc.opening.sum / phaseAcc.opening.n) * 10) / 10 : 0,
         middlegame: phaseAcc.middlegame.n ? Math.round((phaseAcc.middlegame.sum / phaseAcc.middlegame.n) * 10) / 10 : 0,

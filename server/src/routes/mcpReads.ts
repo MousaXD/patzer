@@ -3,7 +3,7 @@ import { Hono } from 'hono';
 import { readGrantUser } from '../mcp/grants.js';
 import { computeProgress,type GoalRow } from '../chess/goals.js';
 import { lifetimeInsights } from './insightsV2.js';
-import { personalPracticeStats } from './train.js';
+import { personalPracticeStats,blindPracticePrompt } from './train.js';
 import { studyCalendar } from '../chess/studyCalendar.js';
 import { studyDay,dailyDone,dailyStreak,statsOf } from '../chess/tactics.js';
 import { db } from '../db.js';
@@ -25,13 +25,27 @@ const envelope = { schema_version: 1, scope: 'completed_saved_games', score_pers
 const safeId = (s: string) => /^[1-9]\d*$/.test(s) && Number.isSafeInteger(Number(s)) ? Number(s) : null;
 
 // Explicitly consented, bounded aggregate read. Never assign a daily puzzle,
-// seed goals, run an engine, or return private notes / game positions.
+// seed goals or run an engine. The explicitly requested blind projection
+// is separate from aggregates and reveals no notes or answers.
 router.get('/learning',c=>{
   return db.transaction(()=>{
     const grant=readGrantUser(c);
     if(!grant?.learning_reads||grant.user.id!==c.get('user').id)return c.json({error:'unauthorized'},401);
-    if(Object.keys(c.req.query()).length)return c.json({error:'invalid_input'},400);
     const owner=grant.user.id;
+    const query=c.req.query(),keys=Object.keys(query);
+    if(keys.length){
+      const required=['practice_game_id','practice_ply','source_revision','analysis_generation','analysis_epoch'];
+      if(keys.length!==required.length||required.some(k=>!keys.includes(k)||c.req.queries(k)?.length!==1))return c.json({error:'invalid_input'},400);
+      const id=safeId(query.practice_game_id??''),ply=safeId(query.practice_ply??'');
+      const revision=query.source_revision==='0'?0:safeId(query.source_revision??'');
+      const generation=safeId(query.analysis_generation??''),epoch=safeId(query.analysis_epoch??'');
+      if(id===null||ply===null||ply>2048||revision===null||generation===null||epoch===null)return c.json({error:'invalid_input'},400);
+      const game=loadBoundedGame(id,owner);
+      const prompt=game&&replay(game)?blindPracticePrompt(owner,id,ply):null;
+      if(!prompt)return c.json({error:'not_found'},404);
+      if(prompt.source_revision!==revision||prompt.analysis_generation!==generation||prompt.analysis_epoch!==epoch)return c.json({error:'stale_practice_prompt'},409);
+      return c.json(prompt);
+    }
     const size=db.prepare(`SELECT COUNT(*) AS games,COUNT(a.game_id) AS analyses,
       COALESCE(SUM(length(CAST(g.pgn AS BLOB))+COALESCE(length(CAST(a.moves_json AS BLOB)),0)+
       COALESCE(length(CAST(a.key_moments_json AS BLOB)),0)+COALESCE(length(CAST(a.phase_split_json AS BLOB)),0)+
@@ -51,7 +65,7 @@ router.get('/learning',c=>{
     const payload={schema_version:1,scope:'owner_learning_aggregates',study_day:day,study_timezone:timezone,retention:insights.retention,plan:{scope:'existing_active_objectives',goals:plan},
       insights:{games_total:insights.games_total,games_eligible:insights.games_eligible,games_analyzed:insights.games_analyzed,
         time_class_stats:insights.time_class_stats,opening_repertoire:insights.opening_repertoire.map(({name,...row})=>row),
-        phase_accuracy:insights.phase_accuracy,phase_samples:insights.phase_samples,move_quality:insights.move_quality.counts,mistake_taxonomy:insights.mistake_taxonomy},
+        phase_accuracy:insights.phase_accuracy,phase_samples:insights.phase_samples,move_quality:insights.move_quality.counts,mistake_taxonomy:insights.mistake_taxonomy,pattern_evidence:{...insights.pattern_evidence,categories:Object.fromEntries(Object.entries(insights.pattern_evidence.categories).map(([key,value])=>[key,{...value,examples:value.examples.map(({san,...example})=>example),practice_example:value.practice_example?(({san,...example})=>example)(value.practice_example):null}]))},rating_origin:insights.rating_origin},
       personal_practice:{current_total:practice.current_total,current_solved:practice.current_solved,current_accuracy:practice.current_accuracy,due:practice.due,recall_scheduled:practice.recall_scheduled,outdated_attempts:practice.outdated_attempts,practice_events:practice.practice_events,legacy_practice_snapshots:practice.legacy_practice_snapshots},
       openings:{...queueSummary(owner,day),...insights.retention.openings},
       tactics:{recall:insights.retention.tactics,rating:tactics.rating,provisional:tactics.provisional,played:tactics.played,solved:tactics.solved,daily_done:dailyDone(owner,day),daily_streak:dailyStreak(owner,day)}};

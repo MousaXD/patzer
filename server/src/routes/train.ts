@@ -132,6 +132,21 @@ function loadPuzzleMove(userId: number, gameId: number, ply: number): { game: Pu
   return { game, move };
 }
 
+// Read-only blind projection of an explicitly selected, current exercise.
+// Caller must establish completed-game eligibility and authorization.
+export function blindPracticePrompt(owner:number,gameId:number,ply:number){
+  const found=loadPuzzleMove(owner,gameId,ply);
+  if(!found)return null;
+  const {game,move}=found,digest=evidenceDigest(game,true);
+  if(!digest)return null;
+  const calendar=studyCalendar(owner),day=calendar?.day??dayOf();
+  return {schema_version:1,scope:'blind_saved_position',game_id:gameId,ply,
+    fen:move.fen_before,side_to_move:game.user_color,source_revision:game.source_revision,
+    analysis_generation:game.analysis_generation,analysis_epoch:game.current_analysis_epoch,
+    study_day:day,exercise_ref:studyOffer(owner,day,'blind-prompt:'+digest+':'+ply),
+    task:'Choose a legal move for the player to move. Explain your reasoning before revealing saved analysis.'};
+}
+
 // A historical attempt remains in the database even if its source game
 // changes. It counts as *current* practice only while its original board and
 // answer still match an eligible move in the latest authoritative analysis.

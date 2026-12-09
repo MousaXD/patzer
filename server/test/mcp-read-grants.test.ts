@@ -93,6 +93,37 @@ describe('explicit learning aggregates',()=>{
     }finally{db.prepare('DELETE FROM goals WHERE id IN (?,?)').run(own,other);db.prepare('UPDATE games SET end_time=NULL WHERE id=11').run();await req('/api/mcp-grants/'+grant.id,'DELETE',{Cookie:ownerCookie});}
   });
 
+  it('offers only an exact current blind owned exercise under learning consent',async()=>{
+    const {saveFixtureAnalysis}=await import('./fixtures/admittedAnalysis.js');
+    db.prepare("INSERT INTO games(id,user_id,source,pgn,result,user_color) VALUES(61,1,'imported','1. f3 e5 2. g4 0-1','loss','white'),(62,2,'imported','1. f3 e5 2. g4 0-1','loss','white')").run();
+    saveFixtureAnalysis(db,61,{scores:[0,0,0,-700],best:{3:'e4'}});
+    saveFixtureAnalysis(db,62,{scores:[0,0,0,-700],best:{3:'e4'}});
+    const stamp=db.prepare('SELECT g.source_revision,a.analysis_generation,g.analysis_epoch FROM games g JOIN analyses a ON a.game_id=g.id WHERE g.id=61').get() as Record<string,number>;
+    const path=(id:number,ply=3)=>'/api/mcp-read/learning?'+new URLSearchParams({practice_game_id:String(id),practice_ply:String(ply),...Object.fromEntries(Object.entries(stamp).map(([k,v])=>[k,String(v)]))});
+    const ordinary=await issue(),grant=await (await req('/api/mcp-grants','POST',{Cookie:ownerCookie},{include_learning:true})).json() as Grant;
+    try{
+      expect((await req(path(61),'GET',bearer(ordinary))).status).toBe(401);
+      const before=db.prepare('SELECT COUNT(*) n FROM personal_practice_events').get();
+      const response=await req(path(61),'GET',bearer(grant));
+      expect(response.status).toBe(200);
+      const prompt=await response.json() as Record<string,unknown>;
+      expect(prompt).toMatchObject({scope:'blind_saved_position',game_id:61,ply:3,side_to_move:'white',...stamp});
+      expect(Object.keys(prompt).sort()).toEqual(['analysis_epoch','analysis_generation','exercise_ref','fen','game_id','ply','schema_version','scope','side_to_move','source_revision','study_day','task'].sort());
+      expect((await req(path(62),'GET',bearer(grant))).status).toBe(404);
+      expect((await req(path(61,2),'GET',bearer(grant))).status).toBe(404);
+      expect((await req(path(61)+'&practice_ply=4','GET',bearer(grant))).status).toBe(400);
+      const summary=await (await req('/api/mcp-read/learning','GET',bearer(grant))).json() as {insights:{pattern_evidence:{categories:Record<string,{examples:Record<string,unknown>[]}>}}};
+      const examples=summary.insights.pattern_evidence.categories.hung_pieces!.examples;
+      expect(examples).toHaveLength(1);expect(examples[0]).toMatchObject({game_id:61,ply:3});expect(examples[0]).not.toHaveProperty('san');
+      saveFixtureAnalysis(db,61,{scores:[0,0,0,-700],best:{3:'d4'}});
+      expect((await req(path(61),'GET',bearer(grant))).status).toBe(409);
+      expect(db.prepare('SELECT COUNT(*) n FROM personal_practice_events').get()).toEqual(before);
+    }finally{
+      db.prepare('DELETE FROM games WHERE id IN (61,62)').run();
+      for(const g of [ordinary,grant])await req('/api/mcp-grants/'+g.id,'DELETE',{Cookie:ownerCookie});
+    }
+  });
+
   it('does not widen existing grants and returns only consented owner aggregates without assigning puzzles',async()=>{
     const ordinary=await issue();
     expect((await req('/api/mcp-read/learning','GET',bearer(ordinary))).status).toBe(401);

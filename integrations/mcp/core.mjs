@@ -68,6 +68,7 @@ let ownerId;
 let revoked = false;
 
 const defs = [
+  { name:'get_practice_prompt',description:'Read a blind position from an explicitly selected owned completed game and current saved exercise. No answer, evaluation, notes, new analysis or practice credit. Requires learning opt-in; use a separate explicit reveal via saved Review after the user attempts it.',inputSchema:{type:'object',properties:{game_id:{type:'integer',minimum:1,maximum:2147483647},ply:{type:'integer',minimum:1,maximum:2048},source_revision:{type:'integer',minimum:0,maximum:Number.MAX_SAFE_INTEGER},analysis_generation:{type:'integer',minimum:1,maximum:Number.MAX_SAFE_INTEGER},analysis_epoch:{type:'integer',minimum:1,maximum:Number.MAX_SAFE_INTEGER}},required:['game_id','ply','source_revision','analysis_generation','analysis_epoch'],additionalProperties:false}},
   { name: 'get_learning_summary', description: 'Read bounded owner learning aggregates and current admitted evidence. Requires explicit learning grant consent; no game positions, notes or new analysis.', inputSchema: { type: 'object', properties: {}, additionalProperties: false } },
   { name: 'list_games', description: 'List a bounded recent window of your completed saved games. Read only; invalid records may be omitted.', inputSchema: { type: 'object', properties: { limit: { type: 'integer', minimum: 1, maximum: 100, description: 'Maximum recent candidates to scan' } }, additionalProperties: false } },
   { name: 'get_game', description: 'Retrieve bounded replay and current validated evidence for a completed saved game. No notes or PGN comments.', inputSchema: { type: 'object', properties: { game_id: { type: 'integer', minimum: 1 } }, required: ['game_id'], additionalProperties: false } },
@@ -80,12 +81,12 @@ const defs = [
 ];
 // Advertise correct read/write semantics in MCP tool discovery.
 for (const d of defs) {
-  const readOnly = ['get_learning_summary','list_games','get_game','get_game_review','analyze_position'].includes(d.name);
+  const readOnly = ['get_practice_prompt','get_learning_summary','list_games','get_game','get_game_review','analyze_position'].includes(d.name);
   d.annotations = { readOnlyHint: readOnly, destructiveHint: false, openWorldHint: d.name.startsWith('import_'), idempotentHint: !d.name.startsWith('import_') && !['generate_game_review','analyze_game'].includes(d.name) };
 }
 const byName = new Map(defs.map(d => [d.name, d]));
 const cachedReads = new Set(['list_games', 'get_game', 'get_game_review']);
-const enabled = n => n==='get_learning_summary'?learningReads:grantMode && grantScope === 'local_analysis'
+const enabled = n => ['get_learning_summary','get_practice_prompt'].includes(n)?learningReads:grantMode && grantScope === 'local_analysis'
   ? ['analyze_game','analyze_position'].includes(n)
   : grantMode && grantScope==='local_public_imports' ? n===('import_'+importProvider+'_games')
   : cachedReads.has(n) || (legacyTools && isLoopback && byName.has(n));
@@ -107,6 +108,7 @@ function checkArgs(n, a) {
   if (n === 'analyze_game') { integer(a.depth,'depth',8,22,16); if(a.force !== undefined && typeof a.force !== 'boolean') fail('force must be boolean'); if(a.confirm_force !== undefined && typeof a.confirm_force !== 'boolean') fail('confirm_force must be boolean'); if(!grantMode && a.force === true && a.confirm_force !== true) fail('Explicit confirm_force=true required for forced refresh'); }
   if (n === 'analyze_position') { if (typeof a.fen !== 'string' || a.fen.length < 10 || a.fen.length > 128) fail('Invalid FEN'); if(!['study','post_game'].includes(a.purpose)) fail('Declare purpose: study or post_game'); integer(a.depth,'depth',8,22,16); integer(a.lines,'lines',1,5,3); }
   if (n.startsWith('import_')) { name(a.username,n==='import_chesscom_games'?40:30); integer(a.limit,'limit',1,200,20); if(a.confirm_import!==true) fail('Explicit confirm_import=true required'); }
+  if(n==='get_practice_prompt'){gameId(a);integer(a.ply,'ply',1,2048);integer(a.source_revision,'source_revision',0,Number.MAX_SAFE_INTEGER);integer(a.analysis_generation,'analysis_generation',1,Number.MAX_SAFE_INTEGER);integer(a.analysis_epoch,'analysis_epoch',1,Number.MAX_SAFE_INTEGER);}
   if (n==='list_games') {if(a.limit!==undefined) integer(a.limit,'limit',1,100); }
 }
 function revoke(message) {
@@ -156,7 +158,7 @@ async function request(path, method='GET', data) {
   if (grantMode && account?.scope !== grantScope) revoke('Patzer grant scope mismatch; reconnect explicitly');
   if(grantMode && grantScope==='local_public_imports' && account?.provider!==importProvider) revoke('Patzer grant provider mismatch; reconnect explicitly');
   verifyOwner(account?.user);
-  if(path==='/api/mcp-read/learning'&&account?.learning_reads!==true)fail('Learning read consent required');
+  if((path==='/api/mcp-read/learning'||path.startsWith('/api/mcp-read/learning?'))&&account?.learning_reads!==true)fail('Learning read consent required');
   const response=await fetch(new URL(path,apiBase),{method,redirect:'error',headers:{...authHeaders,'X-Requested-With':'patzer',...(!grantMode&&method!=='GET'?{'X-Patzer-MCP':'legacy-v1'}:{}),...(data!==undefined?{'Content-Type':'application/json'}:{})},body:data===undefined?undefined:JSON.stringify(data),signal:AbortSignal.timeout(180000)});
   if(response.status===401) revoke('Patzer session expired; reconnect explicitly');
   checkActive();
@@ -178,6 +180,7 @@ async function callTool(n,a) {
   checkArgs(n,a);
   if (grantMode && a.force === true) fail('Forced refresh is unavailable for scoped grants');
   switch(n) {
+    case 'get_practice_prompt': return request('/api/mcp-read/learning?'+new URLSearchParams({practice_game_id:String(gameId(a)),practice_ply:String(a.ply),source_revision:String(a.source_revision),analysis_generation:String(a.analysis_generation),analysis_epoch:String(a.analysis_epoch)}));
     case 'get_learning_summary': return request('/api/mcp-read/learning');
     case 'list_games': { const p=new URLSearchParams();if(a.limit!==undefined)p.set('limit',String(a.limit));return request(`/api/mcp-read/games${p.size?'?'+p:''}`); }
     case 'get_game': return request(`/api/mcp-read/games/${gameId(a)}`);

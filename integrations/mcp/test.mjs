@@ -32,6 +32,7 @@ const mock=http.createServer(async(req,res)=>{
     if(req.url==='/api/mcp-grants/identity') {res.setHeader('content-type','application/json');res.end(JSON.stringify({user:sessionUser,scope:grantScope,...(learningConsent?{learning_reads:true}:{})}));return;}
   } else if(req.headers.cookie !== 'patzer_session=testsession') {res.writeHead(401);res.end('{}');return;}
   if(req.url==='/api/mcp-read/learning'&&learningConsent&&req.headers.authorization){res.setHeader('content-type','application/json');res.end('{"scope":"owner_learning_aggregates"}');return;}
+  if(req.url==='/api/mcp-read/learning?practice_game_id=42&practice_ply=3&source_revision=0&analysis_generation=1&analysis_epoch=1'&&learningConsent&&req.headers.authorization){res.setHeader('content-type','application/json');res.end('{"scope":"blind_saved_position"}');return;}
   if(req.url==='/api/auth/me') {res.setHeader('content-type','application/json');res.end(JSON.stringify({user:sessionUser}));return;}
   if(req.url==='/api/mcp-read/games?limit=2') {res.setHeader('content-type','application/json');res.end('{"games":[{"id":42}]}');return;}
   if(req.url==='/api/mcp-read/games/42') {if(denyGame){res.writeHead(401);res.end('{}');return;}res.setHeader('content-type','application/json');res.end('{"id":42,"pgn":"1. e4 e5"}');return;}
@@ -158,6 +159,22 @@ try {
       assert.equal(list.tools.find(t=>t.name==='get_learning_summary').annotations.readOnlyHint,true);
       assert.equal(JSON.parse(result.content[0].text).scope,'owner_learning_aggregates');
       assert.deepEqual(calls.slice(before+1),['/api/mcp-grants/identity','/api/mcp-read/learning']);
+    }finally{learningConsent=false;}
+  });
+  await test('blind prompt discovery, exact stamps and consent mirror the read-only dispatch',async()=>{
+    const body={game_id:42,ply:3,source_revision:0,analysis_generation:1,analysis_epoch:1};
+    const command=tool('get_practice_prompt',body),learningEnv={...grantEnv,PATZER_MCP_LEARNING_READS:'true'};
+    let before=calls.length;
+    const [disabled]=await run([command],grantEnv);assert.equal(disabled.isError,true);assert.equal(calls.length,before);
+    const [denied]=await run([command],learningEnv);assert.equal(denied.isError,true);
+    assert.deepEqual(calls.slice(before),['/api/mcp-grants/identity']);
+    learningConsent=true;before=calls.length;
+    try{
+      const [list,invalid,result]=await run([{method:'tools/list'},tool('get_practice_prompt',{game_id:42,ply:3}),command],learningEnv);
+      assert.equal(list.tools.find(t=>t.name==='get_practice_prompt').annotations.readOnlyHint,true);
+      assert.equal(invalid.isError,true);
+      assert.equal(JSON.parse(result.content[0].text).scope,'blind_saved_position');
+      assert.deepEqual(calls.slice(before),['/api/mcp-grants/identity','/api/mcp-read/learning?practice_game_id=42&practice_ply=3&source_revision=0&analysis_generation=1&analysis_epoch=1']);
     }finally{learningConsent=false;}
   });
   await test('exclusive compute grant discovers and dispatches only analysis, never logs in',async()=>{

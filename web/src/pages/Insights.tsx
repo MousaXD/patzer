@@ -30,7 +30,9 @@ type Achievement = {
 
 type Color = 'white' | 'black';
 interface OpeningRow { eco: string; name: string; color: Color; played: number; wins: number; draws: number; losses: number; analyzed_games?: number; accuracy_games?: number; avg_accuracy: number | null }
+type PatternExample={game_id:number;ply:number;san:string;source_revision:number;analysis_generation:number;analysis_epoch:number;practice_available:boolean};
 interface InsightsV2 {
+  pattern_evidence?:{version:number;denominator:string;categories:Record<string,{affected_games:number;eligible_games:number;tagged_moves:number;eligible_user_moves:number;opportunity_moves?:number|null;examples:PatternExample[];practice_example:PatternExample|null}>};
   retention?:{scope:string;study_day:string|null;timezone:string|null;personal:{counted:number;checked_lines:number;checked_alternatives:number};tactics:{scheduled:number;due:number;events:{counted:number;verified_solves:number}};openings:{scheduled:number;events:{counted:number;first_answer_correct:number;corrected_after_retry:number}}};
   games_total: number;
   games_eligible?: number;
@@ -184,17 +186,20 @@ function NextStepCard({ data }: { data: InsightsV2 }) {
   const patterns: { key: keyof InsightsV2['mistake_taxonomy']; label: string }[] = [
     { key: 'hung_pieces', label: t('insights.tax.hung', { defaultValue: 'High-cost mistakes' }) },
     { key: 'one_move_blunders', label: t('insights.tax.oneMove', { defaultValue: 'One-move blunders' }) },
-    { key: 'back_rank', label: t('insights.tax.backRank', { defaultValue: 'Back-rank weakness' }) },
-    { key: 'missed_mate', label: t('insights.tax.missedMate', { defaultValue: 'Missed wins / mates' }) },
+    { key: 'back_rank', label: t('insights.tax.backRankSignature', { defaultValue: 'Back-rank risk signature' }) },
+    { key: 'missed_mate', label: t('insights.tax.missedOpportunity', { defaultValue: 'Missed opportunities' }) },
     { key: 'opening_pitfalls', label: t('insights.tax.openingTrap', { defaultValue: 'Opening mistakes' }) },
     { key: 'endgame_drift', label: t('insights.tax.endgameDrift', { defaultValue: 'Endgame drift' }) },
     { key: 'promising_to_losing', label: t('insights.tax.promisingLosing', { defaultValue: 'Squandered advantages' }) },
   ];
-  const leading = patterns.reduce<(typeof patterns)[number] | null>((best, row) => {
-    const count = data.mistake_taxonomy[row.key] ?? 0;
-    return count > 0 && (!best || count > (data.mistake_taxonomy[best.key] ?? 0)) ? row : best;
-  }, null);
-  const count = leading ? data.mistake_taxonomy[leading.key] : 0;
+  const evidence=(key:string)=>data.pattern_evidence?.categories[key];
+  const ranked=patterns.filter(p=>data.mistake_taxonomy[p.key]>0).sort((a,b)=>(evidence(b.key)?.affected_games??0)-(evidence(a.key)?.affected_games??0)||data.mistake_taxonomy[b.key]-data.mistake_taxonomy[a.key]);
+  const leading=ranked[0]??null;
+  const count=leading?data.mistake_taxonomy[leading.key]:0;
+  const support=leading?evidence(leading.key):undefined;
+  const practice=support?.practice_example;
+  const recurring=!!support&&support.affected_games>=3&&support.eligible_games>=3&&!!practice;
+  const practiceHref=practice?'/train?'+new URLSearchParams({game_id:String(practice.game_id),ply:String(practice.ply),source_revision:String(practice.source_revision),analysis_generation:String(practice.analysis_generation),analysis_epoch:String(practice.analysis_epoch)}).toString():null;
 
   return (
     <section className="card border-board-dark/25 p-4 sm:p-5" aria-labelledby="insights-next-step">
@@ -209,10 +214,14 @@ function NextStepCard({ data }: { data: InsightsV2 }) {
               <p className="text-base font-semibold text-chesscom-900 dark:text-chesscom-100">{leading.label}</p>
               <p className="text-sm text-chesscom-600 dark:text-chesscom-300">
                 {t('insights.nextPattern', {
-                  defaultValue: '{{count}} tagged moves across your analyzed games. This is the most frequent listed pattern to investigate.',
+                  defaultValue: '{{count}} tagged moves across your analyzed games. This is a listed pattern to investigate.',
                   count,
                 })}
               </p>
+              {support&&<p className="text-sm">{t('insights.patternCoverage',{defaultValue:'{{affected}} of {{eligible}} measured games · {{moves}} of {{total}} measured player moves tagged.',affected:support.affected_games,eligible:support.eligible_games,moves:support.tagged_moves,total:support.eligible_user_moves})}</p>}
+              {support?.opportunity_moves!=null&&<p className="text-xs">{t('insights.phaseOpportunity',{defaultValue:'{{count}} measured player moves in this phase.',count:support.opportunity_moves})}</p>}
+              {support&&<p className="text-xs">{recurring?t('insights.recurringEvidence',{defaultValue:'Repeated across separate games; worth focused practice.'}):t('insights.insufficientRecurrence',{defaultValue:'Worth investigating; not enough evidence for a focused recurring-weakness recommendation.'})}</p>}
+              {support&&support.examples.length>0&&<div className="flex flex-wrap gap-2">{support.examples.slice(0,3).map(example=><Link key={example.game_id} to={`/review/${example.game_id}?ply=${example.ply}`} className="underline text-xs">{t('insights.patternExample',{defaultValue:'Review game {{game}}, ply {{ply}}',game:example.game_id,ply:example.ply})}</Link>)}</div>}
               <p className="text-xs text-chesscom-500">{t('insights.nextPatternCaveat', { defaultValue: 'Categories are based on move analysis and can overlap; this does not automatically mean a recurring habit.' })}</p>
             </>
           ) : (
@@ -231,7 +240,8 @@ function NextStepCard({ data }: { data: InsightsV2 }) {
           )}
         </div>
         <div className="flex shrink-0 flex-wrap gap-2 sm:max-w-[14rem] sm:justify-end">
-          {data.games_analyzed > 0 && (data.personal_puzzle_positions
+          {recurring&&practiceHref&&<Link to={practiceHref} className="btn-primary text-sm">{t('insights.practicePattern',{defaultValue:'Practice a matching position'})}</Link>}
+          {!recurring&&data.games_analyzed > 0 && (data.personal_puzzle_positions
             ? <Link to="/train" className="btn-primary text-sm">{t('insights.explorePositions', { defaultValue: 'Explore my positions' })}</Link>
             : <Link to="/train?tab=puzzles" className="btn-primary text-sm">{t('insights.tryTactics', { defaultValue: 'Try tactical puzzles' })}</Link>)}
           <Link to="/review" className={data.games_analyzed > 0 ? 'btn-secondary text-sm' : 'btn-primary text-sm'}>{t('review.title', { defaultValue: 'Review games' })}</Link>
@@ -722,8 +732,8 @@ function MistakeTaxonomyCard({ data }: { data: InsightsV2['mistake_taxonomy'] })
   const buckets: { key: keyof InsightsV2['mistake_taxonomy']; label: string; desc: string }[] = [
     { key: 'hung_pieces', label: t('insights.tax.hung', { defaultValue: 'High-cost mistakes' }), desc: t('insights.tax.hungDesc', { defaultValue: 'Moves losing ≥2 pawns of engine evaluation, not necessarily material.' }) },
     { key: 'one_move_blunders', label: t('insights.tax.oneMove', { defaultValue: 'One-move blunders' }), desc: t('insights.tax.oneMoveDesc', { defaultValue: 'Sudden cliff edges' }) },
-    { key: 'back_rank', label: t('insights.tax.backRank', { defaultValue: 'Back-rank weakness' }), desc: t('insights.tax.backRankDesc', { defaultValue: 'King exposed on home rank' }) },
-    { key: 'missed_mate', label: t('insights.tax.missedMate', { defaultValue: 'Missed wins / mates' }), desc: t('insights.tax.missedMateDesc', { defaultValue: 'You had it — and walked away' }) },
+    { key: 'back_rank', label: t('insights.tax.backRankSignature', { defaultValue: 'Back-rank risk signature' }), desc: t('insights.tax.backRankDesc', { defaultValue: 'King exposed on home rank' }) },
+    { key: 'missed_mate', label: t('insights.tax.missedOpportunity', { defaultValue: 'Missed opportunities' }), desc: t('insights.tax.missedOpportunityDesc', { defaultValue: 'Classifier-tagged missed opportunity; not necessarily a proven forced mate.' }) },
     { key: 'opening_pitfalls', label: t('insights.tax.openingTrap', { defaultValue: 'Opening mistakes' }), desc: t('insights.tax.openingTrapDesc', { defaultValue: 'Mistakes in positions classified as the opening phase.' }) },
     { key: 'endgame_drift', label: t('insights.tax.endgameDrift', { defaultValue: 'Endgame drift' }), desc: t('insights.tax.endgameDriftDesc', { defaultValue: 'Errors in technical positions' }) },
     { key: 'promising_to_losing', label: t('insights.tax.promisingLosing', { defaultValue: 'Squandered advantages' }), desc: t('insights.tax.promisingLosingDesc', { defaultValue: '+1.5 → flat in one move' }) },

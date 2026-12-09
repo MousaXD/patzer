@@ -112,6 +112,20 @@ if (process.argv[2] === '--read') {
       assert.deepEqual(data.move_quality.counts,expectedQuality);
       assert.deepEqual(data.move_quality.brilliant,[]);
       assert.deepEqual(data.mistake_taxonomy,expectedTax);
+      // Distinct-game recurrence oracle from the independently calculated
+      // per-game classifications, never derived from the aggregate response.
+      const eligible=valid.filter(x=>Object.values(x.quality).some(n=>n>0));
+      for(const k of taxKeys){
+        const pattern=data.pattern_evidence.categories[k],affected=eligible.filter(x=>x.taxonomy[k]>0);
+        assert.equal(pattern.affected_games,affected.length);
+        assert.equal(pattern.eligible_games,eligible.length);
+        assert.equal(pattern.tagged_moves,expectedTax[k]);
+        assert.equal(pattern.eligible_user_moves,Object.values(expectedQuality).reduce((a,b)=>a+b,0));
+        assert(pattern.examples.length<=10);
+        assert.equal(new Set(pattern.examples.map(e=>e.game_id)).size,pattern.examples.length);
+        for(const e of pattern.examples)assert(affected.some(x=>x.id===e.game_id));
+        if(pattern.practice_example)assert(affected.some(x=>x.id===pattern.practice_example.game_id&&x.hasPuzzle));
+      }
       assert.deepEqual(data.phase_samples,Object.fromEntries(phases.map(p=>[p,phaseValues[p].length])));
       assert.deepEqual(data.phase_accuracy,Object.fromEntries(phases.map(p=>[p,round(mean(phaseValues[p]))])));
       assert.equal(data.personal_puzzle_positions,valid.some(x=>x.hasPuzzle));
