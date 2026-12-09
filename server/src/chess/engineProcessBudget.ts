@@ -143,7 +143,7 @@ export async function acquireSharedHttpAnalysis(database:string,owner:number|rea
 export async function runOwnerAnalysis<T>(
   database:string,owner:number|readonly number[],work:()=>Promise<T>,signal:AbortSignal=new AbortController().signal, lane:'interactive'|'background'='interactive',
 ):Promise<T>{
-  applicationDrain.signal.throwIfAborted();
+  signal=AbortSignal.any([signal,applicationDrain.signal]);
   signal.throwIfAborted();
   const local=ownerAnalysisAdmission.tryAcquire(owner,lane);
   if(!local)throw Error('engine_busy');

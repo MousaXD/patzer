@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
-import { streamSSE } from 'hono/streaming';
+import { ownedSse } from '../ownedSse.js';
 import { requireAuth } from '../auth/middleware.js';
 import { browserWorkGuard } from '../auth/browserWorkGuard.js';
 import { llmConfigured } from '../coach/llm.js';
@@ -77,13 +77,10 @@ router.post('/explain', async (c) => {
   const aud: Audience = parsed.data.audience ?? user.profile.audience;
   const { language: _l, audience: _a, ...params } = parsed.data;
 
-  return streamSSE(c, async (stream) => {
-    const controller = new AbortController();
-    const abort = () => controller.abort();
-    c.req.raw.signal.addEventListener('abort', abort, { once: true });
-    stream.onAbort(abort);
-    if (c.req.raw.signal.aborted) abort();
-    const guard=browserWorkGuard(c,user.id,controller.signal);
+  return ownedSse.run(c,user.id,async (stream,transportSignal) => {
+    const guard=browserWorkGuard(c,user.id,transportSignal);
+    const abort=()=>stream.abort();
+    guard.signal.addEventListener('abort',abort,{once:true});
     guard.start();
     try {
       guard.assert();
@@ -100,10 +97,9 @@ router.post('/explain', async (c) => {
     } catch (err) {
       if (!guard.signal.aborted) await stream.writeSSE({ event: 'error', data: err instanceof Error ? err.message : String(err) });
     } finally {
-      guard.close();
-      c.req.raw.signal.removeEventListener('abort', abort);
+      try{if (guard.check()&&!guard.signal.aborted) await stream.writeSSE({ event: 'done', data: '' });}
+      finally{guard.signal.removeEventListener('abort',abort);guard.close();}
     }
-    if (guard.check()&&!guard.signal.aborted) await stream.writeSSE({ event: 'done', data: '' });
   });
 });
 
@@ -122,13 +118,10 @@ router.post('/hint', async (c) => {
   const lang: Language = parsed.data.language ?? user.profile.language;
   const aud: Audience = parsed.data.audience ?? user.profile.audience;
 
-  return streamSSE(c, async (stream) => {
-    const controller = new AbortController();
-    const abort = () => controller.abort();
-    c.req.raw.signal.addEventListener('abort', abort, { once: true });
-    stream.onAbort(abort);
-    if (c.req.raw.signal.aborted) abort();
-    const guard=browserWorkGuard(c,user.id,controller.signal);
+  return ownedSse.run(c,user.id,async (stream,transportSignal) => {
+    const guard=browserWorkGuard(c,user.id,transportSignal);
+    const abort=()=>stream.abort();
+    guard.signal.addEventListener('abort',abort,{once:true});
     guard.start();
     try {
       guard.assert();
@@ -142,10 +135,9 @@ router.post('/hint', async (c) => {
     } catch (err) {
       if (!guard.signal.aborted) await stream.writeSSE({ event: 'error', data: err instanceof Error ? err.message : String(err) });
     } finally {
-      guard.close();
-      c.req.raw.signal.removeEventListener('abort', abort);
+      try{if (guard.check()&&!guard.signal.aborted) await stream.writeSSE({ event: 'done', data: '' });}
+      finally{guard.signal.removeEventListener('abort',abort);guard.close();}
     }
-    if (guard.check()&&!guard.signal.aborted) await stream.writeSSE({ event: 'done', data: '' });
   });
 });
 

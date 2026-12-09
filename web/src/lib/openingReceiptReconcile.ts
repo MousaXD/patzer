@@ -36,13 +36,18 @@ export interface OpeningCommittedReceipt {
 export function validOpeningReceipt(value:unknown):value is OpeningCommittedReceipt{
   if(!value||typeof value!=='object'||Array.isArray(value))return false;
   const r=value as OpeningCommittedReceipt;
+  if(Object.keys(r).sort().join(',')!=='card_id,counted,kind,operation_id,recorded_at,result,study_day')return false;
+  const validDay=(day:string)=>/^\d{4}-\d{2}-\d{2}$/.test(day)&&Number.isFinite(Date.parse(day+'T00:00:00Z'))&&new Date(day+'T00:00:00Z').toISOString().slice(0,10)===day;
+  const validTime=(time:string)=>/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(time)&&Number.isFinite(Date.parse(time.replace(' ','T')+'Z'))&&new Date(time.replace(' ','T')+'Z').toISOString().slice(0,19).replace('T',' ')===time;
   return typeof r.operation_id==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(r.operation_id)&&
     ['drill_miss','review_first_try','review_answer'].includes(r.kind)&&
     ['queued','wrong_first_try','correct','incorrect'].includes(r.result)&&
     (r.kind==='drill_miss'?r.result==='queued':r.kind==='review_first_try'?r.result==='wrong_first_try':['correct','incorrect'].includes(r.result))&&
     (r.card_id===null||(Number.isSafeInteger(r.card_id)&&r.card_id>0))&&
-    (r.study_day===null||(typeof r.study_day==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(r.study_day)))&&
-    typeof r.counted==='boolean'&&typeof r.recorded_at==='string'&&r.recorded_at.length>0;
+    (r.study_day===null||(typeof r.study_day==='string'&&validDay(r.study_day)))&&
+    (r.card_id===null)===(r.study_day===null)&&typeof r.counted==='boolean'&&
+    (!r.counted||(r.kind==='review_answer'&&r.card_id!==null))&&
+    typeof r.recorded_at==='string'&&validTime(r.recorded_at);
 }
 
 /** Exact GET reconciliation retires only a browser retry. A received outcome

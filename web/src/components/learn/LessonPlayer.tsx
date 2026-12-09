@@ -320,7 +320,7 @@ export default function LessonPlayer({ refInfo, resume, revision=0, totalStars, 
       if(!command){command={...result,owner_id:owner,revision:progressRevision.current,operation_id:operationId()};commands.set(result,command);}
       dispatched.current=command;setVolatile(!retainLessonCommand(scope,command));
       try{
-        const ack=await api.post<Ack>('/api/learn/'+lesson.id,command);
+        const ack=await api.post<Ack>('/api/learn/'+lesson.id,command,scope?{headers:{'X-Patzer-Account-Created-At':scope.incarnation}}:undefined);
         if(!same())throw Error('account_changed');
         const p=validateAck(ack,command);
         clearLessonCommand(scope,command);dispatched.current=null;setVolatile(false);
@@ -361,7 +361,7 @@ export default function LessonPlayer({ refInfo, resume, revision=0, totalStars, 
           const hash=await lessonReceiptHash(scope.lesson,recovered);
           if(!stillOwner()||queue!==savesRef.current)return;
           ack=await api.get<Ack>('/api/learn/receipts?'+new URLSearchParams({owner_id:String(scope.owner),account_created_at:scope.incarnation,lesson_id:scope.lesson,operation_id:recovered.operation_id,request_hash:hash}));
-        }else ack=await api.post<Ack>('/api/learn/'+lesson.id,recovered);
+        }else ack=await api.post<Ack>('/api/learn/'+lesson.id,recovered,scope?{headers:{'X-Patzer-Account-Created-At':scope.incarnation}}:undefined);
         if(!stillOwner()||queue!==savesRef.current)return;
         floor=Math.max(floor,validateAck(ack,recovered).revision);
         progressRevision.current=floor;

@@ -94,10 +94,13 @@ export default function GameReportPanel({ gameId, initial, modelConfigured = fal
       if (ac.signal.aborted || abortRef.current !== ac) return;
       if (!res.ok || !res.body) {
         const j = await res.json().catch(() => ({}));
+        if(ac.signal.aborted||abortRef.current!==ac)return;
         const code = (j as { error?: string }).error;
         setError(code === 'review_source_changed' || code === 'review_source_stale'
           || code === 'analysis_source_stale' || code === 'analysis_required' || code === 'analysis_stale'
           ? t('review.reanalysisRequired', { defaultValue: 'The game changed. Reanalyze it before generating a report.' })
+          : res.status===429&&code==='stream_busy'?t('review.reportBusy',{defaultValue:'Report and coach capacity is busy. Try again after the current work finishes.'})
+          : res.status===503&&code==='application_draining'?t('review.serviceRestarting',{defaultValue:'The service is restarting. Try again after it reconnects.'})
           : t('review.generationFailed', { defaultValue: 'Could not generate the AI report. Please try again.' }));
         setBusy(false);
         return;

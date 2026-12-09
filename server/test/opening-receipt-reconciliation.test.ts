@@ -133,6 +133,7 @@ describe('read-only committed opening receipts',()=>{
     const before=snapshot();
     const exact=await read(path(1,incarnation,{operation_id:body.operation_id,request_hash:hash(canonicalMiss(body))}));
     expect(exact.status).toBe(422);expect(await exact.json()).toEqual({state:'unavailable'});
+    const replay=await post('/trainer/miss',body);expect(replay.status).toBe(422);expect(await replay.json()).toEqual({error:'invalid_receipt'});
     expect(await (await read(path())).json()).toEqual({receipts:[],limit:20,unavailable_count:1});
     expect(snapshot()).toEqual(before);
     // Bound the selected blob before parsing it in JS. Oversized or invalid
@@ -146,6 +147,37 @@ describe('read-only committed opening receipts',()=>{
     expect(await (await read(path())).json()).toEqual({receipts:[],limit:20,unavailable_count:1});
   });
 
+  it('rejects a stale browser incarnation before a new opening command or replay',async()=>{
+    const command=miss();
+    const send=(created:string)=>openings.request('/trainer/miss',{method:'POST',headers:{Cookie:cookie,'Content-Type':'application/json','X-Patzer-Account-Created-At':created},body:JSON.stringify(command)});
+    const before=snapshot();
+    expect((await send('obsolete')).status).toBe(409);expect(snapshot()).toEqual(before);
+    expect((await send(incarnation)).status).toBe(200);
+    const committed=snapshot();
+    expect((await send('obsolete')).status).toBe(409);expect(snapshot()).toEqual(committed);
+    expect(await (await send(incarnation)).json()).toEqual({ok:true});
+    expect(snapshot()).toEqual(committed);
+  });
+  it('uses indexed newest-first history at 10k stored synthetic receipt envelopes with tied times',async()=>{
+    const ids=Array.from({length:10000},()=>randomUUID());
+    const insert=db.prepare("INSERT INTO opening_save_receipts(user_id,operation_id,request_hash,response_json,created_at) VALUES(?,?,?,'{\"ok\":true}','2026-12-08 12:00:00')");
+    db.transaction(()=>{
+      for(const id of ids)insert.run(1,id,'a'.repeat(64));
+      for(let i=0;i<20;i++)insert.run(2,randomUUID(),'b'.repeat(64));
+    })();
+    const plan=db.prepare("EXPLAIN QUERY PLAN SELECT r.operation_id,r.response_json,e.card_id FROM opening_save_receipts r LEFT JOIN opening_practice_events e ON e.user_id=r.user_id AND e.operation_id=r.operation_id WHERE r.user_id=? ORDER BY r.created_at DESC,r.rowid DESC LIMIT 20").all(1) as {detail:string}[];
+    expect(plan.some(r=>r.detail.includes('idx_opening_receipts_recent'))).toBe(true);
+    expect(plan.some(r=>r.detail.includes('TEMP B-TREE'))).toBe(false);
+    const samples:number[]=[];
+    for(let i=0;i<20;i++){
+      const start=performance.now(),response=await read(path());
+      expect(response.status).toBe(200);
+      const data=await response.json() as {receipts:{operation_id:string}[];unavailable_count:number};
+      expect(data.receipts.map(r=>r.operation_id)).toEqual(ids.slice(-20).reverse());
+      expect(data.unavailable_count).toBe(0);samples.push(performance.now()-start);
+    }
+    console.log(JSON.stringify({synthetic_opening_receipts:10000,samples:samples.length,p95_ms:Number(samples.sort((a,b)=>a-b)[18]!.toFixed(2)),rss_kib:process.resourceUsage().maxRSS}));
+  });
   it('bounds history to the 20 latest immutable receipts even if the queue reuses the same card',async()=>{
     const ids:string[]=[];
     for(let i=0;i<22;i++){

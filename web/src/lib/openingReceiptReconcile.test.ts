@@ -43,6 +43,9 @@ describe('opening browser receipt reconciliation',()=>{
     expect(openingReceiptMatches(miss,receipt)).toBe(false);
     expect(validOpeningReceipt({...receipt,result:'queued'})).toBe(false);
     expect(validOpeningReceipt({...receipt,study_day:'today'})).toBe(false);
-    expect(validOpeningReceipt({...receipt,expected_uci:'e2e4'})).toBe(true); // safe projection is validated by server, not inferred from browser extra data
+    expect(validOpeningReceipt({...receipt,expected_uci:'e2e4'})).toBe(false);
+    expect(validOpeningReceipt({...receipt,study_day:'2026-02-31'})).toBe(false);
+    expect(validOpeningReceipt({...receipt,recorded_at:'2026-02-31 09:00:00'})).toBe(false);
+    expect(validOpeningReceipt({...receipt,card_id:null})).toBe(false);
   });
 });

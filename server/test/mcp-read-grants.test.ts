@@ -312,7 +312,7 @@ describe('exclusive local analysis grant', () => {
       expect(grant.scope).toBe('local_analysis');
       const headers = { ...bearer(grant), 'Content-Length': '100' };
       const post = (path: string, body: unknown, extra: Record<string,string> = {}) => req(path, 'POST', { ...headers, ...extra }, body);
-      expect(await (await req('/api/mcp-grants/identity', 'GET', headers)).json()).toEqual({ user: { id: 1, username: 'owner' }, scope: 'local_analysis' });
+      expect(await (await req('/api/mcp-grants/identity', 'GET', headers)).json()).toEqual({ user: { id: 1, username: 'owner', created_at: (db.prepare('SELECT created_at FROM users WHERE id=1').get() as {created_at:string}).created_at }, scope: 'local_analysis' });
       expect((await req('/api/mcp-read/games', 'GET', headers)).status).toBe(401);
       for (const path of ['/api/games/import/chesscom','/api/games/11/review','/api/analyze/variation-move','/api/auth/logout','/api/mcp-grants']) {
         expect((await post(path, {})).status).toBe(403);
@@ -370,7 +370,7 @@ describe('local revocable MCP read grant', () => {
     expect(JSON.stringify(row)).not.toContain(grant.grant);
     const identity = await req('/api/mcp-grants/identity', 'GET', bearer(grant));
     expect(identity.status).toBe(200);
-    expect(await identity.json()).toEqual({ user: { id: 1, username: 'owner' }, scope: 'cached_game_reads' });
+    expect(await identity.json()).toEqual({ user: { id: 1, username: 'owner', created_at: (db.prepare('SELECT created_at FROM users WHERE id=1').get() as {created_at:string}).created_at }, scope: 'cached_game_reads' });
     expect((await req('/api/mcp-grants/identity', 'GET', { Cookie: ownerCookie })).status).toBe(401);
     expect((await req('/api/mcp-grants', 'POST', { Cookie: ownerCookie }, { owner_id: 2 })).status).toBe(400);
   });

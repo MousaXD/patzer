@@ -501,7 +501,9 @@ db.exec(`CREATE TABLE IF NOT EXISTS opening_save_receipts (
   response_json TEXT NOT NULL,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   PRIMARY KEY(user_id, operation_id)
-)`);
+);
+CREATE INDEX IF NOT EXISTS idx_opening_receipts_recent ON opening_save_receipts(user_id,created_at)
+`);
 
 // Learn section — one row per profile and lesson. The lessons themselves are
 // content files in the web app (web/src/learn), so the server only knows

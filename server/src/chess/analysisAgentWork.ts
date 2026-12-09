@@ -1,3 +1,4 @@
+import {applicationDrain} from '../applicationDrain.js';
 /**
  * Process-wide, fail-fast admission control for CPU-heavy chess analysis.
  * No waiting queue: rapid board navigation must not accumulate stale searches.
@@ -31,9 +32,10 @@ export class OwnerAnalysisAdmission {
   private readonly slots:AnalysisAdmission;
   private readonly owners=new Set<number>();
   private background=0;
-  constructor(limit=2){this.slots=new AnalysisAdmission(limit);}
+  constructor(limit=2,private readonly accepting=()=>true){this.slots=new AnalysisAdmission(limit);}
   hasOwner(owner:number){return this.owners.has(owner);}
   tryAcquire(owner:number|readonly number[],lane:'interactive'|'background'='interactive'){
+    if(!this.accepting())return null;
     const ids=typeof owner==='number'?[owner]:[...owner];
     if(ids.length<1||ids.length>2||ids.some(id=>!Number.isSafeInteger(id)||id<1)||new Set(ids).size!==ids.length)throw Error('engine_invalid_owner');
     if(ids.some(id=>this.owners.has(id))||lane==='background'&&this.background>=1)return null;
@@ -45,7 +47,7 @@ export class OwnerAnalysisAdmission {
   }
   get inUse(){return this.slots.inUse;}
 }
-export const ownerAnalysisAdmission=new OwnerAnalysisAdmission(2);
+export const ownerAnalysisAdmission=new OwnerAnalysisAdmission(2,()=>!applicationDrain.draining);
 
 /** Short-lived, bounded successful-result cache. Rejected searches are never cached. */
 export class AnalysisResultCache<V> {

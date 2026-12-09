@@ -88,7 +88,7 @@ function OpeningsSession() {
     focusOnLoad.current=true;
     setSearchParams(params,{replace});
   }
-  const { data: trainer } = useQuery({ queryKey: trainerQueryKey(user?.id,undefined,user?.created_at,sessionEpoch), queryFn: () => fetchTrainer(user?.id) });
+  const { data: trainer } = useQuery({ queryKey: trainerQueryKey(user?.id,undefined,user?.created_at,sessionEpoch), queryFn: () => fetchTrainer(user?.id,undefined,user?.created_at) });
   // Moves up to the tree node picked with "Practice this line".
   const [selection,setSelection]=useState<{scope:string;moves:string[]}|null>(null);
   const practice=selection?.scope===scopeKey?selection.moves:null;

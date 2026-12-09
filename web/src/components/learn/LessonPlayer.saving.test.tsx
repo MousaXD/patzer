@@ -257,7 +257,7 @@ describe('LessonPlayer saved progress', () => {
 
       dialog.remove();
       fireEvent.keyDown(document.body, { key: 'ArrowRight' });
-      await waitFor(() => expect(mocks.post).toHaveBeenCalledExactlyOnceWith('/api/learn/board', finishBody));
+      await waitFor(() => expect(mocks.post).toHaveBeenCalledExactlyOnceWith('/api/learn/board', finishBody,{headers:{'X-Patzer-Account-Created-At':'fixture'}}));
     } finally {
       dialog.remove();
     }
@@ -290,7 +290,7 @@ describe('LessonPlayer saved progress', () => {
     expect(await screen.findByText('learn.lessonDone')).toBeTruthy();
     expect(screen.getByText('3 / 5 ★')).toBeTruthy();
     expect(screen.getByText('learn.starsGained')).toBeTruthy();
-    expect(mocks.post).toHaveBeenCalledExactlyOnceWith('/api/learn/board', finishBody);
+    expect(mocks.post).toHaveBeenCalledExactlyOnceWith('/api/learn/board', finishBody,{headers:{'X-Patzer-Account-Created-At':'fixture'}});
   });
 
   it('never announces earned stars after a failed save and shows them when the player retries successfully', async () => {
@@ -314,7 +314,7 @@ describe('LessonPlayer saved progress', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'learn.finish' }));
     expect((await screen.findByRole('alert')).textContent).toContain("Your latest lesson progress couldn't be saved.");
     expect(mocks.post).toHaveBeenCalledTimes(1);
-    expect(mocks.post).toHaveBeenCalledWith('/api/learn/board', finishBody);
+    expect(mocks.post).toHaveBeenCalledWith('/api/learn/board', finishBody,{headers:{'X-Patzer-Account-Created-At':'fixture'}});
 
     fireEvent.click(screen.getByRole('button', { name: 'Retry saving' }));
     await waitFor(() => expect(mocks.post).toHaveBeenCalledTimes(2));

@@ -587,6 +587,8 @@
     "reanalysisRequired": "The engine analysis no longer matches this game. Reanalyze the game before writing a report.",
     "generationCancelled": "Report generation cancelled. You can try again.",
     "generationFailed": "Could not generate the AI report. Please try again.",
+    "reportBusy": "Report and coach capacity is busy. Try again after the current work finishes.",
+    "serviceRestarting": "The service is restarting. Try again after it reconnects.",
     "generating": "Writing report…",
     "runEngine": "Run engine analysis",
     "storedAnalysisUnreadable": "The saved engine analysis could not be read. You can still replay this game; run engine analysis again to restore its report.",

@@ -66,6 +66,7 @@ if (!isLoopback && parsedApi.protocol !== 'https:') {
 let cookie = '';
 let authInProgress;
 let ownerId;
+let ownerIncarnation;
 let revoked = false;
 
 const cohortSources=['chesscom','lichess','played','imported','pvp'];
@@ -155,10 +156,15 @@ function checkActive() {
 function verifyOwner(user) {
   if (!user || !Number.isSafeInteger(user.id) || user.id <= 0 || user.username !== username
     || (expectedId !== undefined && user.id !== Number(expectedId))
-    || (ownerId !== undefined && user.id !== ownerId)) {
+    || (ownerId !== undefined && user.id !== ownerId)
+    || (user.created_at!==undefined&&(typeof user.created_at!=='string'||!user.created_at.length||user.created_at.length>128))
+    || (ownerIncarnation!==undefined&&user.created_at!==ownerIncarnation)) {
     revoke('Patzer account identity mismatch; reconnect explicitly');
   }
   ownerId = user.id;
+  // Older servers omit the additive field. Once observed, never downgrade
+  // to numeric-ID-only identity or accept a replacement account.
+  if(user.created_at!==undefined)ownerIncarnation=user.created_at;
 }
 const deadline=(signal,ms)=>signal?AbortSignal.any([signal,AbortSignal.timeout(ms)]):AbortSignal.timeout(ms);
 async function login(signal) {

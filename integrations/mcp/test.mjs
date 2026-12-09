@@ -20,6 +20,7 @@ let redirectPath='';
 let grantScope='cached_game_reads';
 let grantExpired=false;
 let learningConsent=false;
+let identitySequence=[];
 const mock=http.createServer(async(req,res)=>{
   calls.push(req.url);
   if(req.url.startsWith('/api/mcp-read/') && req.headers['x-patzer-mcp']) {res.writeHead(400);res.end('{}');return;}
@@ -29,7 +30,7 @@ const mock=http.createServer(async(req,res)=>{
   if(req.headers.authorization) {
     if(req.headers.authorization!=='Bearer '+syntheticGrant || req.headers.cookie || grantExpired) {res.writeHead(401);res.end('{}');return;}
     if(req.method==='POST' && (grantScope!=='local_analysis' || req.headers['x-patzer-mcp'] || !['/api/analyze','/api/analyze/position'].includes(req.url))) {res.writeHead(403);res.end('{}');return;}
-    if(req.url==='/api/mcp-grants/identity') {res.setHeader('content-type','application/json');res.end(JSON.stringify({user:sessionUser,scope:grantScope,...(learningConsent?{learning_reads:true}:{})}));return;}
+    if(req.url==='/api/mcp-grants/identity') {res.setHeader('content-type','application/json');res.end(JSON.stringify({user:identitySequence.shift()??sessionUser,scope:grantScope,...(learningConsent?{learning_reads:true}:{})}));return;}
   } else if(req.headers.cookie !== 'patzer_session=testsession') {res.writeHead(401);res.end('{}');return;}
   if(req.url==='/api/mcp-read/learning'&&learningConsent&&req.headers.authorization){res.setHeader('content-type','application/json');res.end('{"scope":"owner_learning_aggregates"}');return;}
   if(req.url==='/api/mcp-read/learning?cohort=1&source=lichess&opponent=Same&from_utc=2026-01-01&until_utc=2026-02-01'&&learningConsent&&req.headers.authorization){res.setHeader('content-type','application/json');res.end('{"scope":"owner_game_cohort"}');return;}
@@ -252,6 +253,19 @@ try {
     assert.equal(denied.isError,true);
     assert.equal(JSON.parse(result.content[0].text).id,42);
     assert.deepEqual(calls.slice(before),['/api/mcp-grants/identity','/api/mcp-read/games/42']);
+  });
+  await test('pins a reported account incarnation and refuses replacement or downgrade without forwarding',async()=>{
+    for(const replacement of [{id:7,username:'test',created_at:'2026-12-09 00:00:01'},{id:7,username:'test'}]){
+      identitySequence=[{id:7,username:'test',created_at:'2026-12-09 00:00:00'},replacement];
+      const before=calls.length;
+      try{
+        const [first,changed,again]=await run([game,game,game],grantEnv);
+        assert.equal(JSON.parse(first.content[0].text).id,42);
+        assert.equal(changed.isError,true);assert.match(changed.content[0].text,/identity mismatch/);
+        assert.equal(again.isError,true);
+        assert.deepEqual(calls.slice(before),['/api/mcp-grants/identity','/api/mcp-read/games/42','/api/mcp-grants/identity']);
+      }finally{identitySequence=[];}
+    }
   });
   await test('grant mismatch, wrong scope and expiry fail closed without password login',async()=>{
     for(const scenario of ['owner','scope','expiry']){

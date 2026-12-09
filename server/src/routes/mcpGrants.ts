@@ -17,8 +17,8 @@ router.get('/identity', (c) => {
   if (c.req.header('Authorization') === undefined) return c.json({ error: 'unauthorized' }, 401);
   const grant=readGrantUser(c);
   if(!grant)return c.json({error:'unauthorized'},401);
-  const {id,username}=grant.user;
-  return c.json({user:{id,username},scope:grant.scope,...(grant.learning_reads?{learning_reads:true}:{}),...(grant.provider?{provider:grant.provider}:{})});
+  const {id,username,created_at}=grant.user;
+  return c.json({user:{id,username,created_at},scope:grant.scope,...(grant.learning_reads?{learning_reads:true}:{}),...(grant.provider?{provider:grant.provider}:{})});
 });
 
 const issueSchema = z.object({

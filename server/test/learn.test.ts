@@ -165,6 +165,34 @@ describe('revisioned lesson commands through authenticated routes',()=>{
     expect(row).toMatchObject({revision:3,step:3,flawed:0,stars:2,completed_at:receipt.progress.completed_at});
     expect(learn.listProgress(OTHER)).not.toContainEqual(expect.objectContaining({lesson_id:'lesson-receipt'}));
   });
+  it('uses the same strict bounded receipt on exact read and replay, with stale incarnation rejection',async()=>{
+    const {createSession,SESSION_COOKIE_NAME}=await import('../src/auth/sessions.js');
+    const route=(await import('../src/routes/learn.js')).default;
+    const cookie=SESSION_COOKIE_NAME+'='+createSession(ME),lesson='strict-original-receipt';
+    const created=(db.prepare('SELECT created_at FROM users WHERE id=?').get(ME) as {created_at:string}).created_at;
+    const command={owner_id:ME,revision:0,operation_id:randomUUID(),stars:2};
+    const send=(incarnation=created)=>route.request('/'+lesson,{method:'POST',headers:{Cookie:cookie,'Content-Type':'application/json','X-Patzer-Account-Created-At':incarnation},body:JSON.stringify(command)});
+    expect((await send('obsolete')).status).toBe(409);
+    const saved=await send();expect(saved.status).toBe(200);
+    const ack=await saved.json() as {progress:{revision:number;updated_at:string};stars_gained:number};
+    const q=new URLSearchParams({owner_id:String(ME),account_created_at:created,lesson_id:lesson,operation_id:command.operation_id,request_hash:createHash('sha256').update(JSON.stringify([lesson,command])).digest('hex')});
+    const read=()=>route.request('/receipts?'+q,{headers:{Cookie:cookie}});
+    const update=db.prepare('UPDATE learn_save_receipts SET response_json=? WHERE user_id=? AND operation_id=?');
+    const progress=learn.listProgress(ME).find(r=>r.lesson_id===lesson);
+    for(const corrupt of [JSON.stringify({...ack,private_text:'fixture-private'}),JSON.stringify({...ack,progress:{...ack.progress,updated_at:'2026-02-31 00:00:00'}}),'x'.repeat(5000)]){
+      update.run(corrupt,ME,command.operation_id);
+      expect(await (await read()).json()).toEqual({error:'invalid_receipt'});
+      const replay=await send();expect(replay.status).toBe(422);expect(await replay.json()).toEqual({error:'invalid_receipt'});
+      expect(learn.listProgress(ME).find(r=>r.lesson_id===lesson)).toEqual(progress);
+    }
+    // A valid-looking but different revision is not an exact POST ack.
+    update.run(JSON.stringify({...ack,progress:{...ack.progress,revision:2}}),ME,command.operation_id);
+    expect((await send()).status).toBe(422);
+    update.run(JSON.stringify(ack),ME,command.operation_id);
+    expect(await (await read()).json()).toEqual(ack);
+    expect(await (await send()).json()).toEqual(ack);
+    expect(learn.listProgress(ME).find(r=>r.lesson_id===lesson)).toEqual(progress);
+  });
   it('bounds lesson history and refuses malformed committed envelopes without changing them',async()=>{
     const {createSession,SESSION_COOKIE_NAME}=await import('../src/auth/sessions.js');
     const route=(await import('../src/routes/learn.js')).default;

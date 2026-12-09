@@ -589,6 +589,8 @@
     "reanalysisRequired": "El análisis del motor ya no coincide con la partida. Vuelve a analizarla.",
     "generationCancelled": "Se canceló la generación del informe. Puedes intentarlo de nuevo.",
     "generationFailed": "No se pudo generar el informe. Inténtalo de nuevo.",
+    "reportBusy": "La capacidad de informes y entrenador está ocupada. Inténtalo cuando finalicen las tareas actuales.",
+    "serviceRestarting": "El servicio se está reiniciando. Inténtalo cuando vuelva a conectarse.",
     "runEngine": "Ejecutar análisis del motor",
     "storedAnalysisUnreadable": "No se pudo leer el análisis guardado. Aún puedes reproducir la partida; vuelve a ejecutar el motor para recuperar el informe.",
     "analysisError": {

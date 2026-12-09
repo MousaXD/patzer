@@ -40,6 +40,10 @@ export const requireAuth: MiddlewareHandler = async (c, next) => {
   const cookie = getCookie(c, SESSION_COOKIE_NAME);
   const user = lookupUser(cookie);
   if (!user) return c.json({ error: 'unauthorized' }, 401);
+  // Optional browser incarnation fence. Old clients omit it; new recovery
+  // commands cannot accidentally target a recycled numeric user ID.
+  const incarnation=c.req.header('X-Patzer-Account-Created-At');
+  if(incarnation!==undefined&&incarnation!==user.created_at)return c.json({error:'account_changed'},409);
   c.set('user', user);
   c.set('authenticatedCookie',cookie);
   await next();

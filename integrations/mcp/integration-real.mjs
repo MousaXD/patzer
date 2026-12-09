@@ -124,7 +124,10 @@ try {
   assert.equal(compute.scope,'local_analysis');
   const identity=await apiCall('/api/mcp-grants/identity',{token:compute.grant});
   assert.equal(identity.status,200);
-  assert.deepEqual(await identity.json(),{user:{id:1,username},scope:'local_analysis'});
+  const identityBody=await identity.json();
+  assert.equal(identityBody.user.id,1);assert.equal(identityBody.user.username,username);
+  assert.match(identityBody.user.created_at,/^\d{4}-\d{2}-\d{2} /);
+  assert.equal(identityBody.scope,'local_analysis');
   const fen='rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
   const positionBody={fen,depth:8,lines:1,purpose:'study'};
   const post=(path,token,body,cookieHeader)=>apiCall(path,{method:'POST',token,body,cookieHeader});

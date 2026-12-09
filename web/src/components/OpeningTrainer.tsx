@@ -40,8 +40,8 @@ interface ReviewRetry { correct: false; retry: true }
 export const TRAINER_QUERY_KEY = ['opening-trainer'];
 export const trainerQueryKey = (owner: number | undefined, today = localDay(),incarnation?:string,sessionEpoch?:number) =>
   [...TRAINER_QUERY_KEY, owner, incarnation, sessionEpoch, today];
-export const fetchTrainer = (owner?: number, today = localDay()) => api.get<TrainerInfo>(
-  `/api/openings/trainer?today=${today}${owner === undefined ? '' : '&owner_id=' + owner}`);
+export const fetchTrainer = (owner?: number, today = localDay(),incarnation?:string) => api.get<TrainerInfo>(
+  `/api/openings/trainer?today=${today}${owner === undefined ? '' : '&owner_id=' + owner}`,incarnation?{headers:{'X-Patzer-Account-Created-At':incarnation}}:undefined);
 
 function useSaveGuard(unsaved: boolean, owner: number | undefined) {
   const { t } = useTranslation();
@@ -143,7 +143,7 @@ function OpeningTrainerSession({ repertoirePrefix,repertoireScope='', onClearRep
     window.addEventListener('focus',focused);
     return ()=>{window.removeEventListener('storage',changed);window.removeEventListener('focus',focused);};
   },[recoveryKey]);
-  const { data: info, isLoading, isError, refetch } = useQuery({ queryKey: trainerQueryKey(user?.id,undefined,user?.created_at,sessionEpoch), queryFn: () => fetchTrainer(user?.id) });
+  const { data: info, isLoading, isError, refetch } = useQuery({ queryKey: trainerQueryKey(user?.id,undefined,user?.created_at,sessionEpoch), queryFn: () => fetchTrainer(user?.id,undefined,user?.created_at) });
 
   useEffect(() => {
     if (!startLine || !info) return;
@@ -286,10 +286,10 @@ function OpeningRecoveryPanel({scope,commands,onResolved}:{scope:OpeningRecovery
     setReceiptChecks(previous=>{const next={...previous};delete next[pending.body.operation_id];return next;});
     try{
       if(pending.kind==='miss'){
-        const result=await api.post<{ok:boolean}>('/api/openings/trainer/miss',pending.body);
+        const result=await api.post<{ok:boolean}>('/api/openings/trainer/miss',pending.body,{headers:{'X-Patzer-Account-Created-At':scope.incarnation}});
         if(!result||result.ok!==true)throw Error('missing_acknowledgement');
       }else{
-        const result=await api.post<ReviewAnswer|ReviewRetry>(`/api/openings/trainer/review/${pending.id}`,pending.body);
+        const result=await api.post<ReviewAnswer|ReviewRetry>(`/api/openings/trainer/review/${pending.id}`,pending.body,{headers:{'X-Patzer-Account-Created-At':scope.incarnation}});
         if(!result||!(('retry' in result&&result.retry===true&&result.correct===false)||
           (!('retry' in result)&&typeof result.correct==='boolean'&&typeof result.expected_san==='string'&&
             /^[a-h][1-8][a-h][1-8][nbrq]?$/.test(result.expected_uci)&&Number.isInteger(result.streak)&&typeof result.learned==='boolean')))
@@ -466,7 +466,7 @@ function RepertoireCard({ prefix,scope, onClose, onStart }: {
   const key = prefix.join(' ');
   const { data, isLoading, isError } = useQuery({
     queryKey: ['opening-trainer-repertoire', user?.id, user?.created_at, sessionEpoch, key,scope],
-    queryFn: () => api.get<Record<Side, RepertoireSide>>(`/api/openings/trainer/repertoire?moves=${encodeURIComponent(key)}&owner_id=${user?.id ?? ''}${scope?'&'+scope:''}`),
+    queryFn: () => api.get<Record<Side, RepertoireSide>>(`/api/openings/trainer/repertoire?moves=${encodeURIComponent(key)}&owner_id=${user?.id ?? ''}${scope?'&'+scope:''}`,user?.created_at?{headers:{'X-Patzer-Account-Created-At':user.created_at}}:undefined),
   });
   const [chosen, setChosen] = useState<Side | null>(null);
   useEffect(() => setChosen(null), [key]);
@@ -665,7 +665,7 @@ function Drill({ line, phase: startPhase, due, onRestart, onExit, onReview, onBr
     savesRef.current.set(at,{...save,status:'pending'});
     publishSaves();
     try {
-      const result = await api.post<{ok:boolean}>('/api/openings/trainer/miss',save.body);
+      const result = await api.post<{ok:boolean}>('/api/openings/trainer/miss',save.body,incarnation?{headers:{'X-Patzer-Account-Created-At':incarnation}}:undefined);
       if (result?.ok !== true) throw new Error('missing_acknowledgement');
       if(!mounted.current||!current())return;
       clearOpeningPending(recoveryScope,pending);
@@ -929,7 +929,7 @@ function Review({ learnedAfter, onExit }: { learnedAfter: number; onExit: () => 
   // and a refetch mid-way would reshuffle the list under your feet.
   const { data, isLoading, isError } = useQuery({
     queryKey: ['opening-trainer-review', owner, incarnation, sessionEpoch, today],
-    queryFn: () => api.get<{ items: ReviewItem[] }>(`/api/openings/trainer/review?today=${today}&owner_id=${owner ?? ''}`),
+    queryFn: () => api.get<{ items: ReviewItem[] }>(`/api/openings/trainer/review?today=${today}&owner_id=${owner ?? ''}`,incarnation?{headers:{'X-Patzer-Account-Created-At':incarnation}}:undefined),
     staleTime: Infinity,
     gcTime: 0,
     refetchOnWindowFocus: false,
@@ -983,7 +983,7 @@ function Review({ learnedAfter, onExit }: { learnedAfter: number; onExit: () => 
     if(!retained)setVolatile(true);
     setBusy(true); setSaveError(null);
     try {
-      const r=await api.post<ReviewAnswer | ReviewRetry>(`/api/openings/trainer/review/${cmd.id}`,cmd.body);
+      const r=await api.post<ReviewAnswer | ReviewRetry>(`/api/openings/trainer/review/${cmd.id}`,cmd.body,incarnation?{headers:{'X-Patzer-Account-Created-At':incarnation}}:undefined);
       if (!mounted.current || !current()) return;
       if (r && 'retry' in r && r.retry === true && r.correct === false) {
         clearOpeningPending(recoveryScope,pending);
@@ -1069,7 +1069,7 @@ function Review({ learnedAfter, onExit }: { learnedAfter: number; onExit: () => 
     inFlight.current=true;
     setBusy(true);
     try {
-      await api.del(`/api/openings/trainer/review/${item.id}?owner_id=${owner}&revision=${item.revision}`);
+      await api.del(`/api/openings/trainer/review/${item.id}?owner_id=${owner}&revision=${item.revision}`,incarnation?{headers:{'X-Patzer-Account-Created-At':incarnation}}:undefined);
       if (mounted.current && current()) {
         void qc.invalidateQueries({queryKey:[...TRAINER_QUERY_KEY,owner]});
         if(owner!==undefined)void invalidateLearningProjections(qc,owner);

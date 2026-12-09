@@ -74,7 +74,7 @@ describe('provider-bound public import grant',()=>{
    expect((await issue('chesscom',{confirm_imports:false})).status).toBe(400);
    const g=await grant();
    expect(g.grant).toMatch(/^patzer_import_[0-9a-f]{64}$/);
-   expect(await (await req('/api/mcp-grants/identity','GET',auth(g))).json()).toEqual({user:{id:1,username:'owner'},scope:'local_public_imports',provider:'chesscom'});
+   expect(await (await req('/api/mcp-grants/identity','GET',auth(g))).json()).toEqual({user:{id:1,username:'owner',created_at:(db.prepare('SELECT created_at FROM users WHERE id=1').get() as {created_at:string}).created_at},scope:'local_public_imports',provider:'chesscom'});
    expect((await req('/api/games/import/chesscom','POST',auth(g),{username:'public_a'})).status).toBe(400);
    expect((await req('/api/games/import/chesscom','POST',auth(g),{...importBody,user_id:2})).status).toBe(400);
    expect((await req('/api/games/import/chesscom','POST',auth(g),{...importBody,username:'public_b'})).status).toBe(403);

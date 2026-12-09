@@ -4,6 +4,7 @@
 
 import { db } from './db.js';
 import { createHash } from 'node:crypto';
+import {z} from 'zod';
 import { sessionBelongsTo } from './auth/sessions.js';
 import { CURRENT_LESSON_IDS } from './lessonCatalog.js';
 
@@ -84,20 +85,56 @@ export function learnTotals(userId: number): { lessons: number; stars: number } 
 
 export type LessonResult={stars:number}|{step:number;flawed:number};
 export type LessonCommand=LessonResult&{owner_id:number;revision:number;operation_id:string};
-type CommandResult={status:200|400|409;body:object};
+type CommandResult={status:200|400|409|422;body:object};
+function validReceiptTime(value:string){
+  if(!/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(value))return false;
+  const date=new Date(value.replace(' ','T')+'Z');
+  return Number.isFinite(date.getTime())&&date.toISOString().slice(0,19).replace('T',' ')===value;
+}
+const storedAck=z.object({owner_id:z.number().int().positive(),operation_id:z.string().uuid(),verification:z.literal('self_reported'),stars_gained:z.number().int().min(0).max(3),
+  progress:z.object({lesson_id:z.string().regex(LESSON_ID),revision:z.number().int().positive().safe(),step:z.number().int().min(0).max(MAX_STEPS),flawed:z.number().int().min(0).max(MAX_STEPS),stars:z.number().int().min(0).max(3),completed_at:z.string().nullable(),updated_at:z.string()}).strict()}).strict();
+
+// A replay and a read-only reconciliation use the same bounded, strict
+// original envelope. Never echo arbitrary corrupted saved JSON or regenerate
+// a receipt from mutable lesson progress.
+export function parseLessonReceipt(raw:string|null,owner:number,lesson:string,operation:string,command?:LessonCommand){
+  if(raw===null||Buffer.byteLength(raw)>2048)return null;
+  let value:unknown;
+  try{value=JSON.parse(raw);}catch{return null;}
+  const parsed=storedAck.safeParse(value);
+  if(!parsed.success)return null;
+  const ack=parsed.data,p=ack.progress;
+  if(ack.owner_id!==owner||ack.operation_id!==operation||p.lesson_id!==lesson||
+    p.flawed>p.step||ack.stars_gained>p.stars||!validReceiptTime(p.updated_at)||
+    (p.completed_at!==null&&!validReceiptTime(p.completed_at))||
+    (p.completed_at===null)!==(p.stars===0))return null;
+  if(command){
+    if(p.revision!==command.revision+1)return null;
+    if('stars' in command){
+      if(p.step!==0||p.flawed!==0||p.stars<command.stars||p.completed_at===null)return null;
+    }else if(p.step!==command.step||p.flawed!==command.flawed||ack.stars_gained!==0)return null;
+  }
+  return ack;
+}
+
 // Retain receipts without evicting acknowledged operations. Refuse new
 // commands at the bound rather than turn a retry into a fresh mutation.
 export const MAX_LESSON_RECEIPTS=50_000;
-export function recordLessonCommand(owner:number,cookie:string|undefined,lesson:string,command:LessonResult|LessonCommand):CommandResult{
+export function recordLessonCommand(owner:number,cookie:string|undefined,lesson:string,command:LessonResult|LessonCommand,incarnation:string):CommandResult{
   return db.transaction(():CommandResult=>{
     if(!cookie||!sessionBelongsTo(cookie,owner))return {status:409,body:{error:'session_revoked'}};
+    if(!db.prepare('SELECT 1 FROM users WHERE id=? AND created_at=?').get(owner,incarnation))return {status:409,body:{error:'account_changed'}};
     const versioned='operation_id' in command;
     const current=getProgress(owner,lesson);
     const hash=versioned?createHash('sha256').update(JSON.stringify([lesson,command])).digest('hex'):null;
     if(versioned){
       if(command.owner_id!==owner)return {status:409,body:{error:'account_changed'}};
-      const prior=db.prepare('SELECT request_hash,response_json FROM learn_save_receipts WHERE user_id=? AND operation_id=?').get(owner,command.operation_id) as {request_hash:string;response_json:string}|undefined;
-      if(prior)return prior.request_hash===hash?{status:200,body:JSON.parse(prior.response_json)}:{status:409,body:{error:'operation_conflict'}};
+      const prior=db.prepare('SELECT request_hash,CASE WHEN length(CAST(response_json AS BLOB)) BETWEEN 2 AND 2048 THEN response_json ELSE NULL END AS response_json FROM learn_save_receipts WHERE user_id=? AND operation_id=?').get(owner,command.operation_id) as {request_hash:string;response_json:string|null}|undefined;
+      if(prior){
+        if(prior.request_hash!==hash)return {status:409,body:{error:'operation_conflict'}};
+        const ack=parseLessonReceipt(prior.response_json,owner,lesson,command.operation_id,command);
+        return ack?{status:200,body:ack}:{status:422,body:{error:'invalid_receipt'}};
+      }
       if(command.revision!==(current?.revision??0))return {status:409,body:{error:'stale_lesson'}};
       if(command.revision>=Number.MAX_SAFE_INTEGER)return {status:409,body:{error:'lesson_revision_limit'}};
       if((db.prepare('SELECT COUNT(*) n FROM learn_save_receipts WHERE user_id=?').get(owner) as {n:number}).n>=MAX_LESSON_RECEIPTS)return {status:409,body:{error:'lesson_receipt_limit'}};

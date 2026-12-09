@@ -1,27 +1,43 @@
 import { createHash } from 'node:crypto';
+import { z } from 'zod';
 import { db } from '../db.js';
 import { sessionBelongsTo } from '../auth/sessions.js';
 
-type Result = { status: 200 | 400 | 404 | 409; body: object };
+type Result = { status: 200 | 400 | 404 | 409 | 422; body: object };
+const validDay=(day:string)=>/^\d{4}-\d{2}-\d{2}$/.test(day)&&Number.isFinite(Date.parse(day+'T00:00:00Z'))&&new Date(day+'T00:00:00Z').toISOString().slice(0,10)===day;
+const receiptBody=z.union([
+  z.object({ok:z.literal(true)}).strict(),
+  z.object({correct:z.literal(false),retry:z.literal(true)}).strict(),
+  z.object({correct:z.boolean(),expected_san:z.string().min(1).max(20).regex(/^[^\r\n]+$/),expected_uci:z.string().regex(/^[a-h][1-8][a-h][1-8][nbrq]?$/),streak:z.number().int().nonnegative().safe(),learned:z.boolean(),assisted:z.boolean().optional(),due_on:z.string().refine(validDay).nullable().optional()}).strict(),
+]);
+function parseReceiptBody(raw:string|null){
+  if(raw===null||Buffer.byteLength(raw)>2048)return null;
+  try{const parsed=receiptBody.safeParse(JSON.parse(raw));return parsed.success?parsed.data:null;}catch{return null;}
+}
 
 /** Owner-scoped, atomic command+receipt. Identical retries return the exact
  * prior answer before inspecting current queue state. Failed commands remain
  * retryable; reusing an ID for a different payload never changes progress. */
 export function openingReceipt(
   owner: number, cookie:string|undefined, operationId: string | undefined, request: unknown,
-  execute: () => Result,
+  execute: () => Result, incarnation:string,
 ): Result {
   return db.transaction((): Result => {
     // Body parsing may have yielded after requireAuth. Replay is a private
     // read as well as a possible mutation; fence both under the same lock.
     if(!cookie||!sessionBelongsTo(cookie,owner))return {status:409,body:{error:'session_revoked'}};
+    if(!db.prepare('SELECT 1 FROM users WHERE id=? AND created_at=?').get(owner,incarnation))return {status:409,body:{error:'account_changed'}};
     const hash = createHash('sha256').update(JSON.stringify(request)).digest('hex');
     if (operationId) {
-      const prior = db.prepare('SELECT request_hash,response_json FROM opening_save_receipts WHERE user_id=? AND operation_id=?')
-        .get(owner, operationId) as { request_hash: string; response_json: string } | undefined;
+      const prior = db.prepare('SELECT request_hash,CASE WHEN length(CAST(response_json AS BLOB)) BETWEEN 2 AND 2048 THEN response_json ELSE NULL END AS response_json FROM opening_save_receipts WHERE user_id=? AND operation_id=?')
+        .get(owner, operationId) as { request_hash: string; response_json: string|null } | undefined;
       if (prior) {
         if (prior.request_hash !== hash) return { status: 409, body: { error:'operation_conflict' } };
-        return { status:200, body:JSON.parse(prior.response_json) as object };
+        const ack=parseReceiptBody(prior.response_json);
+        // A matching request hash does not make a malformed saved response
+        // safe. A corrupt receipt stays unavailable; never replay the mutation.
+        if(!ack||!Array.isArray(request)||(request[0]==='miss'?!('ok' in ack):request[0]!=='review'||'ok' in ack))return {status:422,body:{error:'invalid_receipt'}};
+        return { status:200, body:ack };
       }
     }
     const result = execute();
@@ -39,7 +55,7 @@ export function openingReceipt(
  * produced one; a successful no-op review has no recorded study day. */
 type OpeningReceiptRow={
   operation_id:string;request_hash:string;response_json:string|null;created_at:string;
-  card_id:number|null;study_day:string|null;verdict:string|null;counted:number|null;
+  card_id:number|null;study_day:string|null;verdict:string|null;counted:number|null;event_expected_uci:string|null;
 };
 export type OpeningReceiptSummary={
   operation_id:string;kind:'drill_miss'|'review_first_try'|'review_answer';
@@ -51,7 +67,7 @@ export type OpeningReceiptSummary={
 const openingReceiptColumns=`r.operation_id,r.request_hash,
   CASE WHEN length(CAST(r.response_json AS BLOB)) BETWEEN 2 AND 2048 THEN r.response_json ELSE NULL END AS response_json,
   r.created_at,
-  e.card_id,e.study_day,e.verdict,e.counted`;
+  e.card_id,e.study_day,e.verdict,e.counted,e.expected_uci AS event_expected_uci`;
 const openingReceiptJoin=`FROM opening_save_receipts r
   LEFT JOIN opening_practice_events e ON e.user_id=r.user_id AND e.operation_id=r.operation_id
   WHERE r.user_id=?`;
@@ -65,31 +81,28 @@ function projectOpeningReceipt(row:OpeningReceiptRow):OpeningReceiptSummary|null
   if(!/^[a-f0-9]{64}$/.test(row.request_hash)||
     !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(row.operation_id)||
     !validTimestamp||row.response_json===null||
-    (row.study_day!==null&&!/^\d{4}-\d{2}-\d{2}$/.test(row.study_day))||
+    (row.study_day!==null&&!validDay(row.study_day))||
     (row.card_id!==null&&(!Number.isSafeInteger(row.card_id)||row.card_id<=0))||
     (row.counted!==null&&row.counted!==0&&row.counted!==1)||
     (row.card_id===null)!==(row.study_day===null)||
-    (row.verdict===null)!==(row.counted===null))return null;
+    (row.verdict===null)!==(row.counted===null)||(row.card_id===null)!==(row.verdict===null))return null;
   try{
-    const body=JSON.parse(row.response_json) as Record<string,unknown>;
-    if(!body||typeof body!=='object'||Array.isArray(body))return null;
+    const body=parseReceiptBody(row.response_json);
+    if(!body)return null;
     let kind:OpeningReceiptSummary['kind'],result:OpeningReceiptSummary['result'];
-    if(body.ok===true&&Object.keys(body).length===1){
+    if('ok' in body){
       kind='drill_miss';result='queued';
       if(row.verdict!==null&&(row.verdict!=='miss'||row.counted!==0))return null;
-    }else if(body.correct===false&&body.retry===true&&Object.keys(body).length===2){
+    }else if('retry' in body){
       kind='review_first_try';result='wrong_first_try';
       if(row.verdict!==null&&(row.verdict!=='first_miss'||row.counted!==0))return null;
-    }else if(typeof body.correct==='boolean'&&typeof body.expected_san==='string'&&
-      body.expected_san.length>0&&body.expected_san.length<=20&&
-      typeof body.expected_uci==='string'&&/^[a-h][1-8][a-h][1-8][nbrq]?$/.test(body.expected_uci)&&
-      Number.isSafeInteger(body.streak)&&typeof body.learned==='boolean'&&body.retry===undefined){
+    }else{
       kind='review_answer';result=body.correct?'correct':'incorrect';
       if(row.verdict!==null&&
         (!['independent_recall','assisted_recall','miss','reveal'].includes(row.verdict)||
-          row.counted!==1||
+          row.counted!==1||row.event_expected_uci!==body.expected_uci||
           (body.correct!==['independent_recall','assisted_recall'].includes(row.verdict))))return null;
-    }else return null;
+    }
     // Never return response_json: it can contain the expected SAN/UCI. Nor
     // return the hash, submitted line, signed study offer or attempted move.
     return {operation_id:row.operation_id,kind,result,card_id:row.card_id,

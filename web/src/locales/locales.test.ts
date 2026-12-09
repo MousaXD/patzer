@@ -24,6 +24,16 @@ function flatten(tree: Tree, prefix = ''): Record<string, string> {
 
 const placeholders = (s: string) => (s.match(/{{\s*\w+\s*}}/g) ?? []).sort();
 
+describe.each([['de',de],['es',es],['ru',ru],['bg',bg]] as const)('%s report admission recovery labels',(lang,locale)=>{
+  it('localizes busy and restart without exposing backend error details',()=>{
+    for(const key of ['reportBusy','serviceRestarting'] as const){
+      expect(locale.review[key].trim(),lang+':'+key).not.toEqual('');
+      expect(locale.review[key]).not.toEqual(en.review[key]);
+      expect(placeholders(locale.review[key])).toEqual(placeholders(en.review[key]));
+    }
+  });
+});
+
 describe.each([['de',de],['es',es],['ru',ru],['bg',bg]] as const)('%s opening receipt and phase opportunity labels',(lang,locale)=>{
   it('localizes every opening receipt control and the phase denominator with matching placeholders',()=>{
     const english=flatten(en.openings.trainer),translated=flatten(locale.openings.trainer);

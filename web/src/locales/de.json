@@ -587,6 +587,8 @@
     "reanalysisRequired": "Die Engine-Analyse passt nicht mehr zu dieser Partie. Bitte erneut analysieren.",
     "generationCancelled": "Berichterstellung abgebrochen. Du kannst es erneut versuchen.",
     "generationFailed": "Der KI-Bericht konnte nicht erstellt werden. Bitte erneut versuchen.",
+    "reportBusy": "Die Kapazität für Berichte und Trainer ist ausgelastet. Versuche es erneut, wenn die laufenden Aufgaben beendet sind.",
+    "serviceRestarting": "Der Dienst wird neu gestartet. Versuche es nach der Wiederverbindung erneut.",
     "generating": "Bericht wird geschrieben…",
     "runEngine": "Engine-Analyse starten",
     "storedAnalysisUnreadable": "Die gespeicherte Engine-Analyse konnte nicht gelesen werden. Du kannst die Partie weiterhin nachspielen. Starte die Analyse erneut, um den Bericht wiederherzustellen.",

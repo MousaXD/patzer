@@ -186,7 +186,7 @@ try{
   // Reconstruct the previous additive index layout on the offline disposable
   // restored copy, not an existing application database or release image.
   const legacyLayout=new Database(restorePath);
-  try{legacyLayout.exec('DROP INDEX idx_games_owner_end_id');}finally{legacyLayout.close();}
+  try{legacyLayout.exec('DROP INDEX idx_games_owner_end_id; DROP INDEX idx_opening_receipts_recent');}finally{legacyLayout.close();}
   await boot(restorePath);
   const oldSession=await request('/api/auth/me',{headers:{Cookie:cookie}});
   assert.deepEqual(await oldSession.json(),{user:null});
@@ -211,6 +211,7 @@ try{
     assert.equal(restoredLive.prepare('SELECT count(*) AS n FROM opening_save_receipts WHERE user_id=?').get(identity.id).n,1);
     assert.equal(restoredLive.prepare('SELECT count(*) AS n FROM opening_practice_events WHERE user_id=?').get(identity.id).n,1);
     assert.deepEqual(restoredLive.pragma('index_xinfo(idx_games_owner_end_id)').filter(c=>c.key).map(c=>[c.name,c.desc]),[['user_id',0],['end_time',1],['id',1]]);
+    assert.deepEqual(restoredLive.pragma('index_xinfo(idx_opening_receipts_recent)').filter(c=>c.key).map(c=>[c.name,c.desc]),[['user_id',0],['created_at',0]]);
     assert.deepEqual(restoredLive.pragma('foreign_key_check'),[]);
     assert.equal(restoredLive.pragma('integrity_check',{simple:true}),'ok');
   }finally{restoredLive.close();}

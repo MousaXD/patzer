@@ -1,5 +1,5 @@
 import { Hono } from 'hono';
-import { streamSSE } from 'hono/streaming';
+import { ownedSse } from '../ownedSse.js';
 import { db } from '../db.js';
 import { requireAuth } from '../auth/middleware.js';
 import { sessionBelongsTo } from '../auth/sessions.js';
@@ -10,7 +10,6 @@ import { isReviewSourceUnchanged, saveReviewIfFresh, type ReviewCacheSource } fr
 import { checkReviewAnalysisSource, reviewSourceDigest } from '../coach/reviewSource.js';
 import type { AnalysisResult } from '../types.js';
 import { canonicalAnalysis, parseAnalysisPayload } from '../chess/analysisEvidence.js';
-import {applicationDrain} from '../applicationDrain.js';
 
 const router = new Hono();
 router.use('*', requireAuth);
@@ -121,14 +120,11 @@ router.post('/:id/review', async (c) => {
   const cookie=c.get('authenticatedCookie');
   const authorized=()=>!!cookie&&sessionBelongsTo(cookie,user.id);
 
-  return streamSSE(c, async (stream) => {
-    const release=applicationDrain.enter();
-    if(!release)return;
+  return ownedSse.run(c,user.id,async (stream,transportSignal) => {
     const controller = new AbortController();
     const onRequestAbort = () => controller.abort();
-    c.req.raw.signal.addEventListener('abort', onRequestAbort, { once: true });
-    applicationDrain.signal.addEventListener('abort',onRequestAbort,{once:true});
-    stream.onAbort(onRequestAbort);
+    transportSignal.addEventListener('abort',onRequestAbort,{once:true});
+    if(transportSignal.aborted)onRequestAbort();
     let obsolete = false;
     const assertStillCurrent = () => {
       if (controller.signal.aborted) return false;
@@ -180,9 +176,7 @@ router.post('/:id/review', async (c) => {
       }
     } finally {
       clearInterval(watch);
-      c.req.raw.signal.removeEventListener('abort', onRequestAbort);
-      applicationDrain.signal.removeEventListener('abort',onRequestAbort);
-      release();
+      transportSignal.removeEventListener('abort',onRequestAbort);
     }
   });
 });

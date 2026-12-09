@@ -73,6 +73,14 @@ describe('Game Review report stream lifecycle', () => {
     expect(screen.getByText('Write local report')).toBeTruthy();
   });
 
+  it.each([[429,'stream_busy','capacity is busy'],[503,'application_draining','service is restarting']] as const)('keeps a completed report while showing recoverable HTTP %s',async(status,code,message)=>{
+    vi.stubGlobal('fetch',vi.fn().mockResolvedValue(new Response(JSON.stringify({error:code}),{status})));
+    render(<GameReportPanel gameId={3} initial={review}/>);
+    fireEvent.click(screen.getByText('Write local report again'));
+    await waitFor(()=>expect(screen.getByRole('alert').textContent).toContain(message));
+    expect(screen.getByText('A completed chess report')).toBeTruthy();
+    expect((screen.getByText('Write local report again') as HTMLButtonElement).disabled).toBe(false);
+  });
   it('shows a regeneration failure while keeping the previously completed report', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(reply('event: error\ndata: busy\n\n')));
     render(<GameReportPanel gameId={3} initial={review} />);

@@ -1,3 +1,4 @@
+import {applicationDrain} from '../applicationDrain.js';
 import { checkedSearchHistory, type SearchHistory } from './searchHistory.js';
 import { acquireEngineProcess, type EngineProcessLease } from './engineProcessBudget.js';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
@@ -249,8 +250,10 @@ export class StockfishEngine {
     this.controlActive = true;
     // One exit proof for both accounting and quit(). A successful kill()
     // merely dispatched a signal and is not evidence of process termination.
+    const onDrain=()=>{void this.quit().catch(()=>undefined);};
     this.exited = new Promise<void>((resolveExit) => {
       const gone = () => {
+        applicationDrain.signal.removeEventListener('abort',onDrain);
         lease.release();
         if (this.proc === proc) {
           this.proc = null;
@@ -263,6 +266,7 @@ export class StockfishEngine {
       proc.once('close', gone);
       proc.once('error', () => { if (!proc.pid) gone(); });
     });
+    applicationDrain.signal.addEventListener('abort',onDrain,{once:true});
     proc.stdout.setEncoding('utf8');
     proc.stdout.on('data', (chunk: string) => {
       if (this.proc === proc && !this.terminating) this.onData(chunk);
