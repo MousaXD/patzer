@@ -288,6 +288,62 @@ export function recordTacticsCommand(userId:number,command:TacticsCommand,now=ne
   }).immediate();
 }
 
+/** Read only *committed* v2 command receipts. The receipt ledger is inserted
+ * in the same transaction as rating/daily/recall effects. Old tactics_attempts
+ * rows cannot prove an operation ID or verification and are never synthesized
+ * here. Do not return played lines, signed recall offers or request hashes. */
+interface CommittedTacticsRow{
+  operation_id:string;request_hash:string;puzzle_id:string;day:string|null;recall_day:string|null;
+  solved:number;verification:string;result_json:string;created_at:string;
+}
+export interface CommittedTacticsSummary {
+  operation_id:string;puzzle_id:string;mode:'regular'|'daily'|'recall';study_day:string|null;
+  reported_solved:boolean;verification:'canonical_line'|'terminal_mate'|'self_reported';
+  rated:boolean;daily_counted:boolean|null;recall_counted:boolean|null;recorded_at:string;
+}
+const tacticsReceiptColumns='operation_id,request_hash,puzzle_id,day,recall_day,solved,verification,result_json,created_at';
+function receiptSummary(row:CommittedTacticsRow):CommittedTacticsSummary|null{
+  try{
+    const body=JSON.parse(row.result_json) as Record<string,unknown>;
+    if(body?.operation_id!==row.operation_id||typeof body.rated!=='boolean'||
+      !['canonical_line','terminal_mate','self_reported'].includes(row.verification)||
+      !Number.isSafeInteger(row.solved)||(row.solved!==0&&row.solved!==1)||
+      (row.day!==null&&row.recall_day!==null))return null;
+    const mode=row.recall_day!==null?'recall':row.day!==null?'daily':'regular';
+    if(mode==='daily'&&(body.day!==row.day||typeof body.daily_counted!=='boolean'))return null;
+    if(mode==='recall'&&(body.recall_day!==row.recall_day||typeof body.recall_counted!=='boolean'||body.rated!==false))return null;
+    return {
+      operation_id:row.operation_id,puzzle_id:row.puzzle_id,mode,
+      study_day:row.recall_day??row.day,reported_solved:row.solved===1,
+      verification:row.verification as CommittedTacticsSummary['verification'],rated:body.rated,
+      daily_counted:mode==='daily'?body.daily_counted as boolean:null,
+      recall_counted:mode==='recall'?body.recall_counted as boolean:null,
+      recorded_at:row.created_at,
+    };
+  }catch{return null;}
+}
+
+/** A hash match proves that the caller's original command matches the server's
+ * immutable receipt; UUID alone is not enough to clear a browser retry. */
+export function reconcileTacticsReceipt(userId:number,operationId:string,requestHash:string):
+  {state:'confirmed';receipt:CommittedTacticsSummary}|
+  {state:'not_found'|'payload_mismatch'|'unavailable'}{
+  const row=db.prepare(`SELECT ${tacticsReceiptColumns} FROM tactics_practice_receipts WHERE user_id=? AND operation_id=?`)
+    .get(userId,operationId) as CommittedTacticsRow|undefined;
+  if(!row)return {state:'not_found'};
+  if(row.request_hash!==requestHash)return {state:'payload_mismatch'};
+  const receipt=receiptSummary(row);
+  return receipt?{state:'confirmed',receipt}:{state:'unavailable'};
+}
+
+/** Cross-device historical evidence is a bounded authenticated ledger view,
+ * not a re-attempt of commands that the new device does not possess. */
+export function recentTacticsReceipts(userId:number,limit=20):CommittedTacticsSummary[]{
+  const rows=db.prepare(`SELECT ${tacticsReceiptColumns} FROM tactics_practice_receipts WHERE user_id=? ORDER BY rowid DESC LIMIT ?`)
+    .all(userId,Math.min(Math.max(Math.trunc(limit),1),20)) as CommittedTacticsRow[];
+  return rows.map(receiptSummary).filter((x):x is CommittedTacticsSummary=>x!==null);
+}
+
 export interface TacticsStats {
   rating: number;
   provisional: boolean;

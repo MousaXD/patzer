@@ -21,6 +21,7 @@ import { localDay } from '../lib/openingTrainer';
 import { browserStudyTimezone } from '../lib/tactics';
 import { operationId } from '../lib/operationId';
 import { clearDispatchedAttempt, restoreDispatchedAttempts, retainDispatchedAttempt } from '../lib/dispatchedAttemptRecovery';
+import { receiptMatchesCommand, tacticsReceiptHash, type ConfirmedTacticsReceipt } from '../lib/tacticsReceiptReconcile';
 import { invalidateLearningProjections } from '../lib/learningQueries';
 import { Chess } from 'chess.js';
 
@@ -41,6 +42,55 @@ const THEMES = ['mate', 'fork', 'pin', 'discovered', 'sacrifice', 'hanging', 'de
 const STATS_KEY = ['tactics-stats'];
 /** The Home card's query — refreshed once the puzzle of the day is done. */
 const DAILY_KEY = ['tactics-daily'];
+const receiptsUrl=(scope:TacticsScope)=>'/api/tactics/receipts?'+new URLSearchParams({
+  owner_id:String(scope.owner),account_created_at:scope.incarnation,
+});
+
+/** Explicitly requested historical inspection. New devices have no original
+ * command to retry, so they display only these committed, sanitized records. */
+function TacticsReceiptHistory({scope}:{scope:TacticsScope|null}){
+  const {t}=useTranslation();
+  const [state,setState]=useState<'closed'|'loading'|'ready'|'error'>('closed');
+  const [receipts,setReceipts]=useState<ConfirmedTacticsReceipt[]>([]);
+  const reading=useRef(false);
+  const mounted=useRef(false);
+  useEffect(()=>{mounted.current=true;return()=>{mounted.current=false;};},[]);
+  const stillOwner=()=>{const current=useAuth.getState().user;
+    return !!scope&&current?.id===scope.owner&&current.created_at===scope.incarnation;};
+  async function check(){
+    if(reading.current||!scope||!stillOwner())return;
+    reading.current=true;setState('loading');
+    try{
+      const result=await api.get<{receipts:ConfirmedTacticsReceipt[];limit:number}>(receiptsUrl(scope));
+      if(!mounted.current||!stillOwner())return;
+      if(!Array.isArray(result.receipts)||result.receipts.length>20||result.limit!==20||
+        result.receipts.some(row=>typeof row.operation_id!=='string'||typeof row.puzzle_id!=='string'||
+          !['regular','daily','recall'].includes(row.mode)||typeof row.reported_solved!=='boolean'||
+          typeof row.rated!=='boolean'||typeof row.recorded_at!=='string'))throw Error('invalid_receipts');
+      setReceipts(result.receipts);setState('ready');
+    }catch{
+      if(mounted.current&&stillOwner())setState('error');
+    }finally{reading.current=false;}
+  }
+  if(!scope)return null;
+  return <section className="space-y-2 text-xs" aria-label={t('train.puzzles.receiptHistoryRegion',{defaultValue:'Confirmed tactic history'})}>
+    <button type="button" className="btn-secondary min-h-10 text-xs" disabled={state==='loading'} onClick={()=>void check()}>
+      {state==='loading'?t('common.loading',{defaultValue:'Loading…'}):t('train.puzzles.receiptHistoryCheck',{defaultValue:'Check saved attempts (read only)'})}
+    </button>
+    {state==='error'&&<p role="alert" className="text-move-mistake">{t('train.puzzles.receiptHistoryError',{defaultValue:'Saved attempts could not be checked. No attempts were sent or changed.'})}</p>}
+    {state==='ready'&&<div role="region" aria-label={t('train.puzzles.receiptHistoryResults',{defaultValue:'Committed tactic receipts'})} className="card max-w-xl space-y-2 p-3">
+      <p className="font-semibold">{t('train.puzzles.receiptHistoryTitle',{defaultValue:'Most recent committed tactic attempts (up to 20)'})}</p>
+      <p className="text-chesscom-500">{t('train.puzzles.receiptHistoryExplain',{defaultValue:'These are existing server records, not new results. Older or unconfirmed requests may not appear.'})}</p>
+      {receipts.length===0?<p role="status">{t('train.puzzles.receiptHistoryEmpty',{defaultValue:'No committed tactic receipts found in this history window.'})}</p>:
+      <ul className="space-y-1.5">{receipts.map(receipt=><li key={receipt.operation_id} className="rounded border border-chesscom-200 p-2 dark:border-chesscom-700">
+        <span className="font-semibold">{receipt.puzzle_id}</span>{' · '}
+        {receipt.mode}{receipt.study_day?' · '+receipt.study_day:''}{' · '}
+        {receipt.reported_solved?'reported solved':'reported missed'}{' · '}{receipt.verification}
+        {' · '}{receipt.rated?'first rated try':receipt.daily_counted?'daily result recorded':receipt.recall_counted?'recall recorded':'no new credit'}
+      </li>)}</ul>}
+    </div>}
+  </section>;
+}
 
 // 'play': your move; 'wrong': a wrong try, the board went back; 'solved': the
 // line is done; 'shown': "show me" played the rest for you.
@@ -130,9 +180,11 @@ function PendingTacticRecovery({ scope, command, onResolved }: {
   const qc = useQueryClient();
   const [busy,setBusy] = useState(false);
   const [error,setError] = useState('');
+  const [checkState,setCheckState]=useState<'idle'|'checking'|'missing'|'mismatch'|'unavailable'|'error'>('idle');
   const saving = useRef(false);
+  const reading=useRef(false);
   const mounted = useRef(false);
-  const terminal = ['recall_stale','daily_assignment_stale','daily_assignment_changed','operation_conflict'].includes(error);
+  const terminal = checkState==='mismatch'||['recall_stale','daily_assignment_stale','daily_assignment_changed','operation_conflict'].includes(error);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   const shouldBlock = useCallback<BlockerFunction>(({currentLocation,nextLocation}) => {
     if(!busy) return false;
@@ -152,8 +204,37 @@ function PendingTacticRecovery({ scope, command, onResolved }: {
     const current = useAuth.getState().user;
     return current?.id === scope.owner && current.created_at === scope.incarnation;
   };
+  async function checkCommitted(){
+    if(reading.current||saving.current||busy||!stillOwner())return;
+    reading.current=true;setCheckState('checking');
+    try{
+      // Hash locally; never expose a signed recall offer or a private move
+      // payload in the GET URL. This sends only owner, incarnation, UUID, hash.
+      const requestHash=await tacticsReceiptHash(command);
+      if(!mounted.current||!stillOwner())return;
+      const url=receiptsUrl(scope)+'&'+new URLSearchParams({operation_id:command.operation_id,request_hash:requestHash});
+      const found=await api.get<{state:'confirmed';receipt:ConfirmedTacticsReceipt}>(url);
+      if(!mounted.current||!stillOwner())return;
+      if(found?.state!=='confirmed'||!receiptMatchesCommand(found.receipt,command)){
+        setCheckState('error');return;
+      }
+      // This is *only* confirmation of a server-side already committed UUID.
+      // No POST, no new result, no changing the original study day.
+      clearPendingAttempt(scope,command);
+      void qc.invalidateQueries({queryKey:[...STATS_KEY,scope.owner]});
+      void qc.invalidateQueries({queryKey:[...DAILY_KEY,scope.owner]});
+      void invalidateLearningProjections(qc,scope.owner);
+      onResolved(true);
+    }catch(failure){
+      if(!mounted.current||!stillOwner())return;
+      const status=(failure as {status?:unknown}|null)?.status;
+      const reason=failure instanceof Error?failure.message:'';
+      setCheckState(status===404&&reason==='not_found'?'missing':status===409&&reason==='payload_mismatch'?'mismatch':
+        failure instanceof Error&&failure.message==='secure_hash_unavailable'?'unavailable':'error');
+    }finally{reading.current=false;}
+  }
   async function retry() {
-    if (saving.current || !stillOwner()) return;
+    if (saving.current || reading.current || terminal || !stillOwner()) return;
     saving.current = true; setBusy(true); setError('');
     try {
       // Explicit click only. Never invent a fresh id, outcome, offer or day.
@@ -177,7 +258,7 @@ function PendingTacticRecovery({ scope, command, onResolved }: {
     }
   }
   function leaveWithoutConfirmation() {
-    if (busy || !stillOwner()) return;
+    if (busy || reading.current || !stillOwner()) return;
     // An explicit local retry dismissal, not a delete of any server history.
     clearPendingAttempt(scope,command);
     onResolved(false);
@@ -194,11 +275,18 @@ function PendingTacticRecovery({ scope, command, onResolved }: {
       {error && <p role="alert" className="text-xs text-move-mistake">{terminal
         ? t('train.puzzles.restoreStale',{defaultValue:'The server rejected the old assignment ({{reason}}). Do not change its operation ID. Continue to load a current assignment.',reason:error})
         : t('train.puzzles.restoreError',{defaultValue:'The original save is still unconfirmed ({{reason}}). You can retry or deliberately continue without confirmation.',reason:error})}</p>}
+      {checkState==='missing'&&<p role="status" className="text-xs text-chesscom-500">{t('train.puzzles.receiptNotFound',{defaultValue:'No committed receipt exists for that exact operation ID. Nothing was sent. You may deliberately retry the original request or continue without confirmation.'})}</p>}
+      {checkState==='mismatch'&&<p role="alert" className="text-xs text-move-mistake">{t('train.puzzles.receiptMismatch',{defaultValue:'The operation ID exists, but its saved request hash differs. No request was replayed or credited. Do not retry this conflicting command.'})}</p>}
+      {checkState==='unavailable'&&<p role="status" className="text-xs text-chesscom-500">{t('train.puzzles.receiptHashUnavailable',{defaultValue:'Secure receipt comparison is unavailable in this browser. The original retry is still available; no request was sent.'})}</p>}
+      {checkState==='error'&&<p role="alert" className="text-xs text-move-mistake">{t('train.puzzles.receiptCheckFailed',{defaultValue:'Could not verify the committed receipt. Nothing was sent; the original retry is still preserved.'})}</p>}
       <div className="flex flex-wrap gap-2">
-        {!terminal && <button type="button" className="btn-primary min-h-11 text-sm" disabled={busy} onClick={() => void retry()}>
+        <button type="button" className="btn-secondary min-h-11 text-sm" disabled={busy||checkState==='checking'} onClick={()=>void checkCommitted()}>
+          {checkState==='checking'?t('common.loading',{defaultValue:'Loading…'}):t('train.puzzles.receiptCheck',{defaultValue:'Check original server receipt (read only)'})}
+        </button>
+        {!terminal && <button type="button" className="btn-primary min-h-11 text-sm" disabled={busy||checkState==='checking'} onClick={() => void retry()}>
           {busy ? t('train.puzzles.savingAttempt',{defaultValue:'Saving your puzzle result…'}) : t('train.puzzles.retryPrior',{defaultValue:'Retry previous save'})}
         </button>}
-        <button type="button" className="btn-secondary min-h-11 text-sm" disabled={busy} onClick={leaveWithoutConfirmation}>
+        <button type="button" className="btn-secondary min-h-11 text-sm" disabled={busy||checkState==='checking'} onClick={leaveWithoutConfirmation}>
           {t('train.puzzles.continuePrior',{defaultValue:'Continue without confirmation'})}
         </button>
       </div>
@@ -308,13 +396,15 @@ export default function TacticsPuzzles({ daily = false, onLeaveDaily }: { daily?
   // action resolves. A new live dispatch is not a recovered command.
   const recovered = useMemo(() => restorePendingAttempt(recoveryScope),
     [recoveryKey,recoveryGeneration]);
-  if (recovered && recoveryScope) return <PendingTacticRecovery
-    key={recoveryKey+':'+recovered.operation_id} scope={recoveryScope} command={recovered}
-    onResolved={confirmed => {
-      setConfirmedScope(confirmed ? recoveryKey : null);
-      setRecoveryGeneration(n => n+1);
-      setRun(n => n+1); // get current server assignment after historical replay
-    }} />;
+  if (recovered && recoveryScope) return <div className="space-y-3">
+    <PendingTacticRecovery key={recoveryKey+':'+recovered.operation_id} scope={recoveryScope} command={recovered}
+      onResolved={confirmed => {
+        setConfirmedScope(confirmed ? recoveryKey : null);
+        setRecoveryGeneration(n => n+1);
+        setRun(n => n+1); // get current server assignment after historical replay
+      }} />
+    <TacticsReceiptHistory key={recoveryKey} scope={recoveryScope}/>
+  </div>;
   const priorConfirmation = confirmedScope === recoveryKey && (
     <p role="status" className="text-sm text-chesscom-600">
       {t('train.puzzles.previousConfirmed',{defaultValue:'Previous save confirmed. An identical retry does not create a second result.'})}
@@ -333,6 +423,7 @@ export default function TacticsPuzzles({ daily = false, onLeaveDaily }: { daily?
     return (
       <div className="space-y-3">
         {priorConfirmation}
+        <TacticsReceiptHistory key={recoveryKey} scope={recoveryScope}/>
         <div className="card flex flex-wrap items-center justify-between gap-2 p-3">
           <div className="text-sm font-semibold text-chesscom-900 dark:text-chesscom-100">{t('train.puzzles.daily.title')}</div>
           <div className="flex items-center gap-3 text-xs text-chesscom-500">
@@ -361,6 +452,7 @@ export default function TacticsPuzzles({ daily = false, onLeaveDaily }: { daily?
   return (
     <div className="space-y-3">
       {priorConfirmation}
+      <TacticsReceiptHistory key={recoveryKey} scope={recoveryScope}/>
       <div className="flex flex-wrap items-center gap-2"><button type="button" aria-pressed={!recallMode} disabled={attemptBusy} className="btn-secondary" onClick={()=>{setRecallMode(false);setRun(r=>r+1);}}>{t('train.puzzles.newRated',{defaultValue:'New rated puzzles'})}</button><button type="button" aria-pressed={recallMode} disabled={attemptBusy} className="btn-secondary" onClick={()=>{setRecallMode(true);setRun(r=>r+1);}}>{t('train.puzzles.recall',{defaultValue:'Unrated recall'})}</button></div>
       <div className="flex flex-wrap items-center gap-1.5">
         <ThemeChip active={theme === null} disabled={attemptBusy} onClick={() => { setTheme(null); setRun((r) => r + 1); }} label={t('train.puzzles.themes.all')} />

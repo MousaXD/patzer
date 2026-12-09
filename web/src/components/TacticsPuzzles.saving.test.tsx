@@ -4,6 +4,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { createMemoryRouter, Link, RouterProvider, useSearchParams } from 'react-router-dom';
+import {createHash,webcrypto} from 'node:crypto';
 
 const mocks = vi.hoisted(() => ({
   get: vi.fn(), post: vi.fn(), studyDay: '2026-11-12', owner: 17, incarnation: 'fixture-created-at',
@@ -65,9 +66,106 @@ beforeEach(() => {
     throw new Error(`Unexpected API GET: ${url}`);
   });
 });
-afterEach(() => { cleanup(); sessionStorage.clear(); localStorage.clear(); vi.resetAllMocks(); });
+afterEach(() => { cleanup(); sessionStorage.clear(); localStorage.clear(); vi.resetAllMocks(); vi.unstubAllGlobals(); });
 
 describe('Lichess tactic puzzle attempt persistence', () => {
+  it('reads committed historical receipts from another device without a local command or any POST',async()=>{
+    const op='00000000-0000-4000-8000-000000000999';
+    mocks.get.mockImplementation((url:string)=>{
+      if(url==='/api/tactics/stats')return Promise.resolve(stats);
+      if(url.startsWith('/api/tactics/next'))return Promise.resolve({puzzle});
+      if(url.startsWith('/api/tactics/receipts'))return Promise.resolve({limit:20,receipts:[{
+        operation_id:op,puzzle_id:puzzle.id,mode:'daily',study_day:'2026-11-12',
+        reported_solved:false,verification:'self_reported',rated:false,daily_counted:true,
+        recall_counted:null,recorded_at:'2026-11-12 09:00:00',
+      }]});
+      throw Error(`Unexpected request ${url}`);
+    });
+    mount();
+    expect(screen.queryByRole('region',{name:'Committed tactic receipts'})).toBeNull();
+    expect(mocks.post).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button',{name:'Check saved attempts (read only)'}));
+    expect(await screen.findByRole('region',{name:'Committed tactic receipts'})).toBeTruthy();
+    expect(screen.getByText(/reported missed/)).toBeTruthy();
+    expect(screen.getByText(/daily result recorded/)).toBeTruthy();
+    const readUrl=mocks.get.mock.calls.find(([url])=>typeof url==='string'&&url.startsWith('/api/tactics/receipts'))?.[0] as string;
+    expect(readUrl).toContain('owner_id=17');
+    expect(readUrl).toContain('account_created_at=fixture-created-at');
+    expect(readUrl).not.toContain('operation_id'); // no request body on another device
+    expect(mocks.post).not.toHaveBeenCalled();
+  });
+
+  it('checks a durable pending operation by exact SHA-256 before clearing it, with no retry or new credit',async()=>{
+    vi.stubGlobal('crypto',webcrypto);
+    let firstBody:Record<string,unknown>|null=null;
+    mocks.post.mockImplementationOnce((_url,body)=>{
+      firstBody=body;return Promise.reject(new Error('offline'));
+    });
+    mocks.get.mockImplementation((url:string)=>{
+      if(url==='/api/tactics/stats')return Promise.resolve(stats);
+      if(url.startsWith('/api/tactics/next'))return Promise.resolve({puzzle});
+      if(url.startsWith('/api/tactics/receipts')){
+        const params=new URL(url,'https://fixture.test').searchParams;
+        const command=firstBody!;
+        const expectedHash=createHash('sha256').update(JSON.stringify({
+          id:command.id,solved:command.solved,owner_id:command.owner_id,operation_id:command.operation_id,
+        })).digest('hex');
+        expect(params.get('operation_id')).toBe(command.operation_id);
+        expect(params.get('request_hash')).toBe(expectedHash);
+        expect(params.get('owner_id')).toBe('17');
+        expect(params.get('account_created_at')).toBe('fixture-created-at');
+        return Promise.resolve({state:'confirmed',receipt:{
+          operation_id:command.operation_id,puzzle_id:command.id,mode:'regular',study_day:null,
+          reported_solved:command.solved,verification:'self_reported',rated:true,daily_counted:null,
+          recall_counted:null,recorded_at:'2026-11-12 12:00:00',
+        }});
+      }
+      throw Error(`Unexpected request ${url}`);
+    });
+    mount();
+    fireEvent.click(await screen.findByRole('button',{name:'train.puzzles.solution'}));
+    await screen.findByRole('alert');
+    expect(localStorage.length).toBe(1);
+    cleanup();sessionStorage.clear();
+    mount();
+    expect(await screen.findByRole('region',{name:'Previous tactic save'})).toBeTruthy();
+    expect(mocks.post).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole('button',{name:'Check original server receipt (read only)'}));
+    expect(await screen.findByText(/Previous save confirmed/)).toBeTruthy();
+    expect(localStorage.length).toBe(0);
+    expect(mocks.post).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText('-58')).toBeNull();
+  });
+
+  it('preserves pending commands after missing or conflicting read-only lookups without replaying unknown requests',async()=>{
+    vi.stubGlobal('crypto',webcrypto);
+    mocks.post.mockRejectedValueOnce(new Error('offline'));
+    let response=404;
+    mocks.get.mockImplementation((url:string)=>{
+      if(url==='/api/tactics/stats')return Promise.resolve(stats);
+      if(url.startsWith('/api/tactics/next'))return Promise.resolve({puzzle});
+      if(url.startsWith('/api/tactics/receipts'))return Promise.reject(Object.assign(new Error(response===404?'not_found':'payload_mismatch'),{status:response}));
+      throw Error(url);
+    });
+    mount();
+    fireEvent.click(await screen.findByRole('button',{name:'train.puzzles.solution'}));
+    await screen.findByRole('alert');
+    cleanup();sessionStorage.clear();mount();
+    fireEvent.click(screen.getByRole('button',{name:'Check original server receipt (read only)'}));
+    expect(await screen.findByText(/No committed receipt exists/)).toBeTruthy();
+    expect(localStorage.length).toBe(1);
+    expect(mocks.post).toHaveBeenCalledTimes(1);
+    response=409;
+    fireEvent.click(screen.getByRole('button',{name:'Check original server receipt (read only)'}));
+    expect(await screen.findByText(/request hash differs/)).toBeTruthy();
+    expect(screen.queryByRole('button',{name:'Retry previous save'})).toBeNull();
+    expect(mocks.post).toHaveBeenCalledTimes(1);
+    expect(localStorage.length).toBe(1);
+    fireEvent.click(screen.getByRole('button',{name:'Continue without confirmation'}));
+    expect(localStorage.length).toBe(0);
+    expect(mocks.post).toHaveBeenCalledTimes(1);
+  });
+
   it('offers manual same-tab reload recovery for the exact dispatched operation, never auto-submits or awards replay mastery', async () => {
     mocks.post.mockImplementationOnce(() => new Promise(() => {}))
       .mockImplementationOnce((_url, body) => Promise.resolve({

@@ -14,7 +14,7 @@ import { z } from 'zod';
 import { requireAuth } from '../auth/middleware.js';
 import { sessionBelongsTo } from '../auth/sessions.js';
 import { db } from '../db.js';
-import { THEME_FILTERS, dailyDone, dailyPuzzle, dailyStreak, nextPuzzle, nextRecallPuzzle, recordAttempt, statsOf, studyTimezone, recordTacticsCommand,tacticsRecallSummary } from '../chess/tactics.js';
+import { THEME_FILTERS, dailyDone, dailyPuzzle, dailyStreak, nextPuzzle, nextRecallPuzzle, recordAttempt, statsOf, studyTimezone, recordTacticsCommand,tacticsRecallSummary,reconcileTacticsReceipt,recentTacticsReceipts } from '../chess/tactics.js';
 import { studyCalendar,changeStudyCalendar } from '../chess/studyCalendar.js';
 import { dayOf } from '../chess/openingTrainer.js';
 
@@ -83,6 +83,33 @@ router.post('/attempt', async (c) => {
     ...(day ? { streak: dailyStreak(me.id, day) } : {}),
   });
   }).immediate();
+});
+
+// READ-ONLY reconciliation for committed, owner-scoped tactic command
+// receipts. A new device can inspect the last 20 proven commits without
+// knowing their original commands. Only a known UUID + exact request hash can
+// confirm an old local command; a missing/mismatched ID is never replayed.
+const receiptQuery=z.object({
+  owner_id:z.coerce.number().int().positive().safe(),
+  account_created_at:z.string().min(1).max(128),
+  operation_id:z.string().uuid().optional(),
+  request_hash:z.string().regex(/^[a-f0-9]{64}$/).optional(),
+}).strict();
+router.get('/receipts',c=>{
+  c.header('Cache-Control','private, no-store');
+  const parsed=receiptQuery.safeParse(Object.fromEntries(new URL(c.req.url).searchParams));
+  if(!parsed.success)return c.json({error:'invalid_input'},400);
+  const me=c.get('user');
+  const {owner_id,account_created_at,operation_id,request_hash}=parsed.data;
+  if(owner_id!==me.id||account_created_at!==me.created_at)return c.json({error:'account_changed'},409);
+  const cookie=c.get('authenticatedCookie');
+  if(!cookie||!sessionBelongsTo(cookie,me.id))return c.json({error:'unauthorized'},401);
+  if((operation_id===undefined)!==(request_hash===undefined))return c.json({error:'invalid_input'},400);
+  if(operation_id&&request_hash){
+    const outcome=reconcileTacticsReceipt(me.id,operation_id,request_hash);
+    return c.json(outcome,outcome.state==='confirmed'?200:outcome.state==='not_found'?404:outcome.state==='payload_mismatch'?409:422);
+  }
+  return c.json({receipts:recentTacticsReceipts(me.id),limit:20});
 });
 
 router.get('/calendar',c=>{
