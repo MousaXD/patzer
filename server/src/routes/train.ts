@@ -499,10 +499,11 @@ router.post('/check', async (c) => {
         const wantWin = await winFor(want);
         const altWin = await winFor(alt);
         observed={expected_cp:wantWin.cp,alternate_cp:altWin.cp,expected_mate:wantWin.mate,alternate_mate:altWin.mate};
-        // A saturated centipawn estimate cannot establish preservation of
-        // a winning mate search. Abstain rather than giving false credit.
-        if(wantWin.mate!==null&&wantWin.mate>0&&altWin.mate===null)return null;
-        return wantWin.wp - altWin.wp < ALT_MAX_DROP;
+        const withinTolerance=wantWin.wp-altWin.wp<ALT_MAX_DROP;
+        // A clearly inferior estimate is still a negative result. A saturated
+        // estimate within tolerance cannot establish preservation of a mate.
+        if(withinTolerance&&wantWin.mate!==null&&wantWin.mate>0&&altWin.mate===null)return null;
+        return withinTolerance;
       } finally {
         stop?.();
         await engine?.quit();
