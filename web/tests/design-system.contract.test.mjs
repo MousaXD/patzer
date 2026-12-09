@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, existsSync, statSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
+import { runInNewContext } from 'node:vm';
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const read = path => readFileSync(repo + '/' + path, 'utf8');
@@ -53,12 +54,35 @@ test('local fonts, license notices, and no system font stacks', () => {
   assert.match(tw, /Patzer Mono/);
 });
 
-test('early light bootstrap, persistent explicit legacy auto and meta sync', () => {
+test('early system bootstrap, persistent explicit choices and meta sync', () => {
   assert.ok(html.indexOf('/theme-init.js') >= 0 && html.indexOf('/theme-init.js') < html.indexOf('/src/main.tsx'));
-  assert.match(boot, /var choice = 'light'/);
-  assert.match(boot, /stored === 'auto'/);
-  assert.match(boot, /prefers-color-scheme: dark/);
-  assert.match(boot, /document\.documentElement\.classList\.toggle\('dark'/);
+  // Exercise the actual synchronous script, including anonymous/private mode
+  // and invalid legacy cache values. Every output must agree before React loads.
+  for (const osDark of [false,true]) {
+    for (const stored of [null,'auto','light','dark','invalid','storage-unavailable']) {
+      let dark, metaColor;
+      const element = {dataset:{},style:{},classList:{toggle(name,value){assert.equal(name,'dark');dark=value;}}};
+      runInNewContext(boot,{
+        window:{localStorage:{getItem(key){
+          assert.equal(key,'patzer-site-theme');
+          if (stored==='storage-unavailable') throw new Error('storage denied');
+          return stored;
+        }},matchMedia(query){assert.equal(query,'(prefers-color-scheme: dark)');return {matches:osDark};}},
+        document:{documentElement:element,querySelector(selector){
+          assert.equal(selector,'meta[name="theme-color"]');
+          return {setAttribute(name,value){assert.equal(name,'content');metaColor=value;}};
+        }},
+      });
+      const expected = stored==='dark' || (stored!=='light' && osDark);
+      const theme = expected ? 'dark' : 'light';
+      const color = expected ? '#171a1c' : '#ffffff';
+      assert.equal(dark,expected,`OS dark=${osDark} stored=${stored}`);
+      assert.equal(element.dataset.theme,theme);
+      assert.equal(element.style.colorScheme,theme);
+      assert.equal(element.style.backgroundColor,color);
+      assert.equal(metaColor,color);
+    }
+  }
   const app = read('web/src/App.tsx');
   assert.match(app, /user\?\.profile\?\.site_theme/);
   assert.match(app, /patzer-site-theme/);

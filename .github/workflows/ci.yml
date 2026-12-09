@@ -55,6 +55,7 @@ jobs:
           node --version
           node -p 'JSON.stringify({abi:process.versions.modules,arch:process.arch})'
           node scripts/test-review-migration.mjs
+          node --test scripts/database-snapshot.test.mjs
           node scripts/marathon-compiled-runtime.mjs
 
   # Regression suites against a real server: two WebSocket clients through a
@@ -63,7 +64,9 @@ jobs:
   # can't — a board that renders but ignores clicks has shipped twice. Every
   # PR must pass them.
   regression:
-    runs-on: ubuntu-latest
+    # Keep the browser host on the supported LTS for the pinned Playwright.
+    # ubuntu-latest moved to 26.04, which 1.56.1 cannot install Chromium on.
+    runs-on: ubuntu-24.04
     name: Regression (e2e + browser)
     timeout-minutes: 20
     steps:
