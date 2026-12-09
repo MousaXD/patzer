@@ -52,6 +52,7 @@ jobs:
           node --version
           node -p 'JSON.stringify({abi:process.versions.modules,arch:process.arch})'
           node scripts/test-review-migration.mjs
+          node scripts/marathon-compiled-runtime.mjs
 
   regression:
     if: ${{ vars.PATZER_DOCKER_PUBLISH == 'true' && vars.PATZER_DOCKER_IMAGE != '' }}

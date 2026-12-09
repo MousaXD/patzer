@@ -73,6 +73,7 @@ for(const [name,body] of [['CI',ci],['release',verify],['Docker Hub',hubVerify],
   assert.match(body,/node-version: '22'/,name+' must build with Node22');
   assert(buildAt>=0&&runtimeAt>buildAt&&prodAt>runtimeAt,name+' must build before production-only runtime install');
   assert(body.indexOf('node scripts/test-review-migration.mjs',prodAt)>prodAt,name+' must execute compiled migrations on the selected runtime');
+  assert(body.indexOf('node scripts/marathon-compiled-runtime.mjs',prodAt)>prodAt,name+' must boot the compiled application on the selected production runtime');
 }
 assert.match(dockerfile,/FROM node:22-bookworm-slim AS builder/);
 assert.match(dockerfile,/FROM node:20-bookworm-slim AS prod-deps/);

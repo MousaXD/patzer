@@ -43,6 +43,7 @@ jobs:
           node --version
           node -p 'JSON.stringify({abi:process.versions.modules,arch:process.arch})'
           node scripts/test-review-migration.mjs
+          node scripts/marathon-compiled-runtime.mjs
 
   # The tag must satisfy the same non-deploy local engine, browser, migration,
   # and transport prerequisites as ordinary CI before any image is published.

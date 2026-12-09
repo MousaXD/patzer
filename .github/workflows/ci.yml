@@ -55,6 +55,7 @@ jobs:
           node --version
           node -p 'JSON.stringify({abi:process.versions.modules,arch:process.arch})'
           node scripts/test-review-migration.mjs
+          node scripts/marathon-compiled-runtime.mjs
 
   # Regression suites against a real server: two WebSocket clients through a
   # full PvP game, reconnect/resume after a dropped socket, and the same two

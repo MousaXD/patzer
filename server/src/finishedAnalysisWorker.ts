@@ -44,7 +44,11 @@ async function sweep(){
       if(e instanceof Error&&e.message==='engine_busy')deferDurableAnalysis(db,claim.kind,job.id,job.token);
       else if(claim.kind==='auto')failAutoAnalysis(db,claim.job);
       else failFinishedAnalysis(db,claim.job);
-      console.warn('[durable-analysis]',claim.kind,job.id,e instanceof Error?e.message:e);
+      // Error payloads may contain private source text, provider details or
+      // local paths. Preserve a fixed category without echoing the exception.
+      const reason=e instanceof Error&&e.message==='engine_busy'?'engine_busy':
+        e instanceof Error&&e.message==='analysis_source_changed'?'analysis_source_changed':'analysis_failed';
+      console.warn(`[durable-analysis] job_failed kind=${claim.kind} reason=${reason}`);
     }finally{clearInterval(heartbeat);}
   }
   if(saved.size)kickAutoReview();
@@ -52,8 +56,8 @@ async function sweep(){
 }
 export function kickFinishedAnalysis():Promise<Set<number>>{
   if(!running){
-    running=sweep().catch(e=>{
-      console.error('[durable-analysis]',e);
+    running=sweep().catch(()=>{
+      console.error('[durable-analysis] sweep_failed');
       return new Set<number>();
     }).finally(()=>{running=null;});
   }

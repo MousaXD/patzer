@@ -9,6 +9,8 @@ on:
       - 'web/**'
       - 'integrations/mcp/**'
       - 'scripts/test-review-migration.mjs'
+      - 'scripts/marathon-compiled-runtime.mjs'
+      - 'scripts/recalculate-accuracy.mjs'
       - 'scripts/rehearse-review-migration.mjs'
 permissions:
   contents: read
@@ -76,3 +78,5 @@ jobs:
           JS
       - name: Synthetic migration and rollback
         run: node scripts/test-review-migration.mjs
+      - name: Compiled server boot and application privacy
+        run: node scripts/marathon-compiled-runtime.mjs
