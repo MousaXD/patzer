@@ -115,12 +115,12 @@ await move(A, 'e2', 'e4', orientA);
 // The board can move up after the connection banner disappears without
 // resizing. Test a real first click at the newly displayed square position,
 // and fail here rather than timing out later on a disabled Takeback button.
-const bobSeesE4 = await B.locator('text=e4').first().waitFor({ state: 'visible', timeout: 10000 })
+const bobSeesE4 = await B.locator('[data-ply="1"]').filter({ hasText: /^e4$/ }).first().waitFor({ state: 'visible', timeout: 10000 })
   .then(() => true).catch(() => false);
 ok(bobSeesE4, 'Alice\'s 1.e4 appeared on Bob\'s board (the relay that was broken before 7.10)');
 if (!bobSeesE4) throw new Error('Opening e2-e4 was not delivered. Check Chessground input bounds before testing takebacks.');
 await move(B, 'e7', 'e5', orientB);
-const aliceSeesE5 = await A.locator('text=e5').first().waitFor({ state: 'visible', timeout: 10000 })
+const aliceSeesE5 = await A.locator('[data-ply="2"]').filter({ hasText: /^e5$/ }).first().waitFor({ state: 'visible', timeout: 10000 })
   .then(() => true).catch(() => false);
 ok(aliceSeesE5, 'Bob\'s 1...e5 came back to Alice');
 if (!aliceSeesE5) throw new Error('Black\'s e7-e5 was not delivered. Stopping before draw/takeback checks.');
@@ -129,6 +129,13 @@ await B.waitForTimeout(800);
 await move(B, 'b8', 'c6', orientB);
 await A.waitForTimeout(800);
 
+// Use the existing move-history cells, never page-wide SAN text: the
+// keyboard help deliberately contains example moves.
+const history = (page: Page) => page.locator('[data-ply]:visible').allTextContents();
+const sameHistory = async (expected: string[]) =>
+  JSON.stringify(await history(A)) === JSON.stringify(expected) &&
+  JSON.stringify(await history(B)) === JSON.stringify(expected);
+ok(await sameHistory(['e4', 'e5', 'Nf3', 'Nc6']), 'both clients show the four actual history plies before takeback');
 await A.screenshot({ path: `${SHOTS}/pvp-alice-board.png` });
 
 // --- draw offer, declined -------------------------------------------------
@@ -149,16 +156,17 @@ const bobSeesTakeback = await B.getByText(/asks to take back/i).first().isVisibl
 ok(bobSeesTakeback, 'Bob sees the takeback request');
 await B.getByRole('button', { name: /accept/i }).first().click();
 await A.waitForTimeout(1500); await B.waitForTimeout(500);
-const aliceMoves = (await A.locator('text=Nf3').count()) === 0;
-ok(aliceMoves, 'after the takeback Nf3 is gone from Alice\'s move list');
-const bobMoves = (await B.locator('text=Nf3').count()) === 0;
-ok(bobMoves, 'and from Bob\'s — both boards agree');
+ok(await sameHistory(['e4', 'e5']), 'accepted takeback removes exactly Nf3 and Nc6 on both clients');
 await A.screenshot({ path: `${SHOTS}/pvp-alice-after-takeback.png` });
 
-// re-play the move that was taken back
-await move(A, 'g1', 'f3', orientA);
-await B.waitForTimeout(800);
-ok((await B.locator('text=Nf3').count()) > 0, 'play resumes normally after a takeback');
+// Re-play the move via the accessible keyboard input and verify the same
+// authoritative history on both clients, not the example text in the form.
+const keyboard = A.getByLabel('Play a move with your keyboard', { exact: true });
+await keyboard.fill('Nf3');
+await keyboard.press('Enter');
+await B.locator('[data-ply="3"]').filter({ hasText: /^Nf3$/ }).first()
+  .waitFor({ state: 'visible', timeout: 10000 });
+ok(await sameHistory(['e4', 'e5', 'Nf3']), 'keyboard replay after takeback reaches both actual move histories');
 
 // --- draw by agreement ----------------------------------------------------
 await B.getByRole('button', { name: /offer draw/i }).first().click();
