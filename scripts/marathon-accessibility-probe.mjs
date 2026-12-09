@@ -334,6 +334,34 @@ try{
   assert.deepEqual(db.prepare('SELECT day,solved FROM tactics_daily_completions WHERE user_id=?').get(user.id),savedDaily);
   await page.unroute(attemptUrl);
   observe('daily-practice-receipt',{actualSession:true,actualHint:true,retainedDaily:true,separateRated:true,timezone:pinned.timezone,actualLostAck:true,documentReload:true,noAutomaticResubmit:true,exactReplay:true,immutableReceipt:true,keyboardRetry:true});
+  // Bounded real-REST check of the production router across the library's
+  // 200-card window boundary. These are unfinished synthetic imports only.
+  const insertLibrary=db.prepare("INSERT INTO games(user_id,source,pgn,white,black,user_color,end_time) VALUES(?,'imported','1. e4 e5 *',?,'Fixture','white',?)");
+  const existing=Number(db.prepare('SELECT count(*) AS n FROM games WHERE user_id=?').get(user.id).n);
+  assert(existing<240);
+  db.transaction(()=>{for(let i=existing;i<240;i++)insertLibrary.run(user.id,'Window fixture '+i,new Date(Date.UTC(2025,0,1)+i*1000).toISOString());})();
+  const expectedLibrary=db.prepare('SELECT id FROM games WHERE user_id=? ORDER BY COALESCE(end_time,created_at) DESC,id DESC').all(user.id).map(r=>r.id);
+  const listResponse=r=>new URL(r.url()).pathname==='/api/games'&&new URL(r.url()).searchParams.get('limit')==='40';
+  const initialLibrary=page.waitForResponse(listResponse);
+  const loadedIds=[];
+  const acceptLibrary=async r=>{assert.equal(r.status(),200);const json=await r.json();assert.equal(json.total,240);loadedIds.push(...json.games.map(g=>g.id));};
+  await page.goto(base+'/review');await acceptLibrary(await initialLibrary);
+  await page.getByText('40 of 240 games',{exact:true}).waitFor();
+  for(let n=80;n<=240;n+=40){const response=page.waitForResponse(listResponse);await page.getByRole('button',{name:'Load more games',exact:true}).click();await acceptLibrary(await response);await page.getByText(n+' of 240 games',{exact:true}).waitFor();}
+  assert.equal(new Set(loadedIds).size,240);
+  assert.deepEqual(loadedIds.slice().sort((a,b)=>a-b),expectedLibrary.slice().sort((a,b)=>a-b));
+  const groups=page.getByRole('group',{name:'Loaded game groups',exact:true});
+  const cards=()=>page.locator('main a[href^="/review/"]').evaluateAll(nodes=>nodes.map(n=>n.getAttribute('href')).filter(h=>/^\/review\/\d+$/.test(h)).map(h=>Number(h.split('/').at(-1))));
+  await groups.getByText('Showing loaded games 201–240',{exact:true}).waitFor();assert.deepEqual(await cards(),loadedIds.slice(200));
+  let extra=0;const countLibrary=r=>{if(new URL(r.url()).pathname==='/api/games')extra++;};page.on('request',countLibrary);
+  await groups.getByRole('button',{name:'Previous loaded games',exact:true}).press('Enter');
+  await groups.getByText('Showing loaded games 1–200',{exact:true}).waitFor();assert.deepEqual(await cards(),loadedIds.slice(0,200));
+  await page.waitForFunction(id=>document.activeElement?.getAttribute('href')==='/review/'+id,loadedIds[0]);
+  await groups.getByRole('button',{name:'Next loaded games',exact:true}).press('Enter');
+  await groups.getByText('Showing loaded games 201–240',{exact:true}).waitFor();assert.deepEqual(await cards(),loadedIds.slice(200));
+  await page.waitForFunction(id=>document.activeElement?.getAttribute('href')==='/review/'+id,loadedIds[200]);
+  page.off('request',countLibrary);assert.equal(extra,0);
+  observe('library-real-transition',{actualSession:true,actualRest:true,loaded:240,groups:[200,40],uniqueIds:true,keyboardFocus:true,extraRequests:0});
   console.log(JSON.stringify({status:'COMPLETE',observations,scope:'selected keyboard/ARIA contracts only; no assistive-technology or WCAG certification'}));
 }catch(e){console.error(e);exit=1;}
 finally{await browser?.close();rmSync(dir,{recursive:true,force:true});process.exit(exit);}

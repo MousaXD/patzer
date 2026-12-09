@@ -56,9 +56,11 @@ function makeGame(id: number) {
 
 function mount(initial = '/review') {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  // Keep the DOM harness deterministic under Router 7. The built-app browser
+  // probe separately exercises the production router with transitions enabled.
   const view = () => (
     <QueryClientProvider client={queryClient}>
-      <MemoryRouter initialEntries={[initial]}>
+      <MemoryRouter initialEntries={[initial]} useTransitions={false}>
         <Routes>
           <Route path="/review" element={<Review />} />
           <Route path="/review/:id" element={<div>Game detail</div>} />

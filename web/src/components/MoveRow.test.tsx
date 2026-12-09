@@ -8,6 +8,8 @@ vi.mock('react-i18next', () => ({
 
 import MoveRow from './MoveRow';
 import { MOVE_ICON_SOURCES } from './ClassificationIcon';
+const srcAttribute = (url: string) => 'src="' + url.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/'/g, '&#x27;').replace(/</g, '&lt;').replace(/>/g, '&gt;') + '"';
+
 
 function render(current: number, highlight?: Set<number>) {
   return renderToStaticMarkup(createElement(MoveRow, {
@@ -40,7 +42,7 @@ describe('review move row', () => {
     expect(html).toContain('aria-current="step"');
     expect((html.match(/<svg/g) ?? []).length).toBe(1);
     expect((html.match(/<img/g) ?? []).length).toBe(1);
-    expect(html).toContain(MOVE_ICON_SOURCES.mistake);
+    expect(html).toContain(srcAttribute(MOVE_ICON_SOURCES.mistake));
     expect(html).toContain('aria-hidden="true"');
     expect(html).toContain('bg-gold-50');
     expect(html).not.toContain('font-family');
