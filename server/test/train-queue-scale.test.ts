@@ -90,6 +90,25 @@ describe('exact queue traversal and source-versioned summary reuse',()=>{
     const firstMs=performance.now()-cold, warm=performance.now();
     expect(await next(exhausted)).toMatchObject({due:3,puzzle:null,awaiting_analysis:1});
     const warmMs=performance.now()-warm;
+    if(process.env.PATZER_TEST_TRAIN_SCALE_SUSTAINED==='1'){
+      // Opt-in regression envelope for this controlled local fixture, not a
+      // service SLA. Exercise both due selection and exhausted traversal.
+      const samples:number[]=[];
+      const rssStart=process.memoryUsage().rss;
+      for(let i=0;i<10;i++){
+        expect(await next()).toMatchObject({due:3,puzzle:{game_id:base+1,review:true}});
+        const started=performance.now();
+        expect(await next(exhausted)).toMatchObject({due:3,puzzle:null,awaiting_analysis:1});
+        samples.push(performance.now()-started);
+      }
+      samples.sort((a,b)=>a-b);
+      const p95=samples[Math.ceil(samples.length*.95)-1]!;
+      const maxRss=process.resourceUsage().maxRSS;
+      const p95Budget=size===10000?6000:1500;
+      expect(p95).toBeLessThan(p95Budget);
+      expect(maxRss).toBeLessThan(768*1024);
+      console.log(JSON.stringify({sustained_games:size,samples:samples.length,p50_ms:Math.round(samples[4]!),p95_ms:Math.round(p95),p95_budget_ms:p95Budget,rss_start_bytes:rssStart,rss_end_bytes:process.memoryUsage().rss,node_peak_rss_kib:maxRss,oracle:'PASS'}));
+    }
     if(process.env.PATZER_TEST_TRAIN_SCALE_COMPARE_INDEX==='1'){
       // Disposable fixture only. Compare the same exact committed population,
       // same warm summary cache and same request with/without the new index.
