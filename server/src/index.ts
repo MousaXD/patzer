@@ -131,6 +131,7 @@ app.route('/api/learn', learnRoutes);
 import { existsSync, statSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { resolve, extname, join, sep } from 'node:path';
+import { loadImmutableBuildAssets,staticCacheControl } from './staticAssetPolicy.js';
 const WEB_DIST = resolve(config.projectRoot, 'web', 'dist');
 const MIME: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -148,6 +149,7 @@ const MIME: Record<string, string> = {
 };
 
 if (existsSync(WEB_DIST)) {
+  const immutableAssets=loadImmutableBuildAssets(WEB_DIST);
   const webDistPrefix = WEB_DIST.endsWith(sep) ? WEB_DIST : `${WEB_DIST}${sep}`;
   app.get('*', async (c) => {
     const url = new URL(c.req.url);
@@ -161,7 +163,7 @@ if (existsSync(WEB_DIST)) {
     const ext = extname(path);
     const mime = MIME[ext] ?? 'application/octet-stream';
     const body = await readFile(abs);
-    return c.body(body, 200, { 'Content-Type': mime });
+    return c.body(body, 200, { 'Content-Type': mime,'Cache-Control':staticCacheControl(path,immutableAssets) });
   });
 }
 

@@ -58,13 +58,14 @@ export default function ExplorerPanel({ fen, onPreview }: { fen: string; onPrevi
   useEffect(() => {
     if (!enabled || !fen) return;
     let cancelled = false;
+    const controller=new AbortController();
     setLoading(true);
     const handle = window.setTimeout(() => {
-      api.get<ExplorerResponse>(`/api/openings/explorer?fen=${encodeURIComponent(fen)}`)
+      api.get<ExplorerResponse>(`/api/openings/explorer?fen=${encodeURIComponent(fen)}`,{signal:controller.signal})
         .then((r) => { if (!cancelled) { setSnapshot({ fen, value: r }); setLoading(false); } })
         .catch(() => { if (!cancelled) { setSnapshot({ fen, value: { available: false } }); setLoading(false); } });
     }, 300);
-    return () => { cancelled = true; window.clearTimeout(handle); };
+    return () => { cancelled = true; controller.abort(); window.clearTimeout(handle); };
   }, [enabled, fen]);
 
   const total = data?.total ?? 0;
@@ -79,12 +80,12 @@ export default function ExplorerPanel({ fen, onPreview }: { fen: string; onPrevi
         {enabled && (
           <>
           {loading && !data && (
-            <div className="flex items-center gap-2 py-1 text-chesscom-500">
+            <div role="status" className="flex items-center gap-2 py-1 text-chesscom-500">
               <Loader2 className="h-3.5 w-3.5 animate-spin" /> {t('review.linesFetching', { defaultValue: 'fetching…' })}
             </div>
           )}
           {data && !data.available && (
-            <div className="py-1 text-chesscom-400">{t('explorer.unavailable', { defaultValue: 'Lichess master database unreachable right now.' })}</div>
+            <div role="status" className="py-1 text-chesscom-400">{t('explorer.unavailable', { defaultValue: 'Master-game statistics are temporarily unavailable.' })}</div>
           )}
           {data?.available && total === 0 && (
             <div className="py-1 text-chesscom-400">{t('explorer.noGames', { defaultValue: 'No master games from this position.' })}</div>

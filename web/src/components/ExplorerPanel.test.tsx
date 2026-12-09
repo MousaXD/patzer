@@ -35,6 +35,24 @@ describe('Game Review master explorer', () => {
     view.unmount();
   });
 
+  it('aborts obsolete in-flight lookups on position changes and panel closure',async()=>{
+    vi.useFakeTimers();
+    vi.mocked(api.get).mockImplementation(()=>new Promise(()=>{}));
+    const view=render(<ExplorerPanel fen="position-one"/>);
+    const toggle=screen.getByRole('button',{name:'Master games'});
+    fireEvent.click(toggle);
+    await act(async()=>{await vi.advanceTimersByTimeAsync(310);});
+    const first=vi.mocked(api.get).mock.calls[0]?.[1]?.signal;
+    expect(first?.aborted).toBe(false);
+    view.rerender(<ExplorerPanel fen="position-two"/>);
+    expect(first?.aborted).toBe(true);
+    await act(async()=>{await vi.advanceTimersByTimeAsync(310);});
+    const second=vi.mocked(api.get).mock.calls[1]?.[1]?.signal;
+    expect(second?.aborted).toBe(false);
+    fireEvent.click(toggle);expect(second?.aborted).toBe(true);
+    view.unmount();
+  });
+
   it('clears board-preview arrows when closing the panel', () => {
     const onPreview = vi.fn();
     render(<ExplorerPanel fen="starting-fen" onPreview={onPreview} />);

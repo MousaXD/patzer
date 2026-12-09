@@ -208,7 +208,7 @@ router.get('/tree', (c) => {
 router.get('/explorer', async (c) => {
   const fen = c.req.query('fen') ?? '';
   if (fen.length < 10 || fen.length > 120) return c.json({ error: 'invalid_fen' }, 400);
-  const result = await masterStats(fen);
+  const result = await masterStats(fen,fetch,c.req.raw.signal);
   if (!result.ok) {
     if (result.reason === 'invalid_fen') return c.json({ error: 'invalid_fen' }, 400);
     return c.json({ available: false, cached: result.cached });
