@@ -12,6 +12,13 @@ on:
       - 'scripts/marathon-compiled-runtime.mjs'
       - 'scripts/recalculate-accuracy.mjs'
       - 'scripts/rehearse-review-migration.mjs'
+      - 'Dockerfile'
+      - '.dockerignore'
+      - 'docker-compose*.yml'
+      - 'scripts/check-compose-contract.mjs'
+      - 'scripts/check-docker-image.sh'
+      - 'scripts/docker-runtime-probe.mjs'
+      - 'scripts/check-release-contract.mjs'
 permissions:
   contents: read
 concurrency:
@@ -80,3 +87,43 @@ jobs:
         run: node scripts/test-review-migration.mjs
       - name: Compiled server boot and application privacy
         run: node scripts/marathon-compiled-runtime.mjs
+
+  # Non-publishing isolated runner checks for both release architectures.
+  # Each job loads one locally built image; neither registry nor deployment
+  # credentials are needed. This does not certify a separately rebuilt image.
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        platform: [linux/amd64, linux/arm64]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify exact checked-out revision
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Verify offline Compose contract
+        run: node scripts/check-compose-contract.mjs
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: Build candidate without publication
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          push: false
+          load: true
+          tags: patzer:marathon-ci
+          labels: org.opencontainers.image.revision=${{ github.sha }}
+      - name: Verify candidate identity and platform
+        run: |
+          image="$(docker image inspect --format '{{.Id}}' patzer:marathon-ci)"
+          test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")" = "$GITHUB_SHA"
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")" = "${{ matrix.platform }}"
+          bash scripts/check-docker-image.sh "$image"

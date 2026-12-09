@@ -140,5 +140,10 @@ jobs:
 
       # Exercise the exact locally built image; no published port or network.
       # A replacement container must retain the fresh fixture's original session.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Verify offline Compose contract
+        run: node scripts/check-compose-contract.mjs
       - name: Fresh and reused-volume image smoke
         run: bash scripts/check-docker-image.sh "$(docker image inspect --format '{{.Id}}' patzer:ci)"

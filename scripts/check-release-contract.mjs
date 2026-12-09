@@ -93,3 +93,24 @@ assert.match(imageProbe,/--volumes-from "\$first"/);
 assert.match(imageProbe,/node --input-type=module - fresh/);
 assert.match(imageProbe,/node --input-type=module - reused/);
 console.log('PASS: non-publishing CI image identity and disposable-volume smoke contract');
+
+// The local-only Marathon branch must have an actual non-publishing image
+// gate, not rely on the main-branch CI trigger. These are static assertions;
+// only future successful runner executions are image compatibility evidence.
+const marathonImage=marathon.split(/^  image:\n/m)[1];
+assert(marathonImage,'Marathon image job missing');
+assert.match(marathon,/branches: \[marathon\/audits-20261208\]/);
+for(const path of ['Dockerfile','.dockerignore','docker-compose*.yml','scripts/check-compose-contract.mjs','scripts/check-docker-image.sh','scripts/docker-runtime-probe.mjs'])
+  assert(marathon.includes("'"+path+"'"),'Marathon image changes must trigger verification: '+path);
+assert.match(marathonImage,/platform: \[linux\/amd64, linux\/arm64\]/);
+assert.match(marathonImage,/max-parallel: 1/);
+assert.match(marathonImage,/git rev-parse HEAD\)" = "\$GITHUB_SHA"/);
+assert.match(marathonImage,/persist-credentials: false/);
+assert.match(marathonImage,/push: false/);
+assert.match(marathonImage,/load: true/);
+assert.match(marathonImage,/node scripts\/check-compose-contract\.mjs/);
+assert.match(marathonImage,/org\.opencontainers\.image\.revision=\$\{\{ github\.sha \}\}/);
+assert.match(marathonImage,/\.Os\}\}\/\{\{\.Architecture/);
+assert.match(marathonImage,/bash scripts\/check-docker-image\.sh "\$image"/);
+assert.doesNotMatch(marathonImage,/push: true|docker\/login-action|secrets\./);
+console.log('PASS: exact-branch non-publishing amd64/arm64 candidate image contract');
