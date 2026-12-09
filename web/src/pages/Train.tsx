@@ -15,6 +15,7 @@ import BetaBadge from '../components/BetaBadge';
 import TacticsPuzzles from '../components/TacticsPuzzles';
 import ChessBoard from '../components/ChessBoard';
 import KeyboardChessMove from '../components/KeyboardChessMove';
+import BackgroundAnalysisJobs from '../components/BackgroundAnalysisJobs';
 import { api } from '../api';
 import { useAuth } from '../state/auth';
 import { localDay } from '../lib/openingTrainer';
@@ -80,6 +81,7 @@ export default function Train() {
           </footer>
         </>
       )}]} />
+      <BackgroundAnalysisJobs />
     </div>
   );
 }

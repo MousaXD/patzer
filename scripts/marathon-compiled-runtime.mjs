@@ -106,6 +106,16 @@ try{
   // a Secure cookie over a real TLS proxy.
   const me=await request('/api/auth/me',{headers:{Cookie:cookie}});
   assert.equal(me.status,200);const identity=(await me.json()).user;assert.equal(identity.username,username);
+  const readiness=await request('/api/ready');
+  const readinessBody=await readiness.json();
+  assert.equal(readinessBody.database,true);assert.equal(readinessBody.schema_revision,1);
+  assert.equal(readiness.status,readinessBody.local_engine_executable?200:503);
+  if(process.env.PATZER_TEST_STOCKFISH)assert.equal(readinessBody.ok,true);
+  assert.equal((await request('/api/admin/operations')).status,401);
+  const operations=await request('/api/admin/operations',{headers:{Cookie:cookie}});
+  assert.equal(operations.status,200);assert.equal(operations.headers.get('cache-control'),'private, no-store');
+  const observed=await operations.json();assert.equal(observed.scope,'process');assert.equal(observed.analysis.limit,2);
+  assert.equal(observed.shared.state,'disabled');
   const games=await request('/api/games?q='+encodeURIComponent(query),{headers:{Cookie:cookie}});
   assert.equal(games.status,200);assert.deepEqual((await games.json()).games,[]);
   const csrf=await request('/api/auth/logout',{method:'POST',headers:{Cookie:cookie}});

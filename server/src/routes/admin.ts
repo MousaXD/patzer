@@ -9,6 +9,9 @@ import { hashPassword } from '../auth/passwords.js';
 import { connectionHint } from '../coach/connectionHint.js';
 import { testConnection, testModel, llmUrl, llmStats, llmProvider, deepseekApiKey, clearVerifiedModels, type LlmProvider } from '../coach/llm.js';
 import { StockfishEngine } from '../chess/stockfish.js';
+import { ownerAnalysisAdmission } from '../chess/analysisAgentWork.js';
+import { engineProcessBudgetSnapshot,runOwnerAnalysis } from '../chess/engineProcessBudget.js';
+import { sharedBudgetSnapshot } from '../chess/sharedEngineBudget.js';
 import { isMailerConfigured, sendMail, verifyConnection, welcomeTemplate } from '../email/mailer.js';
 import {
   signupMode,
@@ -26,6 +29,14 @@ import type { Profile, Role } from '../types.js';
 
 const router = new Hono();
 router.use('*', requireAdmin);
+
+// Aggregate operational observations, never owner IDs, FENs, paths or tokens.
+router.get('/operations', (c) => {
+  c.header('Cache-Control','private, no-store');
+  try{return c.json({scope:'process',analysis:ownerAnalysisAdmission.snapshot(),
+    native:engineProcessBudgetSnapshot(),shared:sharedBudgetSnapshot()});}
+  catch{return c.json({error:'operations_unavailable'},503);}
+});
 
 // ---- Users ----
 
@@ -451,7 +462,8 @@ router.post('/test/stockfish', async (c) => {
   const path = (body && typeof body === 'object' && 'path' in body && typeof body.path === 'string' && body.path)
     ? body.path
     : undefined;
-  return c.json(await StockfishEngine.test(path));
+  try{return c.json(await runOwnerAnalysis(db.name,c.get('user').id,()=>StockfishEngine.test(path),c.req.raw.signal));}
+  catch{return c.json({ok:false,error:'engine_unavailable'},429);}
 });
 
 export default router;

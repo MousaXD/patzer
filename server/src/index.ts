@@ -4,7 +4,9 @@ import { serve } from '@hono/node-server';
 import { requestAudit, requestError } from './requestAudit.js';
 import { cors } from 'hono/cors';
 import { config } from './config.js';
-import { schemaRevision } from './db.js';
+import { db,schemaRevision } from './db.js';
+import { operationalReadiness } from './operationalReadiness.js';
+import { configuredLocalEngineAvailable } from './chess/stockfish.js';
 
 import setupRoutes from './routes/setup.js';
 import authRoutes from './routes/auth.js';
@@ -107,6 +109,12 @@ app.use('/api/*', async (c, next) => {
 });
 
 app.get('/api/health', (c) => c.json({ ok: true, schema_revision: schemaRevision, time: new Date().toISOString() }));
+
+app.get('/api/ready',c=>{
+  c.header('Cache-Control','no-store');
+  const result=operationalReadiness(db,schemaRevision,configuredLocalEngineAvailable);
+  return c.json(result,result.ok?200:503);
+});
 
 app.route('/api/meta', metaRoutes);
 app.route('/api/setup', setupRoutes);

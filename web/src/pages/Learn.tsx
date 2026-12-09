@@ -14,6 +14,7 @@ import { useAuth } from '../state/auth';
 import { normalizeLanguage } from '../lib/languages';
 import { cn } from '../lib/utils';
 import BetaBadge from '../components/BetaBadge';
+import BackgroundAnalysisJobs from '../components/BackgroundAnalysisJobs';
 import LessonPlayer, { LEARN_QUERY_KEY } from '../components/learn/LessonPlayer';
 import LessonIcon, { LEVEL_COLORS, PieceIcon } from '../components/learn/LessonIcon';
 import { loadCurriculum, loadLearnTexts, type Curriculum, type LessonRef } from '../learn/content';
@@ -107,19 +108,25 @@ export default function Learn() {
   useEffect(() => { window.scrollTo({ top: 0 }); }, [lessonId, courseId]);
 
   if (failed || (isError&&!data)) return (
-    <div role="alert" className="card mx-auto flex w-full max-w-lg flex-col items-center gap-3 p-8 text-center">
-      <p className="text-sm text-move-mistake">{t('learn.loadError')}</p>
-      <p className="text-xs text-chesscom-500">{t('learn.retryExplanation', { defaultValue: 'Check your connection and try again.' })}</p>
-      <button type="button" className="btn-primary min-h-11 text-sm" disabled={isFetching}
-        onClick={() => {
-          retryContent();
-          if (isError) void refetch();
-        }}>
-        {t('common.retry', { defaultValue: 'Retry' })}
-      </button>
+    <div className="space-y-4">
+      {!lessonId&&<BackgroundAnalysisJobs />}
+      <div role="alert" className="card mx-auto flex w-full max-w-lg flex-col items-center gap-3 p-8 text-center">
+        <p className="text-sm text-move-mistake">{t('learn.loadError')}</p>
+        <p className="text-xs text-chesscom-500">{t('learn.retryExplanation', { defaultValue: 'Check your connection and try again.' })}</p>
+        <button type="button" className="btn-primary min-h-11 text-sm" disabled={isFetching}
+          onClick={() => {
+            retryContent();
+            if (isError) void refetch();
+          }}>
+          {t('common.retry', { defaultValue: 'Retry' })}
+        </button>
+      </div>
     </div>
   );
-  if (!cur || isLoading) return <div role="status" className="card p-10 text-center text-sm text-chesscom-500">{t('common.loading')}</div>;
+  if (!cur || isLoading) return <div className="space-y-4">
+    {!lessonId&&<BackgroundAnalysisJobs />}
+    <div role="status" className="card p-10 text-center text-sm text-chesscom-500">{t('common.loading')}</div>
+  </div>;
 
   const openLesson = (id: string) => setParams({ lesson: id });
   const openCourse = (id: string) => setParams({ course: id });
@@ -150,18 +157,24 @@ export default function Learn() {
   const course = courseId ? cur.courseById.get(courseId) : undefined;
   if (course) {
     return (
-      <CourseView
-        course={course.course}
-        level={course.level}
-        cur={cur}
-        progress={progress}
-        onOpen={openLesson}
-        onBack={() => setParams({})}
-      />
+      <div className="space-y-4">
+        <BackgroundAnalysisJobs />
+        <CourseView
+          course={course.course}
+          level={course.level}
+          cur={cur}
+          progress={progress}
+          onOpen={openLesson}
+          onBack={() => setParams({})}
+        />
+      </div>
     );
   }
 
-  return <Overview cur={cur} progress={progress} totalStars={totalStars} onOpenLesson={openLesson} onOpenCourse={openCourse} />;
+  return <div className="space-y-4">
+    <BackgroundAnalysisJobs />
+    <Overview cur={cur} progress={progress} totalStars={totalStars} onOpenLesson={openLesson} onOpenCourse={openCourse} />
+  </div>;
 }
 
 // ---- Overview ------------------------------------------------------------------

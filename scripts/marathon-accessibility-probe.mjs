@@ -393,6 +393,28 @@ try{
   const queueReceipt=await queued.json();
   assert.equal(db.prepare('SELECT operation_id FROM requested_analysis_jobs WHERE game_id=?').get(queuedGame).operation_id,queueReceipt.operation_id);
   observe('explicit-import-analysis',{realReview:true,explicitConsent:true,committedIntent:true});
+  // The same explicitly committed request is visible on every study surface.
+  // No job starts from navigation or a status read, and no credit is awarded.
+  const beforeJobs=db.prepare('SELECT count(*) n FROM requested_analysis_jobs').get().n;
+  for(const route of ['/train','/plan','/learn']){
+    await page.goto(base+route);
+    const panel=page.getByRole('region',{name:'Requested game analyses',exact:true});
+    const row=panel.getByRole('listitem').filter({hasText:'Saved game #'+queuedGame});
+    await row.waitFor({state:'visible'});
+    assert.equal(await row.getByRole('link',{name:'Open in Review'}).getAttribute('href'),'/review/'+queuedGame);
+    assert.equal(db.prepare('SELECT count(*) n FROM requested_analysis_jobs').get().n,beforeJobs);
+  }
+  // Explicitly execute the existing authorized intent on the disposable DB.
+  // No historical scan/consent fabrication; actual worker and local engine.
+  const {kickFinishedAnalysis}=await import('../server/src/finishedAnalysisWorker.ts');
+  await kickFinishedAnalysis();
+  const panel=page.getByRole('region',{name:'Requested game analyses',exact:true});
+  await panel.getByRole('button',{name:'Refresh requested analyses'}).press('Enter');
+  const completed=panel.getByRole('listitem').filter({hasText:'Saved game #'+queuedGame});
+  await completed.getByText('Analysis saved',{exact:true}).waitFor();
+  assert.equal(db.prepare('SELECT count(*) n FROM analyses WHERE game_id=?').get(queuedGame).n,1);
+  assert.equal(db.prepare('SELECT operation_id FROM requested_analysis_jobs WHERE game_id=?').get(queuedGame).operation_id,queueReceipt.operation_id);
+  observe('background-analysis-cross-study',{training:true,plan:true,learning:true,explicitIntent:true,actualWorker:true,complete:true,noExtraEnrollment:true});
   // Bounded real-REST check of the production router across the library's
   // 200-card window boundary. These are unfinished synthetic imports only.
   const insertLibrary=db.prepare("INSERT INTO games(user_id,source,pgn,white,black,user_color,end_time) VALUES(?,'imported','1. e4 e5 *',?,'Fixture','white',?)");

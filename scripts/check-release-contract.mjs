@@ -102,8 +102,11 @@ assert(marathonImage,'Marathon image job missing');
 assert.match(marathon,/branches: \[marathon\/audits-20261208\]/);
 for(const path of ['Dockerfile','.dockerignore','docker-compose*.yml','scripts/check-compose-contract.mjs','scripts/check-docker-image.sh','scripts/docker-runtime-probe.mjs','scripts/check-docker-offline-learning.sh','scripts/docker-offline-learning-probe.mjs'])
   assert(marathon.includes("'"+path+"'"),'Marathon image changes must trigger verification: '+path);
-assert.match(marathonImage,/platform: \[linux\/amd64\]/);
-assert.doesNotMatch(marathonImage,/linux\/arm64|docker\/setup-qemu-action/);
+assert.match(marathonImage,/platform: linux\/amd64/);
+assert.match(marathonImage,/platform: linux\/arm64/);
+assert.match(marathonImage,/runner: ubuntu-24\.04-arm/);
+assert.match(marathonImage,/machine: aarch64/);
+assert.doesNotMatch(marathonImage,/docker\/setup-qemu-action/);
 assert.match(marathonImage,/max-parallel: 1/);
 assert.match(marathonImage,/git rev-parse HEAD\)" = "\$GITHUB_SHA"/);
 assert.match(marathonImage,/persist-credentials: false/);
@@ -114,7 +117,7 @@ assert.match(marathonImage,/org\.opencontainers\.image\.revision=\$\{\{ github\.
 assert.match(marathonImage,/\.Os\}\}\/\{\{\.Architecture/);
 assert.match(marathonImage,/bash scripts\/check-docker-image\.sh "\$image"/);
 assert.doesNotMatch(marathonImage,/push: true|docker\/login-action|secrets\./);
-console.log('PASS: exact-branch non-publishing AMD64-only candidate image contract');
+console.log('PASS: exact-branch non-publishing native AMD64/ARM64 candidate image contract');
 
 // No-model journey uses the same locally built immutable image and disposable network-none runtime.
 assert.match(marathonImage,/bash scripts\/check-docker-offline-learning\.sh "\$image"/);

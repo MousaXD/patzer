@@ -24,6 +24,20 @@ function flatten(tree: Tree, prefix = ''): Record<string, string> {
 
 const placeholders = (s: string) => (s.match(/{{\s*\w+\s*}}/g) ?? []).sort();
 
+describe.each([['de',de],['es',es],['ru',ru],['bg',bg]] as const)('%s requested background-analysis statuses',(lang,locale)=>{
+  it('translates every status, cancellation and progress label with matching interpolation',()=>{
+    const english=flatten(en.backgroundJobs),translated=flatten(locale.backgroundJobs);
+    expect(Object.keys(translated).sort(),lang).toEqual(Object.keys(english).sort());
+    for(const [key,value] of Object.entries(english)){
+      expect(translated[key]?.trim().length,lang+':'+key).toBeGreaterThan(0);
+      expect(translated[key],lang+':'+key).not.toEqual(value);
+      expect(placeholders(translated[key]),lang+':'+key).toEqual(placeholders(value));
+    }
+    expect(placeholders(locale.backgroundJobs.progress)).toEqual(['{{done}}','{{total}}']);
+    expect(placeholders(locale.backgroundJobs.counts)).toEqual(['{{cancel_requested}}','{{queued}}','{{retry}}','{{running}}']);
+  });
+});
+
 describe.each([['de',de],['es',es],['ru',ru],['bg',bg]] as const)('%s report admission recovery labels',(lang,locale)=>{
   it('localizes busy and restart without exposing backend error details',()=>{
     for(const key of ['reportBusy','serviceRestarting'] as const){

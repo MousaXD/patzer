@@ -9,16 +9,19 @@ const mocks = vi.hoisted(() => ({
   incarnation: 'first',
   epoch: 0,
   get: vi.fn(),
+  backgroundGet:vi.fn(),
   curriculum: null as unknown,
   lessonMounts: 0,
   contentFailures: 0,
   textFailures: 0,
 }));
 
-vi.mock('../api', () => ({ api: { get: mocks.get } }));
-vi.mock('../state/auth', () => ({
-  useAuth: () => ({ user: { id: mocks.accountId,created_at:mocks.incarnation },sessionEpoch:mocks.epoch }),
-}));
+vi.mock('../api', () => ({ api: { get: (url:string,...rest:unknown[])=>
+  url==='/api/analyze/background'?mocks.backgroundGet(url,...rest):mocks.get(url,...rest) } }));
+vi.mock('../state/auth', () => {
+  const state=()=>({user:{id:mocks.accountId,created_at:mocks.incarnation},sessionEpoch:mocks.epoch});
+  return {useAuth:Object.assign(state,{getState:state})};
+});
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
     t: (key: string, options?: { defaultValue?: string }) => options?.defaultValue ?? key,
@@ -75,6 +78,7 @@ beforeEach(() => {
   mocks.contentFailures = 0;
   mocks.textFailures = 0;
   mocks.get.mockReset();
+  mocks.backgroundGet.mockReset().mockResolvedValue({jobs:[],active_count:0,has_more:false});
   mocks.get.mockImplementation(async () => ({ lessons: [{ lesson_id: `player-${mocks.accountId}`, stars: 3 }] }));
 });
 afterEach(() => { cleanup(); });
@@ -147,6 +151,19 @@ describe('Learn load recovery', () => {
   }
 
   const emptyCurriculum = () => ({ levels: [], lessons: [], byId: new Map(), courseById: new Map() });
+
+  it('shows read-only requested-game analysis on the Learning overview without changing lesson credit',async()=>{
+    mocks.curriculum=emptyCurriculum();
+    mocks.get.mockResolvedValue({lessons:[],totals:{lessons:0,stars:0}});
+    renderOverview();
+    expect(await screen.findByRole('region',{name:'backgroundJobs.heading'})).toBeTruthy();
+    expect(await screen.findByText('backgroundJobs.empty')).toBeTruthy();
+    expect(screen.getByText('learn.allDone')).toBeTruthy();
+    expect(mocks.backgroundGet).toHaveBeenCalledWith('/api/analyze/background',expect.objectContaining({
+      headers:{'X-Patzer-Account-Created-At':'first'},signal:expect.anything(),
+    }));
+    expect(mocks.get.mock.calls.every(([url])=>url==='/api/learn?owner_id=7&account_created_at=first')).toBe(true);
+  });
 
   it('recovers from a transient progress API failure without reloading the page', async () => {
     mocks.curriculum = emptyCurriculum();

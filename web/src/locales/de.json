@@ -1,4 +1,27 @@
 {
+  "backgroundJobs": {
+    "heading": "Angeforderte Spielanalysen",
+    "intro": "Nur Statusanzeige: Diese gespeicherten Partien wurden ausdrücklich in der Analyseansicht eingereiht. Die Abfrage startet keine Analyse und vergibt keine Trainingspunkte.",
+    "refresh": "Angeforderte Analysen aktualisieren",
+    "loading": "Angeforderte Analysen werden geprüft…",
+    "loadError": "Der aktuelle Status der Hintergrundanalysen konnte nicht geladen werden. Zuvor angezeigte Angaben können veraltet sein; die Aufträge sind deshalb nicht unbedingt verschwunden. Bitte aktualisieren.",
+    "counts": "Angezeigt: {{queued}} eingereiht · {{running}} laufend · {{retry}} vor erneutem Versuch · {{cancel_requested}} im Abbruch.",
+    "activeTotal": "{{total}} aktive Aufträge für deine gespeicherten Partien insgesamt.",
+    "empty": "Du hast keine Hintergrundanalysen angefordert. Öffne eine gespeicherte Partie in der Analyseansicht, um eine anzufordern.",
+    "game": "Gespeicherte Partie Nr. {{id}}",
+    "nextAttempt": "Nächster geplanter Versuch: {{date}}",
+    "progress": "{{done}} von {{total}} Halbzügen im laufenden Auftrag geprüft; Zwischenergebnisse werden nicht gespeichert.",
+    "progressLabel": "Analysefortschritt für Partie Nr. {{id}}",
+    "review": "In Analyse öffnen",
+    "cancel": "Auftrag abbrechen",
+    "cancelFor": "Analyseauftrag für Partie Nr. {{id}} abbrechen",
+    "retryCancel": "Denselben Abbruch erneut senden",
+    "cancelling": "Abbruch für genau diesen Auftrag wird gesendet…",
+    "cancelAcknowledged": "Abbruch vermerkt. Der Worker kann noch beschäftigt sein; Status zur Bestätigung aktualisieren.",
+    "cancelConflict": "Dieser Auftrag hat sich geändert oder ist bereits abgeschlossen. Vor einer weiteren Aktion aktualisieren.",
+    "cancelUnconfirmed": "Abbruch nicht bestätigt. Status aktualisieren oder denselben Abbruch ausdrücklich wiederholen; keine neue Analyse gestartet.",
+    "more": "{{shown}} aktuelle Aufträge werden angezeigt. Die Liste ist auf 40 begrenzt; ältere bleiben ausgeblendet."
+  },
   "backgroundAnalysis": {
     "heading": "Hintergrundanalyse",
     "consent": "Dieses gespeicherte Spiel lokal mit Stockfish auf Tiefe 14 analysieren. Die Analyse kann nach dem Verlassen oder Abmelden bis zum Abbruch weiterlaufen. Gespeicherte Bewertungen werden nicht ersetzt.",

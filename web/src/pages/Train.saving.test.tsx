@@ -8,7 +8,12 @@ import { Chess } from 'chess.js';
 import { createHash, webcrypto } from 'node:crypto';
 
 const mocks = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn(), day:"2026-12-08",owner:17,incarnation:'fixture-account-created',epoch:0 }));
-vi.mock('../api', () => ({ api: { get: mocks.get, post: mocks.post } }));
+vi.mock('../api', () => ({ api: {
+  get:(url:string,...args:unknown[])=>url==='/api/analyze/background'
+    ?Promise.resolve({jobs:[],active_count:0,has_more:false})
+    :mocks.get(url,...args),
+  post: mocks.post,
+} }));
 vi.mock('../state/auth', () => {
   const state=()=>({sessionEpoch:mocks.epoch,user:{id:mocks.owner,created_at:mocks.incarnation,profile:{board_theme:'green'}}});
   return {useAuth:Object.assign(state,{getState:state})};

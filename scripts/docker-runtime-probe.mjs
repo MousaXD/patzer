@@ -1,6 +1,8 @@
 // Run only inside a disposable local image fixture, with no external network.
 // No engine search, production data, provider, or model is needed.
 import assert from 'node:assert/strict';
+assert(['x64','arm64'].includes(process.env.PATZER_EXPECTED_ARCH));
+assert.equal(process.arch,process.env.PATZER_EXPECTED_ARCH);
 import { accessSync, constants, readFileSync, writeFileSync, unlinkSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -27,6 +29,7 @@ for(let i=0;i<60;i++){
 assert(ready,'image did not become ready');
 const health=await request('/api/health');
 assert.equal(health.status,200);assert.equal((await health.json()).schema_revision,1);
+const readiness=await request('/api/ready');assert.equal(readiness.status,200);assert.deepEqual(await readiness.json(),{ok:true,database:true,local_engine_executable:true,schema_revision:1});
 const entry=await request('/');assert.equal(entry.status,200);assert(/<html/i.test(await entry.text()));
 const meta=await request('/api/meta');assert.equal(meta.status,200);assert.notEqual((await meta.json()).version,'unknown');
 const setup=await request('/api/setup/status');assert.equal(setup.status,200);

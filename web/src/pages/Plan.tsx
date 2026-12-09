@@ -33,6 +33,7 @@ interface PlanGoal {
 
 import { api } from '../api';
 import { useAuth } from '../state/auth';
+import BackgroundAnalysisJobs from '../components/BackgroundAnalysisJobs';
 
 const CTA_HREF: Record<GoalKind, { href: string; label: string }> = {
   puzzles_solve: { href: '/train', label: 'Train' },
@@ -94,13 +95,19 @@ function PlanSession() {
     return { active, completed, expired };
   }, [data]);
 
-  if (isLoading || user?.id == null) return <Skeleton />;
+  if (isLoading || user?.id == null) return <div className="mx-auto max-w-5xl space-y-5">
+    <Skeleton />
+    <BackgroundAnalysisJobs />
+  </div>;
 
   if (isError || !data) return (
-    <div role="alert" className="card mx-auto flex max-w-xl flex-col items-center gap-3 p-8 text-center">
-      <h1 className="text-base font-semibold">{t('plan.loadFailed', { defaultValue: 'Your improvement plan is unavailable' })}</h1>
-      <p className="text-sm text-chesscom-500">{t('plan.loadFailedDesc', { defaultValue: 'This does not mean your goals are gone. Please retry loading them.' })}</p>
-      <button type="button" onClick={() => void refetch()} className="btn-primary text-sm">{t('common.retry', { defaultValue: 'Retry' })}</button>
+    <div className="mx-auto max-w-5xl space-y-5">
+      <div role="alert" className="card mx-auto flex max-w-xl flex-col items-center gap-3 p-8 text-center">
+        <h1 className="text-base font-semibold">{t('plan.loadFailed', { defaultValue: 'Your improvement plan is unavailable' })}</h1>
+        <p className="text-sm text-chesscom-500">{t('plan.loadFailedDesc', { defaultValue: 'This does not mean your goals are gone. Please retry loading them.' })}</p>
+        <button type="button" onClick={() => void refetch()} className="btn-primary text-sm">{t('common.retry', { defaultValue: 'Retry' })}</button>
+      </div>
+      <BackgroundAnalysisJobs />
     </div>
   );
 
@@ -129,6 +136,8 @@ function PlanSession() {
             : t('plan.regenerate', { defaultValue: 'Regenerate' })}
         </button>
       </header>
+
+      <BackgroundAnalysisJobs />
 
       {regen.isError && (
         <div role="alert" className="card flex flex-wrap items-center justify-between gap-3 p-3 text-sm">

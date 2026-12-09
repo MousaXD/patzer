@@ -46,6 +46,7 @@ export function claimAutoAnalysis(db:Database.Database,at?:number):AutoAnalysisJ
         owner_id=excluded.owner_id,source_revision=excluded.source_revision,analysis_epoch=excluded.analysis_epoch,
         last_attempt_at=excluded.last_attempt_at,token=excluded.token,lease_until=excluded.lease_until,next_attempt_at=0
       RETURNING failures`).get(next.id,source.user_id,source.source_revision,source.analysis_epoch,now,token,now+LEASE_MS) as {failures:number};
+    if(intent)db.prepare('UPDATE requested_analysis_jobs SET progress_done=0,progress_total=NULL WHERE operation_id=?').run(intent.operation_id);
     return {id:next.id,source,token,failures:row.failures,requestId:intent?.operation_id??null};
   }).immediate();
 }
@@ -68,15 +69,29 @@ export function renewAutoAnalysis(db:Database.Database,job:AutoAnalysisJob,at?:n
     return db.prepare('UPDATE auto_analysis_jobs SET lease_until=? WHERE game_id=? AND token=?').run(now+LEASE_MS,job.id,job.token).changes===1;
   }).immediate();
 }
+/** Progress is an observation of this attempt, not durable partial analysis.
+ * Expired tokens and changed sources never advance the replacement job. */
+export function recordRequestedProgress(db:Database.Database,job:AutoAnalysisJob,done:number,total:number,at?:number){
+  if(!job.requestId||!Number.isSafeInteger(done)||!Number.isSafeInteger(total)||total<1||total>2048||done<0||done>total)return false;
+  return db.transaction(()=>{
+    if(!current(db,job,at??Date.now()))return false;
+    return db.prepare(`UPDATE requested_analysis_jobs SET progress_done=?,progress_total=? WHERE operation_id=?
+      AND state='pending' AND progress_done<=? AND (progress_total IS NULL OR progress_total=?)`).run(done,total,job.requestId,done,total).changes===1;
+  }).immediate();
+}
 // Settle a cancelled/obsolete explicit intent after its worker returns.
 // The token must still be ours; never release an intervening claim.
 export function settleObsoleteRequestedAnalysis(db:Database.Database,job:AutoAnalysisJob,at?:number){
   if(!job.requestId)return false;
   return db.transaction(()=>{
     const now=at??Date.now();
-    if(!owns(db,job,now)||current(db,job,now))return false;
+    if(!db.prepare('SELECT 1 FROM auto_analysis_jobs WHERE game_id=? AND token=?').get(job.id,job.token))return false;
+    const intent=db.prepare('SELECT state FROM requested_analysis_jobs WHERE operation_id=?').get(job.requestId) as {state:string}|undefined;
+    // A mere expiry of an otherwise still pending request is NOT obsolescence.
+    if(intent?.state==='pending'&&!owns(db,job,now))return false;
+    if(current(db,job,now))return false;
     db.prepare("UPDATE requested_analysis_jobs SET state='obsolete' WHERE operation_id=? AND state='pending'").run(job.requestId);
-    return db.prepare('UPDATE auto_analysis_jobs SET token=NULL,lease_until=0,next_attempt_at=0 WHERE game_id=? AND token=? AND lease_until>?').run(job.id,job.token,now).changes===1;
+    return db.prepare('UPDATE auto_analysis_jobs SET token=NULL,lease_until=0,next_attempt_at=0 WHERE game_id=? AND token=?').run(job.id,job.token).changes===1;
   }).immediate();
 }
 export function failAutoAnalysis(db:Database.Database,job:AutoAnalysisJob,at?:number){

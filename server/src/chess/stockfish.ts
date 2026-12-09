@@ -2,7 +2,7 @@ import {applicationDrain} from '../applicationDrain.js';
 import { checkedSearchHistory, type SearchHistory } from './searchHistory.js';
 import { acquireEngineProcess, type EngineProcessLease } from './engineProcessBudget.js';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync,accessSync,constants,statSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { Chess } from 'chess.js';
 import { config } from '../config.js';
@@ -33,6 +33,12 @@ function discoverStockfishPath(): string | null {
     if (existsSync(p)) return p;
   }
   return null;
+}
+
+/** Non-spawning readiness observation; not a UCI handshake guarantee. */
+export function configuredLocalEngineAvailable():boolean {
+  try {const path=discoverStockfishPath();if(!path||!statSync(path).isFile())return false;
+    accessSync(path,constants.X_OK);return true;}catch{return false;}
 }
 
 /** Current configured executable and explicitly selected network files. */

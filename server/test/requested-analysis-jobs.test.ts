@@ -5,7 +5,7 @@ import {tmpdir} from 'node:os';
 import {randomUUID} from 'node:crypto';
 import Database from 'better-sqlite3';
 import {claimDurableAnalysis} from '../src/chess/durableAnalysisJobs.js';
-import {renewAutoAnalysis,completeAutoAnalysis,settleObsoleteRequestedAnalysis} from '../src/chess/autoAnalysisJobs.js';
+import {renewAutoAnalysis,completeAutoAnalysis,settleObsoleteRequestedAnalysis,recordRequestedProgress} from '../src/chess/autoAnalysisJobs.js';
 import {fixtureAnalysis,saveFixtureAnalysis} from './fixtures/admittedAnalysis.js';
 const scratch=mkdtempSync(join(tmpdir(),'patzer-requested-jobs-'));
 process.env.DB_PATH=join(scratch,'test.db');
@@ -114,6 +114,46 @@ describe('explicit cross-source background analysis',()=>{
     expect(requestedAnalysisStatus(db,owner,1,t+11)?.state).toBe('obsolete');
     expect(claimDurableAnalysis(db,t+11)).toBeNull();
     expect(db.prepare('SELECT COUNT(*) n FROM analyses').get()).toEqual({n:0});
+  });
+  it('projects bounded owner-only job history and attempt-scoped real progress without exposing any source or token',async()=>{
+    const a=command(1),b=command(2),foreign=command(3);
+    expect(enqueueRequestedAnalysis(db,owner,1,a,t)).toBe('ok');
+    expect(enqueueRequestedAnalysis(db,owner,2,b,t+1)).toBe('ok');
+    expect(enqueueRequestedAnalysis(db,otherOwner,3,foreign,t+1)).toBe('ok');
+    const first=claimDurableAnalysis(db,t+2)!;if(first.kind!=='auto')throw Error('fixture');
+    expect(recordRequestedProgress(db,first.job,1,4,t+3)).toBe(true);
+    expect(recordRequestedProgress(db,first.job,0,4,t+4)).toBe(false);
+    expect(recordRequestedProgress(db,first.job,2,5,t+4)).toBe(false);
+    const {requestedAnalysisList}=await import('../src/chess/requestedAnalysisJobs.js');
+    const list=requestedAnalysisList(db,owner,t+4);
+    expect(list).toMatchObject({active_count:2,has_more:false,jobs:[{game_id:2,state:'queued'},{game_id:1,state:'running',progress_done:1,progress_total:4}]});
+    expect(JSON.stringify(list)).not.toContain(first.job.token);
+    expect(JSON.stringify(list)).not.toContain(pgn);
+    expect(JSON.stringify(list)).not.toContain(foreign.operation_id);
+    const res=await route.request('/background',{headers});
+    expect(res.status).toBe(200);expect(res.headers.get('Cache-Control')).toBe('private, no-store');
+    expect((await res.json() as {jobs:{game_id:number}[]}).jobs.map(j=>j.game_id)).toEqual([2,1]);
+    expect((await route.request('/background',{headers:{...headers,'X-Patzer-Account-Created-At':'wrong'}})).status).toBe(409);
+    expect(recordRequestedProgress(db,first.job,2,4,t+60003)).toBe(false);
+    expect((await post(1,{operation_id:a.operation_id},headers,'/cancel')).status).toBe(200);
+    const cancelled=requestedAnalysisList(db,owner,t+60003);
+    expect(cancelled.jobs.find(j=>j.game_id===1)).toMatchObject({state:'cancel_requested',can_request:false,progress_done:null});
+    expect(enqueueRequestedAnalysis(db,owner,1,command(1),t+60004)).toBe('busy');
+    expect(settleObsoleteRequestedAnalysis(db,first.job,t+60005)).toBe(true);
+    expect(requestedAnalysisList(db,owner,t+60006).jobs.find(j=>j.game_id===1)).toMatchObject({state:'cancelled',can_request:true});
+    expect(db.prepare('SELECT COUNT(*) n FROM analyses').get()).toEqual({n:0});
+  });
+  it('limits history to 40 while keeping active requests first',async()=>{
+    const add=db.prepare("INSERT INTO games(id,user_id,source,pgn) VALUES(?,1,'imported',?)");
+    const insert=db.prepare("INSERT INTO requested_analysis_jobs(operation_id,game_id,owner_id,account_created_at,source_revision,analysis_epoch,scoring_version,state,requested_at) VALUES(?,?,1,?,0,0,0,'obsolete',?)");
+    for(let i=4;i<=55;i++){add.run(i,pgn);insert.run(randomUUID(),i,owner.created_at,t+i);}
+    const a=command(1);expect(enqueueRequestedAnalysis(db,owner,1,a,t)).toBe('ok');
+    const {requestedAnalysisList}=await import('../src/chess/requestedAnalysisJobs.js');
+    const result=requestedAnalysisList(db,owner,t+100);
+    expect(result).toMatchObject({active_count:1,has_more:true});
+    expect(result.jobs).toHaveLength(40);
+    expect(result.jobs[0]).toMatchObject({game_id:1,state:'queued'});
+    expect(new Set(result.jobs.map(j=>j.game_id)).size).toBe(40);
   });
   it('rolls back analysis and completion together if the intent update fails',()=>{
     const a=command(1);expect(enqueueRequestedAnalysis(db,owner,1,a,t)).toBe('ok');

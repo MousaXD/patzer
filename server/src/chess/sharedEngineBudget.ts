@@ -316,3 +316,21 @@ export function sharedBudgetIdleForDrain():boolean{
       !l.db.prepare('SELECT 1 FROM engine_leases WHERE parent_pid=? AND parent_start=?').get(process.pid,l.parentStart);
   });}catch{return false;}
 }
+
+// Observation only: no ledger creation, lease expiry, reap or release. Counts
+// include uncertain reservations and are not a measurement of actual RSS.
+export function sharedBudgetSnapshot(){
+  if(process.env.STOCKFISH_SHARED_BUDGET_DB===undefined)return {state:'disabled' as const};
+  const l=ledger;if(!l)return {state:'not_initialized' as const};
+  try{
+    checkLedger(l);
+    if(l.path!==process.env.STOCKFISH_SHARED_BUDGET_DB)throw Error('engine_shared_budget_mismatch');
+    return l.db.transaction(()=>{
+      const meta=l.db.prepare('SELECT metadata FROM budget_meta WHERE id=1').get() as {metadata:string}|undefined;
+      if(meta?.metadata!==l.metadata)throw Error('engine_shared_budget_mismatch');
+      const reserved=l.db.prepare('SELECT count(*) AS processes, coalesce(sum(threads),0) AS threads, coalesce(sum(hashMb),0) AS hashMb FROM engine_leases').get() as BudgetResources;
+      const jobs=l.db.prepare('SELECT lane,state,count(*) AS count FROM http_jobs GROUP BY lane,state').all() as {lane:string;state:string;count:number}[];
+      return {state:'observed' as const,reserved,jobs};
+    })();
+  }catch{return {state:'unavailable' as const};}
+}

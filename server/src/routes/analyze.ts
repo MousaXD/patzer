@@ -9,7 +9,7 @@ import { db } from '../db.js';
 import { requireAuth } from '../auth/middleware.js';
 import { sessionBelongsTo } from '../auth/sessions.js';
 import { applicationDrain } from '../applicationDrain.js';
-import { requestedAnalysisStatus,enqueueRequestedAnalysis,cancelRequestedAnalysis } from '../chess/requestedAnalysisJobs.js';
+import { requestedAnalysisStatus,requestedAnalysisList,enqueueRequestedAnalysis,cancelRequestedAnalysis } from '../chess/requestedAnalysisJobs.js';
 import { mcpComputeGuard, mcpComputeStatus } from '../mcp/computeGuard.js';
 import { createAnalysisEngine, engineBackend, type EngineBackend } from '../chess/engine.js';
 import { rankedLegalCandidates } from '../chess/searchCandidates.js';
@@ -143,6 +143,11 @@ export function rowToAnalysis(row: AnalysisRow): AnalysisResult {
 const backgroundCommand=z.object({operation_id:z.string().uuid(),source_revision:z.number().int().nonnegative(),
   analysis_epoch:z.number().int().nonnegative(),confirm:z.literal(true)}).strict();
 const backgroundCancel=z.object({operation_id:z.string().uuid()}).strict();
+router.get('/background',c=>{
+  c.header('Cache-Control','private, no-store');
+  if(c.get('grantScope'))return c.json({error:'forbidden'},403);
+  return c.json(requestedAnalysisList(db,c.get('user')));
+});
 router.get('/background/:id',c=>{
   c.header('Cache-Control','private, no-store');
   const id=Number(c.req.param('id')),owner=c.get('user');
@@ -512,6 +517,7 @@ export async function analyzePgnFull(
   perf: PerformanceContext,
   signal?: AbortSignal,
   backend?: EngineBackend,
+  onProgress?:(done:number,total:number)=>void,
 ): Promise<AnalysisResult> {
   if (pgn.length > MAX_PGN_LENGTH) throw new Error('pgn_too_large');
   const chess = new Chess();
@@ -522,6 +528,7 @@ export async function analyzePgnFull(
 
   const termination=recordedTermination(chess);
   if(!termination.valid)throw Error('invalid_pgn');
+  onProgress?.(0,history.length);
   const engine = createAnalysisEngine(backend);
   const onAbort = () => { void engine.quit().catch(() => undefined); };
   signal?.addEventListener('abort', onAbort, { once: true });
@@ -725,6 +732,7 @@ export async function analyzePgnFull(
 
     prevEval = nextEval;
     prevWhiteCp = nextWhiteCp;
+    onProgress?.(moves.length,history.length);
   }
 
   // Independent Stockfish-based accuracy (volatility-weighted + harmonic mean).
@@ -818,7 +826,7 @@ export async function analyzePgnFull(
   };
   } finally {
     signal?.removeEventListener('abort', onAbort);
-    await engine.quit();
+    try{await engine.quit();}catch(error){if(onProgress)throw Error("analysis_cleanup_unconfirmed",{cause:error});throw error;}
     // The request can disappear during shutdown, after the last ply was
     // scored but before this promise resolves. Never hand that abandoned
     // result to the route for persistence.

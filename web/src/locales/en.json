@@ -1,4 +1,27 @@
 {
+  "backgroundJobs": {
+    "heading": "Requested game analyses",
+    "intro": "Status only: these saved games were explicitly queued in Review. Checking them does not start analysis or award practice credit.",
+    "refresh": "Refresh requested analyses",
+    "loading": "Checking your requested analyses…",
+    "loadError": "Could not load current background-analysis status. Earlier displayed statuses may be stale; your requests are not necessarily gone. Try refreshing.",
+    "counts": "Shown: {{queued}} queued · {{running}} running · {{retry}} awaiting retry · {{cancel_requested}} cancelling.",
+    "activeTotal": "{{total}} active requests across your saved games.",
+    "empty": "You have no requested background analyses. Open a saved game in Review to request one.",
+    "game": "Saved game #{{id}}",
+    "nextAttempt": "Next scheduled attempt: {{date}}",
+    "progress": "{{done}} of {{total}} plies examined in this running job; partial scores are not saved.",
+    "progressLabel": "Analysis progress for game #{{id}}",
+    "review": "Open in Review",
+    "cancel": "Cancel request",
+    "cancelFor": "Cancel analysis request for game #{{id}}",
+    "retryCancel": "Retry the same cancellation",
+    "cancelling": "Sending cancellation for this exact request…",
+    "cancelAcknowledged": "Cancellation recorded. Worker shutdown may still be pending; refresh for the current state.",
+    "cancelConflict": "This request has changed or already settled. Refresh status before another action.",
+    "cancelUnconfirmed": "Cancellation was not confirmed. Refresh status or explicitly retry the same request; no new analysis was started.",
+    "more": "Showing {{shown}} recent requests. This list is limited to 40; older requests are not shown."
+  },
   "backgroundAnalysis": {
     "heading": "Background analysis",
     "consent": "Queue this saved game for local Stockfish at depth 14. It can continue after you leave or sign out, until you cancel it. Existing saved scores are never replaced by this job.",

@@ -9,6 +9,12 @@ fi
 image=$1
 probe="$(cd "$(dirname "$0")" && pwd)/docker-runtime-probe.mjs"
 [[ "$(docker image inspect --format '{{.Id}}' "$image")" == "$image" ]]
+# Require the image and runner to agree; emulation is not native evidence.
+case "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image"):$(uname -m)" in
+  linux/amd64:x86_64) expected_arch=x64 ;;
+  linux/arm64:aarch64) expected_arch=arm64 ;;
+  *) echo 'Native architecture mismatch' >&2; exit 1 ;;
+esac
 first=''
 second=''
 cleanup() {
@@ -26,7 +32,7 @@ cleanup() {
 trap cleanup EXIT
 common=(--pull never --network none --restart no
   --env UPDATE_CHECK=0 --env CHESSCOM_SYNC_MINUTES=0
-  --env ENGINE_BACKEND=local --env OIDC_ISSUER= --env OIDC_CLIENT_ID=
+  --env PATZER_EXPECTED_ARCH="$expected_arch" --env ENGINE_BACKEND=local --env OIDC_ISSUER= --env OIDC_CLIENT_ID=
   --env DB_PATH=/app/data/chess.db --env PORT=8800 --env HOST=0.0.0.0
   --env SESSION_SECRET=)
 first="$(docker create "${common[@]}" "$image")"

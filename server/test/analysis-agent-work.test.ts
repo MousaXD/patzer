@@ -112,6 +112,17 @@ describe('live queue authority cancellation',()=>{
 });
 
 describe('cross-surface owner admission',()=>{
+  it('reports only aggregate admission and actual settlement by lane',()=>{
+    const slots=new OwnerAnalysisAdmission(2);
+    const release=slots.tryAcquire(12345,'background')!;
+    expect(slots.tryAcquire(12345)).toBeNull();
+    const review=slots.tryAcquire(23456)!;
+    expect(slots.tryAcquire(34567)).toBeNull();
+    expect(slots.snapshot()).toEqual({limit:2,active:{interactive:1,background:1},interactive:{admitted:1,settled:0,rejected:2},background:{admitted:1,settled:0,rejected:0}});
+    release();release();review();
+    expect(slots.snapshot()).toMatchObject({active:{interactive:0,background:0},interactive:{settled:1},background:{settled:1}});
+    expect(JSON.stringify(slots.snapshot())).not.toContain('12345');
+  });
   it('reserves interactive capacity, fences both game owners and never queues stale work',()=>{
     const slots=new OwnerAnalysisAdmission(2);
     const durable=slots.tryAcquire([1,2],'background')!;expect(durable).toBeTypeOf('function');

@@ -15,6 +15,7 @@ const DEFAULT_ALLOCATION: Allocation = { threads: 1, hashMb: 16 };
 const PLAY_RESERVE: Resources = { processes: 1, threads: 1, hashMb: 32 };
 const active: Resources = { processes: 0, threads: 0, hashMb: 0 };
 let rejected = 0;
+const byPriority={analysis:{admitted:0,settled:0,rejected:0},play:{admitted:0,settled:0,rejected:0}};
 const nativeOwners=new Set<number>();
 let sharedPath:string|undefined;
 
@@ -45,7 +46,7 @@ function fits(priority: EnginePriority, delta: Resources): boolean {
 }
 
 export function engineProcessBudgetSnapshot() {
-  return { active: { ...active }, limits: limits(), rejected };
+  return { active: { ...active }, limits: limits(), rejected, byPriority:{analysis:{...byPriority.analysis},play:{...byPriority.play}} };
 }
 
 export interface EngineProcessLease {
@@ -62,17 +63,18 @@ export interface EngineProcessLease {
 export function acquireEngineProcess(priority: EnginePriority,expectedBoundary?:NativeCgroupBoundary|null): EngineProcessLease | null {
   // Application shutdown must not start a replacement child. Existing
   // leases remain charged and retain their normal observed-exit authority.
-  if(applicationDrain.draining)return null;
+  const counter=byPriority[priority];
+  const deny=()=>{rejected++;counter.rejected++;return null;};
+  if(applicationDrain.draining)return deny();
   if(expectedBoundary!==undefined)verifyNativeCgroupWorker(expectedBoundary);
   // The standard native Stockfish defaults are 1 thread and 16 MiB Hash.
   // Reserve before spawn; live play also reserves its expected 32 MiB
   // up-front so two concurrent play starts cannot race for the same Hash.
   const owners=priority==='analysis'?currentEngineOwners():[];
-  if(owners.some(id=>nativeOwners.has(id))){rejected++;return null;}
+  if(owners.some(id=>nativeOwners.has(id)))return deny();
   const initial = priority === 'play' ? { threads: 1, hashMb: PLAY_RESERVE.hashMb } : DEFAULT_ALLOCATION;
   if (!fits(priority, { processes: 1, ...initial })) {
-    rejected++;
-    return null;
+    return deny();
   }
   const path=process.env.STOCKFISH_SHARED_BUDGET_DB;
   if(sharedPath!==undefined&&path!==sharedPath)throw Error('engine_shared_budget_mismatch');
@@ -82,7 +84,8 @@ export function acquireEngineProcess(priority: EnginePriority,expectedBoundary?:
   }
   const shared=path!==undefined?acquireSharedEngineBudget(path,limits(),
     priority==='analysis'?PLAY_RESERVE:{processes:0,threads:0,hashMb:0},initial,expectedBoundary):undefined;
-  if(path!==undefined&&!shared){rejected++;return null;}
+  if(path!==undefined&&!shared)return deny();
+  counter.admitted++;
   let allocation = { ...initial };
   active.processes++;
   active.threads += allocation.threads;
@@ -107,10 +110,10 @@ export function acquireEngineProcess(priority: EnginePriority,expectedBoundary?:
       const delta = { processes: 0, threads: high.threads - allocation.threads, hashMb: high.hashMb - allocation.hashMb };
       // No growth is always safe, even when live play is using its reserve.
       if ((delta.threads || delta.hashMb) && !fits(priority, delta)) {
-        rejected++;
+        rejected++;counter.rejected++;
         return false;
       }
-      if(shared&&!shared.reserve(high)){rejected++;return false;}
+      if(shared&&!shared.reserve(high)){rejected++;counter.rejected++;return false;}
       update(high);
       return true;
     },
@@ -132,7 +135,7 @@ export function acquireEngineProcess(priority: EnginePriority,expectedBoundary?:
       // ChildProcess handle remains charged until Node observes exit.
       if(ownedChild?.pid!==undefined&&ownedChild.exitCode===null&&ownedChild.signalCode===null)return;
       if(shared&&!shared.release())return;
-      released = true;
+      released = true;counter.settled++;
       for(const owner of owners)nativeOwners.delete(owner);
       active.processes--;
       active.threads -= allocation.threads;

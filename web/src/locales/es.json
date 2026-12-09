@@ -1,4 +1,27 @@
 {
+  "backgroundJobs": {
+    "heading": "Análisis de partidas solicitados",
+    "intro": "Solo consulta del estado: estas partidas guardadas se pusieron en cola de forma explícita desde Revisión. Consultarlas no inicia análisis ni suma crédito de práctica.",
+    "refresh": "Actualizar análisis solicitados",
+    "loading": "Consultando los análisis solicitados…",
+    "loadError": "No se pudo cargar el estado actual de los análisis en segundo plano. Los estados anteriores pueden estar desactualizados; no significa que se hayan perdido. Vuelve a actualizar.",
+    "counts": "Visibles: {{queued}} en cola · {{running}} en curso · {{retry}} pendientes de reintento · {{cancel_requested}} cancelándose.",
+    "activeTotal": "{{total}} solicitudes activas en total para tus partidas guardadas.",
+    "empty": "No has solicitado análisis en segundo plano. Abre una partida guardada en Revisión para solicitar uno.",
+    "game": "Partida guardada n.º {{id}}",
+    "nextAttempt": "Próximo intento programado: {{date}}",
+    "progress": "{{done}} de {{total}} medias jugadas examinadas en el trabajo en curso; no se guardan puntuaciones parciales.",
+    "progressLabel": "Progreso del análisis de la partida n.º {{id}}",
+    "review": "Abrir en Revisión",
+    "cancel": "Cancelar solicitud",
+    "cancelFor": "Cancelar análisis solicitado de la partida n.º {{id}}",
+    "retryCancel": "Reintentar la misma cancelación",
+    "cancelling": "Enviando cancelación de esta solicitud exacta…",
+    "cancelAcknowledged": "Cancelación registrada. El proceso puede seguir finalizando; actualiza para conocer el estado actual.",
+    "cancelConflict": "Esta solicitud ha cambiado o ya terminó. Actualiza el estado antes de actuar de nuevo.",
+    "cancelUnconfirmed": "No se confirmó la cancelación. Actualiza o reintenta expresamente la misma solicitud; no se inició otro análisis.",
+    "more": "Se muestran {{shown}} solicitudes recientes. La lista tiene un límite de 40; no se muestran las anteriores."
+  },
   "backgroundAnalysis": {
     "heading": "Análisis en segundo plano",
     "consent": "Pon esta partida guardada en la cola local de Stockfish a profundidad 14. Puede continuar tras salir o cerrar sesión hasta que la canceles. No sustituye evaluaciones guardadas.",

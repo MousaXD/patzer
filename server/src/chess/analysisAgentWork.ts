@@ -32,18 +32,24 @@ export class OwnerAnalysisAdmission {
   private readonly slots:AnalysisAdmission;
   private readonly owners=new Set<number>();
   private background=0;
+  private readonly counts={interactive:{admitted:0,settled:0,rejected:0},background:{admitted:0,settled:0,rejected:0}};
+  snapshot(){return {limit:this.slots.limit,active:{interactive:this.inUse-this.background,background:this.background},
+    interactive:{...this.counts.interactive},background:{...this.counts.background}};}
   constructor(limit=2,private readonly accepting=()=>true){this.slots=new AnalysisAdmission(limit);}
   hasOwner(owner:number){return this.owners.has(owner);}
   tryAcquire(owner:number|readonly number[],lane:'interactive'|'background'='interactive'){
-    if(!this.accepting())return null;
+    const counts=this.counts[lane];
+    const reject=()=>{counts.rejected++;return null;};
+    if(!this.accepting())return reject();
     const ids=typeof owner==='number'?[owner]:[...owner];
     if(ids.length<1||ids.length>2||ids.some(id=>!Number.isSafeInteger(id)||id<1)||new Set(ids).size!==ids.length)throw Error('engine_invalid_owner');
-    if(ids.some(id=>this.owners.has(id))||lane==='background'&&this.background>=1)return null;
-    const releaseSlot=this.slots.tryAcquire();if(!releaseSlot)return null;
+    if(ids.some(id=>this.owners.has(id))||lane==='background'&&this.background>=1)return reject();
+    const releaseSlot=this.slots.tryAcquire();if(!releaseSlot)return reject();
+    counts.admitted++;
     for(const id of ids)this.owners.add(id);
     if(lane==='background')this.background++;
     let released=false;
-    return ()=>{if(released)return;released=true;for(const id of ids)this.owners.delete(id);if(lane==='background')this.background--;releaseSlot();};
+    return ()=>{if(released)return;released=true;counts.settled++;for(const id of ids)this.owners.delete(id);if(lane==='background')this.background--;releaseSlot();};
   }
   get inUse(){return this.slots.inUse;}
 }

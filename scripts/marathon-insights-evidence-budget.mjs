@@ -89,7 +89,9 @@ if (process.argv[2] === '--read') {
   const benchmarkSamples=Number(process.argv[8]??0);
   assert(Number.isSafeInteger(benchmarkSamples)&&benchmarkSamples>=0&&benchmarkSamples<=200);
   const oracle=JSON.parse(readFileSync(join(file,'..','oracle.json'),'utf8'));
-  const own=oracle.filter(x=>x.owner===1), valid=own.filter(x=>x.id!==corrupt), measured=valid.filter(x=>x.personal!==null);
+  const own=oracle.filter(x=>x.owner===1), stored=own.filter(x=>x.analyzed!==false),valid=stored.filter(x=>x.id!==corrupt), measured=valid.filter(x=>x.personal!==null);
+  assert.equal(own.length,count);
+  const expectedRatings=own.flatMap(x=>Array.from({length:3},(_,j)=>{const k=(x.id-1)*3+j;return k===0?500:k===1?2700:1000+k%200;}));
   const expectedQuality={brilliant:0,great:0,best:0,excellent:0,good:0,book:0,forced:0,inaccuracy:0,mistake:0,blunder:0,miss:0};
   for(const x of valid)for(const [k,n] of Object.entries(x.quality))expectedQuality[k]+=n;
   const expectedTax=zeros(taxKeys);
@@ -118,7 +120,7 @@ if (process.argv[2] === '--read') {
       assert.equal(data.games_eligible,count);
       assert.equal(data.games_analyzed,valid.length);
       assert.deepEqual(data.opening_population,{scope:'legal_standard_start_main_line',legal_replay:count,excluded_no_custom_start:0,known_side:own.filter(x=>x.color!==null).length,stored_eco:0,grouped:0,known_result:count});
-      assert.deepEqual(data.coverage,{saved_total:count,no_recorded_custom_start:count,known_result:count,player_color_known:own.filter(x=>x.color!==null).length,eco_recognized:0,identified_opponent:0,wins:count,draws:0,losses:0,stored_analysis:count,current_analysis:valid.length,measured_player_accuracy:measured.length,evaluated_actor_moves:Object.values(expectedQuality).reduce((a,b)=>a+b,0),unknown_result:0,unverified_analysis:count-valid.length,missing_analysis:0});
+      assert.deepEqual(data.coverage,{saved_total:count,no_recorded_custom_start:count,known_result:count,player_color_known:own.filter(x=>x.color!==null).length,eco_recognized:0,identified_opponent:0,wins:count,draws:0,losses:0,stored_analysis:stored.length,current_analysis:valid.length,measured_player_accuracy:measured.length,evaluated_actor_moves:Object.values(expectedQuality).reduce((a,b)=>a+b,0),unknown_result:0,unverified_analysis:stored.length-valid.length,missing_analysis:count-stored.length});
       assert.equal(data.avg_accuracy,measured.length?round(mean(measured.map(x=>x.personal))):null);
       assert.equal(data.score_pct_known_results,100);
       assert.deepEqual(data.move_quality.counts,expectedQuality);
@@ -143,11 +145,11 @@ if (process.argv[2] === '--read') {
       assert.equal(data.personal_puzzle_positions,valid.some(x=>x.hasPuzzle));
       assert.deepEqual(data.time_class_stats.other,{games:count,results_known:count,other_results:0,analyzed_games:valid.length,accuracy_games:measured.length,wins:count,draws:0,losses:0,avg_accuracy:measured.length?round(mean(measured.map(x=>x.personal))):null});
       assert.deepEqual(data.accuracy_trend,measured.slice(-50).map(x=>({t:x.time,acc:x.personal,result:'win'})));
-      assert.equal(data.rating_trajectory_counts.rapid,count*3);
+      assert.equal(data.rating_trajectory_counts.rapid,expectedRatings.length);
       const ratings=data.rating_trajectory.rapid;
       assert(ratings.length<=320);
-      assert.equal(ratings[0].r,500);assert.equal(ratings.at(-1).r,1000+((count*3-1)%200));
-      assert.equal(Math.min(...ratings.map(x=>x.r)),500);assert.equal(Math.max(...ratings.map(x=>x.r)),2700);
+      assert.equal(ratings[0].r,expectedRatings[0]);assert.equal(ratings.at(-1).r,expectedRatings.at(-1));
+      assert.equal(Math.min(...ratings.map(x=>x.r)),Math.min(...expectedRatings));assert.equal(Math.max(...ratings.map(x=>x.r)),Math.max(...expectedRatings));
     }
     async function lib() {
       const begin=performance.now();
@@ -162,7 +164,7 @@ if (process.argv[2] === '--read') {
       const expected=own.slice(-40).reverse();
       assert.deepEqual(result.games.map(g=>g.id),expected.map(x=>x.id));
       for(let i=0;i<expected.length;i++){
-        const g=result.games[i], x=expected[i], bad=x.id===corrupt;
+        const g=result.games[i], x=expected[i], bad=x.id===corrupt||x.analyzed===false;
         assert.equal(g.analyzed,bad?0:1);
         assert.equal(g.accuracy_white,bad?null:x.white);
         assert.equal(g.accuracy_black,bad?null:x.black);
@@ -176,16 +178,16 @@ if (process.argv[2] === '--read') {
     // A separate filtered selection after the cold/warm measurements. This
     // oracle uses fixture membership and independent per-game values, not the
     // unfiltered response or application filtering helper.
-    const selected=own.filter(x=>x.color==='black'),admitted=selected.filter(x=>x.id!==corrupt),measuredSelected=admitted.filter(x=>x.personal!==null);
+    const selected=own.filter(x=>x.color==='black'),admitted=selected.filter(x=>x.id!==corrupt&&x.analyzed!==false),measuredSelected=admitted.filter(x=>x.personal!==null);
     const cohortStart=performance.now();
     const cohortTurn=new Promise(resolve=>setImmediate(()=>resolve(Math.round(performance.now()-cohortStart))));
-    const cohortResponse=await route.request('/cohort?source=imported&player_color=black&from_utc=2023-11-14&until_utc=2023-11-15',{headers});
+    const cohortResponse=await route.request('/cohort?source=imported&player_color=black&from_utc=2023-11-14&until_utc=2023-11-16',{headers});
     assert.equal(cohortResponse.status,200);
     const cohortRaw=await cohortResponse.text(),cohort=JSON.parse(cohortRaw),cohort_ms=Math.round(performance.now()-cohortStart),cohort_turn_delay_ms=await cohortTurn;
     assert.equal(cohort.coverage.saved_total,selected.length);assert.equal(cohort.coverage.current_analysis,admitted.length);
     assert.deepEqual(cohort.opening_population,{scope:'legal_standard_start_main_line',legal_replay:selected.length,excluded_no_custom_start:0,known_side:selected.length,stored_eco:0,grouped:0,known_result:selected.length});
     assert.equal(cohort.coverage.known_result,selected.length);assert.equal(cohort.coverage.measured_player_accuracy,measuredSelected.length);
-    assert.equal(cohort.coverage.unverified_analysis,selected.length-admitted.length);
+    assert.equal(cohort.coverage.unverified_analysis,selected.filter(x=>x.analyzed!==false).length-admitted.length);
     assert.equal(cohort.coverage.evaluated_actor_moves,admitted.reduce((sum,x)=>sum+Object.values(x.quality).reduce((a,b)=>a+b,0),0));
     assert.equal(cohort.avg_accuracy,measuredSelected.length?round(mean(measuredSelected.map(x=>x.personal))):null);
     assert.equal(cohort.score_pct_known_results,selected.length?100:null);
@@ -209,7 +211,7 @@ if (process.argv[2] === '--read') {
       }
       const percentile=(values,p)=>[...values].sort((a,b)=>a-b)[Math.ceil(p*values.length)-1];
       benchmark={samples:benchmarkSamples,warmups:5,scope:'in-process authenticated Hono read; no TCP or production load',
-        route_p50_ms:percentile(samples,.5),route_p95_ms:percentile(samples,.95),route_max_ms:Math.max(...samples),
+        route_p50_ms:percentile(samples,.5),route_p95_ms:percentile(samples,.95),route_p99_ms:percentile(samples,.99),route_max_ms:Math.max(...samples),
         event_loop_turn_p50_ms:percentile(turnDelay,.5),event_loop_turn_p95_ms:percentile(turnDelay,.95),
         sampled_rss_peak_bytes:Math.max(...rss),process_peak_rss_kib:process.resourceUsage().maxRSS,
         response_bytes:insightBytes,owner_isolation:'PASS',lifetime_numeric_oracle:'PASS',
@@ -232,6 +234,11 @@ assert(Number.isSafeInteger(benchmarkSamples)&&benchmarkSamples>=0&&benchmarkSam
 assert(!benchOnly||benchmarkSamples>0,'--bench-only requires --bench-samples=1..200');
 const count = Number(process.argv[2] ?? 30);
 assert(Number.isSafeInteger(count) && count >= 1 && count <= 12000, 'game count must be 1..12000');
+const populationArg=process.argv.find(arg=>arg.startsWith('--saved-total='));
+const savedTotal=populationArg?Number(populationArg.split('=')[1]):count;
+const templated=process.argv.includes('--mixed-lengths');
+assert(Number.isSafeInteger(savedTotal)&&savedTotal>=count&&savedTotal<=20000);
+assert((savedTotal===count&&!templated)||benchOnly,'mixed populations are benchmark-only');
 const maxPlies=Number(process.argv[3]??40);
 assert(Number.isSafeInteger(maxPlies)&&maxPlies>=1&&maxPlies<=200);
 const scratch = mkdtempSync(join(tmpdir(), 'patzer-insights-evidence-budget-'));
@@ -239,7 +246,9 @@ Object.assign(process.env, { DB_PATH: join(scratch, 'test.db'), SESSION_SECRET: 
 let db;
 try {
   ({ db } = await import('../server/src/db.ts'));
-  const { saveFixtureAnalysis } = await import('../server/test/fixtures/admittedAnalysis.ts');
+  const { saveFixtureAnalysis,fixtureAnalysis } = await import('../server/test/fixtures/admittedAnalysis.ts');
+  const {loadAnalysisGameSource,persistAnalysisIfFresh}=await import('../server/src/chess/analysisSource.ts');
+  const {SCORING_VERSION}=await import('../server/src/chess/classifier.ts');
   const {materializePersonalSummaryBatch}=await import('../server/src/chess/personalAnalysisSummary.ts');
   db.prepare("INSERT INTO users(id,username,password_hash,role) VALUES(1,'synthetic','unused','user')").run();
   db.prepare("INSERT INTO profiles(user_id,display_name) VALUES(1,'Synthetic')").run();
@@ -250,15 +259,25 @@ try {
   let seed = 3789532;
   let plies = 0;
   const oracle=[];
+  const templates=new Map();
+  const sizes={};
+  const scoredIds=[];
   db.transaction(() => {
-    for (let i = 1; i <= count; i++) {
+    for (let i = 1; i <= savedTotal; i++) {
+      const analyzed=Math.floor(i*count/savedTotal)>Math.floor((i-1)*count/savedTotal);
+      const color=i%7===0?null:i%(templated?3:2)===0?'black':'white';
+      // Reuse bounded legal trajectories at 40/80/150 plies, with both
+      // sides and unknown actors. Every scored row still passes production
+      // source CAS, payload validation and signed summary materialization.
+      const key=templated?String(Math.floor((i-1)/4)%24)+':'+color:String(i);
+      let template=templates.get(key);
+      if(!template){
       const board = new Chess();
       // Independent reference: directly count each actor's legal choices
       // before playing. All synthetic scores are neutral, so non-book,
       // non-forced choices have 100 accuracy and excellent quality.
-      const color=i%7===0?null:i%2===0?'black':'white';
       const book=[],best={};
-      for (let j = 0; j < maxPlies && !board.isGameOver(); j++) {
+      for (let j = 0; j < (templated?[40,80,150][Math.floor((i-1)/4)%3]:maxPlies) && !board.isGameOver(); j++) {
         const moves=board.moves({verbose:true});
         seed=(Math.imul(seed,1664525)+1013904223)>>>0;
         const played=moves[seed%moves.length];
@@ -272,35 +291,64 @@ try {
       const scores=Array.from({length:n+1},(_,j)=>nonneutral?values[(i*7+j*5+Math.floor(j/4))%values.length]:0);
       const part=(from_ply,to_ply)=>({from_ply,to_ply,accuracy_white:0,accuracy_black:0,acpl_white:0,acpl_black:0});
       const split=nonneutral&&n>=32?{opening:part(1,12),middlegame:part(13,28),endgame:part(29,n)}:null;
+      const options={book,best,scores,...(split?{phases:split}:{})};
+      const pgn=board.pgn();
+      template={pgn,expected:independentGame(board,color,scores,book,split,best),result:fixtureAnalysis(pgn,options),n};
+      if(templated)templates.set(key,template);
+      }
       const time=new Date(1700000000000+i*1000).toISOString();
-      insert.run(i,1,board.pgn(),color,time);
-      const expected={owner:1,id:i,color,time,...independentGame(board,color,scores,book,split,best)};
-      oracle.push(expected);
-      plies+=saveFixtureAnalysis(db,i,{book,best,scores,...(split?{phases:split}:{})}).moves.length;
+      insert.run(i,1,template.pgn,color,time);
+      oracle.push({owner:1,id:i,color,time,analyzed,...template.expected});
+      if(analyzed){
+        assert(persistAnalysisIfFresh(db,i,template.result,loadAnalysisGameSource(db,i),SCORING_VERSION));
+        plies+=template.result.moves.length;scoredIds.push(i);
+        sizes[template.n]=(sizes[template.n]??0)+1;
+      }
       for(let j=0;j<3;j++){
         const k=(i-1)*3+j;
         rating.run(i,k===0?500:k===1?2700:1000+k%200,new Date(1700000000000+k*1000).toISOString());
       }
     }
-    insert.run(count+1,2,'1. e4 e5 2. Nf3 Nc6 *','white','2023-11-14T22:13:20.000Z');
-    saveFixtureAnalysis(db,count+1);
+    insert.run(savedTotal+1,2,'1. e4 e5 2. Nf3 Nc6 *','white','2023-11-14T22:13:20.000Z');
+    saveFixtureAnalysis(db,savedTotal+1);
   })();
   writeFileSync(join(scratch,'oracle.json'),JSON.stringify(oracle));
   const fresh=(corrupt=0,order='insights-first',key='original',samples=0)=>JSON.parse(execFileSync(process.execPath,
-    ['--import','tsx',fileURLToPath(import.meta.url),'--read',join(scratch,'test.db'),String(count),String(corrupt),order,key,String(samples)],
-    {encoding:'utf8',timeout:300_000}).trim().split('\n').at(-1));
+    ['--import','tsx',fileURLToPath(import.meta.url),'--read',join(scratch,'test.db'),String(oracle.length),String(corrupt),order,key,String(samples)],
+    {encoding:'utf8',timeout:900_000}).trim().split('\n').at(-1));
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM analysis_personal_summaries').get().n,count+1);
   if(benchOnly){
+    console.log(JSON.stringify({phase:'seeded',saved:savedTotal,analyzed:count,plies,length_counts:sizes,templates:templates.size,fixture_peak_rss_kib:process.resourceUsage().maxRSS}));
     const observed=fresh(0,'insights-first','original',benchmarkSamples);
     // A real source edit invalidates the signed personal summary, and the
     // independently recomputed lifetime totals must drop exactly that game.
-    const game= db.prepare('SELECT pgn FROM games WHERE user_id=1 AND id=?').get(count);
+    const target=scoredIds.at(-1);
+    const game= db.prepare('SELECT pgn FROM games WHERE user_id=1 AND id=?').get(target);
     assert(game && game.pgn!=='1. e4 e5 *');
-    db.prepare("UPDATE games SET pgn='1. e4 e5 *' WHERE user_id=1 AND id=?").run(count);
-    const afterSourceEdit=fresh(count);
-    console.log(JSON.stringify({status:'PASS',games:count,plies,max_plies:maxPlies,nonneutral,
+    db.prepare("UPDATE games SET pgn='1. e4 e5 *' WHERE user_id=1 AND id=?").run(target);
+    const afterSourceEdit=fresh(target);
+    // A replacement score for a different real legal trajectory must replace,
+    // not add to, the old totals. Keep the same account and stable game ID.
+    const replacement=new Chess();replacement.loadPgn('1. e4 e5 2. Nf3 Nc6 *');
+    const scores=[0,180,0,-180,0],options={scores,best:{1:'d4',3:'Bc4'}};
+    db.prepare('UPDATE games SET pgn=? WHERE id=?').run(replacement.pgn(),target);
+    saveFixtureAnalysis(db,target,options);
+    const at=oracle.findIndex(x=>x.id===target);
+    oracle[at]={...oracle[at],...independentGame(replacement,oracle[at].color,scores,[],null,options.best)};
+    writeFileSync(join(scratch,'oracle.json'),JSON.stringify(oracle));
+    const afterRescore=fresh();
+    // Delete a scored row other than the first/last/extreme rating rows.
+    const deleted=scoredIds[Math.floor(scoredIds.length/2)];
+    let afterDelete=null;
+    if(templated&&count>=4&&deleted!==target&&deleted>1){
+      db.prepare('DELETE FROM games WHERE id=?').run(deleted);
+      oracle.splice(oracle.findIndex(x=>x.id===deleted),1);
+      writeFileSync(join(scratch,'oracle.json'),JSON.stringify(oracle));
+      afterDelete=fresh();
+    }
+    console.log(JSON.stringify({status:'PASS',games:savedTotal,analyzed:count,plies,max_plies:templated?150:maxPlies,nonneutral,length_counts:sizes,templates:templates.size,
       observed,source_edit_invalidated_summary:afterSourceEdit.oracle==='PASS',
-      source_edit_owner_isolation:afterSourceEdit.owner_isolation,
+      source_edit_owner_isolation:afterSourceEdit.owner_isolation,rescore_oracle:afterRescore.oracle,deletion_oracle:afterDelete?.oracle??'not_run',
       rating_counts_and_series_oracle:'PASS',
       scope:'disposable synthetic scores, legal full-move PGNs, no engine/provider calls or SLA'}));
   }else{

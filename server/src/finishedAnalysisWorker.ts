@@ -4,7 +4,7 @@ import {db} from './db.js';
 import {analyzePgnFull} from './routes/analyze.js';
 import {runOwnerAnalysis} from './chess/engineProcessBudget.js';
 import {claimDurableAnalysis} from './chess/durableAnalysisJobs.js';
-import {renewAutoAnalysis,completeAutoAnalysis,failAutoAnalysis,settleObsoleteRequestedAnalysis} from './chess/autoAnalysisJobs.js';
+import {renewAutoAnalysis,completeAutoAnalysis,failAutoAnalysis,settleObsoleteRequestedAnalysis,recordRequestedProgress} from './chess/autoAnalysisJobs.js';
 import {renewFinishedAnalysis,completeFinishedAnalysis,failFinishedAnalysis} from './chess/finishedAnalysisJobs.js';
 import {deferDurableAnalysis} from './chess/durableAnalysisSchedule.js';
 import {kickAutoReview} from './autoReview.js';
@@ -31,10 +31,17 @@ async function sweep(){
     try{
       await runOwnerAnalysis(db.name,owners,async()=>{
         if(!renew())throw Error('analysis_source_changed');
+        let lastProgress=0;
+        const progress=claim.kind==='auto'&&claim.job.requestId?(done:number,total:number)=>{
+          const now=Date.now();
+          if(done!==0&&done!==total&&now-lastProgress<1000)return;
+          if(!recordRequestedProgress(db,claim.job,done,total,now))throw Error('analysis_source_changed');
+          lastProgress=now;
+        }:undefined;
         const analysis=await analyzePgnFull(primary.pgn,14,{
           score:null,userColor:claim.kind==='auto'?primary.user_color:null,
           opponentRating:claim.kind==='auto'?primary.opponent_rating_before:null,opponentRd:null,
-        },signal,claim.kind==='auto'&&claim.job.requestId?'local':undefined);
+        },signal,claim.kind==='auto'&&claim.job.requestId?'local':undefined,progress);
         signal.throwIfAborted();
         // Keep shared ticket through the fenced completion transaction.
         const complete=claim.kind==='auto'?completeAutoAnalysis(db,claim.job,analysis):completeFinishedAnalysis(db,claim.job,analysis);
@@ -51,7 +58,13 @@ async function sweep(){
           deferDurableAnalysis(db,claim.kind,job.id,job.token);
         break;
       }
-      if(claim.kind==='auto'&&claim.job.requestId&&settleObsoleteRequestedAnalysis(db,claim.job))continue;
+      if(claim.kind==='auto'&&claim.job.requestId){
+        if(e instanceof Error&&e.message==='analysis_cleanup_unconfirmed'){
+          console.warn('[durable-analysis] job_failed kind=auto reason=cleanup_unconfirmed');
+          continue;
+        }
+        if(settleObsoleteRequestedAnalysis(db,claim.job))continue;
+      }
       if(e instanceof Error&&e.message==='engine_busy')deferDurableAnalysis(db,claim.kind,job.id,job.token);
       else if(claim.kind==='auto')failAutoAnalysis(db,claim.job);
       else failFinishedAnalysis(db,claim.job);
