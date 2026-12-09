@@ -73,8 +73,42 @@ try{
     await page.keyboard.press('Tab');
     assert(await page.getByRole('tabpanel').evaluate(el=>document.activeElement===el));
     await page.keyboard.press('Shift+Tab');await check(1);
-    observe(route+'-tab-contract',{tabs:snapshot,keyboard:'PASS',reciprocal:true,roving:true,panelFocus:true,url:page.url()});
+    const query=route==='/train'?'puzzles':'trainer';
+    assert.equal(new URL(page.url()).searchParams.get('tab'),query);
+    await page.keyboard.press('Home');await check(0);
+    // A keyboard-activated button inside the empty panel changes route and
+    // unmounts itself. Focus must not be stranded on document.body.
+    const action=page.getByRole('tabpanel').getByRole('button',{name:route==='/train'?/^Puzzles$/i:/Practise classic openings/i});
+    await action.waitFor({state:'visible'});
+    await action.focus();await action.press('Enter');await check(1);
+    assert.equal(new URL(page.url()).searchParams.get('tab'),query);
+    observe(route+'-tab-contract',{tabs:snapshot,keyboard:'PASS',reciprocal:true,roving:true,panelFocus:true,unmountFocus:true,url:page.url()});
   }
+  // The authenticated empty-state journeys above use the actual API. A
+  // deterministic repertoire payload now exercises populated tree controls
+  // without importing private games or running extra engines.
+  const {Chess}=await import('chess.js');
+  const board=new Chess(),startFen=board.fen();
+  board.move('e4');
+  const node=(san,ply,fen,children)=>({san,ply,fen,children,eco:null,opening_name:null,played:1,wins:1,draws:0,losses:0,avg_accuracy:null});
+  await page.route('**/api/openings/tree?*',route=>route.fulfill({json:{total_games:1,root:node('',0,startFen,[node('e4',1,board.fen(),[])])}}));
+  await page.goto(base+'/openings');
+  const collapse=page.getByRole('button',{name:'Collapse Start position'});
+  const select=page.getByRole('button',{name:/^Start position/});
+  const leaf=page.getByRole('button',{name:/^1\.\s*e4/});
+  await collapse.waitFor({state:'visible'});
+  await leaf.waitFor({state:'visible'});
+  await collapse.focus();await collapse.press('Enter');
+  const expand=page.getByRole('button',{name:'Expand Start position'});
+  assert.equal(await expand.getAttribute('aria-expanded'),'false');
+  assert(await expand.evaluate(el=>document.activeElement===el));
+  assert.equal(await leaf.count(),0);
+  await expand.press('Space');await leaf.waitFor({state:'visible'});
+  await leaf.focus();await leaf.press('Enter');
+  assert.equal(await leaf.getAttribute('aria-pressed'),'true');
+  assert.equal(await select.getAttribute('aria-pressed'),'false');
+  assert.equal(await collapse.getAttribute('aria-expanded'),'true');
+  observe('populated-repertoire-controls',{fixture:true,independentExpandSelect:true,keyboard:true,focus:true});
   console.log(JSON.stringify({status:'COMPLETE',observations,scope:'selected keyboard/ARIA contracts only; no assistive-technology or WCAG certification'}));
 }catch(e){console.error(e);exit=1;}
 finally{await browser?.close();rmSync(dir,{recursive:true,force:true});process.exit(exit);}

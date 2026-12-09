@@ -380,6 +380,7 @@ function requestImportPermit(c:Context,link:ImportLink,username:string){
     // Do not allow fresh recent requests to overtake an explicit pending
     // history job on the same provider or account.
     const claim=db.transaction(()=>{
+      authority();
       if(db.prepare("SELECT 1 FROM history_import_jobs WHERE state='running' AND next_attempt_at<=? AND (owner_id=? OR provider=?)").get(Date.now(),link.owner,link.provider))
         return null;
       return acquireProviderImport(db,link);

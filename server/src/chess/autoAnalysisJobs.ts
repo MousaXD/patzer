@@ -23,8 +23,9 @@ export function installAutoAnalysisJobs(db:Database.Database){
   CREATE INDEX IF NOT EXISTS auto_analysis_jobs_owner ON auto_analysis_jobs(owner_id,lease_until,last_attempt_at)`);
 }
 export interface AutoAnalysisJob {id:number;source:OwnedAnalysisGameSource;token:string;failures:number}
-export function claimAutoAnalysis(db:Database.Database,now=Date.now()):AutoAnalysisJob|null {
+export function claimAutoAnalysis(db:Database.Database,at?:number):AutoAnalysisJob|null {
   return db.transaction(()=>{
+    const now=at??Date.now();
     const next=durableCandidates(db,now,'auto',1)[0];
     if(!next)return null;
     const source=loadAnalysisGameSource(db,next.id);
@@ -49,26 +50,34 @@ function current(db:Database.Database,job:AutoAnalysisJob,now:number){
   return !!db.prepare(`SELECT 1 FROM games g WHERE id=? AND user_id=? AND source='chesscom' AND source_revision=? AND analysis_epoch=?
     AND NOT EXISTS(SELECT 1 FROM analyses a WHERE a.game_id=g.id)`).get(job.id,job.source.user_id,job.source.source_revision,job.source.analysis_epoch);
 }
-export function renewAutoAnalysis(db:Database.Database,job:AutoAnalysisJob,now=Date.now()){
+export function renewAutoAnalysis(db:Database.Database,job:AutoAnalysisJob,at?:number){
   return db.transaction(()=>{
+    const now=at??Date.now();
     if(!current(db,job,now))return false;
     return db.prepare('UPDATE auto_analysis_jobs SET lease_until=? WHERE game_id=? AND token=?').run(now+LEASE_MS,job.id,job.token).changes===1;
   }).immediate();
 }
-export function failAutoAnalysis(db:Database.Database,job:AutoAnalysisJob,now=Date.now()){
+export function failAutoAnalysis(db:Database.Database,job:AutoAnalysisJob,at?:number){
   const failures=Math.min(30,job.failures+1);
   const delay=Math.min(RETRY_MAX_MS,RETRY_BASE_MS*2**Math.min(failures-1,12));
-  return db.prepare(`UPDATE auto_analysis_jobs SET failures=?,next_attempt_at=?,token=NULL,lease_until=0
-    WHERE game_id=? AND token=? AND lease_until>?`).run(failures,now+delay,job.id,job.token,now).changes===1;
-}
-export function completeAutoAnalysis(db:Database.Database,job:AutoAnalysisJob,result:AnalysisResult,now=Date.now()){
   return db.transaction(()=>{
+    const now=at??Date.now();
+    return db.prepare(`UPDATE auto_analysis_jobs SET failures=?,next_attempt_at=?,token=NULL,lease_until=0
+      WHERE game_id=? AND token=? AND lease_until>?`).run(failures,now+delay,job.id,job.token,now).changes===1;
+  }).immediate();
+}
+export function completeAutoAnalysis(db:Database.Database,job:AutoAnalysisJob,result:AnalysisResult,at?:number){
+  const rejected=Error('auto_analysis_lease_lost');
+  try{return db.transaction(()=>{
+    const now=at??Date.now();
     if(!current(db,job,now))return false;
     if(!persistAnalysisIfFresh(db,job.id,result,job.source,SCORING_VERSION))return false;
     // Same transaction as the fenced analysis. Retain last-attempt history
     // for fair owner ordering; never label a failed or stale write complete.
-    if(db.prepare('UPDATE auto_analysis_jobs SET token=NULL,lease_until=0,failures=0,next_attempt_at=0 WHERE game_id=? AND token=?').run(job.id,job.token).changes!==1)
-      throw Error('auto_analysis_lease_lost');
+    // Validation and evidence materialization can consume the remainder
+    // of a lease. Roll back the entire write if it expired during commit.
+    if(db.prepare('UPDATE auto_analysis_jobs SET token=NULL,lease_until=0,failures=0,next_attempt_at=0 WHERE game_id=? AND token=? AND lease_until>?')
+      .run(job.id,job.token,at??Date.now()).changes!==1)throw rejected;
     return true;
-  }).immediate();
+  }).immediate();}catch(e){if(e===rejected)return false;throw e;}
 }

@@ -69,8 +69,9 @@ export function sameImportLink(db:Database.Database,link:ImportLink){
   const current=captureImportLink(db,link.owner,link.provider);
   return !!current&&current.username===link.username&&current.revision===link.revision;
 }
-export function acquireProviderImport(db:Database.Database,link:ImportLink,now=Date.now()):ProviderClaim|null{
+export function acquireProviderImport(db:Database.Database,link:ImportLink,at?:number):ProviderClaim|null{
   return db.transaction(()=>{
+    const now=at??Date.now();
     if(!sameImportLink(db,link))throw Error('linked_account_changed');
     db.prepare('DELETE FROM provider_import_leases WHERE lease_until<=?').run(now);
     if(db.prepare('SELECT 1 FROM provider_import_leases WHERE owner_id=? OR provider=?').get(link.owner,link.provider))return null;
@@ -83,8 +84,9 @@ export function providerClaimCurrent(db:Database.Database,claim:ProviderClaim,no
   return sameImportLink(db,claim)&&!!db.prepare('SELECT 1 FROM provider_import_leases WHERE owner_id=? AND provider=? AND token=? AND lease_until>?')
     .get(claim.owner,claim.provider,claim.token,now);
 }
-export function renewProviderImport(db:Database.Database,claim:ProviderClaim,now=Date.now()){
+export function renewProviderImport(db:Database.Database,claim:ProviderClaim,at?:number){
   return db.transaction(()=>{
+    const now=at??Date.now();
     if(!providerClaimCurrent(db,claim,now))return false;
     return db.prepare('UPDATE provider_import_leases SET lease_until=? WHERE owner_id=? AND token=?').run(now+LEASE,claim.owner,claim.token).changes===1;
   }).immediate();
@@ -129,7 +131,7 @@ export function readyAutomaticImports(db:Database.Database,now:number,policy:Aut
     WHERE length(TRIM(p.chesscom_username)) BETWEEN 2 AND 40
       AND TRIM(p.chesscom_username) NOT GLOB '*[^A-Za-z0-9_-]*'
       AND (j.owner_id IS NULL OR j.link_revision<>p.mcp_import_link_revision OR
-        ((@bootOnly=0 OR j.last_attempt_at<@bootSince) AND
+        ((@bootOnly=0 OR j.last_attempt_at<@bootSince OR j.token IS NOT NULL) AND
          (j.next_attempt_at<=@now OR (@bootOnly=1 AND j.failures=0 AND j.token IS NULL))))
       AND (@includeBusy=1 OR NOT EXISTS(SELECT 1 FROM provider_import_leases l WHERE l.lease_until>@now
         AND (l.owner_id=p.user_id OR l.provider='chesscom')))
@@ -149,8 +151,9 @@ export function recordProviderService(db:Database.Database,link:ImportLink,kind:
     .run(link.owner,now);
 }
 
-export function claimAutomaticImport(db:Database.Database,now=Date.now(),bootSince=0,selected?:ImportLink):AutoImportClaim|null{
+export function claimAutomaticImport(db:Database.Database,at?:number,bootSince=0,selected?:ImportLink):AutoImportClaim|null{
   return db.transaction(()=>{
+    const now=at??Date.now();
     // Selection is recomputed under the same writer lock. A selected
     // background candidate cannot bypass cooldown, identity or busy checks.
     const links=readyAutomaticImports(db,now,{bootSince,bootOnly:bootSince>0});
@@ -177,8 +180,9 @@ export function finishAutomaticImport(db:Database.Database,claim:AutoImportClaim
   if(db.prepare('UPDATE automatic_import_jobs SET token=NULL,failures=0,next_attempt_at=? WHERE owner_id=? AND token=? AND link_revision=?')
     .run(now+interval,claim.owner,claim.token,claim.revision).changes!==1)throw Error('import_lease_lost');
 }
-export function failAutomaticImport(db:Database.Database,claim:AutoImportClaim,now=Date.now()){
+export function failAutomaticImport(db:Database.Database,claim:AutoImportClaim,at?:number){
   return db.transaction(()=>{
+    const now=at??Date.now();
     if(!providerClaimCurrent(db,claim,now))return false;
     const failures=Math.min(30,claim.failures+1),delay=Math.min(6*60*60_000,60_000*2**Math.min(12,failures-1));
     return db.prepare('UPDATE automatic_import_jobs SET token=NULL,failures=?,next_attempt_at=? WHERE owner_id=? AND token=?')

@@ -53,8 +53,11 @@ export function durableCandidates(db:Database.Database,now:number,kind?:DurableC
 
 // Busy admission is not evidence of a failed game. Keep it eligible after a
 // short bounded delay, preserve the failure counter and service history.
-export function deferDurableAnalysis(db:Database.Database,kind:DurableCandidate['kind'],id:number,token:string,now=Date.now()){
+export function deferDurableAnalysis(db:Database.Database,kind:DurableCandidate['kind'],id:number,token:string,at?:number){
   const table=kind==='auto'?'auto_analysis_jobs':'finished_analysis_jobs';
-  return db.prepare(`UPDATE ${table} SET token=NULL,lease_until=0,next_attempt_at=? WHERE game_id=? AND token=? AND lease_until>?`)
-    .run(now+5000,id,token,now).changes===1;
+  return db.transaction(()=>{
+    const now=at??Date.now();
+    return db.prepare(`UPDATE ${table} SET token=NULL,lease_until=0,next_attempt_at=? WHERE game_id=? AND token=? AND lease_until>?`)
+      .run(now+5000,id,token,now).changes===1;
+  }).immediate();
 }

@@ -38,12 +38,16 @@ type HistoryDeps = {
   onMonth?: (progress: HistoryProgress) => void | Promise<void>;
   alreadyCompleted?: ReadonlySet<string>;
   maxMonths?: number;
+  // Durable jobs release their provider lane on a transient failure and
+  // retry from the committed month receipt after the persisted cooldown.
+  // The standalone helper retains its existing inline retry behavior.
+  durableRetry?: boolean;
   // The linked account can change while a multi-year archive downloads.
   // Recheck ownership inside each monthly write transaction, not only on start.
   verifyAccount?: () => void;
 };
 
-function retryable(error: unknown): boolean {
+export function retryableChessComHistory(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
   return /(?:chesscom_(?:408|425|429|500|502|503|504)|timeout|timed out|abort|network|fetch failed|ECONNRESET|ENOTFOUND|EAI_AGAIN|ETIMEDOUT)/i.test(message) ||
     (error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError'));
@@ -56,7 +60,7 @@ export async function retryChessCom<T>(
   for (let attempt = 0; ; attempt++) {
     try { return await work(); }
     catch (error) {
-      if (!retryable(error) || attempt >= 4) throw error;
+      if (!retryableChessComHistory(error) || attempt >= 4) throw error;
       await delay(Math.min(1000 * 2 ** attempt, 8000));
     }
   }
@@ -137,7 +141,8 @@ export async function importChessComHistory(
     throw new Error('invalid_user');
   }
   const delay = deps.delay ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
-  const archives = await retryChessCom(() => (deps.archives ?? listArchives)(username), delay);
+  const request = <T>(work:()=>Promise<T>) => deps.durableRetry ? work() : retryChessCom(work,delay);
+  const archives = await request(() => (deps.archives ?? listArchives)(username));
   // A valid account with no archived games has a complete (empty) history.
   // Source URLs must be authentic even when an injected client is used.
   const safeArchives = [...new Set(archives.map((url) => {
@@ -155,7 +160,7 @@ export async function importChessComHistory(
   if(deps.alreadyCompleted&&[...deps.alreadyCompleted].some(a=>!safeArchives.includes(a)))
     throw Error('history_archive_changed');
   const result: HistoryResult = {
-    archives: safeArchives.length, completed: deps.alreadyCompleted?.size??0, gamesFetched: 0, imported: 0,
+    archives: safeArchives.length, completed: 0, gamesFetched: 0, imported: 0,
     duplicates: 0, skippedNonStandardOrInvalid: 0,
   };
   const insert = database.prepare(`
@@ -164,13 +169,14 @@ export async function importChessComHistory(
     VALUES (?, 'chesscom', ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
     ON CONFLICT(user_id, source, external_id) DO NOTHING
   `);
-  const insertMonth = database.transaction((games: ChessComGame[],archive:string) => {
+  // Replay and enrich outside the writer transaction. Large monthly
+  // archives should not hold the global SQLite write lock during PGN replay.
+  const insertMonth = database.transaction((rows: ReturnType<typeof gameRow>[],archive:string) => {
     deps.verifyAccount?.();
     let added = 0;
     let duplicates = 0;
     let skipped = 0;
-    for (const game of games) {
-      const row = gameRow(game, username);
+    for (const row of rows) {
       if (!row) { skipped++; continue; }
       const saved = insert.run(userId, row.externalId, row.pgn, row.white, row.black,
         row.result, row.timeControl, row.timeClass, row.endTime, row.userColor,
@@ -178,7 +184,7 @@ export async function importChessComHistory(
       if (saved.changes) added++; else duplicates++;
     }
     deps.verifyAccount?.();
-    deps.commitMonth?.({archive,completed:result.completed+1,archives:safeArchives.length,fetched:games.length,added,duplicates,skipped});
+    deps.commitMonth?.({archive,completed:result.completed+1,archives:safeArchives.length,fetched:rows.length,added,duplicates,skipped});
     return { added, duplicates, skipped };
   });
   let processed=0;
@@ -186,8 +192,10 @@ export async function importChessComHistory(
     if (deps.alreadyCompleted?.has(archive)) continue;
     if(deps.maxMonths!==undefined&&processed>=deps.maxMonths)break;
     deps.verifyAccount?.();
-    const games = await retryChessCom(() => {deps.verifyAccount?.();return (deps.month ?? getMonth)(archive);}, delay);
-    const { added, duplicates, skipped } = insertMonth.immediate(games,archive);
+    const games = await request(() => {deps.verifyAccount?.();return (deps.month ?? getMonth)(archive);});
+    deps.verifyAccount?.();
+    const rows=games.map(game=>gameRow(game,username));
+    const { added, duplicates, skipped } = insertMonth.immediate(rows,archive);
     result.completed++;
     processed++;
     result.gamesFetched += games.length;

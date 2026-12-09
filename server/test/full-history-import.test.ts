@@ -259,4 +259,71 @@ describe('full-history import API', () => {
     expect(db.prepare('SELECT COUNT(*) n FROM games WHERE user_id=42').get()).toEqual({n:1});
     expect(db.prepare('SELECT COUNT(*) n FROM provider_import_leases').get()).toEqual({n:0});
   });
+
+  it('releases the provider lane during durable retry and retains committed month counts',async()=>{
+    const {kickHistoryImports}=await import('../src/chess/historyImportJobs.js');
+    await kickHistoryImports();
+    const jan=`https://api.chess.com/pub/player/${username}/games/2026/01`;
+    const feb=jan.slice(0,-2)+'02';
+    let fail=true;
+    const calls:string[]=[];
+    vi.stubGlobal('fetch',vi.fn(async(input:string|URL|Request)=>{
+      const url=String(input);
+      if(url.endsWith('/games/archives'))return Response.json({archives:[jan,feb]});
+      if(url===jan||url===feb){
+        calls.push(url);
+        if(url===feb&&fail)return new Response('',{status:503});
+        return Response.json({games:[chessGame(url===jan?1001:1002)]});
+      }
+      return Response.json({username});
+    }));
+    await start('chesscom');await kickHistoryImports();
+    expect(await status('chesscom')).toMatchObject({state:'running',completed:1,imported:1});
+    expect(db.prepare('SELECT COUNT(*) n FROM provider_import_leases').get()).toEqual({n:0});
+    const retry=db.prepare("SELECT failures,next_attempt_at FROM history_import_jobs WHERE owner_id=41 AND provider='chesscom'").get() as {failures:number;next_attempt_at:number};
+    expect(retry.failures).toBe(1);expect(retry.next_attempt_at).toBeGreaterThan(Date.now());
+    await kickHistoryImports();expect(calls).toEqual([jan,feb]);
+    // Synthetic time advance of the persisted retry only; real process
+    // expiry is exercised separately by the recovery diagnostic.
+    db.prepare("UPDATE history_import_jobs SET next_attempt_at=0 WHERE owner_id=41 AND provider='chesscom'").run();
+    fail=false;await kickHistoryImports();
+    expect(await finished('chesscom')).toMatchObject({state:'complete',completed:2,imported:2,duplicates:0});
+    expect(calls).toEqual([jan,feb,feb]);
+    db.exec("UPDATE profiles SET chesscom_username='different' WHERE user_id=41; UPDATE profiles SET chesscom_username='historyuser' WHERE user_id=41");
+    expect(await status('chesscom')).toMatchObject({state:'error',error:'linked_account_changed',completed:0,imported:0});
+  });
+
+  it('allows unrelated Chess.com work while a Lichess stream is still open',async()=>{
+    const {createSession}=await import('../src/auth/sessions.js');
+    const {startHistoryImport,getHistoryStatus,kickHistoryImports}=await import('../src/chess/historyImportJobs.js');
+    await kickHistoryImports();
+    db.prepare("INSERT INTO users(id,username,password_hash,role) VALUES(43,'independent-owner','x','user')").run();
+    db.prepare("INSERT INTO profiles(user_id,display_name,chesscom_username) VALUES(43,'Independent','automatic')").run();
+    let entered!:()=>void;
+    const started=new Promise<void>(resolve=>{entered=resolve;});
+    let stream!:ReadableStreamDefaultController<Uint8Array>;
+    vi.stubGlobal('fetch',vi.fn(async(input:string|URL|Request)=>{
+      const url=new URL(String(input));
+      if(url.hostname==='lichess.org')return new Response(new ReadableStream<Uint8Array>({
+        start(c){stream=c;entered();}
+      }));
+      if(url.pathname.endsWith('/archives'))return Response.json({archives:['https://api.chess.com/pub/player/automatic/games/2026/01']});
+      if(url.pathname.endsWith('/01')){const game=chessGame(1003);game.white.username='automatic';return Response.json({games:[game]});}
+      return Response.json({username:'automatic'});
+    }));
+    const secondSession=createSession(43);
+    try{
+      await start('lichess');await started;
+      startHistoryImport(43,'chesscom','automatic',secondSession);
+      for(let i=0;i<100;i++){
+        if(getHistoryStatus(43,'chesscom','automatic').state==='complete')break;
+        await new Promise(r=>setTimeout(r,10));
+      }
+      expect(getHistoryStatus(43,'chesscom','automatic')).toMatchObject({state:'complete',completed:1,imported:1});
+      expect(await status('lichess')).toMatchObject({state:'running'});
+      const leases=db.prepare('SELECT owner_id,provider FROM provider_import_leases').all();
+      expect(leases).toEqual([{owner_id:41,provider:'lichess'}]);
+    }finally{stream?.close();await kickHistoryImports();}
+    expect(await finished('lichess')).toMatchObject({state:'complete'});
+  });
 });

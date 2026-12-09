@@ -1,4 +1,4 @@
-import {afterAll,beforeAll,beforeEach,describe,expect,it} from 'vitest';
+import {afterAll,beforeAll,beforeEach,describe,expect,it,vi} from 'vitest';
 import {mkdtempSync,rmSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
@@ -70,5 +70,23 @@ describe('unified durable analysis selection',()=>{
     if(claim.kind!=='auto'||takeover.kind!=='auto')throw Error('fixture');
     expect(completeAutoAnalysis(db,claim.job,fixtureAnalysis(pgn),t+60004)).toBe(false);
     expect(completeAutoAnalysis(db,takeover.job,fixtureAnalysis(pgn),t+60005)).toBe(true);
+  });
+  it('rolls back both paired analyses if the lease expires during the completion transaction',()=>{
+    pair(100);
+    const claim=claimDurableAnalysis(db,t)!;
+    if(claim.kind!=='finished')throw Error('fixture');
+    let now=t+1;
+    const clock=vi.spyOn(Date,'now').mockImplementation(()=>now);
+    db.function('fixture_advance_clock',()=>{now=t+60001;return 1;});
+    db.exec("CREATE TEMP TRIGGER fixture_expiry AFTER INSERT ON analyses BEGIN SELECT fixture_advance_clock(); END");
+    try{
+      expect(completeFinishedAnalysis(db,claim.job,fixtureAnalysis(pgn))).toBe(false);
+      expect(db.prepare('SELECT COUNT(*) n FROM analyses WHERE game_id IN (100,101)').get()).toEqual({n:0});
+      expect(db.prepare('SELECT state,token FROM finished_analysis_jobs WHERE game_id=100').get()).toEqual({state:'pending',token:claim.job.token});
+    }finally{db.exec('DROP TRIGGER fixture_expiry');clock.mockRestore();}
+    const takeover=claimDurableAnalysis(other,t+60002)!;
+    if(takeover.kind!=='finished')throw Error('fixture');
+    expect(completeFinishedAnalysis(other,takeover.job,fixtureAnalysis(pgn),t+60003)).toBe(true);
+    expect(completeFinishedAnalysis(db,claim.job,fixtureAnalysis(pgn),t+60004)).toBe(false);
   });
 });

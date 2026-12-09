@@ -6,7 +6,7 @@
 // The second tab is the opening trainer (components/OpeningTrainer.tsx): drill
 // a built-in line or any line of this tree, with a daily review of your misses.
 
-import { useMemo, useState } from 'react';
+import { useId, useMemo, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { useQuery } from '@tanstack/react-query';
@@ -125,18 +125,8 @@ function RepertoireTree({ data, onPractice, onTrainer }: {
     });
   }
 
-  function onClickNode(node: TreeNode, path: string) {
+  function onClickNode(_node: TreeNode, path: string) {
     setSelectedPath(path);
-    // Toggle expansion for non-leaves
-    if (node.children.length > 0) {
-      // Make sure clicking auto-expands (don't just toggle if currently closed)
-      setExpanded((prev) => {
-        const next = new Set(prev);
-        if (next.has(path)) next.delete(path);
-        else next.add(path);
-        return next;
-      });
-    }
   }
 
   if (!data || data.total_games === 0 || !root) {
@@ -219,6 +209,7 @@ function TreeRow({
   parentOpeningName?: string | null;
 }) {
   const { t } = useTranslation();
+  const branchId=useId();
   const isExpanded = expanded.has(path);
   const hasChildren = node.children.length > 0;
   const isSelected = selectedPath === path;
@@ -240,29 +231,30 @@ function TreeRow({
   // approximate by checking sum-of-children-played vs this node's played.
   const childPlayedSum = node.children.reduce((a, c) => a + c.played, 0);
   const prunedHint = node.children.length >= 8 && childPlayedSum < node.played;
+  const nodeName=isRoot?t('openings.startPosition',{defaultValue:'Start position'}):moveNumberPrefix(node.ply)+node.san;
 
   return (
     <div>
       <div
-        role="button"
-        tabIndex={0}
-        onClick={() => (hasChildren ? onSelect(node, path) : onSelect(node, path))}
-        onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onSelect(node, path); } }}
-        className={`group flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-sm transition-colors ${
+        className={`group flex items-center gap-2 rounded-md px-2 py-1.5 text-sm transition-colors ${
           isSelected
             ? 'bg-gold-500/15 text-chesscom-900 dark:text-chesscom-100'
             : 'text-chesscom-700 hover:bg-chesscom-100/60 dark:text-chesscom-200 dark:hover:bg-chesscom-700/40'
         }`}
         style={{ paddingLeft: `${8 + depth * 14}px` }}
       >
-        <button
+        {hasChildren ? <button
           type="button"
-          onClick={(e) => { e.stopPropagation(); if (hasChildren) onToggle(path); }}
-          className="flex h-4 w-4 shrink-0 items-center justify-center rounded text-chesscom-400 hover:text-chesscom-700 dark:hover:text-chesscom-200"
-          aria-label={isExpanded ? 'collapse' : 'expand'}
+          onClick={() => onToggle(path)}
+          className="flex min-h-8 min-w-8 shrink-0 items-center justify-center rounded text-chesscom-400 hover:text-chesscom-700 dark:hover:text-chesscom-200"
+          aria-label={isExpanded?t('openings.collapseBranch',{defaultValue:'Collapse {{name}}',name:nodeName}):t('openings.expandBranch',{defaultValue:'Expand {{name}}',name:nodeName})}
+          aria-expanded={isExpanded}
+          aria-controls={branchId}
         >
-          {hasChildren ? (isExpanded ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />) : null}
-        </button>
+          {isExpanded ? <ChevronDown aria-hidden="true" className="h-3.5 w-3.5" /> : <ChevronRight aria-hidden="true" className="h-3.5 w-3.5" />}
+        </button> : <span aria-hidden="true" className="w-8 shrink-0" />}
+        <button type="button" onClick={()=>onSelect(node,path)} aria-pressed={isSelected}
+          className="flex min-h-8 min-w-0 flex-1 items-center gap-2 text-left">
 
         {isRoot ? (
           <span className="font-semibold text-chesscom-700 dark:text-chesscom-200">
@@ -290,11 +282,12 @@ function TreeRow({
             {Math.round(score * 100)}%
           </span>
         </span>
+        </button>
       </div>
 
-      {hasChildren && isExpanded && (
-        <div>
-          {node.children.map((child) => {
+      {hasChildren && (
+        <div id={branchId} hidden={!isExpanded}>
+          {isExpanded && node.children.map((child) => {
             const childPath = path ? `${path}|${child.san}` : child.san;
             return (
               <TreeRow
@@ -310,7 +303,7 @@ function TreeRow({
               />
             );
           })}
-          {prunedHint && (
+          {isExpanded && prunedHint && (
             <div
               className="text-xs italic text-chesscom-400"
               style={{ paddingLeft: `${8 + (depth + 1) * 14 + 18}px` }}

@@ -70,4 +70,23 @@ describe('provider lane and durable recurring import',()=>{
     expect(providerClaimCurrent(db,active,t+3)).toBe(false);
     expect(()=>acquireProviderImport(other,link,t+4)).toThrow('linked_account_changed');
   });
+  it('recovers an interrupted boot-only claim without repeating successful boot work',()=>{
+    const boot=t-1;
+    const first=claimAutomaticImport(db,t,boot)!;
+    expect(first.owner).toBe(1);
+    const second=claimAutomaticImport(other,t+60001,boot)!;
+    expect(second.owner).toBe(2);
+    db.transaction(()=>finishAutomaticImport(db,second,60000,t+60002)).immediate();
+    releaseProviderImport(db,second);
+    const third=claimAutomaticImport(other,t+60003,boot)!;
+    expect(third.owner).toBe(3);
+    db.transaction(()=>finishAutomaticImport(db,third,60000,t+60004)).immediate();
+    releaseProviderImport(db,third);
+    const recovered=claimAutomaticImport(other,t+60005,boot)!;
+    expect(recovered.owner).toBe(1);
+    expect(recovered.token).not.toBe(first.token);
+    db.transaction(()=>finishAutomaticImport(db,recovered,60000,t+60006)).immediate();
+    releaseProviderImport(db,recovered);
+    expect(claimAutomaticImport(db,t+180000,boot)).toBeNull();
+  });
 });

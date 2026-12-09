@@ -9,7 +9,7 @@ import { config } from '../config.js';
 import {createHmac,randomUUID} from 'node:crypto';
 import { sessionBelongsTo } from '../auth/sessions.js';
 import { getPlayer,listArchives,getMonth } from './chesscom.js';
-import { importChessComHistory } from './chesscomHistory.js';
+import { importChessComHistory,retryableChessComHistory } from './chesscomHistory.js';
 import { streamAllGames, type LichessGame } from './lichess.js';
 import { storeLichessGames } from './lichessImport.js';
 import {captureImportLink,sameImportLink,acquireProviderImport,providerImportPermit,providerClaimCurrent,
@@ -59,7 +59,8 @@ function rowFor(owner:number,source:Provider){
 export function getHistoryStatus(userId:number,source:HistorySource,username:string):HistoryStatus{
   const row=rowFor(userId,source);
   if(row?.username!==username.toLowerCase())return initial(source,username,'idle');
-  if(!sameImportLink(db,link(row))||row.state==='running'&&!authorized(row))
+  if(!sameImportLink(db,link(row)))return {...initial(source,username,'error'),error:'linked_account_changed'};
+  if(row.state==='running'&&!authorized(row))
     return {...statusOf(row),state:'error',error:'linked_account_changed'};
   return statusOf(row);
 }
@@ -76,15 +77,15 @@ export function enableAutomaticImports(interval:number,bootSince:number,bootOnly
 }
 type Work={kind:'history';row:Row;lease:ProviderClaim;status:HistoryStatus;months:Set<string>}|
   {kind:'auto';job:AutoImportClaim;interval:number};
-function claim():Work|null{
+function claim(provider:Provider):Work|null{
   return db.transaction(():Work|null=>{
     const now=Date.now();
     const rows=db.prepare(`SELECT h.* FROM history_import_jobs h
       LEFT JOIN provider_import_owner_service s ON s.owner_id=h.owner_id
-      WHERE state='running' AND next_attempt_at<=?
+      WHERE h.provider=? AND state='running' AND next_attempt_at<=?
       AND NOT EXISTS(SELECT 1 FROM provider_import_leases l WHERE l.lease_until>?
         AND (l.owner_id=h.owner_id OR l.provider=h.provider))
-      ORDER BY COALESCE(s.served_at,h.last_attempt_at),h.last_attempt_at,h.owner_id,h.provider LIMIT 64`).all(now,now) as Row[];
+      ORDER BY COALESCE(s.served_at,h.last_attempt_at),h.last_attempt_at,h.owner_id,h.provider LIMIT 64`).all(provider,now,now) as Row[];
     const valid:Row[]=[];
     for(const row of rows){
       if(!authorized(row)){
@@ -94,24 +95,20 @@ function claim():Work|null{
       }
       valid.push(row);
     }
-    const policy=automaticPolicy;
+    const policy=provider==='chesscom'?automaticPolicy:null;
     const auto=policy?readyAutomaticImports(db,now,policy)[0]:undefined;
     if(policy?.bootOnly&&!auto&&!readyAutomaticImports(db,now,policy,true).length)automaticPolicy=null;
-    const chess=valid.find(r=>r.provider==='chesscom');
-    const lichess=valid.find(r=>r.provider==='lichess');
+    const history=valid[0];
     // Alternate ready Chess.com lanes, regardless of the rate of arrivals.
-    // Among independent providers prefer the least recently served owner.
-    const useAuto=!!auto&&(!chess||lastProviderKind(db,'chesscom')==='history');
-    const preferred=useAuto?undefined:chess;
-    const service=(owner:number)=>((db.prepare('SELECT served_at FROM provider_import_owner_service WHERE owner_id=?')
-      .get(owner) as {served_at:number}|undefined)?.served_at??0);
-    const chessOwner=useAuto?auto!.owner:preferred?.owner_id;
-    const chooseLichess=!!lichess&&(chessOwner===undefined||service(lichess.owner_id)<service(chessOwner));
-    if(useAuto&&!chooseLichess){
+    // Separate provider pumps allow an unrelated owner to progress while
+    // a long Lichess export waits on network I/O. The DB still excludes
+    // simultaneous claims for the same provider OR owner.
+    const useAuto=!!auto&&(!history||lastProviderKind(db,'chesscom')==='history');
+    if(useAuto){
       const job=claimAutomaticImport(db,now,policy!.bootOnly?policy!.bootSince:0,auto);
       return job?{kind:'auto',job,interval:policy!.interval}:null;
     }
-    const row=chooseLichess?lichess:preferred;
+    const row=history;
     if(!row)return null;
     const lease=acquireProviderImport(db,link(row),now);
     if(!lease)return null;
@@ -147,16 +144,17 @@ async function processHistory(row:Row,lease:ProviderClaim,job:HistoryStatus,mont
       if(!await getPlayer(username,permit))throw Error('player_not_found');
       const result=await importChessComHistory(db,row.owner_id,username,{
         archives:name=>listArchives(name,permit),month:url=>getMonth(url,permit),verifyAccount:()=>permit.assert(),
-        alreadyCompleted:months,maxMonths:2,
+        alreadyCompleted:months,maxMonths:2,durableRetry:true,
         commitMonth:({archive,archives,completed,fetched,added,duplicates,skipped})=>{
           db.prepare('INSERT INTO history_import_months(job_id,archive) VALUES(?,?)').run(row.job_id,archive);
-          job.total=archives;job.completed=completed;job.fetched+=fetched;job.imported+=added;
+          job.total=archives;job.completed=months.size+completed;job.fetched+=fetched;job.imported+=added;
           job.duplicates+=duplicates;job.skipped+=skipped;job.updatedAt=clock();
           saveStatus(row,lease,job);
         },
       });
       job.total=result.archives;
-      if(result.completed<result.archives){
+      job.completed=months.size+result.completed;
+      if(job.completed<result.archives){
         // Yield between bounded slices. Status stays running; the next
         // claimant must still possess the original session and link proof.
         db.transaction(()=>{
@@ -198,7 +196,8 @@ async function processHistory(row:Row,lease:ProviderClaim,job:HistoryStatus,mont
       if(!owns)return;
       const message=error instanceof Error?error.message:String(error);
       const retry=authorized(current)&&current.failures<4&&
-        /^(?:chesscom_(?:408|425|429|500|502|503|504)|lichess_(?:408|429|500|502|503|504)|rate_limited|fetch failed)$/.test(message);
+        (row.provider==='chesscom'?retryableChessComHistory(error):
+        /^(?:lichess_(?:408|429|500|502|503|504)|rate_limited|fetch failed)$/.test(message));
       const status={...statusOf(current),state:retry?'running':'error',error:publicError(error,row.provider),updatedAt:clock()};
       const failures=current.failures+1;
       db.prepare(`UPDATE history_import_jobs SET state=?,status_json=?,token=NULL,failures=?,next_attempt_at=?,
@@ -211,11 +210,11 @@ async function processHistory(row:Row,lease:ProviderClaim,job:HistoryStatus,mont
   }finally{permit.close();}
 }
 
-let running:Promise<void>|null=null;
-export function kickHistoryImports(){
-  if(!running)running=(async()=>{
+const running:Partial<Record<Provider,Promise<void>>>={};
+function kickProvider(provider:Provider){
+  if(!running[provider])running[provider]=(async()=>{
     for(let i=0;i<3;i++){
-      const work=claim();if(!work)break;
+      const work=claim(provider);if(!work)break;
       if(work.kind==='history')await processHistory(work.row,work.lease,work.status,work.months);
       else{
         const permit=providerImportPermit(db,work.job);
@@ -228,8 +227,11 @@ export function kickHistoryImports(){
         }finally{permit.close();}
       }
     }
-  })().catch(e=>console.error('[history-import]',e)).finally(()=>{running=null;});
-  return running;
+  })().catch(e=>console.error('[history-import]',provider,e)).finally(()=>{delete running[provider];});
+  return running[provider]!;
+}
+export function kickHistoryImports(){
+  return Promise.all([kickProvider('chesscom'),kickProvider('lichess')]).then(()=>undefined);
 }
 export function startHistoryImportWorker(){
   setTimeout(()=>void kickHistoryImports(),1000).unref();
@@ -253,6 +255,6 @@ export function startHistoryImport(userId:number,source:HistorySource,username:s
       .run(userId,source,authority.username,authority.revision,jobId,token,proof(token,jobId,userId,source,authority.username,authority.revision),JSON.stringify(next));
     return next;
   }).immediate();
-  void kickHistoryImports();
+  void kickProvider(source);
   return status;
 }

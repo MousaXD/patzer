@@ -95,8 +95,9 @@ function inspect(db:Database.Database,receipt:Member[]){
     (!r.analyzed&&r.member.epoch!==receipt[i]!.epoch))||!validPair(rows as Candidate[]))return null;
   return (rows as Candidate[]).filter(r=>!r.analyzed);
 }
-export function claimFinishedAnalysis(db:Database.Database,now=Date.now(),selectedId?:number):FinishedAnalysisJob|null{
+export function claimFinishedAnalysis(db:Database.Database,at?:number,selectedId?:number):FinishedAnalysisJob|null{
   return db.transaction(()=>{
+    const now=at??Date.now();
     const rows=durableCandidates(db,now,'finished').filter(c=>selectedId===undefined||c.id===selectedId).map(c=>
       db.prepare('SELECT * FROM finished_analysis_jobs WHERE game_id=?').get(c.id) as JobRow);
     for(const row of rows){
@@ -127,22 +128,27 @@ function current(db:Database.Database,job:FinishedAnalysisJob,now:number){
   return !!work&&work.length===job.work.length&&work.every((r,i)=>r.member.id===job.work[i]!.member.id&&
     r.member.epoch===job.work[i]!.member.epoch&&r.member.digest===job.work[i]!.member.digest);
 }
-export function renewFinishedAnalysis(db:Database.Database,job:FinishedAnalysisJob,now=Date.now()){
+export function renewFinishedAnalysis(db:Database.Database,job:FinishedAnalysisJob,at?:number){
   return db.transaction(()=>{
+    const now=at??Date.now();
     if(!current(db,job,now))return false;
     return db.prepare('UPDATE finished_analysis_jobs SET lease_until=? WHERE game_id=? AND token=?')
       .run(now+LEASE_MS,job.id,job.token).changes===1;
   }).immediate();
 }
-export function failFinishedAnalysis(db:Database.Database,job:FinishedAnalysisJob,now=Date.now()){
+export function failFinishedAnalysis(db:Database.Database,job:FinishedAnalysisJob,at?:number){
   const failures=Math.min(30,job.failures+1);
   const delay=Math.min(MAX_RETRY_MS,60_000*2**Math.min(failures-1,12));
-  return db.prepare("UPDATE finished_analysis_jobs SET failures=?,next_attempt_at=?,token=NULL,lease_until=0 WHERE game_id=? AND token=? AND lease_until>? AND state='pending'")
-    .run(failures,now+delay,job.id,job.token,now).changes===1;
+  return db.transaction(()=>{
+    const now=at??Date.now();
+    return db.prepare("UPDATE finished_analysis_jobs SET failures=?,next_attempt_at=?,token=NULL,lease_until=0 WHERE game_id=? AND token=? AND lease_until>? AND state='pending'")
+      .run(failures,now+delay,job.id,job.token,now).changes===1;
+  }).immediate();
 }
-export function completeFinishedAnalysis(db:Database.Database,job:FinishedAnalysisJob,result:AnalysisResult,now=Date.now()){
+export function completeFinishedAnalysis(db:Database.Database,job:FinishedAnalysisJob,result:AnalysisResult,at?:number){
   const rejected=new Error('finished_analysis_write_rejected');
   try{return db.transaction(()=>{
+    const now=at??Date.now();
     if(!current(db,job,now))return false;
     for(const {member,source} of job.work){
       // Share chess evidence, not the other player's rating/performance
@@ -152,8 +158,8 @@ export function completeFinishedAnalysis(db:Database.Database,job:FinishedAnalys
       const personal={...result,performance_white:summary.performanceWhite,performance_black:summary.performanceBlack};
       if(!persistAnalysisIfFresh(db,member.id,personal,source,SCORING_VERSION))throw rejected;
     }
-    if(db.prepare("UPDATE finished_analysis_jobs SET state='complete',token=NULL,lease_until=0,failures=0,next_attempt_at=0 WHERE game_id=? AND token=?")
-      .run(job.id,job.token).changes!==1)throw rejected;
+    if(db.prepare("UPDATE finished_analysis_jobs SET state='complete',token=NULL,lease_until=0,failures=0,next_attempt_at=0 WHERE game_id=? AND token=? AND lease_until>?")
+      .run(job.id,job.token,at??Date.now()).changes!==1)throw rejected;
     return true;
   }).immediate();}catch(e){if(e===rejected)return false;throw e;}
 }
