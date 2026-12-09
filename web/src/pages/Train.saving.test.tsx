@@ -34,12 +34,12 @@ const puzzle = {
   end_time: '2026-11-01', white: 'QA', black: 'Bot', review: true,
 };
 
-function mount() {
+function mount(path = '/train') {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const router = createMemoryRouter([
     { path: '/train', element: <><Link to="/">Global Home</Link><Train /></> },
     { path: '/', element: <div>Home reached</div> },
-  ], { initialEntries: ['/train'] });
+  ], { initialEntries: [path] });
   render(<StrictMode><QueryClientProvider client={qc}><RouterProvider router={router} /></QueryClientProvider></StrictMode>);
   return router;
 }
@@ -56,6 +56,21 @@ beforeEach(() => {
 afterEach(() => { cleanup(); vi.clearAllMocks(); });
 
 describe('personal puzzle attempt persistence', () => {
+  it('shows a stale selected position rather than silently substituting a queue puzzle',async()=>{
+    mocks.get.mockImplementation((url:string)=>{
+      if(url.startsWith('/api/train/next'))return Promise.resolve(url.includes('game_id=101')?{puzzle:null,due:0,target_status:'stale'}:{puzzle,due:0});
+      if(url.startsWith('/api/train/stats'))return Promise.resolve({total:1,solved:0,failed:0,accuracy:0,due:0});
+      if(url==='/api/coach/status')return Promise.resolve({configured:false});
+      throw new Error(url);
+    });
+    mount('/train?game_id=101&ply=1&source_revision=0&analysis_generation=1&analysis_epoch=1');
+    await screen.findByText(/This reviewed position has changed/);
+    expect(screen.queryByTestId('board-fen')).toBeNull();
+    expect(mocks.get.mock.calls.some(([url])=>url.includes('owner_id=17')&&url.includes('analysis_epoch=1'))).toBe(true);
+    fireEvent.click(screen.getByRole('button',{name:'Return to personal practice queue'}));
+    await screen.findByRole('button',{name:'Play e4'});
+    expect(mocks.post).not.toHaveBeenCalled();
+  });
   it('keeps a successful-looking response without the matching receipt retryable', async()=>{
     mocks.post.mockResolvedValueOnce({counted:true,done:true,due_on:null,operation_id:'wrong',verification:'canonical_line'});
     mount();

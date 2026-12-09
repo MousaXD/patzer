@@ -53,9 +53,15 @@ function OpeningsSession() {
   const tab = searchParams.get('tab') === 'trainer' ? 'trainer' : 'tree';
   // ?line=<id> — straight into one of the built-in lines (the Learn section links here).
   const startLine = searchParams.get('line');
+  const eco=searchParams.get('eco');
+  const color=searchParams.get('color');
+  const scope=new URLSearchParams();
+  if(eco!==null)scope.set('eco',eco);if(color!==null)scope.set('color',color);
+  const scopeKey=scope.toString();
   const { data, isLoading, isError, refetch } = useQuery({
-    queryKey: ['openings-tree',user?.id],
-    queryFn: () => api.get<TreeResponse>(`/api/openings/tree?owner_id=${user?.id ?? ''}`),
+    queryKey: ['openings-tree',user?.id,scopeKey],
+    enabled:user?.id!=null,
+    queryFn: () => api.get<TreeResponse>(`/api/openings/tree?owner_id=${user?.id ?? ''}${scopeKey?'&'+scopeKey:''}`),
   });
   const { data: trainer } = useQuery({ queryKey: trainerQueryKey(user?.id), queryFn: () => fetchTrainer(user?.id) });
   // Moves up to the tree node picked with "Practice this line".
@@ -82,6 +88,7 @@ function OpeningsSession() {
         )}
       </header>
 
+      {tab==='tree'&&scopeKey&&<div className="card p-3 flex flex-wrap items-center justify-between gap-2"><p role="status">{t('openings.objectiveScope',{defaultValue:'Historical repertoire filtered by saved opening code {{eco}} and player side {{color}}. This is not the weekly goal count.',eco:eco??'—',color:color??'—'})}</p><button type="button" className="btn-secondary text-sm" onClick={()=>{setSearchParams({});setPractice(null);}}>{t('openings.clearScope',{defaultValue:'Show all repertoire'})}</button></div>}
       <Tabs pill unmountInactive label={t('openings.title')} value={tab}
         onValueChange={next=>setTab(next==='trainer'?'trainer':'tree')} items={[
           {value:'tree',label:<><Compass aria-hidden="true" className="h-4 w-4" /> {t('openings.tabs.tree')}</>,
@@ -89,7 +96,7 @@ function OpeningsSession() {
             isError||!data?<div className="card flex flex-col items-center gap-3 p-8">
               <p role="alert">{t('openings.loadError',{defaultValue:'Your opening repertoire could not be loaded.'})}</p>
               <button type="button" className="btn-primary text-sm" onClick={()=>void refetch()}>{t('common.retry',{defaultValue:'Retry'})}</button>
-            </div>:<RepertoireTree data={data} onPractice={(moves) => { setPractice(moves); setTab('trainer'); }} onTrainer={() => setTab('trainer')} />},
+            </div>:<RepertoireTree key={scopeKey} data={data} onPractice={(moves) => { setPractice(moves); setTab('trainer'); }} onTrainer={() => setTab('trainer')} />},
           {value:'trainer',label:<><GraduationCap aria-hidden="true" className="h-4 w-4" /> {t('openings.tabs.trainer')}
           <BetaBadge />
           {!!trainer?.due && (

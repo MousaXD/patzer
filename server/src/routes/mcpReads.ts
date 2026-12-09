@@ -1,6 +1,7 @@
 import { accuracyCoverage } from '../chess/currentUserAnalysis.js';
 import { Hono } from 'hono';
 import { readGrantUser } from '../mcp/grants.js';
+import { computeProgress,type GoalRow } from '../chess/goals.js';
 import { lifetimeInsights } from './insightsV2.js';
 import { personalPracticeStats } from './train.js';
 import { studyDay,studyTimezone,dailyDone,dailyStreak,statsOf } from '../chess/tactics.js';
@@ -39,9 +40,13 @@ router.get('/learning',c=>{
       const row=db.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE user_id=?`).get(owner) as {n:number};
       if(row.n>5000)return c.json({error:'learning_scope_limit'},413);
     }
+    // Read existing active objectives only; never auto-seed or latch status.
+    const objectives=db.prepare("SELECT id,user_id,kind,target,status,created_at,completes_at,completed_at,CASE WHEN length(CAST(metadata AS BLOB))<=4096 THEN metadata ELSE NULL END AS metadata,COALESCE(length(CAST(metadata AS BLOB)),0) AS metadata_bytes,'' AS title,'' AS description FROM goals WHERE user_id=? AND status='active' ORDER BY id LIMIT 21").all(owner) as (GoalRow&{metadata_bytes:number})[];
+    if(objectives.length>20||objectives.some(row=>row.metadata_bytes>4096))return c.json({error:'learning_scope_limit'},413);
+    const plan=objectives.map(row=>({id:row.id,kind:row.kind,target:row.target,progress:Math.min(row.target,computeProgress(db,owner,row)),recorded_status:row.status,window_start:row.created_at,window_end:row.completes_at}));
     const timezone=studyTimezone(owner),day=studyDay(timezone??'UTC');
     const insights=lifetimeInsights(owner),practice=personalPracticeStats(owner,day),tactics=statsOf(owner);
-    const payload={schema_version:1,scope:'owner_learning_aggregates',study_day:day,study_timezone:timezone,
+    const payload={schema_version:1,scope:'owner_learning_aggregates',study_day:day,study_timezone:timezone,plan:{scope:'existing_active_objectives',goals:plan},
       insights:{games_total:insights.games_total,games_eligible:insights.games_eligible,games_analyzed:insights.games_analyzed,
         time_class_stats:insights.time_class_stats,opening_repertoire:insights.opening_repertoire.map(({name,...row})=>row),
         phase_accuracy:insights.phase_accuracy,phase_samples:insights.phase_samples,move_quality:insights.move_quality.counts,mistake_taxonomy:insights.mistake_taxonomy},

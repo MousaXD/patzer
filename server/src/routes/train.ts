@@ -188,8 +188,30 @@ router.get('/next', (c) => {
   const me = c.get('user');
   const today = todayOf(c.req.query('today'));
   const excludeSolved = c.req.query('exclude_solved') !== '0';
+  const owner=c.req.query('owner_id');
+  if(owner!==undefined&&owner!==String(me.id))return c.json({error:'account_changed'},409);
   const gameIdQ = c.req.query('game_id');
-  const filterGameId = gameIdQ ? Number(gameIdQ) : null;
+  const filterGameId = gameIdQ===undefined ? null : Number(gameIdQ);
+  const validId=(raw:string|undefined,zero=false)=>raw!==undefined&&/^(0|[1-9]\d*)$/.test(raw)&&Number.isSafeInteger(Number(raw))&&(zero||Number(raw)>0);
+  if(gameIdQ!==undefined&&!validId(gameIdQ))return c.json({error:'invalid_input'},400);
+  const plyQ=c.req.query('ply');
+  const stamps=['source_revision','analysis_generation','analysis_epoch'].map(k=>c.req.query(k));
+  const stamped=stamps.some(v=>v!==undefined);
+  if((plyQ!==undefined&&(!validId(plyQ)||filterGameId===null))||
+    (stamped&&(plyQ===undefined||!stamps.every((v,i)=>validId(v,i!==1)))))return c.json({error:'invalid_input'},400);
+  if(plyQ!==undefined&&filterGameId!==null){
+    // An explicit Review target must never silently fall back to another ply.
+    // Admit and select inside one snapshot, before touching the normal queue.
+    return db.transaction(()=>{
+      const found=loadPuzzleMove(me.id,filterGameId,Number(plyQ));
+      if(!found)return c.json({puzzle:null,due:0,target_status:'unavailable'});
+      if(stamped&&!matchesSnapshot(found.game,{source_revision:Number(stamps[0]),analysis_generation:Number(stamps[1]),analysis_epoch:Number(stamps[2])}))
+        return c.json({puzzle:null,due:0,target_status:'stale'});
+      const before=db.prepare('SELECT game_id,ply,fen,solution_uci,solved,due_on,last_day FROM puzzle_attempts WHERE user_id=? AND game_id=? AND ply=?').get(me.id,filterGameId,Number(plyQ)) as AttemptRow|undefined;
+      const puzzle=toPuzzle(found.game,found.move,!!before&&samePuzzle(before,found.move)&&before.solved===0);
+      return c.json({puzzle,due:0,target_status:puzzle?'ready':'unavailable'});
+    })();
+  }
   const skipText = c.req.query('skip') ?? '';
   if (skipText.length > 4096) return c.json({ error: 'invalid_input' }, 400);
   const skipped = new Set<string>();

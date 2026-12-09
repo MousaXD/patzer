@@ -74,6 +74,25 @@ beforeAll(async () => {
 });
 
 describe('explicit learning aggregates',()=>{
+  it('reports existing owner goal progress without creating or completing goals',async()=>{
+    const insert=db.prepare("INSERT INTO goals(user_id,kind,title,description,target,status,created_at,completes_at) VALUES(?,'win_streak','Private title','Private description',1,'active',datetime('now','-1 day'),datetime('now','+1 day'))");
+    const own=Number(insert.run(1).lastInsertRowid),other=Number(insert.run(2).lastInsertRowid);
+    db.prepare("UPDATE games SET end_time=datetime('now') WHERE id=11").run();
+    const response=await req('/api/mcp-grants','POST',{Cookie:ownerCookie},{include_learning:true});
+    const grant=await response.json() as Grant;
+    try{
+      const result=await req('/api/mcp-read/learning','GET',bearer(grant));
+      expect(result.status).toBe(200);
+      const body=await result.json() as {plan:unknown};
+      expect(body.plan).toMatchObject({scope:'existing_active_objectives',goals:[{id:own,progress:1,target:1,recorded_status:'active'}]});
+      expect(JSON.stringify(body)).not.toContain('Private title');
+      expect(db.prepare('SELECT status FROM goals WHERE id=?').get(own)).toEqual({status:'active'});
+      expect(db.prepare('SELECT COUNT(*) AS n FROM goals').get()).toEqual({n:2});
+      db.prepare('UPDATE goals SET metadata=? WHERE id=?').run('x'.repeat(4097),own);
+      expect((await req('/api/mcp-read/learning','GET',bearer(grant))).status).toBe(413);
+    }finally{db.prepare('DELETE FROM goals WHERE id IN (?,?)').run(own,other);db.prepare('UPDATE games SET end_time=NULL WHERE id=11').run();await req('/api/mcp-grants/'+grant.id,'DELETE',{Cookie:ownerCookie});}
+  });
+
   it('does not widen existing grants and returns only consented owner aggregates without assigning puzzles',async()=>{
     const ordinary=await issue();
     expect((await req('/api/mcp-read/learning','GET',bearer(ordinary))).status).toBe(401);

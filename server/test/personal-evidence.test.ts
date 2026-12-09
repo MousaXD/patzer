@@ -208,6 +208,16 @@ describe('current owned personal evidence', () => {
     expect((await openings.request('/tree')).status).toBe(401);
   });
 
+  it('scopes the historical tree to saved opening code and player side, not another owner', async () => {
+    insert(1,quiet,'black');insert(2,quiet,'white');insert(3,quiet,'black',2);
+    db.prepare("UPDATE games SET eco='C50' WHERE id IN (1,2,3)").run();
+    expect(await get('/tree?eco=C50&color=black')).toMatchObject({total_games:1,root:{played:1}});
+    expect(await get('/tree?eco=C50&color=white')).toMatchObject({total_games:1});
+    expect(await get('/tree?eco=B00&color=black')).toMatchObject({total_games:0});
+    expect(await get('/tree?eco=C50&color=black',2)).toMatchObject({total_games:1});
+    expect(await get('/tree')).toMatchObject({total_games:2});
+  });
+
   it('uses only current validated engine alternatives for repertoire branches', async () => {
     insert(1, quiet, 'black');
     insert(2, quiet, 'black');

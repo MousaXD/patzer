@@ -225,7 +225,12 @@ try{
   await page.getByText('Local report from saved engine evidence',{exact:true}).waitFor({state:'visible'});
   assert.equal(JSON.parse(db.prepare('SELECT prose_json FROM analyses WHERE game_id=?').get(coachId).prose_json).generation_mode,'local');
   observe('saved-coach-review',{syntheticScores:true,actualSession:true,initialScore:true,keyboardEndpoints:true,legalMateWitness:true,localReport:true});
-  await page.goto(base+'/train');
+  await page.goto(base+`/review/${coachId}?ply=3`);
+  await page.getByRole('link',{name:'Practice this position in Training'}).click();
+  await page.getByText('Specific position selected from Review',{exact:true}).waitFor({state:'visible'});
+  assert.equal(new URL(page.url()).searchParams.get('game_id'),String(coachId));
+  assert.equal(new URL(page.url()).searchParams.get('ply'),'3');
+  observe('review-training-target',{actualSession:true,exactPly:true,sourceStamped:true});
   const practiceBoard=page.locator('cg-container').first();
   await practiceBoard.waitFor({state:'visible'});
   const box=await practiceBoard.boundingBox();assert(box);

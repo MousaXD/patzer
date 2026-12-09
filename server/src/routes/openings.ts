@@ -117,13 +117,15 @@ function finalize(node: MutableNode): TreeNode {
 
 /** Exposure is independent of analysis. Keep the source/evidence reads in
  * the same snapshot; only an admitted analysis can supply accuracy. */
-function* treeGames(userId: number) {
+function* treeGames(userId: number,eco:string|null=null,color:Color|null=null) {
   const evidence = db.prepare(`SELECT ${USER_ANALYSIS_COLUMNS} FROM analyses a JOIN games g ON g.id=a.game_id
     WHERE g.id=? AND g.user_id=? AND (${CURRENT_USER_EVIDENCE_SQL})`);
   const rows = db.prepare(`SELECT g.id,g.pgn,CAST(g.pgn AS BLOB) AS pgn_bytes,g.user_color,g.result
     FROM games g WHERE g.user_id=? AND g.start_fen IS NULL AND typeof(g.pgn)='text'
-    AND length(CAST(g.pgn AS BLOB))<=256000 ORDER BY g.end_time DESC,g.id DESC`)
-    .iterate(userId) as IterableIterator<{id:number;pgn:string;pgn_bytes:Buffer;user_color:Color|null;result:string|null}>;
+    AND length(CAST(g.pgn AS BLOB))<=256000
+    AND (? IS NULL OR g.eco=?) AND (? IS NULL OR g.user_color=?)
+    ORDER BY g.end_time DESC,g.id DESC`)
+    .iterate(userId,eco,eco,color,color) as IterableIterator<{id:number;pgn:string;pgn_bytes:Buffer;user_color:Color|null;result:string|null}>;
   for (const row of rows) {
     if (!row.pgn_bytes.equals(Buffer.from(row.pgn,'utf8')) || /^\s*\[(?:SetUp\s+"1"|FEN\s+")/m.test(row.pgn)) continue;
     const candidate = evidence.get(row.id,userId) as UserAnalysisRow|undefined;
@@ -146,10 +148,12 @@ router.get('/tree', (c) => {
   const expectedOwner = c.req.query('owner_id');
   if (expectedOwner !== undefined && expectedOwner !== String(me.id)) return c.json({error:'account_changed'},409);
 
+  const eco=c.req.query('eco')??null,color=c.req.query('color')??null;
+  if((eco!==null&&!/^[A-E][0-9]{2}$/.test(eco))||(color!==null&&color!=='white'&&color!=='black'))return c.json({error:'invalid_input'},400);
   const payload=db.transaction(()=>{
   const root = makeNode('', 0, standardFen);
 
-  for (const { row: r, analysis, moves } of treeGames(me.id)) {
+  for (const { row: r, analysis, moves } of treeGames(me.id,eco,color as Color|null)) {
 
     // Per-game outcome from the user's perspective. Anything we don't
     // recognize as win/loss/draw is ignored for W/D/L bookkeeping.

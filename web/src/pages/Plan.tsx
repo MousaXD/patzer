@@ -236,6 +236,9 @@ function GoalCard({ goal }: { goal: PlanGoal }) {
 
   const days = daysRemaining(goal.completes_at);
   const cta = CTA_HREF[goal.kind];
+  const eco=goal.metadata?.eco,color=goal.metadata?.color;
+  const openingScope=goal.kind==='opening_play'&&typeof eco==='string'&&/^[A-E][0-9]{2}$/.test(eco)&&(color==='white'||color==='black')
+    ? '/openings?'+new URLSearchParams({eco,color}).toString():null;
 
   return (
     <div className={`card relative overflow-hidden p-4 ${borderTone}`}>
@@ -285,6 +288,7 @@ function GoalCard({ goal }: { goal: PlanGoal }) {
         </div>
       </div>
 
+      {!completed&&!expired&&openingScope&&<Link to={openingScope} className="btn-secondary mt-3 w-full text-sm">{t('plan.reviewOpening',{defaultValue:'Study this opening repertoire'})}<ArrowRight className="h-4 w-4" aria-hidden="true" /></Link>}
       {!completed && !expired && (
         <Link to={cta.href} className="btn-secondary mt-3 w-full text-sm">
           {t(`plan.cta.${goal.kind}`, { defaultValue: cta.label })}

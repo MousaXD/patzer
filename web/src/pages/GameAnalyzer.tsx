@@ -1250,6 +1250,7 @@ function GameAnalyzerView() {
                       <p className="mb-2 text-sm text-chesscom-600 dark:text-chesscom-300">{t('practice.retryDescription')}</p>
                       <button type="button" className="btn-primary min-h-11 w-full"
                         id="learn-from-mistake" onClick={() => enterPracticePly(ply)}>{t('practice.retryAction')}</button>
+                      {data.analysis&&Number.isSafeInteger(data.game.analysis_epoch)&&<Link className="btn-secondary min-h-11 mt-2 w-full" to={`/train?game_id=${gameId}&ply=${ply}&source_revision=${data.game.source_revision}&analysis_generation=${data.analysis.analysis_generation}&analysis_epoch=${data.game.analysis_epoch}`}>{t('practice.saveTrainingTarget',{defaultValue:'Practice this position in Training'})}</Link>}
                     </div>
                   )}
                   {tab === 'moves' && move && (

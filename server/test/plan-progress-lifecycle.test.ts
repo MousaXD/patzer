@@ -51,6 +51,17 @@ afterAll(() => {
 
 describe('weekly Plan uses real play and training progress', () => {
 
+  it('credits distinct daily successes within the goal window even after a rated failure', async () => {
+    const {computeProgress}=await import('../src/chess/goals.js');
+    db.prepare("INSERT INTO users(id,username,password_hash,role) VALUES(113,'daily-goal','x','user')").run();
+    const insert=db.prepare('INSERT INTO tactics_attempts(user_id,puzzle_id,solved,rating_before,rating_after,created_at) VALUES(113,?,?,1200,1200,?)');
+    insert.run('one',0,'2026-11-02');insert.run('two',1,'2026-11-03');
+    const assignment=db.prepare("INSERT INTO tactics_daily_assignments(user_id,day,timezone,cutoff_utc,selection_rating,eligible_count) VALUES(113,?,'UTC',?,1200,1)");
+    const complete=db.prepare("INSERT INTO tactics_daily_completions(user_id,day,puzzle_id,solved,verification,operation_id,completed_at) VALUES(113,?,?,1,'canonical_line',?,?)");
+    for(const [day,id] of [['2026-11-04','one'],['2026-11-05','two'],['2026-11-08','outside']]){assignment.run(day,day);complete.run(day,id,id,day);}
+    expect(computeProgress(db,113,{id:1,user_id:113,kind:'puzzles_solve',title:'',description:'',target:3,metadata:null,status:'active',created_at:'2026-11-01',completes_at:'2026-11-08',completed_at:null})).toBe(2);
+  });
+
   it('maintenance reconciles overdue earned goals before expiring them', async () => {
     const { pruneStaleRows } = await import('../src/db.js');
     db.prepare(`INSERT INTO goals(user_id,kind,title,description,target,status,created_at,completes_at)

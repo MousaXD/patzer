@@ -160,6 +160,22 @@ describe('/api/train', () => {
     expect(next.due).toBe(0);
   });
 
+  it('selects exactly the stamped Review position without falling back or writing practice', async () => {
+    const epoch = (db.prepare('SELECT analysis_epoch FROM games WHERE id=1').get() as {analysis_epoch:number}).analysis_epoch;
+    const params = new URLSearchParams({game_id:'1',ply:'1',owner_id:'1',source_revision:String(stamp().source_revision),analysis_generation:String(stamp().analysis_generation),analysis_epoch:String(epoch)});
+    const request = (q:URLSearchParams) => router.request('/next?'+q, {headers:{Cookie:cookie}});
+    const exact = await request(params);
+    expect(await exact.json()).toMatchObject({target_status:'ready',puzzle:{game_id:1,ply:1,analysis_epoch:epoch}});
+    const changed = (key:string,value:string) => {const q=new URLSearchParams(params);q.set(key,value);return q;};
+    expect(await (await request(changed('ply','2'))).json()).toMatchObject({target_status:'unavailable',puzzle:null});
+    expect(await (await request(changed('analysis_epoch',String(epoch+1)))).json()).toMatchObject({target_status:'stale',puzzle:null});
+    expect(await (await request(changed('game_id','2'))).json()).toMatchObject({target_status:'unavailable',puzzle:null});
+    expect((await request(changed('owner_id','2'))).status).toBe(409);
+    const incomplete=new URLSearchParams(params);incomplete.delete('analysis_generation');
+    expect((await request(incomplete)).status).toBe(400);
+    expect(db.prepare('SELECT COUNT(*) AS n FROM puzzle_attempts').get()).toEqual({n:0});
+  });
+
   it('serves what the coach needs to compare your game move with the better one', async () => {
     // The page shows your move on the board and asks the coach why the
     // engine's move beats it — with the eval after your move, like Game Review.

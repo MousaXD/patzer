@@ -64,6 +64,13 @@ export default function Train() {
 function FromYourGames({ onPuzzles }: { onPuzzles: () => void }) {
   const { t } = useTranslation();
   const { user } = useAuth();
+  const [params,setParams]=useSearchParams();
+  const targetKeys=['game_id','ply','source_revision','analysis_generation','analysis_epoch'];
+  const target=new URLSearchParams();
+  for(const key of targetKeys){const value=params.get(key);if(value!==null)target.set(key,value);}
+  const targetScope=target.toString();
+  const targeted=targetScope.length>0;
+  const clearTarget=()=>{const next=new URLSearchParams(params);for(const key of targetKeys)next.delete(key);setParams(next);};
   const [run, setRun] = useState(0);
   // Only suppress attempts the player explicitly chose to leave unsaved.
   // This is an account-scoped, in-memory queue filter, NOT saved progress.
@@ -78,16 +85,16 @@ function FromYourGames({ onPuzzles }: { onPuzzles: () => void }) {
       const keys = prev.userId === user?.id ? prev.keys : [];
       return { userId: user?.id ?? null, keys: [...new Set([...keys, key])].slice(-200) };
     });
-    setRun((r) => r + 1);
+    if(targeted)clearTarget();else setRun((r) => r + 1);
   }
 
   const { data, isLoading, isError, refetch } = useQuery({
     // A personal puzzle contains the player's private game position. Never
     // reuse it across accounts on a shared browser or after the day changes.
-    queryKey: ['train-next', user?.id, today, run, skipParam],
+    queryKey: ['train-next', user?.id, today, run, skipParam,targetScope],
     enabled: user?.id != null,
-    queryFn: () => api.get<{ puzzle: Puzzle | null; due: number; awaiting_analysis?: number }>(
-      `/api/train/next?today=${today}${skipParam ? `&skip=${encodeURIComponent(skipParam)}` : ''}`,
+    queryFn: () => api.get<{ puzzle: Puzzle | null; due: number; awaiting_analysis?: number;target_status?:'ready'|'stale'|'unavailable' }>(
+      `/api/train/next?today=${today}&owner_id=${user?.id}${targetScope?'&'+targetScope:''}${skipParam ? `&skip=${encodeURIComponent(skipParam)}` : ''}`,
     ),
     staleTime: Infinity,
     gcTime: 0,
@@ -154,6 +161,7 @@ function FromYourGames({ onPuzzles }: { onPuzzles: () => void }) {
     </div>
   );
 
+  if(targeted&&!puzzle)return <div className="mx-auto max-w-2xl space-y-4">{header}<div className="card flex flex-col items-center gap-3 p-8 text-center"><p role="status">{data.target_status==='stale'?t('train.targetStale',{defaultValue:'This reviewed position has changed. Open the current Review to select it again.'}):t('train.targetUnavailable',{defaultValue:'This exact position is no longer available for personal practice.'})}</p><button type="button" className="btn-primary" onClick={clearTarget}>{t('train.clearTarget',{defaultValue:'Return to personal practice queue'})}</button></div></div>;
   if (!puzzle) {
     return (
       <div className="mx-auto max-w-2xl space-y-4">
@@ -210,8 +218,9 @@ function FromYourGames({ onPuzzles }: { onPuzzles: () => void }) {
   return (
     <div className="mx-auto w-full min-w-0 max-w-5xl">
       {header}
+      {targeted&&<div className="mb-3 flex flex-wrap items-center justify-between gap-2 card p-3"><p role="status">{t('train.reviewTarget',{defaultValue:'Specific position selected from Review'})}</p><button type="button" onClick={clearTarget} className="btn-secondary text-sm">{t('train.clearTarget',{defaultValue:'Return to personal practice queue'})}</button></div>}
       <OwnPuzzle key={`${user.id}:${puzzle.game_id}:${puzzle.ply}:${puzzle.source_revision}:${puzzle.analysis_generation}:${puzzle.analysis_epoch}:${run}`} puzzle={puzzle}
-        onNext={() => setRun((r) => r + 1)} onLeaveUnsaved={() => leaveUnsaved(puzzle)} />
+        onNext={() => targeted?clearTarget():setRun((r) => r + 1)} onLeaveUnsaved={() => leaveUnsaved(puzzle)} />
     </div>
   );
 }
