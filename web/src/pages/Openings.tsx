@@ -54,9 +54,10 @@ function OpeningsSession() {
   // ?line=<id> — straight into one of the built-in lines (the Learn section links here).
   const startLine = searchParams.get('line');
   const eco=searchParams.get('eco');
-  const color=searchParams.get('color');
+  const color=searchParams.get('color')??searchParams.get('player_color');
   const scope=new URLSearchParams();
-  if(eco!==null)scope.set('eco',eco);if(color!==null)scope.set('color',color);
+  for(const key of ['eco','color','player_color','source','time_class','opponent','opponent_user_id','from_utc','until_utc'])
+    for(const value of searchParams.getAll(key))scope.append(key,value);
   const scopeKey=scope.toString();
   const { data, isLoading, isError, refetch } = useQuery({
     queryKey: ['openings-tree',user?.id,scopeKey],
@@ -65,10 +66,16 @@ function OpeningsSession() {
   });
   const { data: trainer } = useQuery({ queryKey: trainerQueryKey(user?.id), queryFn: () => fetchTrainer(user?.id) });
   // Moves up to the tree node picked with "Practice this line".
-  const [practice, setPractice] = useState<string[] | null>(null);
+  const [selection,setSelection]=useState<{scope:string;moves:string[]}|null>(null);
+  const practice=selection?.scope===scopeKey?selection.moves:null;
+  const setPractice=(moves:string[]|null)=>setSelection(moves===null?null:{scope:scopeKey,moves});
 
   function setTab(next: 'tree' | 'trainer') {
-    if(next!==tab)setSearchParams(next === 'trainer' ? { tab: 'trainer' } : {});
+    if(next!==tab){
+      const params=new URLSearchParams(scopeKey);
+      if(next==='trainer')params.set('tab','trainer');
+      setSearchParams(params);
+    }
   }
 
   return (
@@ -88,7 +95,7 @@ function OpeningsSession() {
         )}
       </header>
 
-      {tab==='tree'&&scopeKey&&<div className="card p-3 flex flex-wrap items-center justify-between gap-2"><p role="status">{t('openings.objectiveScope',{defaultValue:'Historical repertoire filtered by saved opening code {{eco}} and player side {{color}}. This is not the weekly goal count.',eco:eco??'—',color:color??'—'})}</p><button type="button" className="btn-secondary text-sm" onClick={()=>{setSearchParams({});setPractice(null);}}>{t('openings.clearScope',{defaultValue:'Show all repertoire'})}</button></div>}
+      {scopeKey&&<div className="card p-3 flex flex-wrap items-center justify-between gap-2"><p role="status">{[...scope.keys()].every(k=>['eco','color','player_color'].includes(k))?t('openings.objectiveScope',{defaultValue:'Historical repertoire filtered by saved opening code {{eco}} and player side {{color}}. This is not the weekly goal count.',eco:eco??'—',color:color??'—'}):t('openings.cohortScope',{defaultValue:'Historical repertoire and its suggested lines use the selected game cohort. Built-in drills and due reviews remain personal.'})}</p><button type="button" className="btn-secondary text-sm" onClick={()=>{setSearchParams(tab==='trainer'?{tab:'trainer'}:{});setPractice(null);}}>{t('openings.clearScope',{defaultValue:'Show all repertoire'})}</button></div>}
       <Tabs pill unmountInactive label={t('openings.title')} value={tab}
         onValueChange={next=>setTab(next==='trainer'?'trainer':'tree')} items={[
           {value:'tree',label:<><Compass aria-hidden="true" className="h-4 w-4" /> {t('openings.tabs.tree')}</>,
@@ -105,9 +112,10 @@ function OpeningsSession() {
         </>,content:(
         <OpeningTrainer
           repertoirePrefix={practice}
+          repertoireScope={scopeKey}
           onClearRepertoire={() => setPractice(null)}
           startLine={startLine}
-          onStartLineUsed={() => setSearchParams({ tab: 'trainer' }, { replace: true })}
+          onStartLineUsed={() => {const params=new URLSearchParams(scopeKey);params.set('tab','trainer');setSearchParams(params,{replace:true});}}
         />
       )}]} />
     </div>

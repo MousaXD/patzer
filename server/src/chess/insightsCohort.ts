@@ -120,11 +120,13 @@ export function cohortInsights(owner:number,filter:CohortFilter){
       if(s.accuracy!==null){measured++;accuracySum+=s.accuracy;}
       for(const p of PHASES){const a=s.phaseAccuracy[p];if(a!==undefined){phases[p].sum+=a;phases[p].n++;}}
     }
+    const openings=openingExposure.finish(population.no_recorded_custom_start);
     return {schema_version:1,scope:'owner_game_cohort',filters:filter,as_of_utc:new Date().toISOString(),
       semantics:{population:'saved_games_without_recorded_custom_start',date_basis:'utc_end_time_inclusive_from_exclusive_until',
         opening_origin:'stored_eco_not_verified_variation',rating_origin:'not_included',scoring_version:SCORING_VERSION},
       coverage:cohortCoverage(population,admitted,measured,evaluatedActorMoves),
-      opening_population:openingExposure.finish(population.no_recorded_custom_start).coverage,
+      opening_population:openings.coverage,
+      opening_repertoire:openings.top.map(({name,...row})=>row),
       ...cohortRates(population,measured,accuracySum),
       phase_accuracy:Object.fromEntries(PHASES.map(p=>[p,{samples:phases[p].n,accuracy:phases[p].n?round(phases[p].sum/phases[p].n):null}])),
       truncated:false};

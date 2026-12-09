@@ -1265,6 +1265,7 @@
   },
   "insights": {
     "cohort": {
+      "openRepertoire": "Explore this cohort’s repertoire",
       "openingReplay": "{{legal}} legal standard-start replays · {{excluded}} excluded among games without a recorded custom start",
       "openingGroups": "{{grouped}} with stored ECO and known side · ECO is not a verified variation",
       "title": "Compare a game cohort",
@@ -1376,6 +1377,7 @@
     "vsOpponent": "vs {{name}}"
   },
   "openings": {
+    "cohortScope": "Historical repertoire and its suggested lines use the selected game cohort. Built-in drills and due reviews remain personal.",
     "nav": "Openings",
     "title": "Openings",
     "subtitle": "Your repertoire as a tree — and a trainer to practise openings.",

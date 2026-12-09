@@ -64,6 +64,10 @@ This section compares the current fork with the original project's [`main` at `3
 
 **Two different limits:** the **200-game** choice is for a *quick recent import*, and the Library only renders a page of games at a time for performance. Neither limits the number of games the new full-history job can save. See [First-time game history import](#first-time-game-history-import).
 
+Opening exposure uses legally replayable standard-start games; measured accuracy additionally requires admitted analysis. New imports can retain a signed, source-revision-bound opening prefix. This is optional derived evidence, not a replacement for game history or analysis. Missing, stale, or unverifiable evidence falls back to replay. Read endpoints do not materialize it. The Insights cohort link carries the selected source, opponent, side, dates, and other filters into the repertoire and its suggested trainer lines; due reviews and built-in drills remain personal.
+
+For existing histories, an operator may explicitly materialize one bounded batch using the installation's normal environment (including its existing session secret), an absolute existing `DB_PATH`, and `node --import tsx scripts/materialize-opening-prefixes.mjs 0 50`. The arguments are the last processed game ID and batch size (1–100); use the returned `last_id` for the next batch while `has_more` is true. Back up the database first. This maintenance command initializes the normal database schema and writes derived prefixes; it is not a read-only command. No automatic backfill is performed on startup.
+
 ## Core features (including those inherited from upstream)
 
 The fork retains the original Patzer experience, in addition to the changes above:

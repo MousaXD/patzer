@@ -6,7 +6,7 @@
 
 import { classifyTimeControl, type TimeClass } from './timeClass.js';
 import { boundedPublicBody, type ImportPermit } from './importPermit.js';
-import { Chess } from 'chess.js';
+import { prepareOpeningReplay,type PreparedOpening } from './openingExposure.js';
 import { importOpeningMetadata } from './importOpening.js';
 
 const UA = 'patzer (+https://github.com/SikamikanikoBG/patzer)';
@@ -55,6 +55,7 @@ export interface ImportRow {
   user_color: 'white' | 'black' | null;
   eco: string | null;
   opening_name: string | null;
+  openingProof:PreparedOpening|null;
 }
 
 // Statuses of games that never really happened or never finished — nothing
@@ -82,7 +83,9 @@ export function toImportRow(g: LichessGame, username: string): ImportRow | null 
   if (typeof g.id !== 'string' || !g.id || !g.players?.white || !g.players?.black) return null;
   // A malformed or truncated upstream PGN must not be stored as a reviewable
   // game. This matches Chess.com's importer and protects later engine replay.
-  try { new Chess().loadPgn(g.pgn, { strict: false }); } catch { return null; }
+  const pgn=g.pgn.trim();
+  let openingProof:PreparedOpening|null;
+  try { openingProof=prepareOpeningReplay(pgn).proof; } catch { return null; }
   const endedAt = Number(g.lastMoveAt || g.createdAt);
   // Beyond 8.64e15 ms a Date can't be formatted, which would throw below.
   if (!Number.isFinite(endedAt) || endedAt <= 0 || endedAt > 8.64e15) return null;
@@ -121,7 +124,7 @@ export function toImportRow(g: LichessGame, username: string): ImportRow | null 
 
   return {
     external_id: g.id,
-    pgn: g.pgn.trim(),
+    pgn,
     white: playerName(g.players.white),
     black: playerName(g.players.black),
     result,
@@ -131,6 +134,7 @@ export function toImportRow(g: LichessGame, username: string): ImportRow | null 
     user_color: userColor,
     eco: opening.eco,
     opening_name: opening.openingName,
+    openingProof,
   };
 }
 

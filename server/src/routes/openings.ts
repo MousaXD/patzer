@@ -17,6 +17,7 @@ import { requireAuth } from '../auth/middleware.js';
 import { sessionBelongsTo } from '../auth/sessions.js';
 import { admitUserAnalysis, hasMeasuredAccuracy, scoredChoice, USER_ANALYSIS_COLUMNS, CURRENT_USER_EVIDENCE_SQL, type UserAnalysisRow } from '../chess/currentUserAnalysis.js';
 import { lookupOpeningByEpd, fenToEpd } from '../chess/openings.js';
+import { parseCohort,cohortSelection,type CohortFilter } from '../chess/insightsCohort.js';
 import { masterStats } from '../chess/explorer.js';
 import {
   TRAINER_LINES, LEARNED_AFTER, MAX_LINE_PLIES, MAX_REPERTOIRE_PLIES,
@@ -118,14 +119,14 @@ function finalize(node: MutableNode): TreeNode {
 
 /** Exposure is independent of analysis. Keep the source/evidence reads in
  * the same snapshot; only an admitted analysis can supply accuracy. */
-function* treeGames(userId: number,eco:string|null=null,color:Color|null=null) {
+function* treeGames(userId: number,filter:CohortFilter={}) {
   const evidence = db.prepare(`SELECT ${USER_ANALYSIS_COLUMNS} FROM analyses a JOIN games g ON g.id=a.game_id
     WHERE g.id=? AND g.user_id=? AND (${CURRENT_USER_EVIDENCE_SQL})`);
+  const {where,values}=cohortSelection(userId,filter);
   const rows = db.prepare(`SELECT g.id,g.user_id AS owner_id,g.source_revision,g.start_fen,g.pgn,CAST(g.pgn AS BLOB) AS pgn_bytes,g.user_color,g.result
-    FROM games g WHERE g.user_id=? AND ${OPENING_SOURCE_SQL}
-    AND (? IS NULL OR g.eco=?) AND (? IS NULL OR g.user_color=?)
+    FROM games g WHERE ${where} AND ${OPENING_SOURCE_SQL}
     ORDER BY g.end_time DESC,g.id DESC`)
-    .iterate(userId,eco,eco,color,color) as IterableIterator<OpeningSource&{user_color:Color|null;result:string|null}>;
+    .iterate(...values) as IterableIterator<OpeningSource&{user_color:Color|null;result:string|null}>;
   for (const row of rows) {
     if(!openingSourceShape(row))continue;
     const candidate = evidence.get(row.id,userId) as UserAnalysisRow|undefined;
@@ -138,17 +139,31 @@ function* treeGames(userId: number,eco:string|null=null,color:Color|null=null) {
   }
 }
 
+function openingFilter(url:string,trainer=false):CohortFilter|null{
+  const params=new URL(url).searchParams;
+  for(const key of new Set(params.keys()))if(params.getAll(key).length!==1)return null;
+  params.delete('owner_id');
+  if(trainer)params.delete('moves');
+  // Existing goal links use color; new cohort links use player_color.
+  // Reject both together rather than choosing one and widening a request.
+  if(params.has('color')){
+    if(params.has('player_color'))return null;
+    params.set('player_color',params.get('color')!);params.delete('color');
+  }
+  return parseCohort(params);
+}
+
 router.get('/tree', (c) => {
   const me = c.get('user');
   const expectedOwner = c.req.query('owner_id');
   if (expectedOwner !== undefined && expectedOwner !== String(me.id)) return c.json({error:'account_changed'},409);
 
-  const eco=c.req.query('eco')??null,color=c.req.query('color')??null;
-  if((eco!==null&&!/^[A-E][0-9]{2}$/.test(eco))||(color!==null&&color!=='white'&&color!=='black'))return c.json({error:'invalid_input'},400);
+  const filter=openingFilter(c.req.url);
+  if(!filter)return c.json({error:'invalid_input'},400);
   const payload=db.transaction(()=>{
   const root = makeNode('', 0, standardFen);
 
-  for (const { row: r, analysis, moves } of treeGames(me.id,eco,color as Color|null)) {
+  for (const { row: r, analysis, moves } of treeGames(me.id,filter)) {
 
     // Per-game outcome from the user's perspective. Anything we don't
     // recognize as win/loss/draw is ignored for W/D/L bookkeeping.
@@ -189,6 +204,7 @@ router.get('/tree', (c) => {
 
   return {
     total_games: root.played,
+    filters:filter,
     root: finalize(root),
   };})();
   return c.json(payload);
@@ -232,7 +248,10 @@ router.get('/trainer/repertoire', (c) => {
   const me = c.get('user');
   const expectedOwner = c.req.query('owner_id');
   if (expectedOwner !== undefined && expectedOwner !== String(me.id)) return c.json({error:'account_changed'},409);
+  const filter=openingFilter(c.req.url,true);
+  if(!filter)return c.json({error:'invalid_input'},400);
   const raw = (c.req.query('moves') ?? '').trim();
+  if(raw.length>512)return c.json({error:'invalid_line'},400);
   const prefix = raw ? raw.split(/\s+/) : [];
   if (prefix.length > MAX_REPERTOIRE_PLIES) return c.json({ error: 'invalid_line' }, 400);
   const replayed = replayLine(prefix);
@@ -246,7 +265,7 @@ router.get('/trainer/repertoire', (c) => {
     black: { exposure: 0, games: [], flawed: [], best: [] },
   };
   db.transaction(()=>{
-  for (const { row: r, analysis, moves: exposure } of treeGames(me.id)) {
+  for (const { row: r, analysis, moves: exposure } of treeGames(me.id,filter)) {
     if (r.user_color !== 'white' && r.user_color !== 'black') continue;
     const color = r.user_color;
     if (sans.every((san,i)=>exposure[i]?.san===san)) byColor[color].exposure++;

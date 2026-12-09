@@ -111,6 +111,15 @@ describe('explicit learning aggregates',()=>{
       expect(await read('/api/openings/trainer/repertoire')).toMatchObject({white:{exposure_games:5},black:{exposure_games:1}});
       expect(await read('/api/insights/v2/cohort')).toMatchObject({opening_population:population});
       expect(await read('/api/insights/v2/cohort?eco=C20&player_color=white')).toMatchObject({opening_population:{legal_replay:3,grouped:3,excluded_no_custom_start:6}});
+      const query='source=imported&eco=C20&player_color=white';
+      const cohort=await read('/api/insights/v2/cohort?'+query) as {opening_repertoire:unknown[]};
+      expect(cohort.opening_repertoire).toEqual(life.opening_repertoire.filter(r=>r.eco==='C20'&&r.color==='white').map(({name,...row})=>row));
+      expect(await read('/api/openings/tree?'+query)).toMatchObject({total_games:3,filters:{source:'imported',eco:'C20',player_color:'white'}});
+      expect(await read('/api/openings/trainer/repertoire?moves=e4&'+query)).toMatchObject({white:{exposure_games:3,games:1},black:{exposure_games:0,games:0}});
+      const filtered=await req('/api/mcp-read/learning?cohort=1&'+query,'GET',bearer(grant));expect(filtered.status).toBe(200);
+      expect(await filtered.json()).toMatchObject({opening_repertoire:cohort.opening_repertoire});
+      for(const path of ['/api/openings/tree','/api/openings/trainer/repertoire'])for(const bad of ['source=imported&source=lichess','color=white&player_color=black','owner_id=1&owner_id=2','source=imported&opponent=Same','extra=1'])
+        expect((await req(path+'?'+bad,'GET',browser)).status).toBe(400);
       const mcp=await req('/api/mcp-read/learning','GET',bearer(grant));expect(mcp.status).toBe(200);
       expect(await mcp.json()).toMatchObject({insights:{opening_population:population,opening_repertoire:life.opening_repertoire.map(({name:_,...row}:Record<string,unknown>)=>row)}});
       expect(await read('/api/openings/tree?eco=C20',{Cookie:otherCookie})).toMatchObject({total_games:1});

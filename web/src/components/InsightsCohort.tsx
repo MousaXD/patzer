@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
+import { Link } from 'react-router-dom';
 import { api } from '../api';
 
 export type CohortCoverage={saved_total:number;no_recorded_custom_start:number;known_result:number;unknown_result:number;player_color_known:number;eco_recognized:number;identified_opponent:number;stored_analysis:number;current_analysis:number;measured_player_accuracy:number;evaluated_actor_moves:number;wins:number;draws:number;losses:number;unverified_analysis:number;missing_analysis:number};
@@ -64,6 +65,7 @@ export default function InsightsCohort({owner}:{owner:number}){
       {query.isFetching?<p role="status" className="text-xs">{t('insights.cohort.loading',{defaultValue:'Measuring selected games…'})}</p>:query.isError?<p role="alert" className="text-xs text-mistake">{t('insights.cohort.error',{defaultValue:'Could not measure this selection. Check the date range and retry.'})}</p>:query.data&&<>
         <MetricCoverage data={query.data.coverage}/>
         {query.data.opening_population&&<OpeningCoverage data={query.data.opening_population}/>}
+        {query.data.opening_population&&<Link className="text-sm underline" to={'/openings?'+submitted}>{t('insights.cohort.openRepertoire',{defaultValue:'Explore this cohort’s repertoire'})}</Link>}
         <MetricRates data={query.data}/>
         <p className="text-xs text-chesscom-500">{t('insights.cohort.descriptive',{defaultValue:'These are descriptive samples, not proof of skill or improvement.'})}</p>
       </>}

@@ -915,6 +915,7 @@
   },
   "insights": {
     "cohort": {
+      "openRepertoire": "Explorar el repertorio de estas partidas",
       "openingReplay": "{{legal}} partidas reproducibles legalmente desde la posición inicial · {{excluded}} excluidas entre las partidas sin inicio personalizado registrado",
       "openingGroups": "{{grouped}} con ECO almacenado y color conocido · ECO no es una variante verificada",
       "title": "Comparar un grupo de partidas",
@@ -986,6 +987,7 @@
     }
   },
   "openings": {
+    "cohortScope": "El repertorio histórico y sus líneas sugeridas usan las partidas seleccionadas. Los ejercicios predefinidos y los repasos pendientes siguen siendo personales.",
     "nav": "Aperturas",
     "title": "Aperturas",
     "subtitle": "Tu repertorio como un árbol.",

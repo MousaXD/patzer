@@ -4,7 +4,7 @@
  */
 import { createHash } from 'node:crypto';
 import type { Database as SqliteDatabase } from 'better-sqlite3';
-import { Chess } from 'chess.js';
+import { prepareOpeningReplay,persistOpeningPrefix,type PreparedOpening } from './openingExposure.js';
 import { importOpeningMetadata } from './importOpening.js';
 
 export const MAX_PGN_ARCHIVE_BYTES = 4 * 1024 * 1024;
@@ -92,6 +92,7 @@ interface ParsedGame {
   timeControl: string | null;
   eco: string | null;
   openingName: string | null;
+  openingProof:PreparedOpening|null;
 }
 
 /** Check only the PGN's initial tag section, not header-looking lines inside
@@ -117,9 +118,10 @@ function parsedGame(pgn: string, index: number): ParsedGame {
   if (!pgn || Buffer.byteLength(pgn, 'utf8') > MAX_SINGLE_PGN_BYTES) {
     throw new PgnImportError('pgn_game_too_large', index);
   }
-  const chess = new Chess();
-  try { chess.loadPgn(pgn, { strict: false }); }
+  let parsed:ReturnType<typeof prepareOpeningReplay>;
+  try { parsed=prepareOpeningReplay(pgn); }
   catch { throw new PgnImportError('invalid_pgn', index); }
+  const {board:chess,proof:openingProof}=parsed;
   const headers = chess.getHeaders();
   if (chess.history().length === 0 || chess.history().length > MAX_GAME_PLIES) {
     throw new PgnImportError('invalid_pgn', index);
@@ -151,6 +153,7 @@ function parsedGame(pgn: string, index: number): ParsedGame {
     timeControl: name(headers.TimeControl)?.slice(0, 64) ?? null,
     eco: opening.eco,
     openingName: opening.openingName,
+    openingProof,
   };
 }
 
@@ -169,8 +172,10 @@ export function importPgnArchive(database: SqliteDatabase, userId: number, input
   return database.transaction(() => {
     let imported = 0;
     for (const game of parsed) {
-      imported += insert.run(userId, game.externalId, game.pgn, game.white, game.black,
-        game.timeControl, game.eco, game.openingName).changes;
+      const saved=insert.run(userId, game.externalId, game.pgn, game.white, game.black,
+        game.timeControl, game.eco, game.openingName);
+      imported+=saved.changes;
+      if(saved.changes)persistOpeningPrefix(database,Number(saved.lastInsertRowid),userId,game.openingProof);
     }
     return {total: parsed.length, imported, duplicates: parsed.length - imported};
   })();

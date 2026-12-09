@@ -6,6 +6,7 @@ import { config } from './config.js';
 import { widenGamesSourceCheck } from './dbMigrations.js';
 import { installAnalysisEpochTriggers } from './chess/analysisEpoch.js';
 import { registerPersonalSummaryDatabase } from './chess/personalAnalysisSummary.js';
+import { registerOpeningExposureDatabase } from './chess/openingExposure.js';
 import { reconcileGoals } from './chess/goals.js';
 
 export const db = new Database(config.dbPath);
@@ -322,6 +323,13 @@ db.exec(`CREATE TABLE IF NOT EXISTS analysis_personal_summaries (
   signature TEXT NOT NULL
 )`);
 registerPersonalSummaryDatabase(db,config.sessionSecret);
+db.exec(`CREATE TABLE IF NOT EXISTS opening_source_prefixes (
+  game_id INTEGER PRIMARY KEY REFERENCES games(id) ON DELETE CASCADE,
+  source_digest TEXT NOT NULL,
+  prefix_json TEXT NOT NULL,
+  signature TEXT NOT NULL
+)`);
+registerOpeningExposureDatabase(db,config.sessionSecret);
 
 // Ownership is an authority boundary even when chess/scoring inputs remain
 // unchanged. An ownership transfer (including A -> B -> A) must fence an

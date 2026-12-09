@@ -1,5 +1,5 @@
 import { Chess } from 'chess.js';
-import { createHash } from 'node:crypto';
+import { createHash,createHmac,timingSafeEqual } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import type { UserAnalysisRow } from './currentUserAnalysis.js';
 import type { PersonalSummary } from './personalAnalysisSummary.js';
@@ -12,6 +12,12 @@ export type OpeningSource={id:number;owner_id:number;source_revision:number;pgn:
 type Prefix=readonly Readonly<{san:string;fen:string}>[];
 type Cached={digest:string;prefix:Prefix|null};
 const cache=new WeakMap<Database.Database,Map<string,Cached>>();
+const registered=new WeakMap<Database.Database,string>();
+const DOMAIN='patzer-opening-prefix-v1',MAX_PREFIX_BYTES=4096;
+export function registerOpeningExposureDatabase(db:Database.Database,secret:string){
+  cache.delete(db);
+  if(secret.length>=16)registered.set(db,secret);else registered.delete(db);
+}
 function explicitSetup(pgn:string):boolean{
   // Match only leading tag pairs (the chess.js PGN grammar), not quoted
   // examples inside a comment or the value of an unrelated header.
@@ -28,22 +34,93 @@ function explicitSetup(pgn:string):boolean{
  * identity or the stored ECO variation. Explicit setup/FEN tags (including
  * normal-board custom starts) are conservatively excluded. */
 export function openingSourceShape(row:OpeningSource):boolean{
-  return row.start_fen===null&&typeof row.pgn==='string'&&Buffer.isBuffer(row.pgn_bytes)&&row.pgn_bytes.length<=MAX_BYTES&&
+  return Number.isSafeInteger(row.id)&&row.id>0&&Number.isSafeInteger(row.owner_id)&&row.owner_id>0&&
+    row.start_fen===null&&typeof row.pgn==='string'&&Buffer.isBuffer(row.pgn_bytes)&&row.pgn_bytes.length<=MAX_BYTES&&
     row.pgn_bytes.equals(Buffer.from(row.pgn,'utf8'))&&Number.isSafeInteger(row.source_revision)&&row.source_revision>=0&&!explicitSetup(row.pgn);
+}
+const sourceDigest=(row:OpeningSource)=>createHash('sha256')
+  .update(JSON.stringify([DOMAIN,row.owner_id,row.id,row.source_revision])+'\0').update(row.pgn_bytes).digest('hex');
+const signature=(secret:string,digest:string,json:string)=>createHmac('sha256',secret)
+  .update(JSON.stringify([DOMAIN,digest,json])).digest('hex');
+const signedReaders=new WeakMap<Database.Database,Database.Statement>();
+function signedPrefix(db:Database.Database,row:OpeningSource,digest:string):Prefix|null{
+  const secret=registered.get(db);if(!secret)return null;
+  try{
+    let stmt=signedReaders.get(db);
+    if(!stmt){stmt=db.prepare(`SELECT prefix_json,signature FROM opening_source_prefixes WHERE game_id=? AND source_digest=?
+      AND typeof(prefix_json)='text' AND length(CAST(prefix_json AS BLOB))<=${MAX_PREFIX_BYTES} AND length(signature)=64`);signedReaders.set(db,stmt);}
+    const saved=stmt.get(row.id,digest) as {prefix_json:string;signature:string}|undefined;
+    if(!saved||typeof saved.signature!=='string'||!/^[a-f0-9]{64}$/.test(saved.signature))return null;
+    if(!timingSafeEqual(Buffer.from(saved.signature,'hex'),Buffer.from(signature(secret,digest,saved.prefix_json),'hex')))return null;
+    const value=JSON.parse(saved.prefix_json) as Prefix;
+    if(!Array.isArray(value)||value.length<1||value.length>OPENING_PREFIX_PLIES)return null;
+    return Object.freeze(value.map(m=>Object.freeze(m)));
+  }catch{return null;}
+}
+function prefixFromBoard(pgn:string,board:Chess):Prefix|null{
+  if(Buffer.byteLength(pgn)>MAX_BYTES||Buffer.from(pgn).toString('utf8')!==pgn||explicitSetup(pgn))return null;
+  const history=board.history({verbose:true});
+  return history.length>0&&history.length<=MAX_PLIES&&history[0]!.before===STANDARD_OPENING_FEN
+    ?Object.freeze(history.slice(0,OPENING_PREFIX_PLIES).map(m=>Object.freeze({san:m.san,fen:m.after}))):null;
+}
+// Only internally minted, immutable preparations may be persisted. The
+// original board is returned for existing import metadata/validation, but
+// changing it cannot change the captured proof.
+export type PreparedOpening=Readonly<{pgnHash:string;prefix:Prefix}>;
+const preparedProofs=new WeakSet<PreparedOpening>();
+export function prepareOpeningReplay(pgn:string){
+  const board=new Chess();board.loadPgn(pgn,{strict:false});
+  const prefix=prefixFromBoard(pgn,board);
+  const proof=prefix?Object.freeze({pgnHash:createHash('sha256').update(pgn).digest('hex'),prefix}):null;
+  if(proof)preparedProofs.add(proof);
+  return {board,proof};
+}
+const sourceColumns='g.id,g.user_id AS owner_id,g.source_revision,g.pgn,CAST(g.pgn AS BLOB) AS pgn_bytes,g.start_fen';
+/** Called only during the authoritative import or explicit maintenance
+ * transaction. Never trusts an insert ID without checking actual bytes. */
+export function persistOpeningPrefix(db:Database.Database,id:number,owner:number,proof:PreparedOpening|null,expectedRevision?:number):boolean{
+  const secret=registered.get(db);
+  if(!secret||!proof||!preparedProofs.has(proof))return false;
+  if(!db.inTransaction)throw Error('opening_prefix_requires_transaction');
+  const row=db.prepare(`SELECT ${sourceColumns} FROM games g WHERE g.id=? AND g.user_id=? AND ${OPENING_SOURCE_SQL}`).get(id,owner) as OpeningSource|undefined;
+  if(!row||!openingSourceShape(row)||(expectedRevision!==undefined&&row.source_revision!==expectedRevision)||
+    createHash('sha256').update(row.pgn_bytes).digest('hex')!==proof.pgnHash)return false;
+  const digest=sourceDigest(row),json=JSON.stringify(proof.prefix);
+  if(Buffer.byteLength(json)>MAX_PREFIX_BYTES)return false;
+  try{
+    db.prepare(`INSERT INTO opening_source_prefixes(game_id,source_digest,prefix_json,signature) VALUES(?,?,?,?)
+      ON CONFLICT(game_id) DO UPDATE SET source_digest=excluded.source_digest,prefix_json=excluded.prefix_json,signature=excluded.signature`)
+      .run(id,digest,json,signature(secret,digest,json));
+    return true;
+  }catch(error){if(!db.inTransaction)throw error;return false;}
+}
+/** Explicit operator maintenance, not automatic startup or a read side
+ * effect. Replay outside the writer lock; CAS exact source identity inside. */
+export function materializeOpeningPrefixBatch(db:Database.Database,afterId=0,limit=50){
+  if(!registered.has(db)||!Number.isSafeInteger(afterId)||afterId<0||!Number.isSafeInteger(limit)||limit<1||limit>100)
+    throw Error('invalid_opening_prefix_batch');
+  const ids=db.prepare(`SELECT g.id FROM games g WHERE g.id>? AND ${OPENING_SOURCE_SQL} ORDER BY g.id LIMIT ?`).all(afterId,limit+1) as {id:number}[];
+  const load=db.prepare(`SELECT ${sourceColumns} FROM games g WHERE g.id=? AND ${OPENING_SOURCE_SQL}`);
+  let written=0,already=0,skipped=0;
+  const page=ids.slice(0,limit);
+  for(const {id} of page){
+    const row=load.get(id) as OpeningSource|undefined;
+    if(!row||!openingSourceShape(row)){skipped++;continue;}
+    if(signedPrefix(db,row,sourceDigest(row))){already++;continue;}
+    let proof:PreparedOpening|null;
+    try{proof=prepareOpeningReplay(row.pgn).proof;}catch{skipped++;continue;}
+    if(db.transaction(()=>persistOpeningPrefix(db,id,row.owner_id,proof,row.source_revision)).immediate())written++;else skipped++;
+  }
+  return {checked:page.length,written,already,skipped,last_id:page.at(-1)?.id??afterId,has_more:ids.length>limit};
 }
 export function openingPrefix(db:Database.Database,row:OpeningSource):Prefix|null{
   if(!openingSourceShape(row))return null;
-  const key=JSON.stringify([row.owner_id,row.id]),digest=createHash('sha256').update(String(row.source_revision)+'\0').update(row.pgn_bytes).digest('hex');
+  const key=JSON.stringify([row.owner_id,row.id]),digest=sourceDigest(row);
   let entries=cache.get(db);if(!entries){entries=new Map();cache.set(db,entries);}
   const found=entries.get(key);
   if(found?.digest===digest){entries.delete(key);entries.set(key,found);return found.prefix;}
-  let prefix:Prefix|null=null;
-  try{
-    const board=new Chess();board.loadPgn(row.pgn,{strict:false});
-    const history=board.history({verbose:true});
-    if(history.length>0&&history.length<=MAX_PLIES&&history[0]!.before===STANDARD_OPENING_FEN)
-      prefix=Object.freeze(history.slice(0,OPENING_PREFIX_PLIES).map(m=>Object.freeze({san:m.san,fen:m.after})));
-  }catch{/* Invalid source cannot contribute exposure. */}
+  let prefix:Prefix|null=signedPrefix(db,row,digest);
+  if(!prefix)try{prefix=prepareOpeningReplay(row.pgn).proof?.prefix??null;}catch{/* Invalid source cannot contribute exposure. */}
   entries.delete(key);entries.set(key,{digest,prefix});
   if(entries.size>CACHE_ENTRIES)entries.delete(entries.keys().next().value!);
   return prefix;

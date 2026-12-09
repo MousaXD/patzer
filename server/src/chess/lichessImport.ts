@@ -2,6 +2,7 @@ import { completedPublicPgn,type ImportPermit } from './importPermit.js';
 import { db } from '../db.js';
 import { fetchRecentGames, toImportRow, type LichessGame } from './lichess.js';
 import { prepareImportedOpeningEnrichment } from './importOpening.js';
+import { persistOpeningPrefix } from './openingExposure.js';
 
 export interface ImportCounts {
   imported: number;
@@ -34,7 +35,10 @@ export function storeLichessGames(userId: number, username: string, games: Liche
     for (const row of rows) {
       const result = insert.run(userId, row.external_id, row.pgn, row.white, row.black, row.result,
         row.time_control, row.time_class, row.end_time, row.user_color, row.eco, row.opening_name);
-      if (result.changes > 0) imported++;
+      if (result.changes > 0) {
+        imported++;
+        persistOpeningPrefix(db,Number(result.lastInsertRowid),userId,row.openingProof);
+      }
       else {
         duplicates++;
         if (enrichOpening(userId, 'lichess', row.external_id, row.pgn,

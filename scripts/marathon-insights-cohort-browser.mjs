@@ -67,8 +67,31 @@ try{
   await card.getByLabel('Until UTC date (exclusive)').fill('2026-01-01');await submit.click();
   await card.getByRole('alert').waitFor();
   assert.equal(await card.getByText('Known-result score: 0% · Measured accuracy: —',{exact:true}).count(),0);
+  await source.selectOption('chesscom');
+  await card.getByLabel('Exact provider opponent username').fill('Same');
+  await card.getByLabel('Until UTC date (exclusive)').fill('2026-01-02');
+  await submit.click();await card.getByText('Known-result score: 75% · Measured accuracy: 100%',{exact:true}).waitFor();
+  const link=card.getByRole('link',{name:'Explore this cohort’s repertoire'});
+  await link.focus();await link.press('Enter');
+  await page.getByText('2 games in repertoire',{exact:true}).waitFor();
+  const selected=new URL(page.url()).searchParams;
+  assert.equal(selected.get('source'),'chesscom');assert.equal(selected.get('opponent'),'Same');
+  assert.equal(selected.get('from_utc'),'2026-01-01');assert.equal(selected.get('until_utc'),'2026-01-02');
+  const response=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/openings/trainer/repertoire');
+  await page.getByRole('button',{name:'Practice this line',exact:true}).click();
+  const trained=await response;assert.equal(trained.status(),200);
+  const trainerParams=new URL(trained.url()).searchParams;
+  for(const [key,value] of selected)assert.equal(trainerParams.get(key),value);
+  const trainer=await trained.json();assert.equal(trainer.white.exposure_games,2);assert.equal(trainer.white.games,1);
+  assert.equal(trainer.black.exposure_games,0);
+  await page.getByText('From your repertoire',{exact:true}).waitFor();
+  assert.equal(new URL(page.url()).searchParams.get('source'),'chesscom');
+  await page.goBack();await page.getByText('2 games in repertoire',{exact:true}).waitFor();
+  await page.goForward();await page.getByText('From your repertoire',{exact:true}).waitFor();
+  await page.getByRole('button',{name:'Show all repertoire'}).click();
+  assert.equal(new URL(page.url()).searchParams.has('source'),false);
   assert.equal(db.prepare('SELECT COUNT(*) n FROM analyses').get().n,1);
   assert.equal(db.prepare('SELECT COUNT(*) n FROM auto_analysis_jobs').get().n,0);
-  console.log(JSON.stringify({status:'PASS',scope:'actual authenticated cohort workflow',owner_isolation:true,provider_qualification:true,utc_boundary:true,known_outcome_score:true,measured_accuracy:true,opening_population:{lifetime:4,selected:2,excluded:1},stale_selection_cleared:true,invalid_range_alert:true,keyboard:true,ax_names:true,mobile_width:390,submit_height:buttonSize.height}));
+  console.log(JSON.stringify({status:'PASS',scope:'actual authenticated cohort workflow',owner_isolation:true,provider_qualification:true,utc_boundary:true,known_outcome_score:true,measured_accuracy:true,opening_population:{lifetime:4,selected:2,excluded:1},repertoire_scope_survives_trainer_and_history:true,stale_selection_cleared:true,invalid_range_alert:true,keyboard:true,ax_names:true,mobile_width:390,submit_height:buttonSize.height}));
 }catch(e){console.error(e);status=1;}
 finally{await browser?.close();rmSync(dir,{recursive:true,force:true});process.exit(status);}

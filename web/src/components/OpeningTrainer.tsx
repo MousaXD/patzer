@@ -103,13 +103,14 @@ export default function OpeningTrainer(props: OpeningTrainerProps) {
 interface OpeningTrainerProps {
   /** Moves up to the tree node the user chose to practice, or null. */
   repertoirePrefix: string[] | null;
+  repertoireScope?:string;
   onClearRepertoire: () => void;
   /** A built-in line to open right away (a link from the Learn section). */
   startLine?: string | null;
   onStartLineUsed?: () => void;
 }
 
-function OpeningTrainerSession({ repertoirePrefix, onClearRepertoire, startLine, onStartLineUsed }: OpeningTrainerProps) {
+function OpeningTrainerSession({ repertoirePrefix,repertoireScope='', onClearRepertoire, startLine, onStartLineUsed }: OpeningTrainerProps) {
   const { user } = useAuth();
   const { t } = useTranslation();
   const [mode, setMode] = useState<Mode>({ kind: 'pick' });
@@ -161,6 +162,7 @@ function OpeningTrainerSession({ repertoirePrefix, onClearRepertoire, startLine,
     <Picker
       info={info}
       repertoirePrefix={repertoirePrefix}
+      repertoireScope={repertoireScope}
       onClearRepertoire={onClearRepertoire}
       onStart={(line) => setMode({ kind: 'drill', line, run: Date.now(), phase: 'ask' })}
       onReview={startReview}
@@ -170,9 +172,10 @@ function OpeningTrainerSession({ repertoirePrefix, onClearRepertoire, startLine,
 
 // ---- Choosing a line -----------------------------------------------------
 
-function Picker({ info, repertoirePrefix, onClearRepertoire, onStart, onReview }: {
+function Picker({ info, repertoirePrefix,repertoireScope, onClearRepertoire, onStart, onReview }: {
   info: TrainerInfo;
   repertoirePrefix: string[] | null;
+  repertoireScope:string;
   onClearRepertoire: () => void;
   onStart: (line: DrillLine) => void;
   onReview: () => void;
@@ -188,7 +191,7 @@ function Picker({ info, repertoirePrefix, onClearRepertoire, onStart, onReview }
       <div className="grid gap-4 lg:grid-cols-2">
         <ReviewCard info={info} onReview={onReview} />
         {repertoirePrefix
-          ? <RepertoireCard prefix={repertoirePrefix} onClose={onClearRepertoire} onStart={onStart} />
+          ? <RepertoireCard key={repertoireScope} prefix={repertoirePrefix} scope={repertoireScope} onClose={onClearRepertoire} onStart={onStart} />
           : (
             <div className="card flex items-start gap-3 p-4 text-sm text-chesscom-600 dark:text-chesscom-300">
               <Lightbulb className="mt-0.5 h-4 w-4 shrink-0 text-gold-600" />
@@ -230,8 +233,9 @@ function ReviewCard({ info, onReview }: { info: TrainerInfo; onReview: () => voi
   );
 }
 
-function RepertoireCard({ prefix, onClose, onStart }: {
+function RepertoireCard({ prefix,scope, onClose, onStart }: {
   prefix: string[];
+  scope:string;
   onClose: () => void;
   onStart: (line: DrillLine) => void;
 }) {
@@ -239,8 +243,8 @@ function RepertoireCard({ prefix, onClose, onStart }: {
   const { user } = useAuth();
   const key = prefix.join(' ');
   const { data, isLoading, isError } = useQuery({
-    queryKey: ['opening-trainer-repertoire', user?.id, key],
-    queryFn: () => api.get<Record<Side, RepertoireSide>>(`/api/openings/trainer/repertoire?moves=${encodeURIComponent(key)}&owner_id=${user?.id ?? ''}`),
+    queryKey: ['opening-trainer-repertoire', user?.id, key,scope],
+    queryFn: () => api.get<Record<Side, RepertoireSide>>(`/api/openings/trainer/repertoire?moves=${encodeURIComponent(key)}&owner_id=${user?.id ?? ''}${scope?'&'+scope:''}`),
   });
   const [chosen, setChosen] = useState<Side | null>(null);
   useEffect(() => setChosen(null), [key]);

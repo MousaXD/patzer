@@ -4,7 +4,7 @@
 import { db } from '../db.js';
 import { fetchRecentGames, type ChessComGame } from './chesscom.js';
 import { completedPublicPgn, type ImportPermit } from './importPermit.js';
-import { Chess } from 'chess.js';
+import { prepareOpeningReplay,persistOpeningPrefix,type PreparedOpening } from './openingExposure.js';
 import { importOpeningMetadata, prepareImportedOpeningEnrichment } from './importOpening.js';
 
 export async function importChessComGames(userId: number, username: string, limit: number,permit?:ImportPermit,onCommit?:()=>void): Promise<{ imported: number; total: number; skipped: number; duplicates: number; enriched: number }> {
@@ -41,7 +41,10 @@ export async function importChessComGames(userId: number, username: string, limi
     for (const row of rows) {
       const r = stmt.run(userId, row.url, row.pgn, row.white, row.black, row.result,
         row.timeControl, row.timeClass, row.endTime, row.userColor, row.eco, row.openingName);
-      if (r.changes > 0) imported++;
+      if (r.changes > 0) {
+        imported++;
+        persistOpeningPrefix(db,Number(r.lastInsertRowid),userId,row.openingProof);
+      }
       else {
         duplicates++;
         if (enrichOpening(userId, 'chesscom', row.url, row.pgn, {eco: row.eco, openingName: row.openingName})) enriched++;
@@ -66,6 +69,7 @@ interface ImportRow {
   userColor: 'white' | 'black';
   eco: string | null;
   openingName: string | null;
+  openingProof: PreparedOpening|null;
 }
 
 function validImportRow(game: ChessComGame, username: string): ImportRow | null {
@@ -76,11 +80,12 @@ function validImportRow(game: ChessComGame, username: string): ImportRow | null 
       !Number.isFinite(game.end_time) ||
       typeof game.white?.username !== 'string' || !game.white.username ||
       typeof game.black?.username !== 'string' || !game.black.username) return null;
+  let openingProof:PreparedOpening|null;
   try {
     const url = new URL(game.url);
     if (url.protocol !== 'https:' || url.host !== 'www.chess.com' || url.username || url.password) return null;
     // Never store corrupt PGNs: later analysis/review assumes legal chess.
-    new Chess().loadPgn(game.pgn, { strict: false });
+    openingProof=prepareOpeningReplay(game.pgn).proof;
   } catch { return null; }
   const endDate = new Date(game.end_time * 1000);
   if (!Number.isFinite(endDate.getTime())) return null;
@@ -103,6 +108,7 @@ function validImportRow(game: ChessComGame, username: string): ImportRow | null 
     result, timeControl: typeof game.time_control === 'string' ? game.time_control : null,
     timeClass: ['bullet', 'blitz', 'rapid', 'daily'].includes(game.time_class) ? game.time_class : null,
     endTime: endDate.toISOString(), userColor,
+    openingProof,
     ...importOpeningMetadata(game.pgn),
   };
 }

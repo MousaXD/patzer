@@ -1265,6 +1265,7 @@
   },
   "insights": {
     "cohort": {
+      "openRepertoire": "Repertoire dieser Partien ansehen",
       "openingReplay": "{{legal}} legale Partieverläufe aus der Grundstellung · {{excluded}} ausgeschlossen unter Partien ohne gespeicherte Sonderstartstellung",
       "openingGroups": "{{grouped}} mit gespeichertem ECO-Code und bekannter Farbe · ECO ist keine verifizierte Variante",
       "title": "Partiegruppen vergleichen",
@@ -1376,6 +1377,7 @@
     "vsOpponent": "gegen {{name}}"
   },
   "openings": {
+    "cohortScope": "Das historische Repertoire und seine Linienvorschläge beziehen sich auf die ausgewählten Partien. Vorgegebene Übungen und fällige Wiederholungen bleiben persönlich.",
     "nav": "Eröffnungen",
     "title": "Eröffnungen",
     "subtitle": "Dein Repertoire als Baum – und ein Trainer, um Eröffnungen zu üben.",

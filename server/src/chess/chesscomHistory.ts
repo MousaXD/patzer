@@ -9,7 +9,7 @@
 import type { Database as SqliteDatabase } from 'better-sqlite3';
 import { getMonth, listArchives, type ChessComGame } from './chesscom.js';
 import { importOpeningMetadata } from './importOpening.js';
-import { Chess } from 'chess.js';
+import { prepareOpeningReplay,persistOpeningPrefix,type PreparedOpening } from './openingExposure.js';
 
 export interface HistoryProgress {
   archive: string;
@@ -108,7 +108,8 @@ function gameRow(game: ChessComGame, username: string) {
   // The opening lookup can return null for both legitimate unrecognized
   // openings and malformed PGNs; validate legality independently so corrupt
   // source data never reaches the analysis or review pipeline.
-  try { new Chess().loadPgn(game.pgn, { strict: false }); } catch { return null; }
+  let openingProof:PreparedOpening|null;
+  try { openingProof=prepareOpeningReplay(game.pgn).proof; } catch { return null; }
   const result = gameResult(game, userColor);
   if (result === null) return null;
   const {eco, openingName} = importOpeningMetadata(game.pgn);
@@ -124,6 +125,7 @@ function gameRow(game: ChessComGame, username: string) {
     userColor,
     eco,
     openingName,
+    openingProof,
   };
 }
 
@@ -181,7 +183,10 @@ export async function importChessComHistory(
       const saved = insert.run(userId, row.externalId, row.pgn, row.white, row.black,
         row.result, row.timeControl, row.timeClass, row.endTime, row.userColor,
         row.eco, row.openingName);
-      if (saved.changes) added++; else duplicates++;
+      if (saved.changes) {
+        added++;
+        persistOpeningPrefix(database,Number(saved.lastInsertRowid),userId,row.openingProof);
+      } else duplicates++;
     }
     deps.verifyAccount?.();
     deps.commitMonth?.({archive,completed:result.completed+1,archives:safeArchives.length,fetched:rows.length,added,duplicates,skipped});
