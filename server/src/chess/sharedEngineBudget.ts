@@ -6,7 +6,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { readFileSync,readlinkSync,lstatSync,statSync,realpathSync,openSync,closeSync,constants } from 'node:fs';
 import { dirname,isAbsolute } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { requiredNativeCgroup } from './nativeCgroupBoundary.js';
+import { requiredNativeCgroup,verifyNativeCgroupWorker,type NativeCgroupBoundary } from './nativeCgroupBoundary.js';
 
 export type BudgetResources={processes:number;threads:number;hashMb:number};
 type Allocation=Omit<BudgetResources,'processes'>;
@@ -33,6 +33,7 @@ function gone(pid:number,start:string|null):boolean {
   return current.state==='absent'||current.state==='present'&&start!==null&&current.start!==start;
 }
 export interface SharedLease {
+  assertCurrent():void;
   reserve(next:Allocation):boolean;
   confirm(next:Allocation):void;
   attach(pid:number|undefined):void;
@@ -196,8 +197,17 @@ export async function acquireSharedHttpJob(path:string,cap:BudgetResources,datab
   }finally{if(inserted&&!admitted)release();}
 }
 
-export function acquireSharedEngineBudget(path:string,cap:BudgetResources,reserve:BudgetResources,initial:Allocation):SharedLease|null {
+export function acquireSharedEngineBudget(path:string,cap:BudgetResources,reserve:BudgetResources,initial:Allocation,expectedBoundary?:NativeCgroupBoundary|null):SharedLease|null {
   const l=openLedger(path,cap),{db,parentStart}=l;
+  const checkAdmission=()=>{
+    // Check under the same writer lock as native admission. An existing
+    // SQLite connection is not evidence that its metadata is still valid.
+    const current=db.prepare('SELECT metadata FROM budget_meta WHERE id=1').get() as {metadata:string}|undefined;
+    if(current?.metadata!==l.metadata)throw Error('engine_shared_budget_mismatch');
+    const boundary=expectedBoundary===undefined?(JSON.parse(l.metadata)[4]??null):expectedBoundary;
+    if(JSON.stringify(JSON.parse(l.metadata)[4]??null)!==JSON.stringify(boundary))throw Error('engine_shared_budget_mismatch');
+    verifyNativeCgroupWorker(boundary);
+  };
   const id=randomUUID(),owner=ownerContext.getStore();
   const fits=(delta:BudgetResources)=>{
     const total=db.prepare('SELECT COUNT(*) AS processes,COALESCE(SUM(threads),0) AS threads,COALESCE(SUM(hashMb),0) AS hashMb FROM engine_leases').get() as BudgetResources;
@@ -205,6 +215,7 @@ export function acquireSharedEngineBudget(path:string,cap:BudgetResources,reserv
   };
   let admitted:boolean;
   try {admitted=ledgerTransaction(l,()=>{
+    checkAdmission();
     reap(l);
     if(owner){
       const {key,peer,jobToken}=owner;
@@ -222,16 +233,27 @@ export function acquireSharedEngineBudget(path:string,cap:BudgetResources,reserv
   catch(e){if(busy(e))return null;throw e;}
   if(!admitted)return null;
   let allocation={...initial},released=false,attached=false,childPid:number|undefined,childStart:string|null=null;
+  const assertCurrent=()=>{
+    if(released||!attached||childPid===undefined||childStart===null)throw Error('engine_shared_budget_lost');
+    checkLedger(l);checkAdmission();
+    const row=db.prepare('SELECT * FROM engine_leases WHERE id=?').get(id) as LeaseRow|undefined;
+    const child=identity(childPid);
+    if(!row||row.parent_pid!==process.pid||row.parent_start!==parentStart||row.child_pid!==childPid||row.child_start!==childStart||
+      row.threads!==allocation.threads||row.hashMb!==allocation.hashMb||child.state!=='present'||child.start!==childStart||child.ppid!==process.pid)
+      throw Error('engine_shared_budget_lost');
+  };
   const update=(next:Allocation)=>{
     checkLedger(l);
     if(db.prepare('UPDATE engine_leases SET threads=?,hashMb=? WHERE id=? AND parent_pid=? AND parent_start=?').run(next.threads,next.hashMb,id,process.pid,parentStart).changes!==1)
       throw Error('engine_shared_budget_lost');
   };
   return {
+    assertCurrent,
     reserve(next){
       if(released)return false;
       const high={threads:Math.max(next.threads,allocation.threads),hashMb:Math.max(next.hashMb,allocation.hashMb)};
       try{const reserved=ledgerTransaction(l,()=>{
+        assertCurrent();
         reap(l);
         if(!fits({processes:0,threads:high.threads-allocation.threads,hashMb:high.hashMb-allocation.hashMb}))return false;
         update(high);return true;
@@ -240,7 +262,7 @@ export function acquireSharedEngineBudget(path:string,cap:BudgetResources,reserv
     confirm(next){
       if(released)return;
       if(next.threads>allocation.threads||next.hashMb>allocation.hashMb)throw Error('engine_unreserved_resources');
-      update(next);allocation={...next};
+      db.transaction(()=>{assertCurrent();update(next);}).immediate();allocation={...next};
     },
     attach(pid){
       if(released||attached)throw Error('engine_shared_budget_attachment');

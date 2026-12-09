@@ -1,4 +1,5 @@
 import { acquireSharedEngineBudget,acquireSharedHttpJob,withEngineOwner } from './sharedEngineBudget.js';
+import { type NativeCgroupBoundary,verifyNativeCgroupWorker } from './nativeCgroupBoundary.js';
 // Process-local reservations for every native Stockfish child, including
 // hosted fallback, background analysis, coaching, practice and live play.
 // These account for configured UCI search Threads and transposition Hash,
@@ -44,6 +45,7 @@ export function engineProcessBudgetSnapshot() {
 }
 
 export interface EngineProcessLease {
+  assertCurrent():void;
   readonly allocation: Readonly<Allocation>;
   /** Reserve the high-water mark BEFORE writing an option. Decreases become
    * available only after the engine acknowledges the new configuration. */
@@ -53,7 +55,8 @@ export interface EngineProcessLease {
   release(): void;
 }
 
-export function acquireEngineProcess(priority: EnginePriority): EngineProcessLease | null {
+export function acquireEngineProcess(priority: EnginePriority,expectedBoundary?:NativeCgroupBoundary|null): EngineProcessLease | null {
+  if(expectedBoundary!==undefined)verifyNativeCgroupWorker(expectedBoundary);
   // The standard native Stockfish defaults are 1 thread and 16 MiB Hash.
   // Reserve before spawn; live play also reserves its expected 32 MiB
   // up-front so two concurrent play starts cannot race for the same Hash.
@@ -69,7 +72,7 @@ export function acquireEngineProcess(priority: EnginePriority): EngineProcessLea
     sharedPath=path;
   }
   const shared=path!==undefined?acquireSharedEngineBudget(path,limits(),
-    priority==='analysis'?PLAY_RESERVE:{processes:0,threads:0,hashMb:0},initial):undefined;
+    priority==='analysis'?PLAY_RESERVE:{processes:0,threads:0,hashMb:0},initial,expectedBoundary):undefined;
   if(path!==undefined&&!shared){rejected++;return null;}
   let allocation = { ...initial };
   active.processes++;
@@ -84,6 +87,7 @@ export function acquireEngineProcess(priority: EnginePriority): EngineProcessLea
     allocation = { ...next };
   };
   return {
+    assertCurrent(){if(released)throw Error('engine_shared_budget_lost');shared?.assertCurrent();},
     get allocation() { return { ...allocation }; },
     reserve(next) {
       if (released) return false;

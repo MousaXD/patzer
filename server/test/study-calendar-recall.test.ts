@@ -174,18 +174,29 @@ describe('study calendar and durable opt-in recall',()=>{
   it('retains same-day first misses through calendar changes without misattributing a prior-day miss to a later review',async()=>{
     const owner=8;calendar.changeStudyCalendar(owner,cmd(owner,'UTC'));
     const day=calendar.studyCalendar(owner)!.day;
-    expect((await post(openings,'/trainer/miss',{owner_id:owner,operation_id:randomUUID(),moves:['e4'],color:'white'},9)).status).toBe(200);
+    const drill={owner_id:owner,operation_id:randomUUID(),moves:['e4'],color:'white'};
+    expect((await post(openings,'/trainer/miss',drill,9)).status).toBe(200);
     const getItem=async()=>((await (await get(openings,'/trainer/review?owner_id=8',9)).json()) as {items:import('../src/chess/openingTrainer.js').ReviewItem[]}).items[0]!;
     const old=await getItem(),path='/trainer/review/'+old.id;
     const first={owner_id:owner,revision:old.revision,study_day:old.study_day,study_offer:old.study_offer,operation_id:randomUUID(),first:true,uci:'d2d4'};
     expect(await (await post(openings,path,first,9)).json()).toEqual({correct:false,retry:true});
+    // Repeated first-answer claims cannot manufacture more first misses.
+    const duplicate={...first,operation_id:randomUUID(),uci:'g1f3'};
+    expect(await (await post(openings,path,duplicate,9)).json()).toEqual({correct:false,retry:true});
+    expect(db.prepare("SELECT COUNT(*) n FROM opening_practice_events WHERE user_id=? AND card_id=? AND verdict='first_miss'").get(owner,old.id)).toEqual({n:1});
     calendar.changeStudyCalendar(owner,cmd(owner,'UTC',1));
+    expect((await post(openings,'/trainer/miss',drill,9)).status).toBe(200);
+    expect(db.prepare('SELECT study_day,study_calendar_revision FROM opening_practice_events WHERE user_id=? AND operation_id=?').get(owner,drill.operation_id)).toEqual({study_day:day,study_calendar_revision:1});
     expect(await (await post(openings,path,first,9)).json()).toEqual({correct:false,retry:true});
     expect((await post(openings,path,{...first,operation_id:randomUUID(),uci:'e2e4'},9)).status).toBe(409);
-    const fresh=await getItem();expect(fresh.study_offer).not.toBe(old.study_offer);
-    const answer={...first,study_day:fresh.study_day,study_offer:fresh.study_offer,operation_id:randomUUID(),uci:'e2e4'};
+    // Another drill refreshes the same position/card while the original
+    // wrong-answer event remains immutable, including its old revision.
+    expect((await post(openings,'/trainer/miss',{owner_id:owner,operation_id:randomUUID(),moves:['e4'],color:'white'},9)).status).toBe(200);
+    const fresh=await getItem();expect(fresh.study_offer).not.toBe(old.study_offer);expect(fresh.revision).toBe(old.revision+1);
+    const answer={...first,revision:fresh.revision,study_day:fresh.study_day,study_offer:fresh.study_offer,operation_id:randomUUID(),uci:'e2e4'};
     expect(await (await post(openings,path,answer,9)).json()).toMatchObject({correct:true,assisted:true,streak:0});
     expect(db.prepare("SELECT verdict,study_calendar_revision,counted FROM opening_practice_events WHERE user_id=? AND operation_id IN (?,?) ORDER BY id").all(owner,first.operation_id,answer.operation_id)).toEqual([{verdict:'first_miss',study_calendar_revision:1,counted:0},{verdict:'assisted_recall',study_calendar_revision:2,counted:1}]);
+    expect(await (await post(openings,path,duplicate,9)).json()).toEqual({correct:false,retry:true});
     opening.recordMiss(owner,{moves:['d4'],color:'white'},day);
     const card=opening.dueReviews(owner,day).find(r=>r.moves.length===0)!;
     const row=opening.reviewRow(owner,card.id,day)!;

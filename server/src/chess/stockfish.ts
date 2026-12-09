@@ -236,10 +236,10 @@ export class StockfishEngine {
     this.selectedNetworks = { eval_file: null, eval_file_small: null };
     const launch = nativeEngineLaunch(this.path);
     this.cgroupBoundary=requiredNativeCgroup();
-    const lease = acquireEngineProcess(this.priority);
-    if (!lease) throw new Error('engine_busy');
     this.binaryStamp = fileStamp(this.path);
     this.binarySha256 = digestFile(this.path);
+    const lease = acquireEngineProcess(this.priority,this.cgroupBoundary);
+    if (!lease) throw new Error('engine_busy');
     let proc: ChildProcessWithoutNullStreams;
     try { proc = spawn(launch.command, launch.args, { stdio: ['pipe', 'pipe', 'pipe'] }); }
     catch (error) { lease.release(); throw error; }
@@ -313,6 +313,8 @@ export class StockfishEngine {
         this.selectedNetworks[key] = { path, stamp, digest };
       }
       if (this.proc !== proc || this.closing) throw new Error('engine_terminated');
+      verifyNativeCgroup(this.cgroupBoundary,proc.pid);
+      lease.assertCurrent();
       this.ready = true;
     } catch (error) {
       await this.quit();
@@ -360,6 +362,8 @@ export class StockfishEngine {
     return new Promise((resolveSend, rejectSend) => {
       const proc = this.proc;
       if (!proc || this.terminating || !proc.stdin.writable) return rejectSend(new Error('engine not started'));
+      try{verifyNativeCgroup(this.cgroupBoundary,proc.pid);this.lease?.assertCurrent();}
+      catch(error){void this.quit().then(()=>rejectSend(error),rejectSend);return;}
       proc.stdin.write(cmd + '\n', (err) => (err ? rejectSend(err) : resolveSend()));
     });
   }
@@ -475,11 +479,15 @@ export class StockfishEngine {
   private async withControl<T>(work: () => Promise<T>): Promise<T> {
     this.assertIdle();
     if (!this.proc || !this.ready) throw new Error('engine_not_ready');
+    const proc=this.proc,lease=this.lease!;
     this.controlActive = true;
     try {
-      try{verifyNativeCgroup(this.cgroupBoundary,this.proc.pid);}
+      try{verifyNativeCgroup(this.cgroupBoundary,this.proc.pid);this.lease?.assertCurrent();}
       catch(error){await this.quit();throw error;}
-      return await work();
+      const result=await work();
+      try{if(this.proc!==proc||this.terminating)throw Error('engine_terminated');verifyNativeCgroup(this.cgroupBoundary,proc.pid);lease.assertCurrent();}
+      catch(error){await this.quit();throw error;}
+      return result;
     } finally {
       this.controlActive = false;
     }
@@ -488,11 +496,15 @@ export class StockfishEngine {
   private async withSearch<T>(work: () => Promise<T>): Promise<T> {
     this.assertIdle();
     if (!this.proc || !this.ready) throw new Error('engine_not_ready');
+    const proc=this.proc,lease=this.lease!;
     this.searchActive = true; // acquire synchronously, before any awaited write
     try {
-      try{verifyNativeCgroup(this.cgroupBoundary,this.proc.pid);}
+      try{verifyNativeCgroup(this.cgroupBoundary,this.proc.pid);this.lease?.assertCurrent();}
       catch(error){await this.quit();throw error;}
-      return await work();
+      const result=await work();
+      try{if(this.proc!==proc||this.terminating)throw Error('engine_terminated');verifyNativeCgroup(this.cgroupBoundary,proc.pid);lease.assertCurrent();}
+      catch(error){await this.quit();throw error;}
+      return result;
     } finally {
       this.searchActive = false;
     }
@@ -522,7 +534,9 @@ export class StockfishEngine {
       if (!/^\d+$/.test(String(value)) || !Number.isSafeInteger(n) || n < min || n > max)
         throw new Error('engine_invalid_option');
       const next = { ...lease.allocation, [key === 'threads' ? 'threads' : 'hashMb']: n };
-      if (!lease.reserve(next)) throw new Error('engine_busy');
+      let reserved:boolean;
+      try{reserved=lease.reserve(next);}catch(error){await this.quit();throw error;}
+      if (!reserved) throw new Error('engine_busy');
       try {
         await this.sendAndWait(`setoption name ${name} value ${n}\nisready`, line => line === 'readyok');
         // Retain the old high-water reservation until this acknowledgement.

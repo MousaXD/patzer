@@ -39,7 +39,7 @@ export function inspectCgroupBoundary(config:{path:string;maxBytes:number},pid:n
     if(!Number.isSafeInteger(observedBytes)||observedBytes>config.maxBytes)throw Error('over_limit');
     // Detect a replacement directory during inspection.
     const after=probe.identity(config.path);
-    if(after.device!==identity.device||after.inode!==identity.inode||!cgroupContains(config.path,probe.membership(pid)??''))throw Error('changed');
+    if(after.device!==identity.device||after.inode!==identity.inode||probe.memoryMax(config.path).trim()!==raw||!cgroupContains(config.path,probe.membership(pid)??''))throw Error('changed');
     return {...config,...identity,observedBytes};
   }catch{throw Error('engine_cgroup_boundary_unverified');}
 }
@@ -68,9 +68,11 @@ export function requiredNativeCgroup(env:Env=process.env):NativeCgroupBoundary|n
   const config=requiredCgroupConfig(env);
   return config?inspectCgroupBoundary(config,process.pid,linuxProbe()):null;
 }
+export function verifyNativeCgroupWorker(expected:NativeCgroupBoundary|null):void{
+  if(JSON.stringify(requiredNativeCgroup())!==JSON.stringify(expected))throw Error('engine_cgroup_boundary_unverified');
+}
 export function verifyNativeCgroup(expected:NativeCgroupBoundary|null,pid:number|undefined):void{
-  const current=requiredNativeCgroup();
-  if(JSON.stringify(current)!==JSON.stringify(expected))throw Error('engine_cgroup_boundary_unverified');
+  verifyNativeCgroupWorker(expected);
   if(expected===null)return;
   if(!Number.isSafeInteger(pid)||pid!<1)throw Error('engine_cgroup_boundary_unverified');
   const child=inspectCgroupBoundary(expected,pid!,linuxProbe());

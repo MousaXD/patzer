@@ -22,6 +22,7 @@ import { coachRequest, playedMoveArrow, type GamePuzzle as Puzzle } from '../lib
 import CoachPanel from '../components/CoachPanel';
 import { Tabs } from '../components/ui';
 import { operationId } from '../lib/operationId';
+import { invalidateLearningProjections } from '../lib/learningQueries';
 
 
 interface Stats {
@@ -288,7 +289,7 @@ function OwnPuzzle({ puzzle, onNext, onLeaveUnsaved }: { puzzle: Puzzle; onNext:
         setReceipt(result);
         setSaveState('saved');
         void qc.invalidateQueries({ queryKey: ['train-stats', user?.id] });
-        void qc.invalidateQueries({ queryKey: ['plan', user?.id] });
+        void invalidateLearningProjections(qc,body.owner_id);
       })
       .catch((error: unknown) => {
         if(!currentOwner())return;

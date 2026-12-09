@@ -11,6 +11,7 @@ import { ArrowRight, Check, Eye, GitBranch, GraduationCap, Lightbulb, Repeat, Ro
 import ChessBoard from './ChessBoard';
 import { api } from '../api';
 import { operationId } from '../lib/operationId';
+import { invalidateLearningProjections } from '../lib/learningQueries';
 import { useAuth } from '../state/auth';
 import { soundForMove, inferMoveFlagsFromSan } from '../lib/sounds';
 import {
@@ -430,7 +431,10 @@ function Drill({ line, phase: startPhase, due, onRestart, onExit, onReview, onBr
       const result = await api.post<{ok:boolean}>('/api/openings/trainer/miss',save.body);
       if (result?.ok !== true) throw new Error('missing_acknowledgement');
       savesRef.current.set(at,{...save,status:'saved'});
-      if (mounted.current && sameOwner(owner)) void qc.invalidateQueries({queryKey:[...TRAINER_QUERY_KEY,owner]});
+      if (mounted.current && sameOwner(owner) && owner!==undefined) {
+        void qc.invalidateQueries({queryKey:[...TRAINER_QUERY_KEY,owner]});
+        void invalidateLearningProjections(qc,owner);
+      }
     } catch {
       savesRef.current.set(at,{...save,status:'error'});
     }
@@ -730,6 +734,7 @@ function Review({ learnedAfter, onExit }: { learnedAfter: number; onExit: () => 
         command.current=null;
         setTried(true);
         setBoardKey(k=>k+1);
+        void invalidateLearningProjections(qc,cmd.body.owner_id);
         return;
       }
       if (!r || 'retry' in r || typeof r.correct !== 'boolean' || typeof r.expected_san !== 'string'
@@ -744,6 +749,7 @@ function Review({ learnedAfter, onExit }: { learnedAfter: number; onExit: () => 
         soundForMove(inferMoveFlagsFromSan(r.expected_san));
       } else setBoardKey(k=>k+1);
       void qc.invalidateQueries({queryKey:[...TRAINER_QUERY_KEY,owner]});
+      void invalidateLearningProjections(qc,cmd.body.owner_id);
     } catch (err) {
       if (mounted.current && sameOwner(owner)) {
         setSaveError(err instanceof Error ? err.message : 'save_failed');
@@ -801,6 +807,7 @@ function Review({ learnedAfter, onExit }: { learnedAfter: number; onExit: () => 
       await api.del(`/api/openings/trainer/review/${item.id}?owner_id=${owner}&revision=${item.revision}`);
       if (mounted.current && sameOwner(owner)) {
         void qc.invalidateQueries({queryKey:[...TRAINER_QUERY_KEY,owner]});
+        if(owner!==undefined)void invalidateLearningProjections(qc,owner);
         next();
       }
     } catch { if (mounted.current && sameOwner(owner)) setSaveError('remove_failed'); } finally {

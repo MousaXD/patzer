@@ -3,11 +3,14 @@ import { api } from '../api';
 import { useAuth } from '../state/auth';
 import { operationId } from '../lib/operationId';
 import { useTranslation } from 'react-i18next';
+import { useQueryClient } from '@tanstack/react-query';
+import { invalidateLearningProjections } from '../lib/learningQueries';
 
 type Calendar={timezone:string;day:string;revision:number;recall_enabled:boolean;pending:{timezone:string;effective_at:string;first_day:string}|null};
 type Command={owner_id:number;operation_id:string;revision:number;timezone:string;recall_enabled:boolean};
 export default function StudyCalendarSettings({owner}:{owner:number}){
   const {t}=useTranslation();
+  const qc=useQueryClient();
   const [calendar,setCalendar]=useState<Calendar|null>(null);
   const [loaded,setLoaded]=useState(false);
   const [zone,setZone]=useState('');
@@ -38,6 +41,10 @@ export default function StudyCalendarSettings({owner}:{owner:number}){
       if(r.operation_id!==body.operation_id||!r.calendar)throw Error('missing_acknowledgement');
       setCalendar(r.calendar);setZone(r.calendar.pending?.timezone??r.calendar.timezone);setRecall(r.calendar.recall_enabled);
       pending.current=null;setSaved(true);
+      void invalidateLearningProjections(qc,owner);
+      // Refresh summaries, not active offered boards. A delayed command
+      // must still submit its original offer and receive the server fence.
+      for(const key of ['train-stats','opening-trainer','tactics-stats','tactics-daily'])void qc.invalidateQueries({queryKey:[key,owner]});
     }catch{if(current())setError(true);}finally{active.current=false;if(current())setBusy(false);}
   }
   return <section className="card space-y-3 p-4" aria-labelledby="study-calendar-heading">

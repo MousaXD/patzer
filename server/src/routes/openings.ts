@@ -298,7 +298,10 @@ router.post('/trainer/miss', async (c) => {
   const result = openingReceipt(me.id,d.operation_id,['miss',d],() => {
     const cookie=c.get('authenticatedCookie');
     if(!cookie||!sessionBelongsTo(cookie,me.id))return {status:409,body:{error:'session_revoked'}};
-    const res = recordMiss(me.id, { moves:d.moves, color:d.color, lineName:d.line_name }, todayOf(me.id,d.today),d.operation_id);
+    const calendar=studyCalendar(me.id);
+    // Drills submit queue additions, not signed review answers. Stamp the
+    // authoritative calendar at commit; receipt replay never changes it.
+    const res = recordMiss(me.id, { moves:d.moves, color:d.color, lineName:d.line_name }, calendar?.day??dayOf(d.today),d.operation_id,calendar?.revision);
     if (res === 'invalid') return {status:400,body:{error:'invalid_line'}};
     if (res === 'full') return {status:409,body:{error:'queue_full'}};
     return {status:200,body:{ok:true}};

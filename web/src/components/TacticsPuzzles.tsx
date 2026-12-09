@@ -19,6 +19,7 @@ import { isRightMove, playerOf, positionAt, sanAt, type TacticsPuzzle } from '..
 import { localDay } from '../lib/openingTrainer';
 import { browserStudyTimezone } from '../lib/tactics';
 import { operationId } from '../lib/operationId';
+import { invalidateLearningProjections } from '../lib/learningQueries';
 import { Chess } from 'chess.js';
 
 interface Stats {
@@ -263,9 +264,9 @@ function Puzzle({ puzzle, stats, daily, recall,onNext,onReload, onLeaveUnsaved, 
         setResult(r);
         setSaveState('saved');
         onBusyChange(false);
-        void qc.invalidateQueries({ queryKey: STATS_KEY });
-        if (daily) void qc.invalidateQueries({ queryKey: DAILY_KEY });
-        void qc.invalidateQueries({queryKey:['plan',body.owner_id]});
+        void qc.invalidateQueries({ queryKey: [...STATS_KEY,body.owner_id] });
+        if (daily) void qc.invalidateQueries({ queryKey: [...DAILY_KEY,body.owner_id] });
+        void invalidateLearningProjections(qc,body.owner_id);
       })
       .catch((error:unknown) => {
         if (!mountedRef.current||useAuth.getState().user?.id!==body.owner_id)return;

@@ -623,6 +623,7 @@ ensureColumn('opening_practice_events','counted','INTEGER NOT NULL DEFAULT 0');
 ensureColumn('opening_practice_events','due_on','TEXT');
 ensureColumn('opening_practice_events','recall_stage','INTEGER');
 ensureColumn('opening_practice_events','study_calendar_revision','INTEGER');
+db.exec(`CREATE INDEX IF NOT EXISTS idx_opening_first_miss ON opening_practice_events(user_id,card_id,incarnation,study_day) WHERE verdict='first_miss'`);
 ensureColumn('tactics_practice_receipts','recall_day','TEXT');
 ensureColumn('tactics_practice_receipts','recall_counted','INTEGER');
 ensureColumn('tactics_practice_receipts','recall_stage','INTEGER');

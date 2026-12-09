@@ -24,6 +24,8 @@ describe('pre-provisioned aggregate cgroup envelope',()=>{
     expect(()=>inspectCgroupBoundary(config,123,{...probe,membership:()=>'/other'})).toThrow('engine_cgroup_boundary_unverified');
     const identity=vi.fn().mockReturnValueOnce({device:'1',inode:'2'}).mockReturnValueOnce({device:'1',inode:'3'});
     expect(()=>inspectCgroupBoundary(config,123,{...probe,identity})).toThrow('engine_cgroup_boundary_unverified');
+    const memoryMax=vi.fn().mockReturnValueOnce(String(512*mib)).mockReturnValueOnce('max');
+    expect(()=>inspectCgroupBoundary(config,123,{...probe,memoryMax})).toThrow('engine_cgroup_boundary_unverified');
   });
   it.runIf(process.platform==='linux')('reads the actual host hierarchy and refuses an unrelated required ancestor',()=>{
     const member=unifiedCgroup(readFileSync('/proc/self/cgroup','utf8'));

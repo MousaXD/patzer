@@ -376,6 +376,7 @@ export function recordMiss(
   input: { moves: string[]; color: Color; lineName?: string | null },
   today = dayOf(),
   operationId?:string,
+  calendarRevision?:number,
 ): 'ok' | 'invalid' | 'full' {
   const replayed = replayLine(input.moves);
   if (!replayed || replayed.length === 0 || replayed.length > MAX_LINE_PLIES) return 'invalid';
@@ -407,7 +408,7 @@ export function recordMiss(
       user_color = excluded.user_color
   `).run(userId, name, input.color, prefix.join(' '), position, expected.san, expected.uci, today);
   const row=db.prepare('SELECT id,revision,incarnation FROM opening_misses WHERE user_id=? AND position=? AND expected_uci=?').get(userId,position,expected.uci) as {id:number;revision:number;incarnation:string};
-  db.prepare("INSERT INTO opening_practice_events(user_id,card_id,card_revision,incarnation,position,expected_uci,study_day,verdict,operation_id) VALUES(?,?,?,?,?,?,?,'miss',?)").run(userId,row.id,row.revision,row.incarnation,position,expected.uci,today,operationId??null);
+  db.prepare("INSERT INTO opening_practice_events(user_id,card_id,card_revision,incarnation,position,expected_uci,study_day,verdict,operation_id,study_calendar_revision) VALUES(?,?,?,?,?,?,?,'miss',?,?)").run(userId,row.id,row.revision,row.incarnation,position,expected.uci,today,operationId??null,calendarRevision??null);
   return 'ok';
 }
 
@@ -508,7 +509,14 @@ export function checkReview(userId: number, id: number, uci: string): boolean | 
 export function openingDigest(row:MissRow):string{
   return createHash('sha256').update(JSON.stringify([row.id,row.revision,row.incarnation,row.position,row.user_color,row.moves,row.expected_uci,row.expected_san])).digest('hex');
 }
+function firstOpeningMiss(userId:number,row:MissRow,today:string):boolean{
+  // A same-position drill can revise a card without changing the actual
+  // question. Neither a refreshed offer nor another session makes its
+  // already observed first wrong answer independent recall again.
+  return !!db.prepare("SELECT 1 FROM opening_practice_events WHERE user_id=? AND card_id=? AND incarnation IS ? AND study_day=? AND position=? AND expected_uci=? AND verdict='first_miss' LIMIT 1").get(userId,row.id,row.incarnation,today,row.position,row.expected_uci);
+}
 export function recordFirstOpeningMiss(userId:number,row:MissRow,uci:string,today:string,operationId?:string,calendarRevision?:number){
+  if(firstOpeningMiss(userId,row,today))return;
   db.prepare("INSERT INTO opening_practice_events(user_id,card_id,card_revision,incarnation,position,expected_uci,attempted_uci,study_day,verdict,operation_id,study_calendar_revision) VALUES(?,?,?,?,?,?,?,?,'first_miss',?,?)").run(userId,row.id,row.revision,row.incarnation,row.position,row.expected_uci,uci,today,operationId??null,calendarRevision??null);
 }
 export function answerReview(userId: number, id: number, uci: string | null, today = dayOf(),operationId?:string,calendarRevision?:number,reportedRetry=false): ReviewAnswer | null {
@@ -520,7 +528,7 @@ export function answerReview(userId: number, id: number, uci: string | null, tod
     return { correct, expected_san: row.expected_san, expected_uci: row.expected_uci, streak: row.streak, learned: row.due_on === null };
   }
 
-  const assisted=reportedRetry||!!db.prepare("SELECT 1 FROM opening_practice_events WHERE user_id=? AND card_id=? AND card_revision=? AND incarnation IS ? AND study_day=? AND verdict='first_miss' LIMIT 1").get(userId,row.id,row.revision,row.incarnation,today);
+  const assisted=reportedRetry||firstOpeningMiss(userId,row,today);
   const enabled=studyCalendar(userId)?.recall_enabled??false;
   const independent=correct&&!assisted;
   const streak = correct&&(!enabled||independent) ? row.streak + 1 : 0;
@@ -537,7 +545,7 @@ export function answerReview(userId: number, id: number, uci: string | null, tod
     WHERE id = ? AND user_id = ?
   `).run(streak, correct ? 0 : 1,due,stage,today,row.id,userId);
   db.prepare('INSERT INTO opening_practice_events(user_id,card_id,card_revision,incarnation,position,expected_uci,attempted_uci,study_day,verdict,operation_id,counted,due_on,recall_stage,study_calendar_revision) VALUES(?,?,?,?,?,?,?,?,?,?,1,?,?,?)').run(userId,row.id,row.revision,row.incarnation,row.position,row.expected_uci,uci,today,uci===null?'reveal':correct?(assisted?'assisted_recall':'independent_recall'):'miss',operationId??null,due,stage,calendarRevision??null);
-  return { correct, expected_san: row.expected_san, expected_uci: row.expected_uci, streak, learned,...(enabled?{due_on:due,assisted}:{}) };
+  return { correct, expected_san: row.expected_san, expected_uci: row.expected_uci, streak, learned,assisted,...(enabled?{due_on:due}:{}) };
 }
 
 export function openingPracticeSummary(owner:number){
