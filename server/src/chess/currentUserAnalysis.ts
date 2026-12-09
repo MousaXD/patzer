@@ -51,7 +51,10 @@ export function accuracyCoverage(moves: readonly AnalyzedMove[]) {
   const complete=moves.every(m=>Number.isFinite(m.eval_before_cp)&&Number.isFinite(m.eval_after_cp));
   const counts=(color:Color)=>{
     const own=moves.filter(m=>m.fen_before.split(' ')[1]===(color==='white'?'w':'b'));
-    const eligible=own.filter(m=>scoredChoice(m,color)).length;
+    // Eligibility describes decisions the player made, even if a legacy
+    // engine row omitted their scores. Do not silently reduce the sample to
+    // the subset the engine happened to evaluate.
+    const eligible=own.filter(m=>m.classification!=='book'&&m.classification!=='forced').length;
     return {plies:own.length,evaluated:own.filter(m=>Number.isFinite(m.eval_before_cp)&&Number.isFinite(m.eval_after_cp)).length,
       eligible,available:complete&&eligible>0};
   };

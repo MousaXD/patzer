@@ -27,6 +27,13 @@ export function useDialogFocus(
         event.preventDefault();
         event.stopPropagation();
         onCloseRef.current();
+      } else if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)
+        && !(event.target instanceof Element && event.target.closest('input, textarea, select, [contenteditable]'))) {
+        // The page beneath an open dialog may also have global shortcuts.
+        // Consume navigation keys before they reach those listeners while
+        // keeping native caret movement in editable dialog controls.
+        event.preventDefault();
+        event.stopPropagation();
       } else if (event.key === 'Tab') {
         const focusable = items();
         if (focusable.length === 0) {

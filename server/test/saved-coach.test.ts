@@ -44,6 +44,21 @@ describe('saved coach evidence',()=>{
     expect((await request(stamp,other)).status).toBe(404);
     expect((await request(stamp,'')).status).toBe(401);
   });
+  it('explains a saved move neutrally when account ownership of White/Black is unknown',async()=>{
+    const {saveFixtureAnalysis}=await import('./fixtures/admittedAnalysis.js');
+    db.prepare("INSERT INTO games(id,user_id,source,pgn,user_color,notes) VALUES(2,1,'imported',?,NULL,'another private sentinel')").run(pgn);
+    saveFixtureAnalysis(db,2,{scores:[0,0,0,-700],best:{3:'e4'},pv:{3:['e4']}});
+    const versions=db.prepare('SELECT g.source_revision,g.analysis_epoch,a.analysis_generation FROM games g JOIN analyses a ON a.game_id=g.id WHERE g.id=2')
+      .get() as Pick<typeof stamp,'source_revision'|'analysis_epoch'|'analysis_generation'>;
+    const response=await request({game_id:2,ply:3,owner_id:1,...versions});
+    expect(response.status).toBe(200);
+    const body=await response.text();
+    expect(body).toContain('Played: White g4');
+    expect(body).toContain('Player side is not identified');
+    expect(body).not.toContain('another private sentinel');
+    expect(body).not.toMatch(/\b(your move|opponent.s move)\b/i);
+    expect((await request({game_id:2,ply:3,owner_id:2,...versions},other)).status).toBe(404);
+  });
   it('rejects stale revisions and an exact-payload analysis ABA',async()=>{
     expect((await request({...stamp,analysis_epoch:stamp.analysis_epoch+1})).status).toBe(409);
     const row=db.prepare('SELECT moves_json FROM analyses WHERE game_id=1').get() as {moves_json:string};

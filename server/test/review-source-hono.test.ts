@@ -172,12 +172,37 @@ describe('authenticated Review source consistency (actual Hono + SQLite)', () =>
     } finally { writer.close(); }
   });
 
-  it('does not serve or generate a personal report with unknown ownership', async () => {
+  it('generates a source-attested local neutral report for unknown player color without invoking a model', async () => {
     expect((await generate()).body).toContain('event: done');
     db.prepare('UPDATE games SET user_color=NULL WHERE id=1').run();
-    expect((await get()).body).toMatchObject({review:null,reason:'player_color_unknown'});
-    expect(await generate()).toMatchObject({status:409,body:expect.stringContaining('player_color_unknown')});
-    expect(analysisRow()?.prose_json).not.toBeNull();
+    expect((await get()).body).toMatchObject({review:null,stale:true});
+    expect((await generate()).status).toBe(409);
+    // A newly verified analysis may now be written for the changed source.
+    // It must never reuse prose generated under the old personal identity.
+    const source=loadAnalysisGameSource(db,1)!;
+    db.prepare(`UPDATE analyses SET source_hash=?,source_revision=?,prose_json=NULL,
+      prose_version=0,prose_lang=NULL,prose_audience=NULL WHERE game_id=1`)
+      .run(analysisSourceHash(source),source.source_revision);
+    model.enabled=true;
+    let entered=false;
+    model.entered=()=>{entered=true;};
+    const result=await generate();
+    expect(result.status).toBe(200);
+    expect(result.body).toContain('event: done');
+    expect(entered).toBe(false);
+    const cached=(await get()).body.review as Record<string,unknown>;
+    expect(cached).toMatchObject({generation_mode:'local',perspective:'neutral'});
+    expect(cached.summary).toContain('Player side is not identified');
+    expect(cached.summary).toContain('White:');
+    expect(cached.summary).toContain('Black:');
+    expect(cached.summary).not.toMatch(/\b(your|you|opponent)\b/i);
+    const before=analysisRow()!.prose_json;
+    expect(await generate(1,ownerCookie,'model')).toMatchObject({
+      status:409,body:expect.stringContaining('player_color_unknown'),
+    });
+    expect(analysisRow()!.prose_json).toBe(before);
+    expect(entered).toBe(false);
+    expect((await get(1,otherCookie)).status).toBe(404);
   });
 
   it('does not generate a report with incomplete score coverage', async () => {

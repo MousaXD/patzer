@@ -84,8 +84,11 @@ function account(owner: number) {
 }
 function mount(initial: ReturnType<typeof detail>) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
-  client.setQueryData(['game', id, 1], initial);
-  const router = createMemoryRouter([{ path: '/review/:id', element: <GameAnalyzer /> }], {
+  client.setQueryData(['game', id, initial.game.user_id], initial);
+  const router = createMemoryRouter([
+    { path: '/review/:id', element: <GameAnalyzer /> },
+    { path: '/review', element: <div>Library destination</div> },
+  ], {
     initialEntries: [`/review/${id}?ply=1`],
   });
   render(<QueryClientProvider client={client}><RouterProvider router={router} /></QueryClientProvider>);
@@ -93,6 +96,7 @@ function mount(initial: ReturnType<typeof detail>) {
 }
 
 beforeEach(() => {
+  sessionStorage.clear();
   account(1);
   harness.commits.length = 0;
   harness.get.mockImplementation((url: string) => url.endsWith('/review')
@@ -101,6 +105,38 @@ beforeEach(() => {
 afterEach(() => { cleanup(); useAuth.getState().setUser(null); vi.clearAllMocks(); });
 
 describe('render-bound saved review evidence', () => {
+  it('downloads byte-identical saved PGN using a connected link and a source-derived filename', async () => {
+    const saved = detail(1, 0, 1, 83);
+    let downloadedBlob: Blob | null = null;
+    const createDescriptor = Object.getOwnPropertyDescriptor(URL, 'createObjectURL');
+    const revokeDescriptor = Object.getOwnPropertyDescriptor(URL, 'revokeObjectURL');
+    Object.defineProperty(URL, 'createObjectURL', {
+      configurable: true, value: vi.fn((blob: Blob) => { downloadedBlob = blob; return 'blob:review-fixture'; }),
+    });
+    Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: vi.fn() });
+    const links: { name: string; connected: boolean }[] = [];
+    const onClick = (event: MouseEvent) => {
+      const anchor = event.target;
+      if (anchor instanceof HTMLAnchorElement && anchor.download.endsWith('.pgn')) {
+        links.push({ name: anchor.download, connected: anchor.isConnected });
+        event.preventDefault();
+      }
+    };
+    document.addEventListener('click', onClick);
+    try {
+      mount(saved);
+      fireEvent.click(await screen.findByRole('button', { name: 'common.download' }));
+      expect(links).toEqual([{ name: 'White_1_vs_Black_1.pgn', connected: true }]);
+      expect(await downloadedBlob!.text()).toBe(saved.game.pgn);
+    } finally {
+      document.removeEventListener('click', onClick);
+      if (createDescriptor) Object.defineProperty(URL, 'createObjectURL', createDescriptor);
+      else Reflect.deleteProperty(URL, 'createObjectURL');
+      if (revokeDescriptor) Object.defineProperty(URL, 'revokeObjectURL', revokeDescriptor);
+      else Reflect.deleteProperty(URL, 'revokeObjectURL');
+    }
+  });
+
   it('does not accept a delayed engine-line response after the same position gets new source evidence', async () => {
     const pending: { fen: string; settle: (response: unknown) => void }[] = [];
     harness.postAnalysis.mockImplementation((_url: string, payload: { fen: string }) =>
@@ -182,6 +218,98 @@ describe('versioned private notes in Review', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Notes' }));
     return editor();
   }
+
+  it('recovers a dirty draft after a same-account reload without silently writing it', async () => {
+    let saved = snapshot('first saved note', 4);
+    harness.get.mockImplementation((url:string) => Promise.resolve(url===`/api/games/${id}`?saved:{review:null,configured:false}));
+    harness.patch.mockImplementation((_url:string, body:{notes:string;expected_revision:number}) => {
+      saved=snapshot(body.notes,body.expected_revision+1);
+      return Promise.resolve({ok:true,notes_revision:body.expected_revision+1});
+    });
+    mount(saved);
+    fireEvent.change(await open(),{target:{value:'draft saved through reload'}});
+    cleanup(); // The React component is gone, as on a document reload.
+
+    mount(saved);
+    expect(editor().value).toBe('draft saved through reload');
+    expect(screen.getByText('review.notesRecovered')).toBeTruthy();
+    expect(harness.patch).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button',{name:'review.notesRetrySave'}));
+    await waitFor(()=>expect(harness.patch).toHaveBeenCalledWith(`/api/games/${id}/notes`,{
+      notes:'draft saved through reload',expected_revision:4,owner_id:1,
+    }));
+    await waitFor(()=>expect(screen.queryByText('review.notesRecovered')).toBeNull());
+    expect(sessionStorage.getItem(`review:notes-draft:v1:1:${id}`)).toBeNull();
+  });
+
+  it('survives repeated reload with a conflicting server revision until the player chooses', async () => {
+    const old=snapshot('saved before editing',2);
+    mount(old);
+    fireEvent.change(await open(),{target:{value:'my recovered note'}});
+    cleanup();
+
+    const newest=snapshot('other tab saved this',3);
+    harness.get.mockImplementation((url:string)=>Promise.resolve(url===`/api/games/${id}`?newest:{review:null,configured:false}));
+    mount(newest);
+    expect(editor().value).toBe('my recovered note');
+    expect(screen.getByText('review.notesConflict')).toBeTruthy();
+    expect(screen.getByText('other tab saved this')).toBeTruthy();
+    expect(harness.patch).not.toHaveBeenCalled();
+    cleanup();
+
+    mount(newest);
+    expect(editor().value).toBe('my recovered note');
+    expect(screen.getByText('review.notesConflict')).toBeTruthy();
+    harness.patch.mockResolvedValue({ok:true,notes_revision:4});
+    fireEvent.click(screen.getByRole('button',{name:'review.notesKeepMine'}));
+    await waitFor(()=>expect(harness.patch).toHaveBeenCalledWith(`/api/games/${id}/notes`,{
+      notes:'my recovered note',expected_revision:3,owner_id:1,
+    }));
+    await waitFor(()=>expect(screen.queryByText('review.notesConflict')).toBeNull());
+    expect(sessionStorage.getItem(`review:notes-draft:v1:1:${id}`)).toBeNull();
+  });
+
+  it('keeps a recovered note private to its account and discards a save already acknowledged before reload', async () => {
+    const original=snapshot('saved before editing',1);
+    mount(original);
+    fireEvent.change(await open(),{target:{value:'account one draft'}});
+    cleanup();
+
+    account(2);
+    const second=detail(1,0,1,83,2);
+    mount(second);
+    await open();
+    expect(editor().value).toBe(second.game.notes);
+    expect(screen.queryByText('account one draft')).toBeNull();
+    expect(harness.patch).not.toHaveBeenCalled();
+    cleanup();
+
+    account(1);
+    const acknowledged=snapshot('account one draft',2);
+    mount(acknowledged);
+    await open();
+    expect(editor().value).toBe('account one draft');
+    expect(screen.queryByText('review.notesRecovered')).toBeNull();
+    expect(sessionStorage.getItem(`review:notes-draft:v1:1:${id}`)).toBeNull();
+  });
+
+  it('clears the recoverable copy when leaving a failed note via explicit discard', async () => {
+    const current=snapshot('original notes',2);
+    harness.patch.mockRejectedValue(new Error('network failed'));
+    mount(current);
+    const input=await open();
+    fireEvent.change(input,{target:{value:'draft to discard'}});
+    fireEvent.blur(input);
+    await screen.findByText('review.notesSaveFailed');
+    fireEvent.click(screen.getByRole('link',{name:'common.back'}));
+    expect(await screen.findByRole('alertdialog')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button',{name:'settings.discardChanges'}));
+    expect(await screen.findByText('Library destination')).toBeTruthy();
+    expect(sessionStorage.getItem(`review:notes-draft:v1:1:${id}`)).toBeNull();
+    cleanup();
+    mount(current);
+    expect((await open()).value).toBe('original notes');
+  });
 
   it('keeps both drafts on refetch and only writes after explicit conflict resolution', async () => {
     let saved = snapshot('original notes', 2);

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { gameAccuracy, type MoveAccPoint } from '../src/chess/accuracy.js';
 import { recalculateAnalysisFromMoves } from '../src/chess/accuracyBackfill.js';
 import { cpToWinPct, moveAccuracy } from '../src/chess/classifier.js';
+import { accuracyCoverage } from '../src/chess/currentUserAnalysis.js';
 import type { AnalyzedMove } from '../src/types.js';
 
 const point = (acc: number, before = 50, after = 50, isBook = false): MoveAccPoint => ({
@@ -120,5 +121,14 @@ describe('Patzer accuracy (not proprietary Chess.com CAPS2)', () => {
     expect(r.performanceWhite).toBeNull();
     expect(r.estimatedEloBlack).toBeTypeOf('number');
     expect(r.performanceBlack).toBeTypeOf('number');
+  });
+
+  it('reports unevaluated player decisions as eligible without displaying measured accuracy', () => {
+    const white = evaluatedMove(1, 0, 0, 'best');
+    white.eval_before_cp = null;
+    const black = evaluatedMove(2, 0, 0, 'book');
+    const coverage = accuracyCoverage([white, black]);
+    expect(coverage.white).toEqual({ plies: 1, evaluated: 0, eligible: 1, available: false });
+    expect(coverage.black).toEqual({ plies: 1, evaluated: 1, eligible: 0, available: false });
   });
 });

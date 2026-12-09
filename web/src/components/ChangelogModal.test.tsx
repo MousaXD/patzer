@@ -48,4 +48,30 @@ describe('release notes shell', () => {
     unmount();
     expect(controllerSignal?.aborted).toBe(true);
   });
+
+  it('keeps Review navigation shortcuts inside the dialog while allowing input caret keys', () => {
+    mockedFetch.mockResolvedValue({ ok: true, text: async () => 'Release notes' });
+    const { unmount } = render(<ChangelogModal onClose={vi.fn()} />);
+    const dialog = screen.getByRole('dialog', { name: 'Release notes' });
+    const background = vi.fn();
+    window.addEventListener('keydown', background);
+    try {
+      for (const key of ['ArrowLeft', 'ArrowRight', 'Home', 'End']) {
+        const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true });
+        dialog.dispatchEvent(event);
+        expect(event.defaultPrevented).toBe(true);
+      }
+      expect(background).not.toHaveBeenCalled();
+
+      const input = document.createElement('input');
+      dialog.append(input);
+      const caret = new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true, cancelable: true });
+      input.dispatchEvent(caret);
+      expect(caret.defaultPrevented).toBe(false);
+      input.remove();
+    } finally {
+      window.removeEventListener('keydown', background);
+      unmount();
+    }
+  });
 });

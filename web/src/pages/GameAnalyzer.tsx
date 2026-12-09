@@ -13,7 +13,7 @@ import { decodeStoredReviewJson, needsFreshReviewAnalysis } from '../components/
 import { parseReviewGamePositions } from '../components/review/reviewGamePositions';
 import { buildSavedReviewTimeline, savedPositionScore } from '../components/review/reviewTimeline';
 import { practiceCandidates } from '../components/review/practiceCandidates';
-import { reconcileNoteSnapshot, readNoteConflict, type NoteSnapshot } from '../components/review/reviewNotes';
+import { reconcileNoteSnapshot, readNoteConflict, recoverReviewNoteDraft, writeReviewNoteDraft, type NoteSnapshot } from '../components/review/reviewNotes';
 import { reviewAnalysisErrorKind } from '../components/review/reviewAnalysisErrors';
 import { isCompleteReviewPayload } from '../components/review/reviewStream';
 import { reviewAccuracyCoverage } from '../components/review/accuracyCoverage';
@@ -1422,7 +1422,7 @@ function GameAnalyzerView() {
               the analysis; unmounting it would discard an unsaved draft and
               bypass the existing Notes navigation/recovery protections. */}
           <GameMetaToolbar
-            key={gameId}
+            key={`${user?.id ?? 'no-account'}:${gameId}`}
             gameId={gameId}
             accountId={user?.id}
             bookmarked={!!data.game.bookmarked}
@@ -1454,11 +1454,12 @@ function GameAnalyzerView() {
 function GameMetaToolbar({ gameId, accountId, bookmarked, notes, notesRevision, flipped, onFlip, onShare, shareUrl, linkCopied, shareCopyFailed, shareCopyAttempt, sharingVariation }: { gameId: number; accountId: number | undefined; bookmarked: boolean; notes: string; notesRevision: number | undefined; flipped: boolean; onFlip: () => void; onShare: () => Promise<void>; shareUrl: string; linkCopied: boolean; shareCopyFailed: boolean; shareCopyAttempt: number; sharingVariation: boolean }) {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
-  const [saveError, setSaveError] = useState('');
-  const [showNotes, setShowNotes] = useState(false);
-  const [draft, setDraft] = useState(notes);
+  const [restoredNotes] = useState(() => recoverReviewNoteDraft(accountId, gameId, { notes, revision: notesRevision ?? -1 }));
+  const [saveError, setSaveError] = useState(restoredNotes.conflict ? 'review.notesConflict' : restoredNotes.recovered ? 'review.notesRecovered' : '');
+  const [showNotes, setShowNotes] = useState(restoredNotes.recovered);
+  const [draft, setDraft] = useState(restoredNotes.draft);
   const [acknowledgedDraft, setAcknowledgedDraft] = useState(notes);
-  const [noteConflict, setNoteConflict] = useState<NoteSnapshot | null>(null);
+  const [noteConflict, setNoteConflict] = useState<NoteSnapshot | null>(restoredNotes.conflict);
   const [savedAt, setSavedAt] = useState<number | null>(null);
   const [bookmarkRetryTarget, setBookmarkRetryTarget] = useState<boolean | null>(null);
   const bookmarkButtonRef = useRef<HTMLButtonElement>(null);
@@ -1473,11 +1474,15 @@ function GameMetaToolbar({ gameId, accountId, bookmarked, notes, notesRevision, 
   // before the pending React render has committed.
   const bookmarkInFlightRef = useRef(false);
   const confirmedNotesRef = useRef<NoteSnapshot>({ notes, revision: notesRevision ?? -1 });
-  const noteConflictRef = useRef<NoteSnapshot | null>(null);
+  const noteConflictRef = useRef<NoteSnapshot | null>(restoredNotes.conflict);
+  // A restored conflict must survive another reload until the player chooses
+  // which version to keep. Preserve its *original* base revision in storage.
+  const unresolvedBaseRef = useRef<NoteSnapshot | null>(restoredNotes.conflict ? restoredNotes.base : null);
   const recordConflict = (snapshot: NoteSnapshot) => {
     if (snapshot.revision < confirmedNotesRef.current.revision ||
         (noteConflictRef.current && snapshot.revision < noteConflictRef.current.revision)) return false;
     noteConflictRef.current = snapshot;
+    if (!unresolvedBaseRef.current) unresolvedBaseRef.current = confirmedNotesRef.current;
     setNoteConflict(snapshot);
     setSaveError('review.notesConflict');
     setShowNotes(true);
@@ -1553,6 +1558,17 @@ function GameMetaToolbar({ gameId, accountId, bookmarked, notes, notesRevision, 
     saveNotes.mutate(text);
   };
   useEffect(() => {
+    // Retain a recoverable copy through failed PATCH requests and unplanned
+    // reloads. Never persist clean acknowledged notes for longer than needed.
+    if (draft !== acknowledgedDraft) {
+      writeReviewNoteDraft(accountId, gameId, {
+        base: unresolvedBaseRef.current ?? confirmedNotesRef.current, draft,
+      });
+    } else if (!saveNotes.isPending && !saveError) {
+      writeReviewNoteDraft(accountId, gameId, null);
+    }
+  }, [accountId, gameId, draft, acknowledgedDraft, saveNotes.isPending, saveError]);
+  useEffect(() => {
     // A refetch during a queued save can contain our own just-written text.
     // Reconcile only when all ordered saves have settled.
     if (saveNotes.isPending || queuedNoteTextsRef.current.size) return;
@@ -1572,6 +1588,7 @@ function GameMetaToolbar({ gameId, accountId, bookmarked, notes, notesRevision, 
     confirmedNotesRef.current = snapshot;
     setAcknowledgedDraft(snapshot.notes);
     noteConflictRef.current = null;
+    unresolvedBaseRef.current = null;
     setNoteConflict(null);
     setSaveError('');
     if (keepLocal) {
@@ -1647,7 +1664,13 @@ function GameMetaToolbar({ gameId, accountId, bookmarked, notes, notesRevision, 
               {saveError && !noteConflict && <button type="button" className="btn-primary min-h-11" onClick={() => submitNotes(draft)}>
                 {t('review.notesRetrySave')}
               </button>}
-              {saveError && <button type="button" className="btn-secondary min-h-11" onClick={() => notesBlocker.proceed()}>
+              {saveError && <button type="button" className="btn-secondary min-h-11" onClick={() => {
+                // Discard means discard the reload-recovery copy too. Otherwise
+                // the user explicitly leaves a failed draft, then sees that
+                // discarded private note reappear on a later same-tab reload.
+                writeReviewNoteDraft(accountId, gameId, null);
+                notesBlocker.proceed();
+              }}>
                 {t('settings.discardChanges')}
               </button>}
             </div>
@@ -1712,7 +1735,15 @@ function GameMetaToolbar({ gameId, accountId, bookmarked, notes, notesRevision, 
           <textarea
             ref={notesEditorRef}
             value={draft}
-            onChange={(e) => setDraft(e.target.value)}
+            onChange={(e) => {
+              const next = e.target.value;
+              setDraft(next);
+              // Save synchronously with the input event so reload immediately
+              // after typing also has a recoverable draft in this tab.
+              writeReviewNoteDraft(accountId, gameId, next === acknowledgedDraft ? null : {
+                base: unresolvedBaseRef.current ?? confirmedNotesRef.current, draft: next,
+              });
+            }}
             onBlur={() => { if (draft !== acknowledgedDraft) submitNotes(draft); }}
             maxLength={4000}
             placeholder={t('review.notesPlaceholder', { defaultValue: 'Your private notes on this game…' })}
@@ -1855,8 +1886,17 @@ function ExportRow({ pgn, fen, fileBase }: { pgn: string; fen: string; fileBase:
     const blob = new Blob([pgn], { type: 'application/x-chess-pgn' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
-    a.href = url; a.download = `${fileBase}.pgn`; a.click();
-    URL.revokeObjectURL(url);
+    a.href = url; a.download = `${fileBase}.pgn`;
+    // Some browsers defer navigation until after the click handler finishes.
+    // Keep the object URL live long enough for them to consume the download,
+    // and attach the anchor for browsers requiring a DOM-connected target.
+    a.hidden = true;
+    document.body.append(a);
+    try { a.click(); }
+    finally {
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
   }
 
   return (

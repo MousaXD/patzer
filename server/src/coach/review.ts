@@ -333,13 +333,15 @@ export interface PhaseProse {
 export interface KeyMomentProse extends KeyMomentSummary {
   title: string;
   prose: string;
-  /** Whether the move was the player's own (false: the opponent's). */
-  by_user: boolean;
+  /** Null means the account's player color is unknown. */
+  by_user: boolean | null;
 }
 
 export interface GameReview {
   version: number;
   generation_mode?: 'local'|'model_requested';
+  /** Neutral reports contain only side-labelled facts, never player claims. */
+  perspective?: 'player' | 'neutral';
   language: Language;
   audience: Audience;
   opening: { eco: string; name: string; prose: string } | null;

@@ -12,6 +12,7 @@ import { isCompleteReviewPayload, parseReviewProgress, takeReviewEvents, type Re
 export interface GameReviewProse {
   version: number;
   generation_mode?: 'local' | 'model_requested';
+  perspective?: 'player' | 'neutral';
   /** Historic prose was written using the old, inflated accuracy model. */
   accuracy_model_version?: number;
   language: Language;
@@ -30,7 +31,7 @@ export interface GameReviewProse {
     classification: string; cp_loss: number; win_pct_delta: number;
     best_san: string | null; title: string; prose: string;
     /** v4+: whether it was the player's own move. */
-    by_user?: boolean;
+    by_user?: boolean | null;
   }>;
 }
 
@@ -74,7 +75,7 @@ export default function GameReportPanel({ gameId, initial, modelConfigured = fal
   }
 
   async function generate(mode: 'local' | 'model' = 'local') {
-    if (!sourceReady || userColor === null) {
+    if (!sourceReady || (mode === 'model' && userColor === null)) {
       setError(t('review.reanalysisRequired', { defaultValue: 'The engine analysis no longer matches this game. Reanalyze the game before writing a report.' }));
       return;
     }
@@ -94,7 +95,8 @@ export default function GameReportPanel({ gameId, initial, modelConfigured = fal
       if (!res.ok || !res.body) {
         const j = await res.json().catch(() => ({}));
         const code = (j as { error?: string }).error;
-        setError(code === 'review_source_changed' || code === 'analysis_required' || code === 'analysis_stale'
+        setError(code === 'review_source_changed' || code === 'review_source_stale'
+          || code === 'analysis_source_stale' || code === 'analysis_required' || code === 'analysis_stale'
           ? t('review.reanalysisRequired', { defaultValue: 'The game changed. Reanalyze it before generating a report.' })
           : t('review.generationFailed', { defaultValue: 'Could not generate the AI report. Please try again.' }));
         setBusy(false);
@@ -166,11 +168,11 @@ export default function GameReportPanel({ gameId, initial, modelConfigured = fal
         {(sourceChanged || !sourceReady) && <p role="status" className="rounded-lg border border-amber-500/40 p-2 text-sm">{sourceReady
           ? t('review.gameChanged', { defaultValue: 'The game changed. Reanalyze it to generate an updated report.' })
           : t('review.reanalysisRequired', { defaultValue: 'The engine analysis no longer matches this game. Reanalyze the game before writing a report.' })}</p>}
-        <button onClick={() => void generate()} disabled={!sourceReady || userColor === null} className="btn-primary w-full text-sm">
+        <button onClick={() => void generate()} disabled={!sourceReady} className="btn-primary w-full text-sm">
           <Sparkles className="h-4 w-4" />
           {t('review.generateReport', { defaultValue: 'Write local report' })}
         </button>
-        {userColor === null && <p role="status">{t('review.reportUnknownSide', {defaultValue:'A personal report requires an identified player side. You can still review both sides of the game.'})}</p>}
+        {userColor === null && <p role="status">{t('review.reportUnknownSide', {defaultValue:'Player color is unknown. The local report will describe White and Black without assigning either side to you.'})}</p>}
         {modelConfigured && userColor !== null && <button type="button" disabled={!sourceReady} onClick={() => void generate('model')} className="btn-secondary">{t('review.modelReport',{defaultValue:'Request model-assisted report'})}</button>}
         {error && <div role="alert" className="rounded-lg border border-bad/30 bg-bad/10 px-3 py-2 text-xs text-bad">{error}</div>}
       </div>

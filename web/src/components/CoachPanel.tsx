@@ -18,7 +18,7 @@ export type CoachAction = { kind: 'learn'; lesson: string } | { kind: 'train' };
 export function parseSseBlock(block: string): { event: string; data: string } {
   let event = 'message';
   const data: string[] = [];
-  for (const line of block.split('\n')) {
+  for (const line of block.split(/\r?\n/)) {
     if (line.startsWith('event:')) event = line.slice(6).trim();
     // Strip exactly ONE leading space after `data:`. trimStart() would eat
     // token-leading spaces sent by the LLM and glue words together.
@@ -81,6 +81,8 @@ export default function CoachPanel({ systemConfigured, request, autoPlay, trigge
     const { url, body } = request();
     setLastBody(body);
     let acc = '';
+    let completed = false;
+    let streamFailed = false;
     let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
     try {
       const res = await fetch(url, {
@@ -92,7 +94,9 @@ export default function CoachPanel({ systemConfigured, request, autoPlay, trigge
       });
       if (!res.ok || !res.body) {
         if (abortRef.current === ac) {
-          setError(`HTTP ${res.status}`);
+          setError(deterministicSaved
+            ? t(res.status === 409 ? 'coach.savedStale' : 'coach.savedUnavailable')
+            : `HTTP ${res.status}`);
           setBusy(false);
         }
         return;
@@ -105,30 +109,41 @@ export default function CoachPanel({ systemConfigured, request, autoPlay, trigge
         if (done) break;
         if (abortRef.current !== ac) break;
         buf += dec.decode(value, { stream: true });
-        let nl;
-        while ((nl = buf.indexOf('\n\n')) >= 0) {
+        let separator;
+        while ((separator = /\r?\n\r?\n/.exec(buf)) !== null) {
+          const nl = separator.index;
           const block = buf.slice(0, nl);
-          buf = buf.slice(nl + 2);
+          buf = buf.slice(nl + separator[0].length);
           const { event, data } = parseSseBlock(block);
           if (event === 'message') {
             acc += data;
-            setText(acc);
+            // Saved explanations are a complete, source-bound response. Do
+            // not present partial evidence until the final done frame arrives.
+            if (!deterministicSaved) setText(acc);
+          } else if (event === 'done') {
+            completed = true;
+            if (deterministicSaved && acc.trim()) setText(acc);
           } else if (event === 'actions') {
             try { setActions(JSON.parse(data) as CoachAction[]); } catch { /* ignore */ }
           } else if (event === 'error') {
-            setError(t('coach.error'));
+            streamFailed = true;
+            setError(t(deterministicSaved ? 'coach.savedUnavailable' : 'coach.error'));
           }
         }
       }
+      if (deterministicSaved && (!completed || !acc.trim()) && !streamFailed && abortRef.current === ac) {
+        setError(t('coach.savedIncomplete'));
+      }
     } catch (e) {
       if ((e as Error).name !== 'AbortError' && abortRef.current === ac) {
-        setError((e as Error).message);
+        setError(deterministicSaved ? t('coach.savedUnavailable') : (e as Error).message);
       }
     } finally {
       reader?.cancel().catch(() => {});
       if (abortRef.current === ac) {
         setBusy(false);
-        if (autoPlay && acc.trim() && user?.profile.tts_enabled && !mutedRef.current) {
+        if (autoPlay && !ac.signal.aborted && acc.trim() && (!deterministicSaved || completed) && !streamFailed
+          && user?.profile.tts_enabled && !mutedRef.current) {
           playTts(acc);
         }
       }
@@ -238,7 +253,11 @@ export default function CoachPanel({ systemConfigured, request, autoPlay, trigge
       {!muted && busy && text && (
         <div className="mt-2 text-xs text-ink-400"><ThinkingDots /></div>
       )}
-      {!muted && error && <div className="rounded-lg border border-bad/30 bg-bad/10 px-3 py-2 text-sm text-bad">{error}</div>}
+      {!muted && error && <div role="alert" className="rounded-lg border border-bad/30 bg-bad/10 px-3 py-2 text-sm text-bad">
+        <p>{error}</p>
+        {deterministicSaved && request && <button type="button" disabled={busy} onClick={() => void ask()}
+          className="btn-secondary mt-2 min-h-11 px-3 py-2 text-xs">{t('coach.savedRetry')}</button>}
+      </div>}
       {showContext && lastBody && (
         <details open className="mt-3 rounded-lg border border-ink-200 bg-ink-50 p-2 text-xs dark:border-ink-700 dark:bg-ink-900/40">
           <summary className="cursor-pointer text-ink-500">{t('coach.contextSent')}</summary>

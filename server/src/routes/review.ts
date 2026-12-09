@@ -4,7 +4,8 @@ import { db } from '../db.js';
 import { requireAuth } from '../auth/middleware.js';
 import { sessionBelongsTo } from '../auth/sessions.js';
 import { llmConfigured } from '../coach/llm.js';
-import { buildGameReview, isMarkedReviewScoringStale, reviewCacheKey, type GameReview } from '../coach/review.js';
+import { buildGameReview, isMarkedReviewScoringStale, reviewCacheKey, type GameReview, type ProgressEvent } from '../coach/review.js';
+import { buildNeutralGameReview } from '../coach/neutralReview.js';
 import { isReviewSourceUnchanged, saveReviewIfFresh, type ReviewCacheSource } from '../coach/reviewCache.js';
 import { checkReviewAnalysisSource, reviewSourceDigest } from '../coach/reviewSource.js';
 import type { AnalysisResult } from '../types.js';
@@ -61,7 +62,7 @@ router.get('/:id/review', (c) => {
   const id = Number(c.req.param('id'));
   const game = loadReviewRow(id, user.id);
   if (!game) return c.json({ error: 'not_found' }, 404);
-  if (game.user_color !== 'white' && game.user_color !== 'black') return c.json({ review: null, reason: 'player_color_unknown' });
+  if (game.user_color !== null && game.user_color !== 'white' && game.user_color !== 'black') return c.json({ review: null, reason: 'player_color_invalid' });
   if (game.game_id === null) return c.json({ review: null });
   const row = game as JoinedRow;
   const issue = checkReviewAnalysisSource(game, row);
@@ -79,6 +80,8 @@ router.get('/:id/review', (c) => {
       || saved.accuracy_model_version !== row.scoring_version
       || saved.version !== row.prose_version
       || saved.language !== user.profile.language || saved.audience !== user.profile.audience
+      || (game.user_color === null && (saved.perspective !== 'neutral' || saved.generation_mode !== 'local'))
+      || (game.user_color !== null && saved.perspective === 'neutral')
       || saved.source_integrity !== reviewSourceDigest(game, row, id)) {
       return c.json(staleProse('unverifiable_or_changed_source', 'regenerate_report'));
     }
@@ -93,7 +96,7 @@ router.post('/:id/review', async (c) => {
   const id = Number(c.req.param('id'));
   const game = loadReviewRow(id, user.id);
   if (!game) return c.json({ error: 'not_found' }, 404);
-  if (game.user_color !== 'white' && game.user_color !== 'black') return c.json({ error: 'player_color_unknown' }, 409);
+  if (game.user_color !== null && game.user_color !== 'white' && game.user_color !== 'black') return c.json({ error: 'player_color_invalid' }, 409);
   if (game.game_id === null) return c.json({ error: 'analysis_required', action: 'analyze_game' }, 409);
   const row = game as JoinedRow;
   const issue = checkReviewAnalysisSource(game, row);
@@ -109,6 +112,10 @@ router.post('/:id/review', async (c) => {
   const audience = user.profile.audience;
   const mode=c.req.query('mode')??'local';
   if(mode!=='local'&&mode!=='model')return c.json({error:'invalid_input'},400);
+  // A player-specific model prompt would have to guess whose moves belonged
+  // to the account. Only the local, explicitly neutral path supports unknown
+  // ownership, with side labels from the admitted FEN trajectory.
+  if(mode==='model'&&userColor===null)return c.json({error:'player_color_unknown',action:'use_local_report'},409);
   if(mode==='model'&&!llmConfigured())return c.json({error:'model_unavailable'},409);
   const cookie=c.get('authenticatedCookie');
   const authorized=()=>!!cookie&&sessionBelongsTo(cookie,user.id);
@@ -134,15 +141,14 @@ router.post('/:id/review', async (c) => {
     watch.unref();
     try {
       if(!assertStillCurrent())throw new Error('review_source_changed');
-      const review = await buildGameReview({
-        pgn: game.pgn, analysis, language, audience, userColor, userId: user.id,
-        llmEnabled: mode==='model',
-        signal: controller.signal,
-        onProgress: async (ev) => {
-          if (!assertStillCurrent()) throw new Error('review_source_changed');
-          await stream.writeSSE({ event: 'progress', data: JSON.stringify(ev) });
-        },
-      });
+      const onProgress = async (ev: ProgressEvent) => {
+        if (!assertStillCurrent()) throw new Error('review_source_changed');
+        await stream.writeSSE({ event: 'progress', data: JSON.stringify(ev) });
+      };
+      const review = userColor === null
+        ? await buildNeutralGameReview({ analysis, language, audience, signal: controller.signal, onProgress })
+        : await buildGameReview({ pgn: game.pgn, analysis, language, audience, userColor,
+          userId: user.id, llmEnabled: mode === 'model', signal: controller.signal, onProgress });
       controller.signal.throwIfAborted();
       if (!assertStillCurrent()) throw new Error('review_source_changed');
       // A re-analysis, score migration, game update or newer report may have

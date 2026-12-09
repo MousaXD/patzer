@@ -174,6 +174,21 @@ describe('Analysis source provenance and atomic persistence', () => {
     f.db.close();
   });
 
+  it('admits a self-consistent neutral presentation fixture under the current scoring gate', () => {
+    const f = fixture(equalA);
+    try {
+      const result = analysis(equalA);
+      result.moves = result.moves.map(m => ({
+        ...m, classification: 'best', best_move_uci: m.uci,
+        best_move_san: m.san,
+      }));
+      result.accuracy_white = 100;
+      result.accuracy_black = 100;
+      expect(persistAnalysisIfFresh(f.db, 1, result, f.source(), SCORING_VERSION)).toBe(true);
+      expect(admitStoredAnalysis(f.source(), loadAnalysisSnapshot(f.db, 1, 1)!.analysis).status).toBe('valid');
+    } finally { f.db.close(); }
+  });
+
   it.each([
     '1. e4 a6 2. e5 d5 3. exd6 cxd6 *',
     '1. e4 e5 2. Nf3 Nc6 3. Bc4 Nf6 4. O-O *',
