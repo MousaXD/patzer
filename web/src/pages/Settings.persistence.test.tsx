@@ -2,15 +2,18 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createMemoryRouter, Link, RouterProvider } from 'react-router-dom';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { useAuth, type Profile } from '../state/auth';
 
 const mocks = vi.hoisted(() => ({
   patch: vi.fn(),
+  get: vi.fn(),
+  post: vi.fn(),
   changeLanguage: vi.fn(),
 }));
 
 vi.mock('../api', () => ({
-  api: { patch: mocks.patch },
+  api: { patch: mocks.patch, get: mocks.get, post: mocks.post },
 }));
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
@@ -77,11 +80,14 @@ function mountSettings(initialEntries = ['/settings']) {
     { path: '/review', element: <div>Review destination page</div> },
   ], { initialEntries });
   const getBlocker = vi.spyOn(router, 'getBlocker');
-  return { router, getBlocker, ...render(<RouterProvider router={router} />) };
+  const qc=new QueryClient({defaultOptions:{queries:{retry:false}}});
+  return { router, getBlocker, qc, ...render(<QueryClientProvider client={qc}><RouterProvider router={router} /></QueryClientProvider>) };
 }
 
 beforeEach(() => {
   mocks.patch.mockReset();
+  mocks.get.mockReset();
+  mocks.post.mockReset();
   mocks.changeLanguage.mockReset();
   mocks.changeLanguage.mockResolvedValue(undefined);
   useAuth.setState({
@@ -99,6 +105,25 @@ beforeEach(() => {
 afterEach(() => { cleanup(); });
 
 describe('Settings persistence', () => {
+  it('refreshes owner learning summaries only after the matching calendar receipt',async()=>{
+    const calendar={timezone:'UTC',day:'2026-12-09',revision:1,recall_enabled:false,pending:null};
+    mocks.get.mockResolvedValue({calendar});
+    mocks.post.mockImplementationOnce(async()=>({calendar:{...calendar,revision:2,recall_enabled:true},operation_id:'wrong'}));
+    const {qc}=mountSettings();
+    for(const owner of [7,8])for(const key of ['insights-v2','train-stats','plan-home','train-next','tactics-daily-play'])qc.setQueryData([key,owner],{owner});
+    fireEvent.click(screen.getByRole('button',{name:'Edit study calendar'}));
+    fireEvent.click(await screen.findByRole('checkbox',{name:/Enable spaced recall/}));
+    fireEvent.click(screen.getByRole('button',{name:'Save study settings'}));
+    await screen.findByRole('button',{name:'Retry study settings save'});
+    expect(qc.getQueryState(['insights-v2',7])?.isInvalidated).toBe(false);
+    mocks.post.mockImplementationOnce(async(_url,body)=>({calendar:{...calendar,revision:2,recall_enabled:true},operation_id:body.operation_id}));
+    fireEvent.click(screen.getByRole('button',{name:'Retry study settings save'}));
+    await screen.findByText('Study settings saved.');
+    expect(mocks.post.mock.calls[1]).toEqual(mocks.post.mock.calls[0]);
+    for(const key of ['insights-v2','train-stats','plan-home'])expect(qc.getQueryState([key,7])?.isInvalidated).toBe(true);
+    for(const key of ['train-next','tactics-daily-play'])expect(qc.getQueryState([key,7])?.isInvalidated).toBe(false);
+    expect(qc.getQueryState(['insights-v2',8])?.isInvalidated).toBe(false);
+  });
   it('keeps new edits and Save available when an older PATCH finishes', async () => {
     let finish!: (value: { profile: Profile }) => void;
     mocks.patch.mockReturnValueOnce(new Promise<{ profile: Profile }>((resolve) => { finish = resolve; }))
