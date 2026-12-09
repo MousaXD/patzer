@@ -79,7 +79,7 @@ const defs = [
   { name: 'get_learning_summary', description: 'Read bounded owner learning aggregates and current admitted evidence. Requires explicit learning grant consent; no game positions, notes or new analysis.', inputSchema: { type: 'object', properties: {}, additionalProperties: false } },
   { name: 'list_games', description: 'List a bounded page of your completed saved games in descending saved-ID order. Filters use stored metadata; only legal completed replay is returned. Follow next_cursor even if games is empty. Keep filters unchanged between pages. No analysis or writes.', inputSchema: { type: 'object', properties: { ...cohortProperties, result:{type:'string',enum:['win','loss','draw']}, cursor:{type:'string',pattern:'^[A-Za-z0-9_-]{5,100}\\.[a-f0-9]{64}$'}, limit: { type: 'integer', minimum: 1, maximum: 100, description: 'Maximum candidates to replay per page' } }, additionalProperties: false } },
   { name: 'get_game', description: 'Retrieve bounded replay and current validated evidence for a completed saved game. No notes or PGN comments.', inputSchema: { type: 'object', properties: { game_id: { type: 'integer', minimum: 1, maximum: 2147483647 } }, required: ['game_id'], additionalProperties: false } },
-  { name: 'analyze_game', description: 'Run or retrieve Stockfish analysis for a saved game. Can use significant CPU. Legacy forced refresh requires separate explicit confirmation.', inputSchema: { type: 'object', properties: { game_id: { type: 'integer', minimum: 1, maximum: 2147483647 }, depth: { type: 'integer', minimum: 8, maximum: 22, default: 16 }, force: { type: 'boolean', default: false }, confirm_force: { type: 'boolean', description: 'Explicit confirmation of a legacy forced refresh; not available to scoped grants' } }, required: ['game_id'], additionalProperties: false } },
+  { name: 'analyze_game', description: 'Run or retrieve local Stockfish analysis for an owned completed saved game, for study or post-game review. Can use significant CPU. Legacy forced refresh requires separate explicit confirmation.', inputSchema: { type: 'object', properties: { game_id: { type: 'integer', minimum: 1, maximum: 2147483647 }, depth: { type: 'integer', minimum: 8, maximum: 22, default: 16 }, force: { type: 'boolean', default: false }, confirm_force: { type: 'boolean', description: 'Explicit confirmation of a legacy forced refresh; not available to scoped grants' } }, required: ['game_id'], additionalProperties: false } },
   { name: 'analyze_position', description: 'Analyze a FEN for independent study or post-game review only; never during competitive play. Declare purpose explicitly.', inputSchema: { type: 'object', properties: { fen: { type: 'string', minLength: 10, maxLength: 128 }, purpose: { type: 'string', enum: ['study','post_game'] }, depth: { type: 'integer', minimum: 8, maximum: 22, default: 16 }, lines: { type: 'integer', minimum: 1, maximum: 5, default: 3 } }, required: ['fen','purpose'], additionalProperties: false } },
   { name: 'get_game_review', description: 'Get validated review evidence for a completed saved game; cached prose is not exposed or generated.', inputSchema: { type: 'object', properties: { game_id: { type: 'integer', minimum: 1, maximum: 2147483647 } }, required: ['game_id'], additionalProperties: false } },
   { name: 'generate_game_review', description: 'Generate the AI coach game review (requires a configured LLM and completed Stockfish analysis); writes a review cache.', inputSchema: { type: 'object', properties: { game_id: { type: 'integer', minimum: 1, maximum: 2147483647 } }, required: ['game_id'], additionalProperties: false } },
@@ -91,14 +91,46 @@ for (const d of defs) {
   const readOnly = ['get_game_cohort','get_practice_prompt','get_practice_reveal','get_learning_summary','list_games','get_game','get_game_review','analyze_position'].includes(d.name);
   d.annotations = { readOnlyHint: readOnly, destructiveHint: false, openWorldHint: d.name.startsWith('import_'), idempotentHint: !d.name.startsWith('import_') && !['generate_game_review','analyze_game'].includes(d.name) };
 }
+for (const d of defs) {
+  const access=d.name.startsWith('import_')?'import':
+    d.name.startsWith('analyze_')?'compute':
+    d.name==='generate_game_review'?'write':'read';
+  d._meta={'patzer.dev/capability':{
+    version:1,access,
+    evidence_schema_version:access==='read'?1:null,
+    external_provider:access==='import',
+    explicit_consent:access!=='read'||['get_practice_reveal','get_practice_prompt','get_learning_summary','get_game_cohort'].includes(d.name),
+    untrusted_data:true
+  }};
+}
 const byName = new Map(defs.map(d => [d.name, d]));
 const cachedReads = new Set(['list_games', 'get_game', 'get_game_review']);
 const enabled = n => n==='generate_game_review'?false:['get_game_cohort','get_learning_summary','get_practice_prompt','get_practice_reveal'].includes(n)?learningReads:grantMode && grantScope === 'local_analysis'
   ? ['analyze_game','analyze_position'].includes(n)
   : grantMode && grantScope==='local_public_imports' ? n===('import_'+importProvider+'_games')
   : cachedReads.has(n) || (legacyTools && isLoopback && byName.has(n));
-class ToolError extends Error {}
-function fail(message) { throw new ToolError(message); }
+// Additive machine-readable errors; keep the existing safe text content
+// for clients using the older text-only contract. Never forward error bodies.
+class ToolError extends Error {
+  constructor(message, code='invalid_request', retryable=false, action='check_arguments') {
+    super(message); this.details={version:1,code,retryable,action};
+  }
+}
+function fail(message, code, retryable, action) { throw new ToolError(message,code,retryable,action); }
+function failHttp(status, context='Patzer') {
+  const detail={
+    400:['invalid_request',false,'check_arguments'],
+    403:['forbidden',false,'check_scope_and_consent'],
+    404:['not_found',false,'select_current_saved_evidence'],
+    409:['stale_or_conflict',false,'refresh_evidence'],
+    413:['scope_limit',false,'narrow_request'],
+    422:['invalid_evidence',false,'refresh_evidence'],
+    429:['busy_or_rate_limited',true,'retry_explicitly_after_wait'],
+    503:['unavailable',true,'retry_explicitly_after_wait'],
+    504:['deadline',true,'check_outcome_before_retry'],
+  }[status]??['upstream_failure',false,'check_outcome_before_retry'];
+  fail(`${context} HTTP ${status}`,...detail);
+}
 function integer(v, name, min, max, fallback) {
   if (v === undefined && fallback !== undefined) return fallback;
   if (!Number.isInteger(v) || v < min || v > max) fail(`${name} must be an integer between ${min} and ${max}`);
@@ -148,10 +180,10 @@ function revoke(message) {
   revoked = true;
   cookie = '';
   grant = '';
-  fail(message);
+  fail(message,'authorization_changed',false,'reconnect_explicitly');
 }
 function checkActive() {
-  if (revoked) fail('Patzer connection invalidated; reconnect explicitly');
+  if (revoked) fail('Patzer connection invalidated; reconnect explicitly','authorization_changed',false,'reconnect_explicitly');
 }
 function verifyOwner(user) {
   if (!user || !Number.isSafeInteger(user.id) || user.id <= 0 || user.username !== username
@@ -172,7 +204,7 @@ async function login(signal) {
   if (authInProgress) return authInProgress;
   authInProgress = (async () => {
     const res = await fetch(new URL('/api/auth/login', apiBase), {method:'POST', redirect:'error', headers:{'Content-Type':'application/json','X-Requested-With':'patzer'}, body:JSON.stringify({username,password}), signal:deadline(signal,12000)});
-    if (!res.ok) {discardResponse(res);if(res.status===401)revoke('Patzer authentication failed; reconnect explicitly');fail(`Patzer login failed (HTTP ${res.status})`);}
+    if (!res.ok) {discardResponse(res);if(res.status===401)revoke('Patzer authentication failed; reconnect explicitly');failHttp(res.status,'Patzer login failed');}
     const body = JSON.parse(await readResponse(res,65536));
     signal?.throwIfAborted();
     verifyOwner(body?.user);
@@ -191,19 +223,19 @@ async function request(path, method='GET', data, signal) {
   const authHeaders = grantMode ? { Authorization: 'Bearer ' + grant } : { Cookie: cookie };
   // Check the cookie's actual principal before forwarding any game request.
   const identity = await fetch(new URL(grantMode ? '/api/mcp-grants/identity' : '/api/auth/me', apiBase), {redirect:'error', headers:{...authHeaders,'X-Requested-With':'patzer'}, signal:deadline(signal,12000)});
-  if(!identity.ok){discardResponse(identity);if(identity.status===401)revoke('Patzer session expired; reconnect explicitly');fail(`Patzer identity check failed (HTTP ${identity.status})`);}
+  if(!identity.ok){discardResponse(identity);if(identity.status===401)revoke('Patzer session expired; reconnect explicitly');failHttp(identity.status,'Patzer identity check failed');}
   const account = JSON.parse(await readResponse(identity,65536));
   signal?.throwIfAborted();
   checkActive();
   if (grantMode && account?.scope !== grantScope) revoke('Patzer grant scope mismatch; reconnect explicitly');
   if(grantMode && grantScope==='local_public_imports' && account?.provider!==importProvider) revoke('Patzer grant provider mismatch; reconnect explicitly');
   verifyOwner(account?.user);
-  if((path==='/api/mcp-read/learning'||path.startsWith('/api/mcp-read/learning?'))&&account?.learning_reads!==true)fail('Learning read consent required');
+  if((path==='/api/mcp-read/learning'||path.startsWith('/api/mcp-read/learning?'))&&account?.learning_reads!==true)fail('Learning read consent required','forbidden',false,'check_scope_and_consent');
   const response=await fetch(new URL(path,apiBase),{method,redirect:'error',headers:{...authHeaders,'X-Requested-With':'patzer',...(!grantMode&&method!=='GET'?{'X-Patzer-MCP':'legacy-v1'}:{}),...(data!==undefined?{'Content-Type':'application/json'}:{})},body:data===undefined?undefined:JSON.stringify(data),signal:deadline(signal,180000)});
   if(!response.ok){
     discardResponse(response);
     if(response.status===401)revoke('Patzer session expired; reconnect explicitly');
-    fail(`Patzer HTTP ${response.status}`);
+    failHttp(response.status);
   }
   checkActive();
   const raw=await readResponse(response);
@@ -226,9 +258,9 @@ async function callTool(n,a,signal) {
   signal?.throwIfAborted();
   const forward=(path,method,data)=>request(path,method,data,signal);
   if(n==='generate_game_review'&&legacyTools&&isLoopback)fail('legacy_mcp_review_generation_unavailable');
-  if (typeof n!=='string'||!enabled(n)) fail('Tool unavailable in this connection');
+  if (typeof n!=='string'||!enabled(n)) fail('Tool unavailable in this connection','forbidden',false,'check_scope_and_consent');
   checkArgs(n,a);
-  if (grantMode && a.force === true) fail('Forced refresh is unavailable for scoped grants');
+  if (grantMode && a.force === true) fail('Forced refresh is unavailable for scoped grants','forbidden',false,'check_scope_and_consent');
   switch(n) {
     case 'get_game_cohort': return forward('/api/mcp-read/learning?'+new URLSearchParams({cohort:'1',...a}));
     case 'get_practice_prompt': return forward('/api/mcp-read/learning?'+new URLSearchParams({practice_game_id:String(gameId(a)),practice_ply:String(a.ply),source_revision:String(a.source_revision),analysis_generation:String(a.analysis_generation),analysis_epoch:String(a.analysis_epoch)}));
@@ -254,7 +286,15 @@ export async function dispatch(msg,signal) {
   if(msg.method==='tools/list') return rpc(msg.id,{tools:defs.filter(d => enabled(d.name)).map(d=>grantMode&&d.name==='analyze_game'?{...d,description:'Run or retrieve local Stockfish analysis for an owned completed game. Forced refresh is unavailable for scoped grants.',inputSchema:{...d.inputSchema,properties:{...d.inputSchema.properties,force:{type:'boolean',const:false,default:false},confirm_force:{type:'boolean',description:'Legacy compatibility field; does not authorize a scoped forced refresh'}}}}:d)});
   if(msg.method==='tools/call') {
     try { const n=msg.params?.name;const out=await callTool(n,msg.params?.arguments===undefined?{}:msg.params.arguments,signal);return rpc(msg.id,{content:[{type:'text',text:JSON.stringify(out)}]}); }
-    catch(e){return rpc(msg.id,{isError:true,content:[{type:'text',text:e instanceof ToolError?e.message:signal?.aborted?'Request cancelled':'Patzer upstream request failed or exceeded transport limits'}]});}
+    catch(e){
+      const cancelled=signal?.aborted===true;
+      const timedOut=e?.name==='TimeoutError';
+      const details=e instanceof ToolError?e.details:cancelled?
+        {version:1,code:'cancelled',retryable:false,action:'check_outcome_before_retry'}:
+        timedOut?{version:1,code:'deadline',retryable:true,action:'check_outcome_before_retry'}:
+        {version:1,code:'transport_failure',retryable:false,action:'check_outcome_before_retry'};
+      return rpc(msg.id,{isError:true,structuredContent:{error:details},content:[{type:'text',text:e instanceof ToolError?e.message:cancelled?'Request cancelled':'Patzer upstream request failed or exceeded transport limits'}]});
+    }
   }
   return rpcError(msg.id,-32601,'Method not found');
 }

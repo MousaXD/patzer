@@ -223,7 +223,7 @@ export function lifetimeInsights(userId:number) {
     for (const [key,tc] of Object.entries(time_class_stats)) {
       if (tc.accuracy_games) tc.avg_accuracy=Math.round((timeAccuracySums.get(key)!/tc.accuracy_games)*10)/10;
     }
-    const {coverage:opening_population,top:opening_repertoire}=openingExposure.finish(population.no_recorded_custom_start);
+    const {coverage:opening_population,top:opening_repertoire,eco_evidence:opening_eco_evidence}=openingExposure.finish(population.no_recorded_custom_start);
 
     return {
       games_total: population.saved_total,
@@ -239,6 +239,7 @@ export function lifetimeInsights(userId:number) {
       time_class_stats,
       opening_repertoire,
       opening_population,
+      opening_eco_evidence,
       mistake_taxonomy: tax,
       pattern_evidence:{version:1,denominator:"admitted_no_recorded_custom_start_measured_actor_moves",semantics:{
         hung_pieces:"high_centipawn_cost_not_material_proof",back_rank:"board_signature_not_proven_tactical_weakness",

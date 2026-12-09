@@ -344,8 +344,15 @@ function ActivityStatusTile({ label, loading, retry, Icon }: {
 /** The puzzle of the day: one puzzle near your rating, the same all day, and
  *  how many days in a row you've done it (server/src/chess/tactics.ts). */
 function DailyPuzzleTile() {
+  const {user,sessionEpoch}=useAuth();
+  // A same-ID recreated account or a fresh login is a distinct daily visit.
+  // Remount the day clock as well as the query, so a replacement login made
+  // after midnight cannot issue an old account's day with its new cookie.
+  return <AccountDailyPuzzleTile key={JSON.stringify([user?.id,user?.created_at,sessionEpoch])}/>;
+}
+function AccountDailyPuzzleTile() {
   const { t } = useTranslation();
-  const { user } = useAuth();
+  const { user,sessionEpoch } = useAuth();
   // Include both the player and local calendar day in the cache identity.
   // Otherwise another account (or tomorrow's session) can see yesterday's
   // solved status and streak until the old cache is evicted.
@@ -367,9 +374,9 @@ function DailyPuzzleTile() {
     };
   }, []);
   const { data, isPending, isError, refetch } = useQuery({
-    queryKey: ['tactics-daily', user?.id, today],
+    queryKey: ['tactics-daily', user?.id, user?.created_at, today,sessionEpoch],
     enabled: user?.id != null,
-    queryFn: () => api.get<DailyPuzzle>(`/api/tactics/daily?today=${today}&timezone=${encodeURIComponent(Intl.DateTimeFormat().resolvedOptions().timeZone||'UTC')}`),
+    queryFn: ({signal}) => api.get<DailyPuzzle>(`/api/tactics/daily?today=${today}&timezone=${encodeURIComponent(Intl.DateTimeFormat().resolvedOptions().timeZone||'UTC')}`,{signal,...(user?.created_at?{headers:{'X-Patzer-Account-Created-At':user.created_at}}:{})}),
     refetchInterval:60_000,
   });
   if ((isPending || isError) && !data) {

@@ -495,6 +495,30 @@ describe('Lichess tactic puzzle attempt persistence', () => {
     expect(await screen.findByRole('button', { name: 'train.puzzles.solution' })).toBeTruthy();
     expect(mocks.post).toHaveBeenCalledTimes(1);
   });
+  it('does not inherit a previous incarnation’s skipped puzzles under a recycled numeric account ID',async()=>{
+    mocks.get.mockImplementation((url:string)=>{
+      if(url==='/api/tactics/stats')return Promise.resolve(stats);
+      if(url.startsWith('/api/tactics/next'))return Promise.resolve({puzzle:url.includes('skip=l2IPm')?null:puzzle});
+      if(url.startsWith('/api/tactics/daily'))return Promise.resolve({day:mocks.studyDay,puzzle,done:null,streak:0});
+      throw Error('unexpected request '+url);
+    });
+    mocks.post.mockRejectedValue(new Error('offline'));
+    const router=mount();
+    fireEvent.click(await screen.findByRole('button',{name:'train.puzzles.solution'}));
+    await screen.findByRole('alert');
+    await screen.findByText('train.puzzles.shownDone');
+    fireEvent.click(screen.getByRole('button',{name:'Continue without saving (result may not count)'}));
+    await screen.findByText('No more unskipped puzzles in this session');
+    mocks.incarnation='recreated-account';mocks.epoch=1;
+    await act(async()=>{await router.navigate('/train?tab=puzzles&changed-session=1');});
+    expect(await screen.findByRole('button',{name:'train.puzzles.solution'})).toBeTruthy();
+    expect(mocks.get.mock.calls.some(([url])=>String(url).startsWith('/api/tactics/next?skip=l2IPm'))).toBe(true);
+    const scoped=Array.from(currentClient.getQueryCache().getAll()).filter(q=>q.queryKey[0]==='tactics-next'&&
+      q.queryKey.includes('recreated-account'));
+    expect(scoped.length).toBeGreaterThan(0);
+    expect(scoped.every(q=>!String(q.queryKey[4]).includes('l2IPm'))).toBe(true);
+    expect(mocks.post).toHaveBeenCalledTimes(1);
+  });
 
   it('retains the first failed attempt for retry and unlocks the theme picker only after acknowledgment', async () => {
     mocks.post.mockRejectedValueOnce(new Error('offline')).mockImplementationOnce((_url,body)=>Promise.resolve({rated:true,rating_before:1200,rating_after:1142,operation_id:body.operation_id,verification:'self_reported'}));

@@ -4,6 +4,7 @@
 // No engine, provider, production data or external network work.
 // node --import tsx scripts/marathon-library-budget.mjs --baseline|--bounded
 //   [--full-length=1000|--full-length=10000] [--mutations] [--api-only]
+//   [--search-load]  (extra filter/planner and 1/4/8 concurrent HTTP oracles)
 //   [--fixture-only]  (validates long-game templates without starting a server)
 import assert from 'node:assert/strict';
 import {mkdtempSync,rmSync} from 'node:fs';
@@ -19,16 +20,18 @@ assert(['--baseline','--bounded'].includes(mode));
 const bounded=mode==='--bounded';
 const flags=process.argv.slice(3);
 assert.equal(new Set(flags).size,flags.length,'Duplicate diagnostic flags');
-assert(flags.every(flag=>['--full-length=1000','--full-length=10000','--mutations','--api-only','--fixture-only'].includes(flag)),
-  'Unknown flag; use --full-length=1000|10000, --mutations, --api-only or --fixture-only');
+assert(flags.every(flag=>['--full-length=1000','--full-length=10000','--mutations','--api-only','--fixture-only','--search-load'].includes(flag)),
+  'Unknown flag; use --full-length=1000|10000, --mutations, --api-only, --search-load or --fixture-only');
 assert(!(flags.includes('--full-length=1000')&&flags.includes('--full-length=10000')),
   'Choose one full-length fixture size');
 const fullLengthCount=flags.includes('--full-length=1000')?1000:flags.includes('--full-length=10000')?10_000:null;
 const withMutations=flags.includes('--mutations'),apiOnly=flags.includes('--api-only');
+const searchLoad=flags.includes('--search-load');
 const fixtureOnly=flags.includes('--fixture-only');
 assert(!fixtureOnly||fullLengthCount!==null,'--fixture-only requires --full-length=1000|10000');
 assert(!fixtureOnly||!withMutations,'--fixture-only cannot check mutations without a database');
 assert(!fixtureOnly||!apiOnly,'Use either --fixture-only or --api-only');
+assert(!fixtureOnly||!searchLoad,'--fixture-only cannot run the authenticated HTTP search matrix');
 
 /** Deterministic, legal 80–140-ply games, with resignation/agreed-draw results.
  * Eight different legal histories are reused across a synthetic library; no
@@ -274,9 +277,21 @@ try{
     {name:'combined',query:{q:'JOSÉ',source:'chesscom',bookmarked:'1',from_date:'2026-01-01',to_date:'2026-03-31'},match:r=>fold(r.white).includes('josé')&&r.source==='chesscom'&&r.bookmarked===1&&r.end_time>='2026-01-01'&&r.end_time<'2026-04-01'},
     {name:'analyzed',query:{q:'José',analyzed:'1'},match:r=>fold(r.white).includes('josé')&&r.analyzed===1},
     {name:'absent',query:{q:'no-such-fixture'},match:()=>false},
+    ...(searchLoad?[
+      {name:'source_chesscom',query:{source:'chesscom'},match:r=>r.source==='chesscom'},
+      {name:'source_lichess',query:{source:'lichess'},match:r=>r.source==='lichess'},
+      {name:'bookmarked_only',query:{bookmarked:'1'},match:r=>r.bookmarked===1},
+      {name:'date_from',query:{from_date:'2026-12-01'},match:r=>r.end_time>='2026-12-01'},
+      {name:'date_to',query:{to_date:'2026-01-31'},match:r=>r.end_time<'2026-02-01'},
+      {name:'date_range',query:{from_date:'2026-02-01',to_date:'2026-02-28'},
+        match:r=>r.end_time>='2026-02-01'&&r.end_time<'2026-03-01'},
+      {name:'analyzed_only',query:{analyzed:'1'},match:r=>r.analyzed===1},
+      {name:'not_analyzed',query:{analyzed:'0'},match:r=>r.analyzed!==1},
+    ]:[]),
   ],searches=[];
   for(const scenario of scenarios){
-    const ids=rows.filter(scenario.match).reverse().map(r=>r.id);assert(ids.length<=200);
+    const ids=rows.filter(scenario.match).reverse().map(r=>r.id);
+    if(!searchLoad)assert(ids.length<=200);
     const url=base+'/api/games?'+new URLSearchParams({limit:'200',...scenario.query});
     const samples=[];let bytes=0;
     for(let i=0;i<5;i++){
@@ -284,12 +299,14 @@ try{
       assert.equal(response.status(),200);bytes=body.length;
       const value=JSON.parse(body.toString());
       const actual=value.games.map(g=>g.id);
-      if(value.total!==ids.length||JSON.stringify(actual)!==JSON.stringify(ids)){
-        const missing=ids.filter(id=>!actual.includes(id)),extra=actual.filter(id=>!ids.includes(id));
+      const expectedPage=ids.slice(0,200);
+      if(value.total!==ids.length||JSON.stringify(actual)!==JSON.stringify(expectedPage)){
+        const missing=expectedPage.filter(id=>!actual.includes(id)),extra=actual.filter(id=>!expectedPage.includes(id));
         console.error(JSON.stringify({scenario:scenario.name,expected:ids.length,actual:value.total,missing,extra,
           fixture:rows.filter(r=>missing.includes(r.id)||extra.includes(r.id)),stored:[...missing,...extra].map(id=>db.prepare('SELECT id,user_id,white,black,opening_name,notes FROM games WHERE id=?').get(id))}));
       }
-      assert.equal(value.total,ids.length,scenario.name);assert.deepEqual(actual,ids,scenario.name);
+      assert.equal(value.total,ids.length,scenario.name);
+      assert.deepEqual(actual,ids.slice(0,200),scenario.name);
     }
     searches.push({name:scenario.name,count:ids.length,samples_ms:samples,bytes});
   }
@@ -297,6 +314,94 @@ try{
   const params=[owner,'josé','josé','josé','josé'];
   const countPlan=db.prepare('EXPLAIN QUERY PLAN SELECT COUNT(*) AS n,MAX(g.id) AS max_id FROM games g WHERE g.user_id=? AND '+literal).all(...params);
   const pagePlan=db.prepare('EXPLAIN QUERY PLAN SELECT g.id FROM games g WHERE g.user_id=? AND '+literal+' ORDER BY g.end_time DESC NULLS LAST,g.id DESC LIMIT 41').all(...params);
+  let searchLoadEvidence;
+  if(searchLoad){
+    const {SCORING_VERSION}=await import('../server/src/chess/classifier.ts');
+    const analysisCandidate=`a.game_id IS NOT NULL AND a.scoring_version >= ?
+      AND a.source_hash IS NOT NULL AND a.source_revision = g.source_revision
+      AND a.analysis_generation > 0`;
+    const details=[];
+    const allQueries=scenarios.map(scenario=>({scenario,ids:rows.filter(scenario.match).reverse().map(r=>r.id)}));
+    for(const {scenario,ids} of allQueries){
+      // Representative plans use the same indexed owner fence, predicates,
+      // Unicode UDF and order as the real handler, not a fabricated FTS index.
+      // Check the hand-written SQL against the independent fixture oracle too.
+      const filters=['g.user_id=?'],sqlParams=[owner],q=scenario.query;
+      const withAnalysis=q.analyzed!==undefined;
+      if(q.bookmarked==='1')filters.push('g.bookmarked=1');
+      if(q.source){filters.push('g.source=?');sqlParams.push(q.source);}
+      if(q.analyzed!==undefined){
+        filters.push(q.analyzed==='1'?`(${analysisCandidate})`:`COALESCE((${analysisCandidate}),0)=0`);
+        sqlParams.push(SCORING_VERSION);
+      }
+      if(q.from_date){filters.push('g.end_time>=?');sqlParams.push(q.from_date);}
+      if(q.to_date){filters.push("g.end_time<date(?,'+1 day')");sqlParams.push(q.to_date);}
+      if(q.q){filters.push('('+literal+')');sqlParams.push(...Array(4).fill(fold(q.q.trim())));}
+      const countFrom=withAnalysis?'FROM games g LEFT JOIN analyses a ON a.game_id=g.id':'FROM games g';
+      const pageFrom='FROM games g LEFT JOIN analyses a ON a.game_id=g.id';
+      const where=' WHERE '+filters.join(' AND ');
+      const countSql=`SELECT COUNT(*) n,MAX(g.id) max_id ${countFrom}${where}`;
+      const pageSql=`SELECT g.id ${pageFrom}${where} ORDER BY g.end_time DESC NULLS LAST,g.id DESC LIMIT 41`;
+      const actualCount=db.prepare(countSql).get(...sqlParams).n;
+      const firstIds=db.prepare(pageSql).all(...sqlParams).map(row=>row.id);
+      assert.equal(actualCount,ids.length,`SQL count plan oracle: ${scenario.name}`);
+      assert.deepEqual(firstIds,ids.slice(0,41),`SQL page plan oracle: ${scenario.name}`);
+      details.push({name:scenario.name,expected_count:ids.length,
+        count_plan:db.prepare('EXPLAIN QUERY PLAN '+countSql).all(...sqlParams),
+        page_plan:db.prepare('EXPLAIN QUERY PLAN '+pageSql).all(...sqlParams)});
+    }
+
+    const cursorChecks=[];
+    for(const {scenario,ids} of allQueries.filter(({ids})=>ids.length>200)){
+      const found=[];let cursor=null,pages=0;
+      do{
+        const requestParams=new URLSearchParams({limit:'200',...scenario.query});
+        if(cursor)requestParams.set('cursor',cursor);
+        const response=await http.get('/api/games?'+requestParams);
+        assert.equal(response.status(),200,`Search continuation: ${scenario.name}`);
+        const result=await response.json(),actual=result.games.map(game=>game.id);
+        assert.equal(result.total,ids.length,`Exact cursor count: ${scenario.name}`);
+        assert.deepEqual(actual,ids.slice(found.length,found.length+200),`Search continuation: ${scenario.name}`);
+        assert.equal(result.has_more,found.length+actual.length<ids.length);
+        if(result.has_more)assert(typeof result.next_cursor==='string'&&result.next_cursor.length>0);
+        else assert.equal(result.next_cursor,null);
+        found.push(...actual);cursor=result.next_cursor;pages++;
+        assert(pages<=Math.ceil(ids.length/200),`Unbounded search cursor: ${scenario.name}`);
+      }while(cursor);
+      assert.deepEqual(found,ids,`Complete search cursor: ${scenario.name}`);
+      assert.equal(new Set(found).size,found.length,`Duplicate search cursor ID: ${scenario.name}`);
+      cursorChecks.push({name:scenario.name,total:ids.length,pages});
+    }
+
+    const concurrent=[];
+    const selected=new Set(['nfc_casefold','literal_percent','literal_underscore',
+      'source_chesscom','bookmarked_only','date_range','analyzed_only']);
+    const percentile=(numbers,p)=>numbers.slice().sort((a,b)=>a-b)[Math.ceil(numbers.length*p)-1];
+    for(const {scenario,ids} of allQueries.filter(({scenario})=>selected.has(scenario.name))){
+      const url='/api/games?'+new URLSearchParams({limit:'200',...scenario.query});
+      for(const parallel of [1,4,8]){
+        const samples=[],batches=[];
+        for(let batch=0;batch<5;batch++){
+          const started=performance.now();
+          const elapsed=await Promise.all(Array.from({length:parallel},async()=>{
+            const begin=performance.now(),response=await http.get(url);
+            assert.equal(response.status(),200,`Concurrent ${scenario.name}`);
+            const result=await response.json();
+            assert.equal(result.total,ids.length,`Concurrent count ${scenario.name}`);
+            assert.deepEqual(result.games.map(game=>game.id),ids.slice(0,200),`Concurrent IDs ${scenario.name}`);
+            return round(performance.now()-begin);
+          }));
+          samples.push(...elapsed);batches.push(round(performance.now()-started));
+        }
+        concurrent.push({name:scenario.name,parallel,requests:samples.length,
+          request_p50_ms:percentile(samples,0.5),request_p95_ms:percentile(samples,0.95),
+          batch_p50_ms:percentile(batches,0.5),batch_p95_ms:percentile(batches,0.95)});
+      }
+    }
+    searchLoadEvidence={status:'PASS',sql_plan_oracles:details,cursor_count_oracles:cursorChecks,
+      concurrent_http:concurrent,scope:'isolated localhost, five batches per 1/4/8 concurrency; observed sample quantiles only, not sustained load or SLA'};
+    console.log(JSON.stringify({search_load_oracle:searchLoadEvidence}));
+  }
   assert.equal(db.prepare('SELECT COUNT(*) n FROM analyses').get().n,Math.ceil(TOTAL/250));
   assert.equal(db.prepare('SELECT COUNT(*) n FROM auto_analysis_jobs').get().n,0);
   assert.deepEqual(db.prepare('SELECT id,opening_name,notes FROM games WHERE user_id=? ORDER BY id').all(owner),rows.map(({id,opening_name,notes})=>({id,opening_name,notes})));
@@ -415,6 +520,9 @@ try{
       replay_verified:true,generated_game_count:TOTAL,
       stored_pgn_bytes:db.prepare('SELECT SUM(LENGTH(pgn)) n FROM games WHERE user_id=?').get(owner).n}}),
     ...(withMutations?{mutation_oracle:mutationOracle}:{}),
+    ...(searchLoad?{search_load_summary:{plan_cases:searchLoadEvidence.sql_plan_oracles.length,
+      complete_cursor_cases:searchLoadEvidence.cursor_count_oracles.length,
+      concurrency_cases:searchLoadEvidence.concurrent_http.length}}:{}),
     ...(apiOnly?{api_cursor_pages:TOTAL/40,api_list_bytes:networkBytes}:{}),
     representative_plans:{count:countPlan,page:pagePlan},scope:apiOnly?
       'authenticated local HTTP diagnostics; no browser rendering, keyboard or scroll measurements':

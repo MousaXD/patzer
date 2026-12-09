@@ -77,7 +77,8 @@ describe('Insights data states', () => {
     mocks.get.mockImplementation((url:string)=>Promise.resolve(url==='/api/achievements'?{achievements:[]}: {
       games_total:7,games_eligible:6,games_analyzed:0,activity_heatmap:[],rating_trajectory:{},time_class_stats:{},
       opening_population:{scope:'legal_standard_start_main_line',legal_replay:6,excluded_no_custom_start:0,known_side:6,stored_eco:6,grouped:6,known_result:2},
-      opening_repertoire:[{eco:'C20',name:'Kings Pawn',color:'white',played:3,wins:1,draws:1,losses:0,analyzed_games:0,accuracy_games:0,avg_accuracy:null},
+      opening_eco_evidence:{curated_prefix_match:2,pgn_header_only:1,unverified_stored:3},
+      opening_repertoire:[{eco:'C20',name:'Kings Pawn',color:'white',played:3,eco_evidence:{curated_prefix_match:2,pgn_header_only:1,unverified_stored:0},wins:1,draws:1,losses:0,analyzed_games:0,accuracy_games:0,avg_accuracy:null},
         {eco:'B00',name:'Other opening',color:'black',played:3,wins:0,draws:0,losses:0,analyzed_games:0,accuracy_games:0,avg_accuracy:null}],
       mistake_taxonomy:{},phase_accuracy:{opening:0,middlegame:0,endgame:0},accuracy_trend:[],
     }));
@@ -85,6 +86,8 @@ describe('Insights data states', () => {
     const known=(await screen.findByText('Kings Pawn')).closest('tr')!;
     const unknown=screen.getByText('Other opening').closest('tr')!;
     expect(known.textContent).toContain('75%');
+    expect(known.textContent).toContain('2 curated prefix matches · 1 PGN header only · 0 unverified stored codes');
+    expect(screen.getByText('2 curated prefix matches · 1 PGN header only · 3 unverified stored codes')).toBeTruthy();
     expect(known.textContent).toContain('2 known · 1 unknown');
     expect(unknown.textContent).toContain('0 known · 3 unknown');
     expect(unknown.textContent).not.toContain('0%');

@@ -38,6 +38,11 @@ interface Stats {
 
 export default function Train() {
   const { t } = useTranslation();
+  const {user,sessionEpoch}=useAuth();
+  // A newly authenticated incarnation starts a fresh local study-day and
+  // unsaved-skip session, even if SQLite later reuses the numeric owner ID.
+  // Active submitted operations already have their own immutable receipt.
+  const practiceVisitKey=JSON.stringify([user?.id,user?.created_at,sessionEpoch]);
   const [params, setParams] = useSearchParams();
   const tab = params.get('tab') === 'puzzles' ? 'puzzles' : 'mine';
   const setTab = (next: 'mine' | 'puzzles') => {if(next!==tab)setParams(next === 'puzzles' ? { tab: 'puzzles' } : {});};
@@ -46,14 +51,14 @@ export default function Train() {
       <Tabs pill unmountInactive label={t('train.tabs.mine')+' / '+t('train.tabs.puzzles')} value={tab}
         onValueChange={next=>setTab(next==='puzzles'?'puzzles':'mine')} items={[
           {value:'mine',label:<><Target aria-hidden="true" className="h-4 w-4" /> {t('train.tabs.mine')}</>,
-            content:<FromYourGames onPuzzles={() => setTab('puzzles')} />},
+            content:<FromYourGames key={practiceVisitKey} onPuzzles={() => setTab('puzzles')} />},
           {value:'puzzles',label:<><Zap aria-hidden="true" className="h-4 w-4" /> {t('train.tabs.puzzles')} <BetaBadge /></>,content:(
         <>
           <header>
             <h1 className="page-h1 flex items-center gap-2"><Zap className="h-6 w-6 text-gold-600" />{t('train.tabs.puzzles')}</h1>
             <p className="page-sub">{t('train.puzzles.intro')}</p>
           </header>
-          <TacticsPuzzles
+          <TacticsPuzzles key={practiceVisitKey}
             daily={params.get('daily') === '1'}
             onLeaveDaily={() => setParams({ tab: 'puzzles' }, { replace: true })}
           />
@@ -750,7 +755,7 @@ function OwnPuzzle({ puzzle, assignmentDay, onNext, onLeaveUnsaved }: { puzzle: 
   }, [played, yourTurn, hint, puzzle, n]);
 
   const { data: coach } = useQuery({
-    queryKey: ['coach-status', user?.id],
+    queryKey: ['coach-status', user?.id,user?.created_at,sessionEpoch],
     queryFn: () => api.get<{ configured: boolean; deterministic_saved?: boolean }>('/api/coach/status'),
     staleTime: 5 * 60_000,
   });

@@ -5,8 +5,9 @@ import { afterEach,beforeEach,describe,expect,it,vi } from 'vitest';
 import { QueryClient,QueryClientProvider } from '@tanstack/react-query';
 import { createMemoryRouter, Link, RouterProvider } from 'react-router-dom';
 import { createHash, webcrypto } from 'node:crypto';
-const mocks = vi.hoisted(()=>({get:vi.fn(),post:vi.fn(),del:vi.fn()}));
+const mocks = vi.hoisted(()=>({get:vi.fn(),post:vi.fn(),del:vi.fn(),day:'2026-12-09'}));
 vi.mock('../api',()=>({api:mocks}));
+vi.mock('../lib/openingTrainer',async original=>({...await original<typeof import('../lib/openingTrainer')>(),localDay:()=>mocks.day}));
 vi.mock('react-i18next',()=>({useTranslation:()=>({t:(key:string,opts?:{defaultValue?:string})=>opts?.defaultValue??key})}));
 vi.mock('../lib/sounds',()=>({soundForMove:vi.fn(),inferMoveFlagsFromSan:vi.fn()}));
 vi.mock('./ChessBoard',()=>({default:({onMove,movable}: {onMove:(uci:string)=>void;movable:boolean})=><>
@@ -32,6 +33,7 @@ function mount(){
  return {qc,router};
 }
 beforeEach(()=>{
+ mocks.day='2026-12-09';
  useAuth.setState({user:user(1),loading:false});
  mocks.get.mockImplementation((url:string)=>{
   if(url.startsWith('/api/openings/trainer/review?'))return Promise.resolve({items:[item]});
@@ -46,6 +48,31 @@ async function drill(){
 }
 async function review(){fireEvent.click(await screen.findByRole('button',{name:'openings.trainer.reviewStart'}));await screen.findByRole('button',{name:'Play e4'});}
 describe('opening save acknowledgements',()=>{
+ it('refreshes an idle opening picker on a new local day without sending a practice attempt',async()=>{
+  const {qc}=mount();
+  await screen.findByRole('button',{name:'Check saved opening attempts (read only)'});
+  await waitFor(()=>expect(mocks.get.mock.calls.some(([url])=>String(url).includes('/api/openings/trainer?today=2026-12-09'))).toBe(true));
+  mocks.day='2026-12-10';
+  act(()=>window.dispatchEvent(new Event('focus')));
+  await waitFor(()=>expect(mocks.get.mock.calls.some(([url])=>String(url).includes('/api/openings/trainer?today=2026-12-10'))).toBe(true));
+  const keys=qc.getQueryCache().findAll({queryKey:['opening-trainer',1,'account-1']}).map(q=>q.queryKey);
+  expect(keys.some(k=>k.includes('2026-12-09'))).toBe(true);
+  expect(keys.some(k=>k.includes('2026-12-10'))).toBe(true);
+  expect(mocks.post).not.toHaveBeenCalled();
+ });
+ it('pins a running opening drill to its original study day across midnight and identical manual retry',async()=>{
+  mocks.post.mockRejectedValueOnce(Error('offline')).mockResolvedValueOnce({ok:true});
+  mount();await drill();
+  mocks.day='2026-12-10';
+  act(()=>window.dispatchEvent(new Event('focus')));
+  expect(mocks.post).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole('button',{name:'openings.trainer.showMove'}));
+  await screen.findByRole('alert');
+  expect(mocks.post.mock.calls[0]?.[1]).toMatchObject({today:'2026-12-09',owner_id:1,operation_id:expect.any(String)});
+  fireEvent.click(screen.getByRole('button',{name:'Retry saving'}));
+  await waitFor(()=>expect(mocks.post).toHaveBeenCalledTimes(2));
+  expect(mocks.post.mock.calls[1]).toEqual(mocks.post.mock.calls[0]);
+ });
  it('isolates opening trainer caches for account incarnations sharing a numeric owner',()=>{
   expect(trainerQueryKey(1,'2026-12-09','old-account')).not.toEqual(trainerQueryKey(1,'2026-12-09','recreated-account'));
   expect(trainerQueryKey(1,'2026-12-09','old-account',1)).not.toEqual(trainerQueryKey(1,'2026-12-09','old-account',2));

@@ -352,6 +352,31 @@ describe('personal puzzle attempt persistence', () => {
     expect(screen.queryByText('No more unskipped puzzles in this session')).toBeNull();
     expect(mocks.post).toHaveBeenCalledTimes(1);
   });
+  it('starts fresh day and skip session when a newly created account reuses the numeric owner ID',async()=>{
+    mocks.get.mockImplementation((url:string)=>{
+      if(url.startsWith('/api/train/next'))return Promise.resolve({
+        puzzle:url.includes('skip=101%3A1')?null:puzzle,due:0});
+      if(url.startsWith('/api/train/stats'))return Promise.resolve({total:1,solved:0,failed:0,accuracy:0,due:0});
+      if(url==='/api/coach/status')return Promise.resolve({configured:false});
+      throw Error('unexpected '+url);
+    });
+    mocks.post.mockRejectedValue(new Error('offline'));
+    const router=mount();
+    fireEvent.click(await screen.findByRole('button',{name:'Play e4'}));
+    await screen.findByRole('alert');
+    fireEvent.click(screen.getByRole('button',{name:'Continue without saving (this puzzle may repeat)'}));
+    await screen.findByText('No more unskipped puzzles in this session');
+    expect(mocks.get.mock.calls.some(([url])=>String(url).includes('skip=101%3A1'))).toBe(true);
+    // Retain the mounted /train route; a recreated account must not inherit
+    // the old session's skip filter or pre-midnight day.
+    mocks.incarnation='new-account-same-id';mocks.epoch=1;mocks.day='2026-12-09';
+    await act(async()=>{await router.navigate('/train?changed-session=1');});
+    expect(await screen.findByRole('button',{name:'Play e4'})).toBeTruthy();
+    await waitFor(()=>expect(mocks.get.mock.calls.some(([url])=>
+      String(url).startsWith('/api/train/next?today=2026-12-09')&&!String(url).includes('skip='))).toBe(true));
+    expect(lastClient.getQueryData(['train-stats',17,'new-account-same-id','2026-12-09',1])).toBeDefined();
+    expect(mocks.post).toHaveBeenCalledTimes(1);
+  });
 
   it('does not save an old-tab solve to a newly analyzed game and reloads the updated position', async () => {
     let updated = false;

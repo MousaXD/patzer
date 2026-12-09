@@ -127,6 +127,7 @@ export function cohortInsights(owner:number,filter:CohortFilter){
         opening_origin:'stored_eco_not_verified_variation',rating_origin:'not_included',scoring_version:SCORING_VERSION},
       coverage:cohortCoverage(population,admitted,measured,evaluatedActorMoves),
       opening_population:openings.coverage,
+      opening_eco_evidence:openings.eco_evidence,
       opening_repertoire:openings.top.map(({name,...row})=>row),
       ...cohortRates(population,measured,accuracySum),
       phase_measurements:phaseMeasurements(phases),

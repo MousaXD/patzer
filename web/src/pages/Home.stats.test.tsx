@@ -7,6 +7,7 @@ import { MemoryRouter } from 'react-router-dom';
 const mocks = vi.hoisted(() => ({
   get: vi.fn(), learnProgress: vi.fn(), today: '2026-11-10',
   displayName: 'Player', avatarEmoji: '♟', language: 'en',
+  owner:7,incarnation:'original-account',epoch:0,
 }));
 // Unit tests only exercise loading, errors and retry. Disable motion wrappers
 // here so happy-dom does not reject pending Web Animations on unmount.
@@ -21,7 +22,7 @@ vi.mock('framer-motion', async () => {
 vi.mock('../api', () => ({ api: { get: mocks.get } }));
 vi.mock('../state/auth', () => ({
   useAuth: () => ({
-    user: { id: 7, username: 'sample-player',
+    sessionEpoch:mocks.epoch,user: { id: mocks.owner,created_at:mocks.incarnation, username: 'sample-player',
       profile: { display_name: mocks.displayName, avatar_emoji: mocks.avatarEmoji } },
   }),
 }));
@@ -43,11 +44,12 @@ import Home from './Home';
 
 function mount() {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  return render(
+  const view=()=>
     <QueryClientProvider client={client}>
       <MemoryRouter><Home /></MemoryRouter>
-    </QueryClientProvider>
-  );
+    </QueryClientProvider>;
+  const page=render(view());
+  return {...page,client,rerenderHome:()=>page.rerender(view())};
 }
 
 beforeEach(() => {
@@ -55,11 +57,37 @@ beforeEach(() => {
   mocks.language = 'en';
   mocks.displayName = 'Player';
   mocks.avatarEmoji = '♟';
+  mocks.owner=7;mocks.incarnation='original-account';mocks.epoch=0;
   mocks.learnProgress.mockResolvedValue({ lessons: [] });
 });
 afterEach(() => { cleanup(); vi.clearAllMocks(); });
 
 describe('Home statistics failure', () => {
+  it('does not show another account incarnation daily practice credit or retain its previous local day',async()=>{
+    mocks.get.mockImplementation((url:string)=>{
+      if(url.startsWith('/api/tactics/daily'))return Promise.resolve({puzzle:{id:'p1',rating:1400},
+        done:mocks.incarnation==='original-account'?{solved:true}:null,
+        streak:mocks.incarnation==='original-account'?9:0});
+      if(url.startsWith('/api/games'))return Promise.resolve({games:[]});
+      if(url==='/api/stats/me')return Promise.resolve({total:0,wins:0,losses:0,draws:0,avg_accuracy:null,streak:null});
+      if(url==='/api/plan')return Promise.resolve({goals:[]});
+      if(url==='/api/achievements')return Promise.resolve({achievements:[]});
+      throw Error('unexpected request '+url);
+    });
+    const page=mount();
+    await screen.findByText('home.dailySolved');
+    expect(page.client.getQueryData(['tactics-daily',7,'original-account','2026-11-10',0])).toBeDefined();
+    mocks.incarnation='recreated-account';mocks.epoch=1;mocks.today='2026-11-11';
+    act(()=>page.rerenderHome());
+    await screen.findByText('home.dailyOpen');
+    await waitFor(()=>expect(page.client.getQueryData(['tactics-daily',7,'recreated-account','2026-11-11',1])).toBeDefined());
+    expect(screen.queryByText('home.dailySolved')).toBeNull();
+    const reads=mocks.get.mock.calls.filter(([url])=>String(url).startsWith('/api/tactics/daily'));
+    expect(reads).toHaveLength(2);
+    expect(reads[0]![0]).toContain('today=2026-11-10');
+    expect(reads[1]![0]).toContain('today=2026-11-11');
+    expect(reads[1]![1]).toMatchObject({headers:{'X-Patzer-Account-Created-At':'recreated-account'}});
+  });
   it('uses current curriculum credit rather than retired lesson history on Home',async()=>{
     mocks.get.mockResolvedValue({games:[],goals:[],achievements:[],total:0,wins:0,losses:0,draws:0});
     mocks.learnProgress.mockResolvedValue({lessons:[{lesson_id:'retired-lesson',stars:3,completed_at:'old'},{lesson_id:'board',stars:2,completed_at:'new'}],totals:{lessons:1,stars:2}});

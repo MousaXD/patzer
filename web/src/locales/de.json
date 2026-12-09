@@ -1368,6 +1368,7 @@
       "openRepertoire": "Repertoire dieser Partien ansehen",
       "openingReplay": "{{legal}} legale Partieverläufe aus der Grundstellung · {{excluded}} ausgeschlossen unter Partien ohne gespeicherte Sonderstartstellung",
       "openingGroups": "{{grouped}} mit gespeichertem ECO-Code und bekannter Farbe · ECO ist keine verifizierte Variante",
+      "ecoEvidence": "{{matched}} Treffer im kuratierten Eröffnungspräfix · {{header}} nur PGN-Header · {{unknown}} ungeprüfte gespeicherte Codes",
       "title": "Partiegruppen vergleichen",
       "help": "Vergleiche eine ausgewählte Gruppe mit den Lebenszeitwerten oben. Datumsgrenzen beziehen sich auf das UTC-Partieende; das Enddatum ist ausgeschlossen. Der gespeicherte ECO-Code bestätigt keine Variante.",
       "population": "{{saved}} gespeichert · {{eligible}} ohne erfasste Sonderstartstellung",

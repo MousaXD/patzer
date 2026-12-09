@@ -197,6 +197,28 @@ describe('PZ-027/032: exact legal opening exposure and known/measured denominato
         other_results: 3, analyzed_games: 1, accuracy_games: 0, avg_accuracy: null } });
   });
 
+  it('distinguishes curated prefix corroboration, header-only and unverified stored ECO without altering cohort membership', async()=>{
+    // Use one previously unmeasured row: header evidence is not a
+    // position match. Do not infer the original importer from a matching code.
+    const before=writer.prepare('SELECT pgn,eco FROM games WHERE id=103').get() as {pgn:string;eco:string};
+    try{
+      writer.prepare("UPDATE games SET pgn=?,eco='D00' WHERE id=103").run('[ECO "D00"]\n\n1. e4 e5 *');
+      const rest=await read('/api/insights/v2/cohort?source=imported&eco=D00&player_color=white');
+      expect(rest.opening_population.grouped).toBe(4);
+      expect(rest.opening_eco_evidence.pgn_header_only).toBe(1);
+      const mcp=await read('/api/mcp-read/learning?cohort=1&source=imported&eco=D00&player_color=white',bearer());
+      expect(mcp.opening_eco_evidence).toEqual(rest.opening_eco_evidence);
+      expect(mcp.opening_repertoire[0].eco_evidence).toEqual(rest.opening_eco_evidence);
+      writer.prepare('UPDATE games SET pgn=? WHERE id=103').run('1. e4 e5 {ECO "D00"} *');
+      const unknown=await read('/api/insights/v2/cohort?source=imported&eco=D00&player_color=white');
+      expect(unknown.opening_eco_evidence.pgn_header_only).toBe(0);
+      expect(unknown.opening_eco_evidence.unverified_stored).toBe(rest.opening_eco_evidence.unverified_stored+1);
+      const c20=await read('/api/insights/v2/cohort?'+cohortQuery);
+      expect(c20.opening_eco_evidence).toEqual({curated_prefix_match:2,pgn_header_only:0,unverified_stored:0});
+      expect(c20.opening_repertoire[0].eco_evidence).toEqual(c20.opening_eco_evidence);
+    }finally{writer.prepare('UPDATE games SET pgn=?,eco=? WHERE id=103').run(before.pgn,before.eco);}
+  });
+
   it('agrees with an explicitly consented local MCP projection without broadening the grant', async () => {
     const rest = await read('/api/insights/v2/cohort?' + cohortQuery);
     const mcp = await read('/api/mcp-read/learning?cohort=1&' + cohortQuery, bearer());

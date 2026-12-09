@@ -15,6 +15,7 @@ import BetaBadge from '../components/BetaBadge';
 import OpeningTrainer, { trainerQueryKey, fetchTrainer } from '../components/OpeningTrainer';
 import { api } from '../api';
 import { useAuth } from '../state/auth';
+import {usePracticeStudyDay} from '../lib/usePracticeStudyDay';
 import { Tabs } from '../components/ui';
 
 interface TreeNode {
@@ -49,6 +50,7 @@ export default function Openings() {
 }
 function OpeningsSession() {
   const {user,sessionEpoch}=useAuth();
+  const today=usePracticeStudyDay();
   const { t } = useTranslation();
   const [searchParams, setSearchParams] = useSearchParams();
   const tab = searchParams.get('tab') === 'trainer' ? 'trainer' : 'tree';
@@ -88,7 +90,7 @@ function OpeningsSession() {
     focusOnLoad.current=true;
     setSearchParams(params,{replace});
   }
-  const { data: trainer } = useQuery({ queryKey: trainerQueryKey(user?.id,undefined,user?.created_at,sessionEpoch), queryFn: () => fetchTrainer(user?.id,undefined,user?.created_at) });
+  const { data: trainer } = useQuery({ queryKey: trainerQueryKey(user?.id,today,user?.created_at,sessionEpoch), queryFn: () => fetchTrainer(user?.id,today,user?.created_at) });
   // Moves up to the tree node picked with "Practice this line".
   const [selection,setSelection]=useState<{scope:string;moves:string[]}|null>(null);
   const practice=selection?.scope===scopeKey?selection.moves:null;

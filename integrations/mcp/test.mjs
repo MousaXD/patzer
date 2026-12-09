@@ -16,6 +16,7 @@ let calls=[];
 let loginUser={id:7,username:'test'};
 let sessionUser={id:7,username:'test'};
 let denyGame=false;
+let gameError=0;
 let redirectPath='';
 let grantScope='cached_game_reads';
 let grantExpired=false;
@@ -39,7 +40,7 @@ const mock=http.createServer(async(req,res)=>{
   if(req.url==='/api/auth/me') {res.setHeader('content-type','application/json');res.end(JSON.stringify({user:sessionUser}));return;}
   if(req.url==='/api/mcp-read/games?source=chesscom&result=win&limit=1&cursor=abcde.'+'b'.repeat(64)) {res.setHeader('content-type','application/json');res.end('{\"games\":[{\"id\":41}],\"next_cursor\":null}');return;}
   if(req.url==='/api/mcp-read/games?limit=2') {res.setHeader('content-type','application/json');res.end('{"games":[{"id":42}]}');return;}
-  if(req.url==='/api/mcp-read/games/42') {if(denyGame){res.writeHead(401);res.end('{}');return;}res.setHeader('content-type','application/json');res.end('{"id":42,"pgn":"1. e4 e5"}');return;}
+  if(req.url==='/api/mcp-read/games/42') {if(gameError){res.writeHead(gameError);res.end('private synthetic error payload');return;}if(denyGame){res.writeHead(401);res.end('{}');return;}res.setHeader('content-type','application/json');res.end('{"id":42,"pgn":"1. e4 e5"}');return;}
   if(req.url==='/api/analyze') {res.setHeader('content-type','application/json');res.end('{"analysis":{"accuracy_white":90}}');return;}
   if(req.url==='/api/games/42/review' && req.method==='POST') {res.writeHead(200,{'content-type':'text/event-stream'});res.end('event: progress\ndata: {"step":1}\n\nevent: done\ndata: {"review":{"summary":"Good game"}}\n\n');return;}
   res.writeHead(404);res.end('{}');
@@ -55,6 +56,25 @@ try {
   for(let i=0;i<60;i++){try {const r=await fetch('http://127.0.0.1:18811/healthz');if(r.ok)break;}catch{} await new Promise(r=>setTimeout(r,50));}
   await test('rejects missing or invalid tokens',async()=>{assert.equal((await rpc('tools/list',{},'')).status,401);assert.equal((await rpc('tools/list',{},'Bearer wrong')).status,401);});
   await test('MCP initialize and default tool discovery',async()=>{const init=await (await rpc('initialize',{protocolVersion:'2025-03-26',capabilities:{},clientInfo:{name:'test',version:'1.0'}})).json();assert.equal(init.result.serverInfo.name,'patzer-mcp');const tools=(await (await rpc('tools/list')).json()).result.tools;assert.deepEqual(tools.map(t=>t.name),['list_games','get_game','get_game_review']);});
+  await test('versioned discovery and sanitized structured errors preserve text compatibility',async()=>{
+    const tools=(await (await rpc('tools/list')).json()).result.tools;
+    for(const d of tools)assert.deepEqual(d._meta['patzer.dev/capability'],{
+      version:1,access:'read',evidence_schema_version:1,external_provider:false,explicit_consent:false,untrusted_data:true
+    });
+    for(const [status,code,retryable] of [[403,'forbidden',false],[404,'not_found',false],[409,'stale_or_conflict',false],[413,'scope_limit',false],[429,'busy_or_rate_limited',true],[503,'unavailable',true]]){
+      gameError=status;
+      try {
+        const response=await(await rpc('tools/call',{name:'get_game',arguments:{game_id:42}})).json();
+        assert.equal(response.result.isError,true);
+        assert.equal(response.result.structuredContent.error.version,1);
+        assert.equal(response.result.structuredContent.error.code,code);
+        assert.equal(response.result.structuredContent.error.retryable,retryable);
+        assert.equal(typeof response.result.structuredContent.error.action,'string');
+        assert.match(response.result.content[0].text,new RegExp('HTTP '+status));
+        assert.ok(!JSON.stringify(response).includes('private synthetic error payload'));
+      }finally{gameError=0;}
+    }
+  });
   await test('disabled tools make zero upstream calls even before login',async()=>{
     const before=calls.length;
     for(const name of ['analyze_game','analyze_position','generate_game_review','import_chesscom_games','import_lichess_games']){

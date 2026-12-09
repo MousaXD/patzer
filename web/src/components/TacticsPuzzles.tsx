@@ -318,18 +318,19 @@ export default function TacticsPuzzles({ daily = false, onLeaveDaily }: { daily?
   // Only exclude a puzzle if the user explicitly leaves a failed save. These
   // IDs live in memory, are scoped to the current account, and never alter
   // ratings, daily streaks, or the authoritative first attempt.
-  const [skipState, setSkipState] = useState<{ userId: number | null; ids: string[] }>({ userId: null, ids: [] });
-  const skipped = skipState.userId === user?.id ? skipState.ids : [];
+  const skipScope=JSON.stringify([user?.id,user?.created_at,sessionEpoch]);
+  const [skipState, setSkipState] = useState<{ scope: string; ids: string[] }>({ scope: '', ids: [] });
+  const skipped = skipState.scope === skipScope ? skipState.ids : [];
   const skipParam = skipped.join(',');
   function skipUnsaved(id: string) {
     setSkipState((prev) => {
-      const ids = prev.userId === user?.id ? prev.ids : [];
-      return { userId: user?.id ?? null, ids: [...new Set([...ids, id])].slice(-100) };
+      const ids = prev.scope === skipScope ? prev.ids : [];
+      return { scope:skipScope, ids: [...new Set([...ids, id])].slice(-100) };
     });
   }
   // A new visit (even on the same local day) must not reuse the previous
   // visit's pinned offer or cache key. Account incarnation is part of it.
-  const visitScope=JSON.stringify([user?.id,user?.created_at,sessionEpoch,daily]);
+  const visitScope=JSON.stringify([skipScope,daily]);
   const [visit,setVisit]=useState({scope:visitScope,number:0});
   const visitNumber=visit.scope===visitScope?visit.number:visit.number+1;
   if(visit.scope!==visitScope)setVisit({scope:visitScope,number:visitNumber});
@@ -480,7 +481,7 @@ export default function TacticsPuzzles({ daily = false, onLeaveDaily }: { daily?
                   defaultValue: 'You chose to continue without recording {{count}} attempts. They are still available when you retry or return later.' })}
               </p>
               <button type="button" className="btn-primary mt-1 min-h-10 text-sm"
-                onClick={() => { setSkipState({ userId: user?.id ?? null, ids: [] }); setRun((r) => r + 1); }}>
+                onClick={() => { setSkipState({ scope:skipScope, ids: [] }); setRun((r) => r + 1); }}>
                 <RotateCcw className="h-4 w-4" aria-hidden="true" />
                 {t('train.mine.retrySkipped', { defaultValue: 'Retry skipped puzzles' })}
               </button>

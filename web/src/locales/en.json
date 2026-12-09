@@ -1368,6 +1368,7 @@
       "openRepertoire": "Explore this cohort’s repertoire",
       "openingReplay": "{{legal}} legal standard-start replays · {{excluded}} excluded among games without a recorded custom start",
       "openingGroups": "{{grouped}} with stored ECO and known side · ECO is not a verified variation",
+      "ecoEvidence": "{{matched}} curated prefix matches · {{header}} PGN header only · {{unknown}} unverified stored codes",
       "title": "Compare a game cohort",
       "help": "Compare a selected group with the lifetime figures above. Dates use UTC game end times; the end date is excluded. ECO is a stored code, not a verified variation.",
       "population": "{{saved}} saved · {{eligible}} without a recorded custom start",

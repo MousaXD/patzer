@@ -1,4 +1,5 @@
 import { Chess } from 'chess.js';
+import {fenToEpd,lookupOpeningByEpd} from './openings.js';
 import { createHash,createHmac,timingSafeEqual } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import type { UserAnalysisRow } from './currentUserAnalysis.js';
@@ -151,7 +152,27 @@ export class OpeningReplayMemo {
   }
 }
 
-type Group={eco:string;name:string;color:'white'|'black';played:number;wins:number;draws:number;losses:number;analyzed_games:number;accuracy_games:number;accuracySum:number};
+// Retrospective corroboration, not a claim about which importer originally
+// supplied a code. The curated prefix is bounded; it does not establish the
+// complete variation or engine evaluation. Keep stored-code cohort membership.
+export type EcoEvidence={curated_prefix_match:number;pgn_header_only:number;unverified_stored:number};
+const emptyEcoEvidence=():EcoEvidence=>({curated_prefix_match:0,pgn_header_only:0,unverified_stored:0});
+function ecoEvidence(pgn:string,stored:string,prefix:Prefix|null):keyof EcoEvidence{
+  let recognized:string|null=null;
+  for(const move of prefix??[]){
+    const found=lookupOpeningByEpd(fenToEpd(move.fen));
+    if(found&&/^[A-E][0-9]{2}$/.test(found.eco))recognized=found.eco;
+  }
+  if(recognized===stored)return 'curated_prefix_match';
+  // Only inspect leading tag pairs. A comment or a later quoted example
+  // cannot supply PGN-header provenance. Conflicting duplicate tags are
+  // unverified, not a basis for selecting one preferred header.
+  const tag=/[ \t\r\n]*\[[ \t\r\n]*([A-Za-z]+)[ \t\r\n]*"([^"]*)"[ \t\r\n]*\]/gy;
+  const headers:string[]=[];
+  for(let m;(m=tag.exec(pgn));)if(m[1]!.toLowerCase()==='eco')headers.push(m[2]!);
+  return headers.length===1&&headers[0]===stored?'pgn_header_only':'unverified_stored';
+}
+type Group={eco_evidence:EcoEvidence;eco:string;name:string;color:'white'|'black';played:number;wins:number;draws:number;losses:number;analyzed_games:number;accuracy_games:number;accuracySum:number};
 export type OpeningPopulation={scope:'legal_standard_start_main_line';legal_replay:number;excluded_no_custom_start:number;known_side:number;stored_eco:number;grouped:number;known_result:number};
 export type OpeningAnalysisRow=UserAnalysisRow&{evidence_bytes_pgn:Buffer;eco:string|null;game_opening_name:string|null};
 export const OPENING_METADATA_COLUMNS=`
@@ -166,11 +187,13 @@ export const OPENING_METADATA_COLUMNS=`
 export class OpeningPopulationAccumulator {
   private coverage:OpeningPopulation={scope:'legal_standard_start_main_line',legal_replay:0,excluded_no_custom_start:0,known_side:0,stored_eco:0,grouped:0,known_result:0};
   private groups=new Map<string,Group>();
+  private evidence=emptyEcoEvidence();
   private replay:OpeningReplayMemo;
   constructor(db:Database.Database){this.replay=new OpeningReplayMemo(db);}
   observe(row:OpeningAnalysisRow,summary:PersonalSummary|null){
     const source={id:row.game_id,owner_id:row.evidence_owner_id,source_revision:row.current_source_revision,pgn:row.pgn,pgn_bytes:row.evidence_bytes_pgn,start_fen:row.start_fen};
-    if(summary?!(summary.nonempty&&openingSourceShape(source)):!this.replay.read(source))return;
+    const prefix=summary?null:this.replay.read(source);
+    if(summary?!(summary.nonempty&&openingSourceShape(source)):!prefix)return;
     const {coverage,groups}=this;
     coverage.legal_replay++;
     const knownSide=row.user_color==='white'||row.user_color==='black';
@@ -183,8 +206,10 @@ export class OpeningPopulationAccumulator {
     const key=JSON.stringify([row.eco,row.user_color]);
     let group=groups.get(key);
     const name=row.game_opening_name;
-    if(!group){group={eco:row.eco,name:name??'',color:row.user_color as Group['color'],played:0,wins:0,draws:0,losses:0,analyzed_games:0,accuracy_games:0,accuracySum:0};groups.set(key,group);}
+    if(!group){group={eco_evidence:emptyEcoEvidence(),eco:row.eco,name:name??'',color:row.user_color as Group['color'],played:0,wins:0,draws:0,losses:0,analyzed_games:0,accuracy_games:0,accuracySum:0};groups.set(key,group);}
     if(name&&(!group.name||Buffer.compare(Buffer.from(name),Buffer.from(group.name))<0))group.name=name;
+    const evidence=ecoEvidence(row.pgn,row.eco,prefix??this.replay.read(source));
+    group.eco_evidence[evidence]++;this.evidence[evidence]++;
     group.played++;
     if(row.result==='win')group.wins++;else if(row.result==='draw')group.draws++;else if(row.result==='loss')group.losses++;
     if(summary){group.analyzed_games++;if(summary.accuracy!==null){group.accuracy_games++;group.accuracySum+=summary.accuracy;}}
@@ -197,6 +222,6 @@ export class OpeningPopulationAccumulator {
         score_pct_known_results:known?Math.round(1000*(g.wins+g.draws/2)/known)/10:null,
         avg_accuracy:g.accuracy_games?Math.round(10*accuracySum/g.accuracy_games)/10:null};
     });
-    return {coverage,top};
+    return {coverage,top,eco_evidence:{...this.evidence}};
   }
 }

@@ -15,7 +15,7 @@
 import { Chess } from 'chess.js';
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { config } from '../config.js';
+const PROJECT_ROOT = resolve(import.meta.dirname, '..', '..', '..');
 
 export interface OpeningEntry { eco: string; name: string }
 
@@ -171,7 +171,7 @@ function buildMap(): Map<string, OpeningRecord> {
  *  changes. */
 function loadExtraOpenings(map: Map<string, OpeningRecord>): void {
   try {
-    const path = resolve(config.projectRoot, 'server', 'data', 'openings', 'extra.json');
+    const path = resolve(PROJECT_ROOT, 'server', 'data', 'openings', 'extra.json');
     if (!existsSync(path)) return;
     const data = JSON.parse(readFileSync(path, 'utf8')) as { line: string; eco: string; name: string }[];
     for (const e of data) {

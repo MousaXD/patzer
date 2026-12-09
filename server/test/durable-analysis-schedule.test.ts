@@ -4,7 +4,7 @@ import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import Database from 'better-sqlite3';
 import {claimDurableAnalysis} from '../src/chess/durableAnalysisJobs.js';
-import {claimAutoAnalysis,completeAutoAnalysis} from '../src/chess/autoAnalysisJobs.js';
+import {claimAutoAnalysis,completeAutoAnalysis,failAutoAnalysis} from '../src/chess/autoAnalysisJobs.js';
 import {enqueueFinishedAnalysis,completeFinishedAnalysis} from '../src/chess/finishedAnalysisJobs.js';
 import {deferDurableAnalysis} from '../src/chess/durableAnalysisSchedule.js';
 import {fixtureAnalysis} from './fixtures/admittedAnalysis.js';
@@ -31,6 +31,39 @@ function pair(id:number){
   }).immediate();
 }
 describe('unified durable analysis selection',()=>{
+  it('PF-01: newest three failures never starve two older games; failures back off and retry without fake completion',()=>{
+    for(let id=201;id<=205;id++)imported(id,1);
+    const failures=[203,204,205];
+    // Execute the actual production claim/complete/fail transactions from
+    // two connections, not a replacement scheduling algorithm.
+    const seen:number[]=[];
+    for(let n=0;n<5;n++){
+      const claim=claimDurableAnalysis(n%2?other:db,t+n)!;
+      expect(claim.kind).toBe('auto');
+      if(claim.kind!=='auto')throw Error('fixture');
+      seen.push(claim.job.id);
+      if(failures.includes(claim.job.id))expect(failAutoAnalysis(db,claim.job,t+n)).toBe(true);
+      else expect(completeAutoAnalysis(db,claim.job,fixtureAnalysis(pgn),t+n)).toBe(true);
+    }
+    expect(seen).toEqual([201,202,203,204,205]);
+    expect(claimDurableAnalysis(other,t+6)).toBeNull();
+    expect(db.prepare('SELECT game_id FROM analyses ORDER BY game_id').all()).toEqual([{game_id:201},{game_id:202}]);
+    const second=t+60005;
+    for(const id of failures){
+      const claim=claimDurableAnalysis(other,second)!;
+      expect(claim.kind).toBe('auto');
+      if(claim.kind!=='auto')throw Error('fixture');
+      expect(claim.job.id).toBe(id);expect(claim.job.failures).toBe(1);
+      expect(failAutoAnalysis(db,claim.job,second)).toBe(true);
+    }
+    expect(claimDurableAnalysis(db,second+119999)).toBeNull();
+    const third=claimDurableAnalysis(other,second+120000)!;
+    expect(third.kind).toBe('auto');
+    if(third.kind!=='auto')throw Error('fixture');
+    expect(third.job.id).toBe(203);expect(third.job.failures).toBe(2);
+    expect(completeAutoAnalysis(other,third.job,fixtureAnalysis(pgn),second+120001)).toBe(true);
+    expect(db.prepare('SELECT game_id FROM analyses ORDER BY game_id').all()).toEqual([{game_id:201},{game_id:202},{game_id:203}]);
+  });
   it('holds precedence for an older pair while allowing unrelated work, even as later single-owner jobs arrive',()=>{
     imported(1,1);pair(2);
     const first=claimDurableAnalysis(db,t)!;

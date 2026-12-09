@@ -16,6 +16,7 @@ import { clearOpeningPending, openingRecoveryScope, openingRecoveryStoragePrefix
   type OpeningMissBody, type OpeningReviewBody, type OpeningPending, type OpeningRecoveryScope } from '../lib/openingSaveRecovery';
 import { openingReceiptHash,openingReceiptMatches,validOpeningReceipt,type OpeningCommittedReceipt } from '../lib/openingReceiptReconcile';
 import { invalidateLearningProjections } from '../lib/learningQueries';
+import {usePracticeStudyDay} from '../lib/usePracticeStudyDay';
 import { useAuth } from '../state/auth';
 import { soundForMove, inferMoveFlagsFromSan } from '../lib/sounds';
 import {
@@ -127,6 +128,7 @@ function OpeningTrainerSession({ repertoirePrefix,repertoireScope='', onClearRep
   const [recoveryGeneration,setRecoveryGeneration]=useState(0);
   const [recoveredAck,setRecoveredAck]=useState(false);
   const [mode, setMode] = useState<Mode>({ kind: 'pick' });
+  const pickerDay=usePracticeStudyDay(mode.kind==='pick');
   // Read only on mounting a new account or after an explicit resolution; a
   // live request is not treated as recovered while the drill/review is active.
   const recovered=useMemo(()=>restoreOpeningPending(recoveryScope),[recoveryKey,recoveryGeneration,mode.kind]);
@@ -143,7 +145,7 @@ function OpeningTrainerSession({ repertoirePrefix,repertoireScope='', onClearRep
     window.addEventListener('focus',focused);
     return ()=>{window.removeEventListener('storage',changed);window.removeEventListener('focus',focused);};
   },[recoveryKey]);
-  const { data: info, isLoading, isError, refetch } = useQuery({ queryKey: trainerQueryKey(user?.id,undefined,user?.created_at,sessionEpoch), queryFn: () => fetchTrainer(user?.id,undefined,user?.created_at) });
+  const { data: info, isLoading, isError, refetch } = useQuery({ queryKey: trainerQueryKey(user?.id,pickerDay,user?.created_at,sessionEpoch), queryFn: () => fetchTrainer(user?.id,pickerDay,user?.created_at) });
 
   useEffect(() => {
     if (!startLine || !info) return;
@@ -598,6 +600,9 @@ function Drill({ line, phase: startPhase, due, onRestart, onExit, onReview, onBr
 }) {
   const { t } = useTranslation();
   const { user,sessionEpoch } = useAuth();
+  // Once a line is started, crossing midnight must not silently change the
+  // original study day of its first missed-move command.
+  const [runStudyDay]=useState(localDay);
   const qc = useQueryClient();
   const lineName = useLineName();
   const [phase, setPhase] = useState<Phase>(startPhase);
@@ -687,7 +692,7 @@ function Drill({ line, phase: startPhase, due, onRestart, onExit, onReview, onBr
   function miss(at: number) {
     if (savesRef.current.has(at) || owner === undefined || !current()) return;
     void persistMiss(at,{body:{moves:line.moves.slice(0,at+1),color:line.color,line_name:line.name,
-      today:localDay(),operation_id:operationId(),owner_id:owner},status:'pending'});
+      today:runStudyDay,operation_id:operationId(),owner_id:owner},status:'pending'});
   }
 
   function retryMisses() {
