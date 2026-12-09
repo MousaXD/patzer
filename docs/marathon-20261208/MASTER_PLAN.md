@@ -89,3 +89,8 @@ Application `8a9a72a907159e2c915000afb8d066f1a2b60be2`, atop published Phase 1o 
 ## Phase 1q integrated continuation (not phase acceptance)
 
 Application `6918ba42112ba6f35acb7ee90962b09e29c50381` advances PZ-028 after published Phase 1p. Keep all original criteria. Next connected priorities: PZ-029 exact-FEN initial/branch-origin evaluation and navigation/export checks; PZ-031 deterministic coaching and no automatic external inference, PZ-030 nullable actor, PZ-025/027/032/034 exact measured scopes, Training and MCP parity, accessible UX and bounded load/recovery. Previously blocked native lifecycle operation remains blocked; unknown reservations stay charged. Host disk pressure precludes 10k or heavy runtime image work. No deployment, main merge, paid inference or independently verified acceptance claims; normal authorized checkpoint pushes only.
+
+
+## Phase 1r — saved-evidence coaching and review navigation
+
+Frozen coaching/navigation milestone follows Phase 1q. Continue on integrated branch with Training event/receipt retention, fixed-window progress and lifetime Insights semantics; no criterion relaxation. Keep native containment limits, provider fairness, scale, runtime compatibility, MCP and independent acceptance in scope. No main merge or deployment.

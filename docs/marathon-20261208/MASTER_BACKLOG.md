@@ -159,3 +159,8 @@ Partial PZ-004/027/032/034/035/048/049/054 advancement: byte-exact import enrich
 ## Phase 1q checkpoint (original acceptance rows unchanged)
 
 PZ-028 partial advancement: note-specific CAS/revision/floor, two-session conflicts, idempotent retry, draft/source/account fencing, localized explicit recovery UI and legacy migration. Targeted 189/189 on exact final candidate; final frozen evidence in REGRESSION_MATRIX. Preserve 17 IMPLEMENTED / 13 IN PROGRESS / 33 OPEN / 0 independently VERIFIED and all original audit rows; local implementation and test passes are not independent acceptance. Remaining Review navigation/export, actor coverage, deterministic coaching, lifetime Insights and training/MCP/UX/scale/runtime gates, plus previous unresolved native containment and independent verification, remain in scope.
+
+
+## Phase 1r — saved-evidence coaching and review navigation
+
+Partial PZ-029/030/031/037/042 progress: saved evidence coach and local report, starting-position score/timeline navigation, actual mover and nullable identity, exact saved practice source. Still open: live Play external inference policy, all-consumer account-switch coverage, independent classifier calibration, full neutral report and broader practice quality/retention. Original 63 rows unchanged (17 IMPLEMENTED / 13 IN PROGRESS / 33 OPEN / 0 independently VERIFIED).

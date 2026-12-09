@@ -281,3 +281,20 @@ Exact application `6918ba42112ba6f35acb7ee90962b09e29c50381`; evidence `/tmp/pat
 | Authenticated Chromium | PASS previous keyboard/ARIA and both-color promotion contracts plus actual two-session private note conflict, preserved draft, blocked navigation, explicit choices, source unchanged, restored editor focus |
 
 All five final frozen gates exit zero. Earlier focused/preflight gates also exit zero. Original eight audit files and 63 rows byte-identical. No independent acceptance; prior operational/historical/scale diagnostics not rerun at this exact revision. No production data, deployment or heavy 10k workload.
+
+
+## Phase 1r — saved-evidence coaching and review navigation
+
+Application `1bb5d95b8b59315d6a2754b82c2e1ab8760843b7`; parent `83f3480df6b6638c8c19d0b8eb037a70f6a8b538`. Evidence `/tmp/patzer-phase1r.BMVgLL/`: application.sha, candidate.patch, validate.sh, gates.tsv, resources.log and per-gate logs. | Gate | Observed |
+|---|---|
+| Initial focused | FAIL 176/177; wrong mating-reply witness index |
+| Initial typecheck | FAIL test fixture duplicate spread typing |
+| Corrected focused | PASS 204/204, 11 files, 10.53s |
+| Corrected typecheck | PASS |
+| Build | PASS existing bundle-size warning |
+| Actual authenticated Chromium | PASS prior probe plus source-bound initial score, keyboard endpoints, legal mate reply, local persisted report; synthetic scored fixture |
+| Full | PASS 1806/1806, 180 files, 159.83s |
+| Migration/backup/rollback | PASS |
+| Historical d8/d12 | PASS execution and canonical aggregate assertions; 13/21 and 16/21 proposed label agreement, not independent accuracy certification |
+
+All final gates above passed. Shared-budget, provider recovery, timezone and heavy-scale diagnostics not rerun on this exact revision. Earlier retained evidence remains distinct. No independent certification. No production data/deployment.
