@@ -43,13 +43,34 @@ const game=library.games[0],id=game.id;
 const detail=await call('/api/games/'+id);assert.equal(detail.status,200);
 assert.equal(detail.value.game.user_color,null);
 assert.equal(detail.value.game.result,null);
-const neutralReport=await call('/api/games/'+id+'/review','POST');
-assert.equal(neutralReport.status,409);assert.equal(neutralReport.value.error,'player_color_unknown');
+const missingAnalysis=await call('/api/games/'+id+'/review','POST');
+assert.equal(missingAnalysis.status,409);assert.equal(missingAnalysis.value.error,'analysis_required');
+const neutralAnalysis=await call('/api/analyze','POST',{game_id:id,depth:8,force:false});
+assert.equal(neutralAnalysis.status,200);
+assert.equal(neutralAnalysis.value.analysis.engine_provenance.actual_backend,'local');
+const neutralModel=await call('/api/games/'+id+'/review?mode=model','POST');
+assert.equal(neutralModel.status,409);assert.equal(neutralModel.value.error,'player_color_unknown');
+const neutralReport=await call('/api/games/'+id+'/review?mode=local','POST');
+assert.equal(neutralReport.status,200);assert.match(neutralReport.value,/event: done/);
+assert(!neutralReport.value.includes('event: error'));
+const neutralSaved=await call('/api/games/'+id+'/review');
+assert.equal(neutralSaved.status,200);
+assert.equal(neutralSaved.value.review.perspective,'neutral');
+assert.equal(neutralSaved.value.review.generation_mode,'local');
+assert(neutralSaved.value.review.source_integrity);
+assert(neutralSaved.value.review.key_moments.every(m=>m.by_user===null));
+assert.deepEqual(neutralSaved.value.review.phases,{opening:null,middlegame:null,endgame:null});
+assert.match(neutralSaved.value.review.summary,/White:/);assert.match(neutralSaved.value.review.summary,/Black:/);
+const neutralDetail=await call('/api/games/'+id);
+assert.equal(neutralDetail.value.game.user_color,null);
+assert.equal(neutralDetail.value.game.result,null);
 const db=new Database(process.env.DB_PATH);
 try{
   // Synthetic known-color case only: current PGN import intentionally leaves
   // identity/result unknown. Explicit fixture metadata is not a product UI.
   assert.equal(db.prepare("UPDATE games SET user_color='white',result='loss' WHERE id=? AND user_id=? AND source='imported'").run(id,me.id).changes,1);
+  const previousNeutral=await call('/api/games/'+id+'/review');
+  assert.equal(previousNeutral.status,200);assert.equal(previousNeutral.value.review,null);
   const analysis=await call('/api/analyze','POST',{game_id:id,depth:8,force:false});
   if(analysis.status!==200){console.log(JSON.stringify({stage:'analysis',status:analysis.status,code:analysis.value?.error}));throw Error('actual analysis failed');}
   const a=analysis.value.analysis;
@@ -95,5 +116,5 @@ try{
   assert.equal(db.prepare('SELECT count(*) n FROM personal_practice_events WHERE user_id=? AND game_id=?').get(me.id,id).n,1);
   const insights=await call('/api/insights');assert.equal(insights.status,200);assert.equal(insights.value.games_analyzed,1);
   assert.equal(db.pragma('integrity_check',{simple:true}),'ok');
-  console.log(JSON.stringify({status:'PASS',scope:'offline REST with synthetic owner metadata, not full browser/independent certification',neutralImport:true,duplicateImport:true,actualAnalysis:true,modelUnavailable:true,deterministicExplain:true,localReport:true,canonicalPractice:true,exactReceiptReplay:true,insightsAnalyzed:1,analysisMs:analysis.ms,reportMs:report.ms,explainMs:explain.ms,dbIntegrity:true}));
+  console.log(JSON.stringify({status:'PASS',scope:'offline REST with synthetic owner metadata, not full browser/independent certification',neutralImport:true,neutralLocalReport:true,neutralModelDenied:true,neutralReportInvalidated:true,duplicateImport:true,actualAnalysis:true,modelUnavailable:true,deterministicExplain:true,localReport:true,canonicalPractice:true,exactReceiptReplay:true,insightsAnalyzed:1,analysisMs:analysis.ms,reportMs:report.ms,explainMs:explain.ms,dbIntegrity:true}));
 }finally{db.close();}

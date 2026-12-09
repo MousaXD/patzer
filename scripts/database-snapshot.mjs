@@ -25,7 +25,7 @@ function verify(db) {
   for (const table of ['users','profiles','games','analyses','sessions']) {
     if (!tableExists(db, table)) throw Error('not_patzer_database');
   }
-  if (db.pragma('quick_check', { simple: true }) !== 'ok') throw Error('integrity_check_failed');
+  if (db.pragma('integrity_check', { simple: true }) !== 'ok') throw Error('integrity_check_failed');
   // Fail rather than silently repair legacy orphaned records. No values are
   // returned to the operator log, including rows containing private data.
   if (db.prepare('SELECT 1 FROM pragma_foreign_key_check LIMIT 1').get()) throw Error('foreign_key_check_failed');

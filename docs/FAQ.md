@@ -115,7 +115,8 @@ Setup, with Authentik step by step: [docs/OIDC.md](OIDC.md).
 
 The SQLite database lives in the mounted `/app/data` volume (default
 `chess.db`). From a matching checkout with the production dependencies installed,
-use SQLite's online backup API rather than copying a live WAL database:
+or from the running container (working directory `/app`), use the included
+SQLite online backup command rather than copying a live WAL database:
 
 ```sh
 node scripts/database-snapshot.mjs backup --source=/absolute/data/chess.db --destination=/absolute/backups/new.db

@@ -11,6 +11,7 @@ import { createServer } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
 import { randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
+import {databaseSnapshot} from './database-snapshot.mjs';
 
 const root=resolve(import.meta.dirname,'..');
 const scratch=mkdtempSync(join(tmpdir(),'patzer-compiled-smoke-'));
@@ -53,6 +54,7 @@ try{
     await delay(100);
   }
   assert(ready,'compiled server did not become ready');
+  assert.equal((await (await request('/api/health')).json()).schema_revision,1);
   const html=await request('/');assert.equal(html.status,200);assert.match(await html.text(),/<html/i);
   const meta=await request('/api/meta');assert.equal(meta.status,200);assert.notEqual((await meta.json()).version,'unknown');
   const json={'Content-Type':'application/json','X-Requested-With':'patzer'};
@@ -86,6 +88,21 @@ try{
   assert.equal(unknown.status,403);await unknown.text();
   const fallbackPage=await request('/'+fallback);
   assert.equal(fallbackPage.status,200);await fallbackPage.text();
+  const backupPath=join(scratch,'backup.db'),restorePath=join(scratch,'restored.db');
+  assert.equal((await databaseSnapshot('backup',dbPath,backupPath)).verified,true);
+  const snapshot=await databaseSnapshot('restore',backupPath,restorePath);
+  assert.equal(snapshot.verified,true);assert(snapshot.revoked_sessions>=1);
+  const restored=new Database(restorePath,{readonly:true});
+  try{
+    assert.equal(restored.prepare('SELECT count(*) AS n FROM users').get().n,1);
+    assert.equal(restored.prepare('SELECT username FROM users').get().username,username);
+    assert.equal(restored.prepare('SELECT count(*) AS n FROM sessions').get().n,0);
+    assert.equal(restored.prepare('SELECT MAX(revision) AS revision FROM patzer_schema_migrations').get().revision,1);
+    assert.deepEqual(restored.pragma('foreign_key_check'),[]);
+    assert.equal(restored.pragma('integrity_check',{simple:true}),'ok');
+  }finally{restored.close();}
+  const sourceSession=await request('/api/auth/me',{headers:{Cookie:cookie}});
+  assert.equal((await sourceSession.json()).user.username,username);
   const logout=await request('/api/auth/logout',{method:'POST',headers:{...json,Cookie:cookie}});
   assert.equal(logout.status,200);
   const loggedOut=await request('/api/auth/me',{headers:{Cookie:cookie}});
@@ -94,7 +111,7 @@ try{
   assert.equal(db.pragma('integrity_check',{simple:true}),'ok');
   assert.equal(db.pragma('journal_mode',{simple:true}),'wal');
   const sqlite=db.prepare('SELECT sqlite_version() AS v').get().v;
-  await db.backup(join(scratch,'backup.db'));db.close();db=undefined;
+  db.close();db=undefined;
   const backup=new Database(join(scratch,'backup.db'),{readonly:true});
   try{
     assert.equal(backup.pragma('integrity_check',{simple:true}),'ok');
@@ -110,7 +127,7 @@ try{
     assert(value&&!output.includes(value),'private synthetic value appeared in application logs');
   }
   console.log(JSON.stringify({status:'PASS',node:process.version,abi:process.versions.modules,sqlite,compiledBoot:true,
-    productionMode:true,login:true,logout:true,csrf:true,cors:true,secureCookieAttributes:true,walBackup:true,
+    productionMode:true,login:true,logout:true,csrf:true,cors:true,secureCookieAttributes:true,walBackup:true,stagedRestore:true,restoredSessionsRevoked:true,
     applicationLogPrivacy:true,capturedBytes:Buffer.byteLength(output),syntheticValuesChecked:8+cookieValues.length,
     scope:'single loopback compiled process; no real TLS proxy, external provider, Docker or drain certification'}));
 }finally{

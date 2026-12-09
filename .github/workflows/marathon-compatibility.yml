@@ -12,6 +12,8 @@ on:
       - 'scripts/marathon-compiled-runtime.mjs'
       - 'scripts/recalculate-accuracy.mjs'
       - 'scripts/rehearse-review-migration.mjs'
+      - 'scripts/database-snapshot.mjs'
+      - 'scripts/database-snapshot.test.mjs'
       - 'Dockerfile'
       - '.dockerignore'
       - 'docker-compose*.yml'
@@ -86,7 +88,9 @@ jobs:
           } finally {rmSync(dir,{recursive:true,force:true});}
           JS
       - name: Synthetic migration and rollback
-        run: node scripts/test-review-migration.mjs
+        run: |
+          node scripts/test-review-migration.mjs
+          node --test scripts/database-snapshot.test.mjs
       - name: Compiled server boot and application privacy
         run: node scripts/marathon-compiled-runtime.mjs
 

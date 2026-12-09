@@ -52,6 +52,8 @@ COPY --from=prod-deps /app/node_modules ./node_modules
 # Copy built artifacts from builder
 COPY --from=builder /app/server/dist ./server/dist
 COPY --from=builder /app/web/dist ./web/dist
+# Operator-invoked snapshots use the same native SQLite ABI as this image.
+COPY scripts/database-snapshot.mjs ./scripts/database-snapshot.mjs
 
 # CHANGELOG is read at runtime by /api/meta/changelog
 COPY CHANGELOG.md ./CHANGELOG.md

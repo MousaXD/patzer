@@ -25,6 +25,8 @@ for(let i=0;i<60;i++){
   await delay(500);
 }
 assert(ready,'image did not become ready');
+const health=await request('/api/health');
+assert.equal(health.status,200);assert.equal((await health.json()).schema_revision,1);
 const entry=await request('/');assert.equal(entry.status,200);assert(/<html/i.test(await entry.text()));
 const meta=await request('/api/meta');assert.equal(meta.status,200);assert.notEqual((await meta.json()).version,'unknown');
 const setup=await request('/api/setup/status');assert.equal(setup.status,200);
@@ -66,6 +68,31 @@ try{
   sqlite=db.prepare('SELECT sqlite_version() AS v').get().v;
 }finally{db.close();}
 if(phase==='reused'){
+  // Exercise the packaged operator command while the fixture server is still
+  // serving its WAL database. Never replace the live database with a restore.
+  const {databaseSnapshot}=await import('/app/scripts/database-snapshot.mjs');
+  const backupPath='/app/data/.docker-fixture-backup.db';
+  const restorePath='/app/data/.docker-fixture-restored.db';
+  try{
+    assert.equal((await databaseSnapshot('backup',process.env.DB_PATH,backupPath)).verified,true);
+    const restored=await databaseSnapshot('restore',backupPath,restorePath);
+    assert.equal(restored.verified,true);assert.equal(restored.revoked_sessions,1);
+    const snapshot=new Database(restorePath,{readonly:true});
+    try{
+      assert.equal(snapshot.prepare('SELECT username FROM users WHERE id=?').get(fixture.id).username,fixture.username);
+      assert.equal(snapshot.prepare('SELECT COUNT(*) n FROM sessions').get().n,0);
+      assert.equal(snapshot.prepare('SELECT MAX(revision) revision FROM patzer_schema_migrations').get().revision,1);
+      assert.deepEqual(snapshot.pragma('foreign_key_check'),[]);
+      assert.equal(snapshot.pragma('integrity_check',{simple:true}),'ok');
+    }finally{snapshot.close();}
+    const stillSignedIn=await request('/api/auth/me',{headers:{Cookie:fixture.cookie}});
+    assert.equal((await stillSignedIn.json()).user.id,fixture.id);
+    console.log('PASS packaged online backup and staged restore; source session retained, restored session revoked');
+  }finally{
+    for(const path of [backupPath,restorePath]){
+      try{unlinkSync(path);}catch(e){if(e.code!=='ENOENT')throw e;}
+    }
+  }
   const logout=await request('/api/auth/logout',{method:'POST',headers:{...headers,Cookie:fixture.cookie}});
   assert.equal(logout.status,200);
   const me=await request('/api/auth/me',{headers:{Cookie:fixture.cookie}});
