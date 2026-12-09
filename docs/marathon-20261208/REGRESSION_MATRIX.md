@@ -322,3 +322,28 @@ Application `0db0afd82f69ff5049c3ed4975200e9d5c8cc9b7`; parent `89ee403276a38752
 | UTC timestamp Los Angeles | PASS selected test; 6 unrelated tests skipped by filter |
 
 All final frozen gates pass. Cold signed/legacy/rotated Insights times: 29/484/7ms at 30 games and 87/3226/2927ms at 300 games; library-first order distinct. No SLA claim. Phase 1r historical diagnostics retained separately (not rerun for 1s). No heavy 10k real-analysis run, production data, live upstream, model inference, independent verification, main merge or deployment. Previous native safety-blocked operation not attempted. Original acceptance ledger and audits byte-identical.
+
+
+## Phase 1t — daily assignment, alternative evidence and learning aggregates
+
+Application `369b3795ce1cf6c048d719b2fc3bb6fc3fbae4bf`, parent published `7d858eb04075079d46a7a2dd0ed85cdfe624248d`; 26 files, 646 insertions / 119 deletions. Evidence `/tmp/patzer-phase1t.r9ATpL/`; candidate SHA256 `f80093d645b51ded2659880f32553fdf7ed352e646128189dd80e91052508e0f`; application.sha, candidate.patch, run-gate.sh, final-regression.sh, gates.tsv, resource observations and logs.
+
+| Gate | Observed |
+|---|---|
+| Initial focused | FAIL 62/63 (Home URL assertion); corrected 63/63 |
+| Alternative typecheck | FAIL test response unknown; corrected PASS |
+| Alternative focused | FAIL 43/44 (fixture order); corrected 44/44 |
+| MCP Hono and mock | PASS 12/12 and 19/19 preflight; expanded mock 20/20 |
+| Initial full on b26a143 | FAIL 1817/1818, real pinned-engine Boolean verdict; retained log |
+| Corrected focused | PASS 50/50, preserves original real-engine test |
+| Frozen full | PASS 1818/1818, 183 files, 162.70s |
+| Frozen TypeScript/build | PASS; existing bundle warning |
+| Frozen migration | PASS legacy rated history preserved, calendar restart, prior backup/rollback controls |
+| Frozen Chromium | PASS real daily hint, separate rated/daily writes and pinned Asia/Dubai; earlier accessibility probes retained |
+| Frozen MCP mock | PASS 20/20 |
+| Frozen Insights 30/300 | PASS nine oracle/owner scenarios each and corruption controls |
+| Frozen daily Dubai/Los Angeles | PASS 3/3 each, including explicit DST cutoff tests |
+
+All ten final serial gates passed. Other operational/historical gates retain Phase 1r/1s evidence, not new standalone reruns. Cold signed/legacy/rotated Insights: 27/306/8ms (30), 84/2159/1523ms (300); legacy-library-first 7/1520ms. Baseline legacy 484/3226ms; preliminary 292/1889ms; final 37%/33% lower than baseline, timings variable, not SLA. Peak RSS 128068/154076 KiB. Host 97% disk, 14 GiB available, swap 2.7 GiB.
+
+Partial PZ-024/034/037/038/039/040/041/042/043/046/055 advancement; no independent acceptance. Fixed first study timezone across travel; no calendar settings change yet; previous-day assignment grace; stale catalog rejected; no comprehensive recall schedule or all-consumer day/actor fences. Receipt proof depends on installation key and is not proof of unaided recall or minimax equivalence. MCP cap refuses larger histories (2,000 games, 300 analyses, 32 MiB evidence, 5,000 rows per checked table, 64 KiB result), no cloud, full cohort/plan/blind prompt parity or complete transport verification. All earlier native containment, fairness, independent classifier/UX/scale and runtime blockers retained; no previously blocked native operation, main merge, deployment, production data, live upstream or prohibited heavy 10k workload.

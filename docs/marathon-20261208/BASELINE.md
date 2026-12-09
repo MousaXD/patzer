@@ -363,3 +363,26 @@ Application `1bb5d95b8b59315d6a2754b82c2e1ab8760843b7`; parent `83f3480df6b6638c
 Application `0db0afd82f69ff5049c3ed4975200e9d5c8cc9b7`; parent `89ee403276a3875201b945558f8d81b890753c0e`. 19 files, 300 insertions / 55 deletions. Candidate patch SHA256 `dc931671a9f5cc7fc89bf898205b76285da2b81aade97357ca1fe774ba1260b7`. Evidence `/tmp/patzer-phase1s.fng66e/`, including initial/preflight/final patches, validate scripts, application.sha, final-regression.sh, gates.tsv, resource samples and per-gate logs. Final focused 101/101, 9 files, 8.47s; full 1811/1811, 181 files, 161.73s. Actual Chromium completes a personal puzzle, receives an operation-bound canonical-line receipt, retains the event and presents deterministic post-solve coaching. Migration/rollback/restart rehearsal preserves old queue rows and does not invent historical events. Node 22.23.2, 97% disk use, 14 GiB free; ~7.2–7.4 GiB available memory, ~2.8 GiB swap. No heavy 10k real-analysis benchmark; existing lightweight synthetic SQLite regression fixtures retained.
 
 Final serial diagnostics: all nine oracle/owner scenarios and corruption controls at 30 and 300 games × 40 plies passed; peak RSS 133240/160956 KiB, signed cold 29/87ms, legacy cold 484/3226ms, rotated cold 7/2927ms (library-first order distinct). Shared engine attached RSS 313884/251080 KiB, no enforced RSS cap. Six actual fixture cross-process import recovery gates passed; selected UTC normalization passed under Dubai and Los Angeles.
+
+
+## Phase 1t — daily assignment, alternative evidence and learning aggregates
+
+Application `369b3795ce1cf6c048d719b2fc3bb6fc3fbae4bf`, parent published `7d858eb04075079d46a7a2dd0ed85cdfe624248d`; 26 files, 646 insertions / 119 deletions. Evidence `/tmp/patzer-phase1t.r9ATpL/`; candidate SHA256 `f80093d645b51ded2659880f32553fdf7ed352e646128189dd80e91052508e0f`; application.sha, candidate.patch, run-gate.sh, final-regression.sh, gates.tsv, resource observations and logs.
+
+| Gate | Observed |
+|---|---|
+| Initial focused | FAIL 62/63 (Home URL assertion); corrected 63/63 |
+| Alternative typecheck | FAIL test response unknown; corrected PASS |
+| Alternative focused | FAIL 43/44 (fixture order); corrected 44/44 |
+| MCP Hono and mock | PASS 12/12 and 19/19 preflight; expanded mock 20/20 |
+| Initial full on b26a143 | FAIL 1817/1818, real pinned-engine Boolean verdict; retained log |
+| Corrected focused | PASS 50/50, preserves original real-engine test |
+| Frozen full | PASS 1818/1818, 183 files, 162.70s |
+| Frozen TypeScript/build | PASS; existing bundle warning |
+| Frozen migration | PASS legacy rated history preserved, calendar restart, prior backup/rollback controls |
+| Frozen Chromium | PASS real daily hint, separate rated/daily writes and pinned Asia/Dubai; earlier accessibility probes retained |
+| Frozen MCP mock | PASS 20/20 |
+| Frozen Insights 30/300 | PASS nine oracle/owner scenarios each and corruption controls |
+| Frozen daily Dubai/Los Angeles | PASS 3/3 each, including explicit DST cutoff tests |
+
+All ten final serial gates passed. Other operational/historical gates retain Phase 1r/1s evidence, not new standalone reruns. Cold signed/legacy/rotated Insights: 27/306/8ms (30), 84/2159/1523ms (300); legacy-library-first 7/1520ms. Baseline legacy 484/3226ms; preliminary 292/1889ms; final 37%/33% lower than baseline, timings variable, not SLA. Peak RSS 128068/154076 KiB. Host 97% disk, 14 GiB available, swap 2.7 GiB.
