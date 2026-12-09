@@ -64,7 +64,7 @@ beforeEach(() => {
   });
 });
 
-afterEach(() => { cleanup(); sessionStorage.clear(); vi.resetAllMocks(); });
+afterEach(() => { cleanup(); sessionStorage.clear(); localStorage.clear(); vi.resetAllMocks(); });
 
 describe('personal puzzle attempt persistence', () => {
   it('sends a keyboard-entered legal SAN as the same canonical practice line as dragging',async()=>{
@@ -116,6 +116,32 @@ describe('personal puzzle attempt persistence', () => {
     expect(sessionStorage.length).toBe(0);
     expect(mocks.post).toHaveBeenCalledTimes(2);
     void pending; // retained request deliberately never completes
+  });
+
+  it('restores the exact dispatched personal attempt after a tab is closed, preserving the original study day',async()=>{
+    mocks.post.mockImplementationOnce(()=>new Promise(()=>{}))
+      .mockImplementationOnce((_url,body)=>Promise.resolve({counted:true,done:true,due_on:null,
+        operation_id:body.operation_id,verification:'canonical_line'}));
+    mount();
+    expect(localStorage.length).toBe(0); // an offer is not a dispatched save
+    fireEvent.click(await screen.findByRole('button',{name:'Play e4'}));
+    await waitFor(()=>expect(mocks.post).toHaveBeenCalledTimes(1));
+    const sent=mocks.post.mock.calls[0];
+    expect(localStorage.length).toBe(1);
+    expect(localStorage.getItem(localStorage.key(0)!)).not.toContain(puzzle.fen);
+    cleanup();
+    sessionStorage.clear(); // a newly opened tab cannot read its predecessor's sessionStorage
+    mocks.day='2026-12-09';
+    mount();
+    expect(await screen.findByRole('region',{name:'Previous personal practice save'})).toBeTruthy();
+    expect(screen.getByText(/Original study day:/)).toBeTruthy();
+    expect(mocks.post).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole('button',{name:'Retry previous save'}));
+    await waitFor(()=>expect(mocks.post).toHaveBeenCalledTimes(2));
+    expect(mocks.post.mock.calls[1]).toEqual(sent);
+    expect(await screen.findByText(/Previous practice save confirmed/)).toBeTruthy();
+    expect(localStorage.length).toBe(0);
+    expect(screen.queryByText('train.mine.learned')).toBeNull();
   });
 
   it('preserves original signed target, evidence, operation and day even when current selection differs',async()=>{
@@ -365,6 +391,8 @@ describe('personal puzzle attempt persistence', () => {
     mount();
     fireEvent.click(await screen.findByRole('button', { name: 'Play Nf3' }));
     await screen.findByRole('alert');
+    expect(sessionStorage.length).toBe(1); // signed receipt includes private board FEN
+    expect(localStorage.length).toBe(0); // never retain the signed board token across closed tabs
     expect(mocks.post.mock.calls[1]).toEqual(['/api/train/attempt', expect.objectContaining({
       solved: true, attempted_uci: 'g1f3',played_line:['g1f3'],alternative_receipt:'fixture-receipt',
     })]);

@@ -212,6 +212,10 @@ function currentAttemptCoverage(userId: number, today: string, dueOnly = false,
   let due = 0;
   let scheduled=0;
   for (const game of games.iterate(userId, ...dateArgs) as Iterable<PuzzleCandidate>) {
+    // A source-bound negative summary is sufficient to rule out current
+    // eligible attempts in this game. Positive or unavailable summaries
+    // still require replay and exact attempt identity checks below.
+    if (personalAnalysisSummary(game,db)?.hasPuzzle === false) continue;
     const moves = admittedMoves(game);
     if (!moves) continue;
     for (const row of attempts.iterate(userId, game.game_id, ...dateArgs) as Iterable<AttemptRow>) {

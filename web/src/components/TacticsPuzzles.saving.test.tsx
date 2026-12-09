@@ -65,7 +65,7 @@ beforeEach(() => {
     throw new Error(`Unexpected API GET: ${url}`);
   });
 });
-afterEach(() => { cleanup(); sessionStorage.clear(); vi.resetAllMocks(); });
+afterEach(() => { cleanup(); sessionStorage.clear(); localStorage.clear(); vi.resetAllMocks(); });
 
 describe('Lichess tactic puzzle attempt persistence', () => {
   it('offers manual same-tab reload recovery for the exact dispatched operation, never auto-submits or awards replay mastery', async () => {
@@ -92,6 +92,32 @@ describe('Lichess tactic puzzle attempt persistence', () => {
     expect(await screen.findByText(/Previous save confirmed/)).toBeTruthy();
     expect(screen.queryByText('-58')).toBeNull(); // old receipt is not new mastery
     expect(sessionStorage.length).toBe(0);
+  });
+
+  it('restores a daily command in a new tab with empty session storage and never rebases yesterday’s result', async()=>{
+    mocks.post.mockRejectedValueOnce(new Error('offline'))
+      .mockImplementationOnce((_url,body)=>Promise.resolve({rated:true,rating_before:1200,rating_after:1200,
+        operation_id:body.operation_id,verification:'self_reported',day:body.daily,daily_counted:false}));
+    mount(true);
+    expect(localStorage.length).toBe(0);
+    fireEvent.click(await screen.findByRole('button',{name:'train.puzzles.solution'}));
+    await screen.findByRole('alert');
+    const sent=mocks.post.mock.calls[0];
+    expect(sent[1]).toMatchObject({daily:'2026-11-12',owner_id:17});
+    expect(localStorage.length).toBe(1);
+    expect(localStorage.getItem(localStorage.key(0)!)).not.toContain(puzzle.fen);
+    cleanup();
+    sessionStorage.clear(); // simulate a closed tab, not just a same-tab reload
+    mocks.studyDay='2026-11-13';
+    mount(true);
+    expect(await screen.findByText(/Original study day:/)).toBeTruthy();
+    expect(mocks.post).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole('button',{name:'Retry previous save'}));
+    await waitFor(()=>expect(mocks.post).toHaveBeenCalledTimes(2));
+    expect(mocks.post.mock.calls[1]).toEqual(sent);
+    expect(await screen.findByText(/Previous save confirmed/)).toBeTruthy();
+    expect(localStorage.length).toBe(0);
+    expect(screen.queryByText('-58')).toBeNull();
   });
 
   it('blocks global navigation during a deliberate recovered retry, then releases it after the receipt', async () => {

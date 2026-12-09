@@ -24,6 +24,7 @@ import CoachPanel from '../components/CoachPanel';
 import { Tabs } from '../components/ui';
 import { operationId } from '../lib/operationId';
 import { invalidateLearningProjections } from '../lib/learningQueries';
+import { clearDispatchedAttempt, restoreDispatchedAttempts, retainDispatchedAttempt } from '../lib/dispatchedAttemptRecovery';
 
 
 interface Stats {
@@ -166,7 +167,7 @@ function FromYourGames({ onPuzzles }: { onPuzzles: () => void }) {
   );
 
   if (pendingRecovery && recoveryScope) return (
-    <PersonalPracticeRecovery key={recoveryKey} scope={recoveryScope} command={pendingRecovery}
+    <PersonalPracticeRecovery key={recoveryKey+':'+pendingRecovery.operation_id} scope={recoveryScope} command={pendingRecovery}
       onResolved={(confirmed) => {
         setRecoveredConfirmed(confirmed ? recoveryKey : null);
         setRecoveryRevision(n=>n+1);
@@ -273,10 +274,11 @@ interface AttemptPayload {
 }
 type AttemptSaveState = 'idle' | 'pending' | 'saved' | 'error' | 'stale';
 
-// One exact, actually dispatched command per tab/account incarnation, with no
-// private board position or server credential. The historical receipt is
+// One exact, actually dispatched command per operation/account incarnation,
+// with no private board position or server credential. The historical receipt is
 // idempotent by (owner, operation_id, request hash); never rebase to a newly
-// offered puzzle/day or turn the replay into a fresh mastery result.
+// offered puzzle/day or turn the replay into a fresh mastery result. Legacy
+// sessionStorage remains readable for in-flight retries from earlier clients.
 type PersonalRecoveryScope={owner:number;incarnation:string};
 const PERSONAL_PENDING='patzer.personal.pending.v1:';
 const personalRecoveryScope=(user:ReturnType<typeof useAuth.getState>['user']):PersonalRecoveryScope|null=>
@@ -319,7 +321,7 @@ function validPersonalCommand(value:unknown,scope:PersonalRecoveryScope):value i
   }
   return true;
 }
-function restorePersonalCommand(scope:PersonalRecoveryScope|null):AttemptPayload|null{
+function restorePersonalSessionCommand(scope:PersonalRecoveryScope|null):AttemptPayload|null{
   if(!scope)return null;
   try{
     const raw=sessionStorage.getItem(personalRecoverySlot(scope));
@@ -329,19 +331,30 @@ function restorePersonalCommand(scope:PersonalRecoveryScope|null):AttemptPayload
       validPersonalCommand(saved.command,scope)?saved.command:null;
   }catch{return null;}
 }
+const validDurablePersonalCommand=(value:unknown,scope:PersonalRecoveryScope):value is AttemptPayload=>
+  validPersonalCommand(value,scope)&&value.alternative_receipt===undefined;
+function restorePersonalCommand(scope:PersonalRecoveryScope|null):AttemptPayload|null{
+  // Per-operation durable keys never overwrite a different browser tab's
+  // first attempt. Recover one at a time; each resolution reveals the next.
+  return restoreDispatchedAttempts('personal',scope,validDurablePersonalCommand,8192)[0]??
+    restorePersonalSessionCommand(scope);
+}
 function retainPersonalCommand(scope:PersonalRecoveryScope|null,command:AttemptPayload):boolean{
   if(!scope||!validPersonalCommand(command,scope))return false;
   try{
     const raw=JSON.stringify({scope,command});
-    if(raw.length>8192)return false;
-    sessionStorage.setItem(personalRecoverySlot(scope),raw);
-    return true;
-  }catch{return false;}
+    if(raw.length<=8192)sessionStorage.setItem(personalRecoverySlot(scope),raw);
+  }catch{/* legacy tab-reload fallback is best-effort */}
+  // Signed alternative evidence is base64url JSON and embeds the actual
+  // private resulting FEN. Never copy that token into long-lived localStorage;
+  // the same-tab exact retry remains available through sessionStorage.
+  return retainDispatchedAttempt('personal',scope,command,validDurablePersonalCommand,8192);
 }
 function clearPersonalCommand(scope:PersonalRecoveryScope|null,command:AttemptPayload){
   if(!scope)return;
+  clearDispatchedAttempt('personal',scope,command);
   try{
-    if(JSON.stringify(restorePersonalCommand(scope))===JSON.stringify(command))
+    if(JSON.stringify(restorePersonalSessionCommand(scope))===JSON.stringify(command))
       sessionStorage.removeItem(personalRecoverySlot(scope));
   }catch{/* unavailable storage does not alter recorded history */}
 }
@@ -785,7 +798,7 @@ function OwnPuzzle({ puzzle, assignmentDay, onNext, onLeaveUnsaved }: { puzzle: 
             </div>
           )}
           {volatile && unsaved && <p role="status" className="mt-2 text-xs text-chesscom-500">
-            {t('train.mine.recoveryVolatile',{defaultValue:'Browser storage is unavailable. A reload may lose the exact retry for this attempt.'})}
+            {t('train.mine.recoveryVolatile',{defaultValue:'Closed-tab recovery is unavailable for this attempt. Keep this tab open to retry the exact command.'})}
           </p>}
           {saveState==='saved'&&receipt&&!receipt.counted&&<p role="status" className="mt-2 text-xs text-chesscom-500">{t('train.mine.practiceOnly',{defaultValue:'Practice recorded without additional queue or goal credit.'})}</p>}
           {saveState === 'error' && (

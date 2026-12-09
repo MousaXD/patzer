@@ -20,6 +20,7 @@ import { isRightMove, playerOf, positionAt, sanAt, type TacticsPuzzle } from '..
 import { localDay } from '../lib/openingTrainer';
 import { browserStudyTimezone } from '../lib/tactics';
 import { operationId } from '../lib/operationId';
+import { clearDispatchedAttempt, restoreDispatchedAttempts, retainDispatchedAttempt } from '../lib/dispatchedAttemptRecovery';
 import { invalidateLearningProjections } from '../lib/learningQueries';
 import { Chess } from 'chess.js';
 
@@ -49,8 +50,9 @@ interface AttemptBody { id: string; solved: boolean; daily?: string;owner_id:num
 
 // A reload loses the in-memory first attempt, not the server's idempotency
 // receipt. Retain only the command actually dispatched, never unsent moves or
-// a rating claim. sessionStorage is per tab; account creation is the owner
-// incarnation fence so a recycled user id cannot inherit an older attempt.
+// a rating claim. Scoped per-operation localStorage survives a closed tab;
+// legacy per-tab sessionStorage remains readable for older in-flight retries.
+// Account creation is the owner incarnation fence for recycled numeric IDs.
 type TacticsScope = { owner: number; incarnation: string };
 const TACTICS_PENDING = 'patzer.tactics.pending.v1:';
 const scopeOf = (user: ReturnType<typeof useAuth.getState>['user']): TacticsScope | null =>
@@ -80,7 +82,7 @@ function validPendingAttempt(value: unknown, scope: TacticsScope): value is Atte
   }
   return true;
 }
-function restorePendingAttempt(scope: TacticsScope | null): AttemptBody | null {
+function restoreSessionPendingAttempt(scope: TacticsScope | null): AttemptBody | null {
   if (!scope) return null;
   try {
     const raw = sessionStorage.getItem(pendingSlot(scope));
@@ -90,19 +92,25 @@ function restorePendingAttempt(scope: TacticsScope | null): AttemptBody | null {
       validPendingAttempt(saved.command,scope) ? saved.command : null;
   } catch { return null; }
 }
+function restorePendingAttempt(scope:TacticsScope|null):AttemptBody|null{
+  // Each recovered receipt is processed manually, one at a time, without
+  // overwriting another tab's independently dispatched operation.
+  return restoreDispatchedAttempts('tactics',scope,validPendingAttempt,2048)[0]??
+    restoreSessionPendingAttempt(scope);
+}
 function retainPendingAttempt(scope: TacticsScope | null, command: AttemptBody): boolean {
   if (!scope || !validPendingAttempt(command,scope)) return false;
   try {
     const raw = JSON.stringify({ scope, command });
-    if (raw.length > 2048) return false;
-    sessionStorage.setItem(pendingSlot(scope),raw);
-    return true;
-  } catch { return false; }
+    if (raw.length <= 2048) sessionStorage.setItem(pendingSlot(scope),raw);
+  } catch { /* legacy tab-reload fallback is best-effort */ }
+  return retainDispatchedAttempt('tactics',scope,command,validPendingAttempt,2048);
 }
 function clearPendingAttempt(scope: TacticsScope | null, command: AttemptBody) {
   if (!scope) return;
+  clearDispatchedAttempt('tactics',scope,command);
   try {
-    if (JSON.stringify(restorePendingAttempt(scope)) === JSON.stringify(command))
+    if (JSON.stringify(restoreSessionPendingAttempt(scope)) === JSON.stringify(command))
       sessionStorage.removeItem(pendingSlot(scope));
   } catch { /* storage may be unavailable; no server history is deleted */ }
 }
@@ -301,7 +309,7 @@ export default function TacticsPuzzles({ daily = false, onLeaveDaily }: { daily?
   const recovered = useMemo(() => restorePendingAttempt(recoveryScope),
     [recoveryKey,recoveryGeneration]);
   if (recovered && recoveryScope) return <PendingTacticRecovery
-    key={recoveryKey} scope={recoveryScope} command={recovered}
+    key={recoveryKey+':'+recovered.operation_id} scope={recoveryScope} command={recovered}
     onResolved={confirmed => {
       setConfirmedScope(confirmed ? recoveryKey : null);
       setRecoveryGeneration(n => n+1);
@@ -677,7 +685,7 @@ function Puzzle({ puzzle, stats, daily, recall,onNext,onReload, onLeaveUnsaved, 
             </div>
           )}
           {volatile && unsaved && <p role="status" className="mt-2 text-xs text-chesscom-500">
-            {t('train.puzzles.restoreVolatile',{defaultValue:'Browser storage is unavailable; the exact retry may be lost if this tab reloads.'})}
+            {t('train.puzzles.restoreVolatile',{defaultValue:'Closed-tab recovery is unavailable for this attempt. Keep this tab open to retry the exact command.'})}
           </p>}
           {saveState === 'error' && (
             <div role="alert" className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-md border border-move-mistake/40 bg-move-mistake/5 p-3 text-xs">

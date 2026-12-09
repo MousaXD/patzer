@@ -23,7 +23,8 @@ beforeAll(async()=>{
 afterAll(()=>{db?.close();rmSync(temp,{recursive:true,force:true});});
 
 describe('exact queue traversal and source-versioned summary reuse',()=>{
-  for(const size of [100,1000])it(`preserves review priority, exhaustion and fresh-source discovery across ${size} saved games and attempts`,async()=>{
+  const sizes=process.env.PATZER_TEST_TRAIN_SCALE_10K==='1'?[100,1000,10000]:[100,1000];
+  for(const size of sizes)it(`preserves review priority, exhaustion and fresh-source discovery across ${size} saved games and attempts`,async()=>{
     const owner=size, base=size*10;
     db.prepare("INSERT INTO users(id,username,password_hash,role) VALUES (?,?,'x','user')").run(owner,'learner-'+size);
     db.prepare('INSERT INTO profiles(user_id,display_name) VALUES (?,?)').run(owner,'Learner');
@@ -64,8 +65,13 @@ describe('exact queue traversal and source-versioned summary reuse',()=>{
     saveFixtureAnalysis(db,base+size,{scores:[600,0,0],best:{1:'Nf3'}});
     expect(await next(exhausted)).toMatchObject({due:3,puzzle:{game_id:base+size,review:false,line:['g1f3']}});
     expect(await next('&exclude_solved=0')).toMatchObject({due:3,puzzle:{game_id:base+size,review:false}});
+    // Stats also traverse historical attempts. The compact negative summary
+    // must not count stale attempts or suppress newly admitted evidence.
+    const stats=await router.request(`/stats?today=${today}`,{headers:{Cookie:cookie}});
+    expect(stats.status).toBe(200);
+    expect(await stats.json()).toMatchObject({total:size,current_total:3,current_solved:0,outdated_attempts:size-3,due:3});
     expect(db.prepare('SELECT * FROM puzzle_attempts WHERE user_id=? ORDER BY id').all(owner)).toEqual(before);
     expect(db.prepare('SELECT COUNT(*) AS n FROM personal_practice_events WHERE user_id=?').get(owner)).toEqual({n:0});
     console.log(JSON.stringify({synthetic_games:size,attempts:size,plies_per_game:2,first_exhausted_ms:Math.round(firstMs),warm_exhausted_ms:Math.round(warmMs),eight_reads_ms:Math.round(performance.now()-start),oracle:'PASS'}));
-  },60_000);
+  },120_000);
 });
