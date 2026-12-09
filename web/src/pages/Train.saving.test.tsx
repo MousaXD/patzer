@@ -53,7 +53,7 @@ beforeEach(() => {
   });
 });
 
-afterEach(() => { cleanup(); vi.clearAllMocks(); });
+afterEach(() => { cleanup(); vi.resetAllMocks(); });
 
 describe('personal puzzle attempt persistence', () => {
   it('shows a stale selected position rather than silently substituting a queue puzzle',async()=>{
@@ -196,7 +196,7 @@ describe('personal puzzle attempt persistence', () => {
 
   it('records an explicitly inferior alternative once, even after a later correct move', async () => {
     mocks.post.mockResolvedValueOnce({ ok: false })
-      .mockImplementationOnce((_url,body)=>Promise.resolve({counted:true,done:false,due_on:'2026-11-13',operation_id:body.operation_id,verification:'self_reported'}));
+      .mockImplementationOnce((_url,body)=>Promise.resolve({counted:true,done:false,due_on:'2026-11-13',operation_id:body.operation_id,verification:'self_reported',first_failure:{...body.first_failure,...(body.first_failure?.kind==='move'?{move_legal:true}:{})}}));
     mount();
     fireEvent.click(await screen.findByRole('button', { name: 'Play Nf3' }));
     await screen.findByText('train.puzzles.wrong');
@@ -211,19 +211,51 @@ describe('personal puzzle attempt persistence', () => {
 
   it('retries the same failed first attempt instead of changing its outcome', async () => {
     mocks.post.mockRejectedValueOnce(new Error('offline'))
-      .mockImplementationOnce((_url,body)=>Promise.resolve({counted:true,done:false,due_on:'2026-11-13',operation_id:body.operation_id,verification:'self_reported'}));
+      .mockImplementationOnce((_url,body)=>Promise.resolve({counted:true,done:false,due_on:'2026-11-13',operation_id:body.operation_id,verification:'self_reported',first_failure:{...body.first_failure,...(body.first_failure?.kind==='move'?{move_legal:true}:{})}}));
     mount();
     fireEvent.click(await screen.findByRole('button', { name: 'train.puzzles.hint' }));
     const warning = await screen.findByRole('alert');
     expect(warning.textContent).toContain('Your first attempt was not saved');
     expect(mocks.post).toHaveBeenCalledTimes(1);
     expect(mocks.post.mock.calls[0]?.[1]).toMatchObject({ game_id: 101, ply: 1, solved: false });
+    expect(mocks.post.mock.calls[0]?.[1]).toMatchObject({first_failure:{kind:'hint',step:0,prefix:[]}});
     expect(mocks.post.mock.calls[0]?.[1]).toMatchObject({ source_revision: 0, analysis_generation: 1 });
 
     fireEvent.click(screen.getByRole('button', { name: 'Retry saving' }));
     await waitFor(() => expect(mocks.post).toHaveBeenCalledTimes(2));
     expect(mocks.post.mock.calls[1]?.[1]).toEqual(mocks.post.mock.calls[0]?.[1]);
     await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
+  });
+
+  it('retains the later rejected move, its canonical prefix, and the exact retry command', async()=>{
+    const original=mocks.get.getMockImplementation()!;
+    mocks.get.mockImplementation((url:string)=>url.startsWith('/api/train/next')
+      ?Promise.resolve({puzzle:{...puzzle,line:['e2e4','e7e5','d1h5'],line_san:['e4','e5','Qh5']},due:0})
+      :original(url));
+    mocks.post.mockResolvedValueOnce({ok:false}).mockRejectedValueOnce(new Error('offline'))
+      .mockImplementationOnce((_url,body)=>Promise.resolve({counted:true,done:false,due_on:'2026-11-13',operation_id:body.operation_id,verification:'self_reported',first_failure:{...body.first_failure,move_legal:true}}));
+    mount();
+    fireEvent.click(await screen.findByRole('button',{name:'Play e4'}));
+    await waitFor(()=>expect((screen.getByRole('button',{name:'Play Nf3'}) as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(screen.getByRole('button',{name:'Play Nf3'}));
+    await screen.findByRole('alert');
+    expect(mocks.post.mock.calls[0]?.[1]).toMatchObject({step:2,uci:'g1f3'});
+    expect(mocks.post.mock.calls[1]?.[1]).toMatchObject({solved:false,attempted_uci:'g1f3',first_failure:{kind:'move',step:2,prefix:['e2e4','e7e5']}});
+    fireEvent.click(screen.getByRole('button',{name:'Retry saving'}));
+    await screen.findByText('train.mine.comesBack');
+    expect(mocks.post.mock.calls[2]).toEqual(mocks.post.mock.calls[1]);
+  });
+
+  it('distinguishes a reveal from a hint and requires acknowledgement of the reported context',async()=>{
+    mocks.post.mockImplementationOnce((_url,body)=>Promise.resolve({counted:true,done:false,due_on:'2026-11-13',operation_id:body.operation_id,verification:'self_reported'}))
+      .mockImplementationOnce((_url,body)=>Promise.resolve({counted:true,done:false,due_on:'2026-11-13',operation_id:body.operation_id,verification:'self_reported',first_failure:body.first_failure}));
+    mount();
+    fireEvent.click(await screen.findByRole('button',{name:'train.puzzles.solution'}));
+    expect(mocks.post.mock.calls[0]?.[1]).toMatchObject({solved:false,first_failure:{kind:'reveal',step:0,prefix:[]}});
+    await screen.findByRole('alert');
+    fireEvent.click(screen.getByRole('button',{name:'Retry saving'}));
+    await waitFor(()=>expect(screen.queryByRole('alert')).toBeNull());
+    expect(mocks.post.mock.calls[1]).toEqual(mocks.post.mock.calls[0]);
   });
 
   it('blocks navigation while saving and does not promise a learned lesson before acknowledgment', async () => {

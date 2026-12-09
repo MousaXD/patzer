@@ -897,6 +897,7 @@
       }
     },
     "mine": {
+      "firstFailureSummary": "Primeros intentos fallidos (declarados): {{move}} jugadas intentadas · {{hint}} solicitudes de pistas · {{reveal}} soluciones reveladas · {{unknown}} motivo desconocido",
       "puzzleOrStudyChanged": "La partida o la tarea de estudio cambió mientras practicabas. Tu intento no se registró para la nueva posición o día de estudio.",
       "review": "Repaso",
       "dueLabel": "Para hoy",

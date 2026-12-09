@@ -1049,6 +1049,7 @@
     "correct": "Richtig!",
     "wrong": "Nicht ganz — die Engine bevorzugt",
     "mine": {
+      "firstFailureSummary": "Erste Fehlversuche (gemeldet): {{move}} Zugversuche · {{hint}} Hinweisanfragen · {{reveal}} Lösungsanzeigen · {{unknown}} Grund unbekannt",
       "puzzleOrStudyChanged": "Diese Partie oder Lernaufgabe hat sich während deiner Übung geändert. Dein Versuch wurde nicht für die neue Stellung oder den neuen Lerntag gespeichert.",
       "review": "Wiederholung",
       "dueLabel": "Fällig",

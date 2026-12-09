@@ -59,6 +59,7 @@ beforeAll(async () => {
   app.route('/api/mcp-read', (await import('../src/routes/mcpReads.js')).default);
   app.route('/api/insights/v2',(await import('../src/routes/insightsV2.js')).default);
   app.route('/api/openings',(await import('../src/routes/openings.js')).default);
+  app.route('/api/train',(await import('../src/routes/train.js')).default);
   // Negative controls for routes that otherwise bypass requireAuth or use
   // admin-cookie authentication. Any execution is a test failure.
   app.post('/api/analyze', requireAuth, async (c) => { effects++; return c.json({ ok: true, owner: c.get('user').id, body: await c.req.json() }); });
@@ -77,6 +78,52 @@ beforeAll(async () => {
 });
 
 describe('explicit learning aggregates',()=>{
+  it('exposes only counted first-failure totals with learning consent and REST parity',async()=>{
+    const {saveFixtureAnalysis}=await import('./fixtures/admittedAnalysis.js');
+    const {randomUUID}=await import('node:crypto');
+    const insert=db.prepare("INSERT INTO games(id,user_id,source,pgn,result,user_color) VALUES(?,?,'imported','1. d4 d5 2. e3 *','loss','white')");
+    const ids=[171,172,173,174,175];
+    for(const id of ids){
+      insert.run(id,id===175?2:1);
+      saveFixtureAnalysis(db,id,{scores:[0,0,0,-700],best:{3:'c4'},pv:{3:['c4','e5','dxe5']}});
+    }
+    const ordinary=await issue(),grant=await (await req('/api/mcp-grants','POST',{Cookie:ownerCookie},{include_learning:true})).json() as Grant;
+    try{
+      const before=await req('/api/mcp-read/learning','GET',bearer(grant));
+      expect(before.status).toBe(200);
+      const totals=(await before.json() as any).personal_practice.practice_events.first_failures as Record<string,number>;
+      for(const [id,kind] of [[171,'move'],[172,'hint'],[173,'reveal'],[174,undefined],[175,'hint']] as const){
+        const owner=id===175?2:1,cookie=owner===1?ownerCookie:otherCookie;
+        const offer=await req('/api/train/next?game_id='+id+'&ply=3','GET',{Cookie:cookie});
+        const {puzzle}=await offer.json() as {puzzle:Record<string,unknown>};
+        const {game_id,ply,source_revision,analysis_generation,analysis_epoch,evidence_digest,study_day,study_offer}=puzzle;
+        const body={owner_id:owner,game_id,ply,source_revision,analysis_generation,analysis_epoch,evidence_digest,study_day,study_offer,
+          operation_id:randomUUID(),solved:false,attempted_uci:kind==='move'?'g1f3':undefined,
+          first_failure:kind?{kind,step:2,prefix:['c2c4','e7e5']}:undefined};
+        const res=await req('/api/train/attempt','POST',{Cookie:cookie},body);
+        expect(res.status).toBe(200);expect(await res.json()).toMatchObject({counted:true,done:false});
+        expect(await (await req('/api/train/attempt','POST',{Cookie:cookie},{...body,operation_id:randomUUID()})).json()).toMatchObject({counted:false});
+      }
+      const expected=Object.fromEntries(['move','hint','reveal','unknown'].map(k=>[k,totals[k]!+1]));
+      const snapshot=db.prepare('SELECT * FROM personal_practice_events ORDER BY id').all();
+      const rest=await req('/api/train/stats','GET',{Cookie:ownerCookie});
+      expect(rest.status).toBe(200);expect(await rest.json()).toMatchObject({practice_events:{first_failures:expected}});
+      const insights=await req('/api/insights/v2','GET',{Cookie:ownerCookie});
+      expect(insights.status).toBe(200);expect(await insights.json()).toMatchObject({retention:{personal:{first_failures:expected}}});
+      const result=await req('/api/mcp-read/learning','GET',bearer(grant));expect(result.status).toBe(200);
+      const data=await result.json();
+      expect(data).toMatchObject({retention:{personal:{first_failures:expected}},personal_practice:{practice_events:{first_failures:expected}}});
+      expect(JSON.stringify(data)).not.toContain('g1f3');
+      expect(JSON.stringify(data)).not.toContain('first_failure_json');
+      expect(JSON.stringify(data)).not.toContain('attempted_uci');
+      expect((await req('/api/mcp-read/learning','GET',bearer(ordinary))).status).toBe(401);
+      expect((await req('/api/train/stats','GET',bearer(grant))).status).toBe(403);
+      expect(db.prepare('SELECT * FROM personal_practice_events ORDER BY id').all()).toEqual(snapshot);
+    }finally{
+      db.prepare('DELETE FROM games WHERE id IN (171,172,173,174,175)').run();
+      for(const g of [ordinary,grant])await req('/api/mcp-grants/'+g.id,'DELETE',{Cookie:ownerCookie});
+    }
+  });
   it('reconciles legal opening exposure, stored ECO grouping and admitted accuracy across authenticated REST and MCP',async()=>{
     const {saveFixtureAnalysis}=await import('./fixtures/admittedAnalysis.js');
     const fen=new Chess().fen();

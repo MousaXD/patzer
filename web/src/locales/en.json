@@ -1049,6 +1049,7 @@
     "correct": "Correct!",
     "wrong": "Not quite — the engine prefers",
     "mine": {
+      "firstFailureSummary": "First failed attempts (reported): {{move}} move attempts · {{hint}} hint requests · {{reveal}} solution reveals · {{unknown}} reason unknown",
       "puzzleOrStudyChanged": "This game or study assignment changed while you practiced. Your attempt was not recorded for the new position or study day.",
       "review": "Review",
       "dueLabel": "Due",

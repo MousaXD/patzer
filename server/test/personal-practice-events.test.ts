@@ -73,4 +73,53 @@ describe('retained personal practice observations',()=>{
     expect(computeProgress(db,1,goal)).toBe(1);
     expect(db.prepare('SELECT COUNT(*) AS n FROM personal_practice_events WHERE created_at=?').get(old.created_at)).toEqual({n:0});
   });
+  it('retains the actual later failed move and separates reported assistance from older unknown failures',async()=>{
+    db.exec("INSERT INTO games(id,user_id,source,pgn,result,user_color) VALUES(10,1,'imported','1. d4 d5 2. e3 *','loss','white'),(11,1,'imported','1. d4 d5 2. e3 *','loss','white'),(12,1,'imported','1. d4 d5 2. e3 *','loss','white')");
+    for(const id of [10,11,12])saveFixtureAnalysis(db,id,{scores:[0,0,0,-700],best:{3:'c4'},pv:{3:['c4','e5','dxe5']}});
+    const offer=async(id:number)=>{
+      const {puzzle}=await (await train.request('/next?game_id='+id+'&ply=3',{headers:{Cookie:cookie}})).json() as {puzzle:Record<string,unknown>};
+      expect(puzzle.line).toEqual(['c2c4','e7e5','d4e5']);
+      const {game_id,ply,source_revision,analysis_generation,analysis_epoch,evidence_digest}=puzzle;
+      return {owner_id:1,game_id,ply,source_revision,analysis_generation,analysis_epoch,evidence_digest,today,operation_id:randomUUID(),solved:false};
+    };
+    const body={...await offer(10),attempted_uci:'g1f3',first_failure:{kind:'move',step:2,prefix:['c2c4','e7e5']}};
+    for(const bad of [
+      {...body,first_failure:{...body.first_failure,prefix:['c2c4','d5c4']}},
+      {...body,first_failure:{...body.first_failure,step:1,prefix:['c2c4']}},
+      {...body,attempted_uci:'d4e5'},
+      {...body,attempted_uci:undefined},
+      {...body,solved:true},
+      {...body,played_line:['c2c4','e7e5','d4e5']},
+      {...body,first_failure:{...body.first_failure,kind:'hint'}},
+    ])expect((await post(bad)).status).toBe(400);
+    expect(db.prepare('SELECT COUNT(*) n FROM personal_practice_events WHERE game_id=10').get()).toEqual({n:0});
+    const saved=await post(body);expect(saved.status).toBe(200);
+    const receipt=await saved.json();
+    expect(receipt).toMatchObject({counted:true,done:false,verification:'self_reported',first_failure:{...body.first_failure,move_legal:true}});
+    expect(db.prepare('SELECT attempted_uci,first_failure_kind,event_version FROM personal_practice_events WHERE operation_id=?').get(body.operation_id)).toEqual({attempted_uci:'g1f3',first_failure_kind:'move',event_version:4});
+    expect(db.prepare('SELECT attempted_uci FROM puzzle_attempts WHERE game_id=10').get()).toEqual({attempted_uci:null});
+    expect((await post(body,other)).status).toBe(409);
+    expect((await post({...body,first_failure:{kind:'move',step:0,prefix:[]}})).status).toBe(409);
+    const duplicate=await post({...body,operation_id:randomUUID()});expect(await duplicate.json()).toMatchObject({counted:false});
+    const illegal=await post({...body,attempted_uci:'g1g8',operation_id:randomUUID()});
+    expect(illegal.status).toBe(200);expect(await illegal.json()).toMatchObject({counted:false,first_failure:{move_legal:false}});
+    const assisted=await post({...body,first_failure:undefined,solved:true,attempted_uci:'c2c4',played_line:['c2c4','e7e5','d4e5'],operation_id:randomUUID()});
+    expect(assisted.status).toBe(200);expect(await assisted.json()).toMatchObject({counted:false,done:false,verification:'canonical_line'});
+    for(const [id,kind] of [[11,'hint'],[12,'reveal']] as const){
+      const res=await post({...await offer(id),first_failure:{kind,step:1,prefix:['c2c4']}});
+      expect(res.status).toBe(200);expect(await res.json()).toMatchObject({counted:true,first_failure:{kind,step:1,prefix:['c2c4']}});
+    }
+    const {changeStudyCalendar}=await import('../src/chess/studyCalendar.js');
+    expect(changeStudyCalendar(1,{owner_id:1,timezone:'UTC',revision:0,recall_enabled:true,operation_id:randomUUID()}).status).toBe(200);
+    expect(await (await post(body)).json()).toEqual(receipt);
+    expect((await post({...body,operation_id:randomUUID()})).status).toBe(409);
+    saveFixtureAnalysis(db,10,{scores:[0,0,0,-700],best:{3:'c4'}});
+    expect(await (await post(body)).json()).toEqual(receipt);
+    expect((await post({...body,operation_id:randomUUID()})).status).toBe(409);
+    const stats=await (await train.request('/stats',{headers:{Cookie:cookie}})).json();
+    expect(stats).toMatchObject({practice_events:{first_failures:{move:1,hint:1,reveal:1,unknown:2}}});
+    const {learningRetention}=await import('../src/chess/learningRetention.js');
+    expect(learningRetention(1)).toMatchObject({personal:{first_failures:{move:1,hint:1,reveal:1,unknown:2}}});
+    expect(learningRetention(2)).toMatchObject({personal:{first_failures:{move:0,hint:0,reveal:0,unknown:0}}});
+  });
 });

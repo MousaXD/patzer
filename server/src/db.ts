@@ -583,6 +583,9 @@ ensureColumn('personal_practice_events','recall_stage','INTEGER');
 ensureColumn('personal_practice_events','expected_line_json','TEXT');
 ensureColumn('personal_practice_events','evidence_digest','TEXT');
 ensureColumn('personal_practice_events','study_calendar_revision','INTEGER');
+// Version 4 records the first reported failure context, never infers it for older rows.
+ensureColumn('personal_practice_events','first_failure_kind',"TEXT CHECK(first_failure_kind IN ('move','hint','reveal'))");
+ensureColumn('personal_practice_events','first_failure_json','TEXT');
 db.exec(`CREATE TABLE IF NOT EXISTS study_timezone_transitions (
   user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   revision INTEGER NOT NULL,

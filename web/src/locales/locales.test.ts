@@ -35,6 +35,12 @@ describe.each([['de',de],['es',es],['ru',ru],['bg',bg]] as const)('%s exact coho
     }
     expect(placeholders(locale.home.statMeasuredAccuracy)).toEqual(['{{count}}']);
   });
+  it('localizes the reported first-failure reason summary with all four counts',()=>{
+    const value=locale.train.mine.firstFailureSummary;
+    expect(value.trim().length).toBeGreaterThan(0);
+    expect(value).not.toEqual(en.train.mine.firstFailureSummary);
+    expect(placeholders(value)).toEqual(['{{hint}}','{{move}}','{{reveal}}','{{unknown}}']);
+  });
 });
 
 // Practice is a safety-sensitive, accessible journey: missing translations

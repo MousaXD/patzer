@@ -29,7 +29,7 @@ interface Stats {
   recall_scheduled?:number;
   total: number; solved: number; failed: number; accuracy: number; due: number;
   current_total?: number; current_solved?: number; current_accuracy?: number | null; outdated_attempts?: number;
-  practice_events?: {total:number;solved:number;canonical:number;alternatives?:number;self_reported:number};
+  practice_events?: {total:number;solved:number;canonical:number;alternatives?:number;self_reported:number;first_failures?:{move:number;hint:number;reveal:number;unknown:number}};
 }
 
 export default function Train() {
@@ -140,6 +140,9 @@ function FromYourGames({ onPuzzles }: { onPuzzles: () => void }) {
             {t('train.mine.retainedPractice',{defaultValue:'Recorded practice: {{solved}} / {{total}} reported solves · {{canonical}} checked solution lines',...stats.practice_events})}
             {!!stats.practice_events.alternatives&&<span> · {t('train.mine.checkedAlternatives',{defaultValue:'{{count}} checked alternative positions',count:stats.practice_events.alternatives})}</span>}
           </p>}
+          {stats.practice_events?.first_failures&&<p className="text-[11px] text-chesscom-500">
+            {t('train.mine.firstFailureSummary',{...stats.practice_events.first_failures})}
+          </p>}
         </div>
       )}
       {statsError && (
@@ -235,12 +238,13 @@ type Status = 'play' | 'checking' | 'unavailable' | 'wrong' | 'solved' | 'shown'
 
 type AlternativeKind='terminal_mate'|'terminal_draw'|'engine_estimate';
 interface AlternativeReceipt {operation_id:string;alternative_receipt:string;alternative_kind:AlternativeKind;today?:string}
-interface AttemptResult { counted: boolean; done: boolean; due_on: string | null; operation_id:string; verification:'canonical_line'|'self_reported'|'verified_alternative';alternative_kind?:AlternativeKind }
+type FirstFailure={kind:'move'|'hint'|'reveal';step:number;prefix:string[]};
+interface AttemptResult { counted: boolean; done: boolean; due_on: string | null; operation_id:string; verification:'canonical_line'|'self_reported'|'verified_alternative';alternative_kind?:AlternativeKind;first_failure?:FirstFailure&{move_legal?:boolean} }
 interface AttemptPayload {
   game_id: number; ply: number; source_revision: number; analysis_generation: number; analysis_epoch?: number;
   evidence_digest?:string;study_day?:string;study_offer?:string;
   solved: boolean; attempted_uci?: string; today: string;
-  owner_id:number;operation_id:string;played_line?:string[];alternative_receipt?:string;
+  owner_id:number;operation_id:string;played_line?:string[];alternative_receipt?:string;first_failure?:FirstFailure;
 }
 type AttemptSaveState = 'idle' | 'pending' | 'saved' | 'error' | 'stale';
 
@@ -285,6 +289,9 @@ function OwnPuzzle({ puzzle, onNext, onLeaveUnsaved }: { puzzle: Puzzle; onNext:
         if(!currentOwner())return;
         if(result?.operation_id!==body.operation_id||typeof result.counted!=='boolean'||typeof result.done!=='boolean'||
           !['canonical_line','self_reported','verified_alternative'].includes(result.verification)||!(result.due_on===null||typeof result.due_on==='string')||
+          (body.first_failure!==undefined&&(result.verification!=='self_reported'||!result.first_failure||result.first_failure.kind!==body.first_failure.kind||result.first_failure.step!==body.first_failure.step||
+            JSON.stringify(result.first_failure.prefix)!==JSON.stringify(body.first_failure.prefix)||
+            (body.first_failure.kind==='move'&&typeof result.first_failure.move_legal!=='boolean')))||
           (body.alternative_receipt!==undefined&&(result.verification!=='verified_alternative'||!['terminal_mate','terminal_draw','engine_estimate'].includes(result.alternative_kind??''))))throw Error('missing_acknowledgement');
         setReceipt(result);
         setSaveState('saved');
@@ -327,20 +334,20 @@ function OwnPuzzle({ puzzle, onNext, onLeaveUnsaved }: { puzzle: Puzzle; onNext:
   const done = n >= puzzle.line.length;
   const yourTurn = !done && saveState !== 'stale' && n % 2 === 0 && (status === 'play' || status === 'wrong' || status === 'unavailable');
 
-  function send(solved: boolean, attempted?: string, played_line?:string[],alternative?:AlternativeReceipt) {
+  function send(solved: boolean, attempted?: string, played_line?:string[],alternative?:AlternativeReceipt,first_failure?:FirstFailure) {
     if (attemptRef.current || !user || !currentOwner()) return;
     const body: AttemptPayload = {
       game_id: puzzle.game_id, ply: puzzle.ply,
       source_revision: puzzle.source_revision, analysis_generation: puzzle.analysis_generation, analysis_epoch: puzzle.analysis_epoch,evidence_digest:puzzle.evidence_digest,
-      solved, attempted_uci: attempted, today: alternative?.today??localDay(),study_day:puzzle.study_day,study_offer:puzzle.study_offer,owner_id:user.id,operation_id:alternative?.operation_id??operationId(),played_line,alternative_receipt:alternative?.alternative_receipt,
+      solved, attempted_uci: attempted, today: alternative?.today??localDay(),study_day:puzzle.study_day,study_offer:puzzle.study_offer,owner_id:user.id,operation_id:alternative?.operation_id??operationId(),played_line,alternative_receipt:alternative?.alternative_receipt,first_failure,
     };
     attemptRef.current = body;
     persist(body);
   }
-  function lose(attempted?: string) {
+  function lose(kind:FirstFailure['kind'],attempted?: string) {
     if (!clean) return;
     setClean(false);
-    send(false, attempted);
+    send(false, attempted,undefined,undefined,{kind,step:n,prefix:puzzle.line.slice(0,n)});
   }
   function solve(attempted: string, played_line?:string[],alternative?:AlternativeReceipt) {
     setStatus('solved');
@@ -373,7 +380,7 @@ function OwnPuzzle({ puzzle, onNext, onLeaveUnsaved }: { puzzle: Puzzle; onNext:
     setTrying(null);
     setBoardKey((k) => k + 1);
     setStatus('wrong');
-    lose(n === 0 ? uci : undefined);
+    lose('move',uci);
   }
 
   function unavailable() {
@@ -442,13 +449,13 @@ function OwnPuzzle({ puzzle, onNext, onLeaveUnsaved }: { puzzle: Puzzle; onNext:
   }
 
   function showHint() {
-    lose();
+    lose('hint');
     if (status === 'unavailable') setStatus('play');
     setHint(hint === 'none' ? 'piece' : 'move');
   }
 
   function showSolution() {
-    lose();
+    lose('reveal');
     setHint('none');
     setStatus('shown');
   }

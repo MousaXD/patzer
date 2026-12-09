@@ -28,6 +28,7 @@ import { USER_ANALYSIS_COLUMNS, CURRENT_USER_EVIDENCE_SQL, admitUserAnalysis, sc
 import { evidenceDigest, personalAnalysisSummary } from '../chess/personalAnalysisSummary.js';
 import { signAlternative,readAlternative,type AlternativeEvidence,type AlternativeKind } from '../chess/practiceAlternative.js';
 import type { AnalyzedMove } from '../types.js';
+import { personalPracticeEventCounts } from '../chess/learningRetention.js';
 
 const router = new Hono();
 router.use('*', requireAuth);
@@ -387,6 +388,7 @@ const attemptSchema = z.object({
   operation_id: z.string().uuid().optional(),
   played_line: z.array(uciSchema).min(1).max(5).optional(),
   alternative_receipt:z.string().max(4096).optional(),
+  first_failure:z.object({kind:z.enum(['move','hint','reveal']),step:z.number().int().min(0).max(4),prefix:z.array(uciSchema).max(4)}).strict().optional(),
 });
 
 router.post('/attempt', async (c) => {
@@ -395,9 +397,11 @@ router.post('/attempt', async (c) => {
   if (!parsed.success) return c.json({ error: 'invalid_input' }, 400);
   const { game_id, ply, solved, attempted_uci } = parsed.data;
 
-  const {owner_id,operation_id,played_line}=parsed.data;
+  const {owner_id,operation_id,played_line,first_failure}=parsed.data;
   if(owner_id!==undefined&&owner_id!==me.id)return c.json({error:'account_changed'},409);
   if(operation_id!==undefined&&owner_id===undefined)return c.json({error:'invalid_input'},400);
+  if(first_failure&&(!operation_id||solved||played_line!==undefined||parsed.data.alternative_receipt!==undefined||
+    (first_failure.kind==='move')!==(attempted_uci!==undefined)))return c.json({error:'invalid_first_failure'},400);
   const requestHash=createHash('sha256').update(JSON.stringify(parsed.data)).digest('hex');
 
   // Acquire the write lock before reading the source/attempt. No other
@@ -406,10 +410,10 @@ router.post('/attempt', async (c) => {
     const cookie=c.get('authenticatedCookie');
     if(!cookie||!sessionBelongsTo(cookie,me.id))return c.json({error:'analysis_session_revoked'},403);
     if(operation_id){
-      const receipt=db.prepare('SELECT request_hash,counted,done,due_on,verification,alternative_kind FROM personal_practice_events WHERE user_id=? AND operation_id=?').get(me.id,operation_id) as {request_hash:string;counted:number;done:number;due_on:string|null;verification:string;alternative_kind:AlternativeKind|null}|undefined;
+      const receipt=db.prepare('SELECT request_hash,counted,done,due_on,verification,alternative_kind,first_failure_json FROM personal_practice_events WHERE user_id=? AND operation_id=?').get(me.id,operation_id) as {request_hash:string;counted:number;done:number;due_on:string|null;verification:string;alternative_kind:AlternativeKind|null;first_failure_json:string|null}|undefined;
       if(receipt){
         if(receipt.request_hash!==requestHash)return c.json({error:'operation_conflict'},409);
-        return c.json({counted:!!receipt.counted,done:!!receipt.done,due_on:receipt.due_on,verification:receipt.alternative_kind?'verified_alternative':receipt.verification,...(receipt.alternative_kind?{alternative_kind:receipt.alternative_kind}:{}),operation_id});
+        return c.json({counted:!!receipt.counted,done:!!receipt.done,due_on:receipt.due_on,verification:receipt.alternative_kind?'verified_alternative':receipt.verification,...(receipt.alternative_kind?{alternative_kind:receipt.alternative_kind}:{}),...(receipt.first_failure_json?{first_failure:JSON.parse(receipt.first_failure_json)}:{}),operation_id});
       }
     }
     const found = loadPuzzleMove(me.id, game_id, ply);
@@ -427,6 +431,27 @@ router.post('/attempt', async (c) => {
     // A canonical replay is checked against the admitted current line. This
     // proves only the submitted sequence, not unaided human recall.
     const canonical=safePuzzleLine(move)!.uci;
+    // Context is a reported first failure, not proof of an engine verdict or
+    // unaided play. Check the exact admitted prefix, then derive move legality.
+    let failureContext:(NonNullable<typeof first_failure>&{move_legal?:boolean})|null=null;
+    if(first_failure){
+      const {kind,step}=first_failure;
+      const prefix=first_failure.prefix.map(u=>u.toLowerCase());
+      if(step>=canonical.length||prefix.length!==step||prefix.some((u,i)=>u!==canonical[i]))
+        return c.json({error:'invalid_first_failure'},400);
+      failureContext={kind,step,prefix};
+      if(kind==='move'){
+        const uci=attempted_uci!.toLowerCase(),want=canonical[step]!;
+        if(step%2!==0||uci===want||(want.endsWith('q')&&uci===want.slice(0,4)))
+          return c.json({error:'invalid_first_failure'},400);
+        const fen=positionAfter(move.fen_before,canonical,step);
+        if(!fen)return c.json({error:'invalid_first_failure'},400);
+        try{
+          new Chess(fen).move({from:uci.slice(0,2),to:uci.slice(2,4),promotion:uci.slice(4)||undefined});
+          failureContext.move_legal=true;
+        }catch{failureContext.move_legal=false;}
+      }
+    }
     let alternative:AlternativeEvidence|null=null;
     if(parsed.data.alternative_receipt){
       const proof=readAlternative(parsed.data.alternative_receipt);
@@ -458,11 +483,12 @@ router.post('/attempt', async (c) => {
         ) ON CONFLICT(user_id,original_attempt_id,fen,solution_uci,created_at,solved) DO NOTHING`).run(me.id,game_id,ply);
     }
 
+    const queueAttemptedUci=first_failure&&first_failure.step>0?null:attempted_uci?.toLowerCase()??null;
     if (!before) {
       db.prepare(`
         INSERT INTO puzzle_attempts (user_id, game_id, ply, fen, solution_uci, attempted_uci, solved, due_on, last_day,recall_stage,recall_line_json)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(me.id, game_id, ply, move.fen_before, move.best_move_uci!.toLowerCase(), attempted_uci?.toLowerCase() ?? null, next.solved, next.due_on, next.last_day,next.recall_stage??null,recallLine);
+      `).run(me.id, game_id, ply, move.fen_before, move.best_move_uci!.toLowerCase(), queueAttemptedUci, next.solved, next.due_on, next.last_day,next.recall_stage??null,recallLine);
     } else if (!samePuzzle(before,move)) {
       // Switch the current queue projection; the event ledger retains the
       // old state without reviving it in the new exercise.
@@ -471,20 +497,20 @@ router.post('/attempt', async (c) => {
         SET fen = ?, solution_uci = ?, attempted_uci = ?, solved = ?, due_on = ?,
             last_day = ?, recall_stage=?, recall_line_json=?, created_at = datetime('now')
         WHERE user_id = ? AND game_id = ? AND ply = ?
-      `).run(move.fen_before, move.best_move_uci!.toLowerCase(), attempted_uci?.toLowerCase() ?? null,
+      `).run(move.fen_before, move.best_move_uci!.toLowerCase(), queueAttemptedUci,
         next.solved, next.due_on, next.last_day,next.recall_stage??null,recallLine, me.id, game_id, ply);
     } else if (next.counts) {
       db.prepare(`
         UPDATE puzzle_attempts SET solved = ?, due_on = ?, last_day = ?, attempted_uci = ?, recall_stage=?, recall_line_json=?, created_at = datetime('now')
         WHERE user_id = ? AND game_id = ? AND ply = ?
-      `).run(next.solved, next.due_on, next.last_day, attempted_uci?.toLowerCase() ?? null,next.recall_stage??null,recallLine, me.id, game_id, ply);
+      `).run(next.solved, next.due_on, next.last_day, queueAttemptedUci,next.recall_stage??null,recallLine, me.id, game_id, ply);
     }
 
     if(next.counts||operation_id){
-      db.prepare(`INSERT INTO personal_practice_events(user_id,game_id,ply,source_revision,analysis_generation,analysis_epoch,fen,solution_uci,attempted_uci,study_day,played_line_json,reported_solved,verification,counted,done,due_on,operation_id,request_hash,alternative_kind,alternative_evidence_json,event_version,recall_stage,expected_line_json,evidence_digest,study_calendar_revision)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(me.id,game_id,ply,game.source_revision,game.analysis_generation,game.current_analysis_epoch,move.fen_before,move.best_move_uci!.toLowerCase(),attempted_uci?.toLowerCase()??null,today,alternative?JSON.stringify(alternative.line):verified?JSON.stringify(canonical):null,Number(solved),verification,Number(next.counts),next.solved,next.due_on,operation_id??null,operation_id?requestHash:null,alternative?.kind??null,alternative?JSON.stringify(alternative):null,next.recall_stage!=null?3:alternative?2:1,next.recall_stage??null,JSON.stringify(canonical),evidenceDigest(game,true),calendar?.revision??null);
+      db.prepare(`INSERT INTO personal_practice_events(user_id,game_id,ply,source_revision,analysis_generation,analysis_epoch,fen,solution_uci,attempted_uci,study_day,played_line_json,reported_solved,verification,counted,done,due_on,operation_id,request_hash,alternative_kind,alternative_evidence_json,event_version,recall_stage,expected_line_json,evidence_digest,study_calendar_revision,first_failure_kind,first_failure_json)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(me.id,game_id,ply,game.source_revision,game.analysis_generation,game.current_analysis_epoch,move.fen_before,move.best_move_uci!.toLowerCase(),attempted_uci?.toLowerCase()??null,today,alternative?JSON.stringify(alternative.line):verified?JSON.stringify(canonical):null,Number(solved),verification,Number(next.counts),next.solved,next.due_on,operation_id??null,operation_id?requestHash:null,alternative?.kind??null,alternative?JSON.stringify(alternative):null,failureContext?4:next.recall_stage!=null?3:alternative?2:1,next.recall_stage??null,JSON.stringify(canonical),evidenceDigest(game,true),calendar?.revision??null,failureContext?.kind??null,failureContext?JSON.stringify(failureContext):null);
     }
-    return c.json({ counted: next.counts, done: next.solved === 1, due_on: next.due_on, ...(operation_id?{verification:alternative?'verified_alternative':verification,...(alternative?{alternative_kind:alternative.kind}:{}),operation_id}:{}) });
+    return c.json({ counted: next.counts, done: next.solved === 1, due_on: next.due_on, ...(operation_id?{verification:alternative?'verified_alternative':verification,...(alternative?{alternative_kind:alternative.kind}:{}),...(failureContext?{first_failure:failureContext}:{}),operation_id}:{}) });
   }).immediate();
 });
 
@@ -654,10 +680,7 @@ export function personalPracticeStats(userId:number,today:string) {
     FROM puzzle_attempts WHERE user_id = ?
   `).get(userId) as { total: number; solved: number; failed: number };
   const current = currentAttemptCoverage(userId, today);
-  const events=db.prepare(`SELECT COUNT(*) AS total,COALESCE(SUM(reported_solved),0) AS solved,
-    COALESCE(SUM(CASE WHEN verification='canonical_line' THEN 1 ELSE 0 END),0) AS canonical,
-    COALESCE(SUM(CASE WHEN alternative_kind IS NOT NULL THEN 1 ELSE 0 END),0) AS alternatives
-    FROM personal_practice_events WHERE user_id=? AND counted=1`).get(userId) as {total:number;solved:number;canonical:number;alternatives:number};
+  const events=personalPracticeEventCounts(userId).events;
   const legacy=db.prepare('SELECT COUNT(*) AS total FROM personal_practice_legacy_snapshots WHERE user_id=?').get(userId) as {total:number};
   // Recent attempt stream
   const recent = db.prepare(`
@@ -678,7 +701,7 @@ export function personalPracticeStats(userId:number,today:string) {
     outdated_attempts: (stats.total ?? 0) - current.total,
     due: current.due,
     recall_scheduled:current.scheduled,
-    practice_events: {...events,self_reported:events.total-events.canonical-events.alternatives},
+    practice_events:events,
     legacy_practice_snapshots:legacy.total,
     recent,
   };
