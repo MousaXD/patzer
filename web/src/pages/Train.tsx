@@ -32,7 +32,7 @@ export default function Train() {
   const { t } = useTranslation();
   const [params, setParams] = useSearchParams();
   const tab = params.get('tab') === 'puzzles' ? 'puzzles' : 'mine';
-  const setTab = (next: 'mine' | 'puzzles') => setParams(next === 'puzzles' ? { tab: 'puzzles' } : {}, { replace: true });
+  const setTab = (next: 'mine' | 'puzzles') => {if(next!==tab)setParams(next === 'puzzles' ? { tab: 'puzzles' } : {});};
   return (
     <div className="mx-auto w-full min-w-0 max-w-5xl space-y-4">
       <Tabs pill unmountInactive label={t('train.tabs.mine')+' / '+t('train.tabs.puzzles')} value={tab}
@@ -158,7 +158,7 @@ function FromYourGames({ onPuzzles }: { onPuzzles: () => void }) {
             : (data.awaiting_analysis ?? 0) > 0
               ? <BookOpen className="h-8 w-8 text-board-dark" aria-hidden="true" />
             : <Trophy className="h-8 w-8 text-gold-500" aria-hidden="true" />}
-          <div className="text-base font-semibold">{skipped.length
+          <div role="status" aria-atomic="true" className="text-base font-semibold">{skipped.length
             ? t('train.mine.sessionSkippedTitle', { defaultValue: 'No more unskipped puzzles in this session' })
             : (data.awaiting_analysis ?? 0) > 0
               ? t('train.mine.needsAnalysisTitle', { defaultValue: 'Your games have more lessons to uncover' })

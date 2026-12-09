@@ -44,15 +44,17 @@ interface MonthlyArchive { games: ChessComGame[] }
 async function get(url: string, permit?:ImportPermit): Promise<unknown> {
   // 15s ceiling: stops a slow chess.com response from pinning a request handler.
   permit?.assert();
+  const signal=permit?AbortSignal.any([permit.signal,AbortSignal.timeout(15_000)]):AbortSignal.timeout(15_000);
   const res = await fetch(url, {
     headers: { 'User-Agent': UA, Accept: 'application/json' },
-    signal: permit ? AbortSignal.any([permit.signal,AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000),
+    signal,
     ...(permit?{redirect:'error' as const}:{}),
   });
-  if (res.status === 404) throw new Error('not_found');
-  if (!res.ok) throw new Error(`chesscom_${res.status}`);
-  try { return permit ? JSON.parse(await boundedPublicBody(res,permit)) : await res.json(); }
-  catch (error) { permit?.assert(); throw new Error('chesscom_invalid_response'); }
+  if (res.status === 404) {await res.body?.cancel();throw new Error('not_found');}
+  if (res.status === 429) {permit?.onRateLimit?.();await res.body?.cancel();throw Error('chesscom_429');}
+  if (!res.ok) {await res.body?.cancel();throw new Error(`chesscom_${res.status}`);}
+  try { return permit ? JSON.parse(await boundedPublicBody(res,permit,undefined,signal)) : await res.json(); }
+  catch (error) { permit?.assert();signal.throwIfAborted();throw new Error('chesscom_invalid_response'); }
 }
 
 export async function getPlayer(username: string,permit?:ImportPermit): Promise<{ username: string; avatar?: string; country?: string } | null> {
@@ -105,7 +107,7 @@ export async function fetchRecentGames(username: string, limit: number, permit?:
   for (let i = archives.length - 1; i >= 0 && out.length < limit; i--) {
     const url = archives[i];
     if (!url) continue;
-    if(permit && permit.completedOnly!==false && archives.length-1-i>=24) throw new Error('mcp_import_archive_budget');
+    if(permit && archives.length-1-i>=24) throw new Error(permit.completedOnly===false?'chesscom_archive_budget':'mcp_import_archive_budget');
     const games = await getMonth(url,permit);
     // Skip variants — we only analyze standard chess; importing king-of-the-hill
     // games and feeding them to a standard-chess classifier produces nonsense.

@@ -112,7 +112,7 @@ function OpeningTrainerSession({ repertoirePrefix, onClearRepertoire, startLine,
   const { user } = useAuth();
   const { t } = useTranslation();
   const [mode, setMode] = useState<Mode>({ kind: 'pick' });
-  const { data: info, isLoading, isError } = useQuery({ queryKey: trainerQueryKey(user?.id), queryFn: () => fetchTrainer(user?.id) });
+  const { data: info, isLoading, isError, refetch } = useQuery({ queryKey: trainerQueryKey(user?.id), queryFn: () => fetchTrainer(user?.id) });
 
   useEffect(() => {
     if (!startLine || !info) return;
@@ -153,8 +153,8 @@ function OpeningTrainerSession({ repertoirePrefix, onClearRepertoire, startLine,
     return <Review key={mode.run} learnedAfter={info?.learned_after ?? 3} onExit={() => setMode({ kind: 'pick' })} />;
   }
 
-  if (isLoading) return <div className="card p-10 text-center text-sm text-chesscom-500">{t('common.loading')}</div>;
-  if (isError || !info) return <div className="card p-10 text-center text-sm text-move-mistake">{t('openings.trainer.loadError')}</div>;
+  if (isLoading) return <div role="status" className="card p-10 text-center text-sm text-chesscom-500">{t('common.loading')}</div>;
+  if (isError || !info) return <div className="card p-10 text-center text-sm text-move-mistake"><p role="alert">{t('openings.trainer.loadError')}</p><button type="button" className="btn-secondary mt-3" onClick={()=>void refetch()}>{t('common.retry',{defaultValue:'Retry'})}</button></div>;
 
   return (
     <Picker
@@ -259,8 +259,8 @@ function RepertoireCard({ prefix, onClose, onStart }: {
         </button>
       </div>
 
-      {isLoading && <div className="mt-3 text-sm text-chesscom-500">{t('common.loading')}</div>}
-      {isError && <div className="mt-3 text-sm text-move-mistake">{t('openings.trainer.loadError')}</div>}
+      {isLoading && <div role="status" className="mt-3 text-sm text-chesscom-500">{t('common.loading')}</div>}
+      {isError && <div role="alert" className="mt-3 text-sm text-move-mistake">{t('openings.trainer.loadError')}</div>}
       {data && side && (
         <>
           <div className="mt-2 text-sm font-medium text-chesscom-900 dark:text-chesscom-100">
@@ -808,8 +808,8 @@ function Review({ learnedAfter, onExit }: { learnedAfter: number; onExit: () => 
     }
   }
 
-  if (isLoading) return <div className="card p-10 text-center text-sm text-chesscom-500">{t('common.loading')}</div>;
-  if (isError) return <div className="card p-10 text-center text-sm text-move-mistake">{t('openings.trainer.loadError')}</div>;
+  if (isLoading) return <div role="status" className="card p-10 text-center text-sm text-chesscom-500">{t('common.loading')}</div>;
+  if (isError) return <div role="alert" className="card p-10 text-center text-sm text-move-mistake">{t('openings.trainer.loadError')}</div>;
 
   if (!item || !shown) {
     return (

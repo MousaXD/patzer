@@ -46,6 +46,16 @@ export function installProviderImportJobs(db:Database.Database){
     job_id TEXT NOT NULL REFERENCES history_import_jobs(job_id) ON DELETE CASCADE,
     archive TEXT NOT NULL, PRIMARY KEY(job_id,archive)
   );
+  CREATE TABLE IF NOT EXISTS history_import_lichess_ranges(
+    job_id TEXT NOT NULL REFERENCES history_import_jobs(job_id) ON DELETE CASCADE,
+    lo INTEGER NOT NULL, hi INTEGER NOT NULL,
+    PRIMARY KEY(job_id,lo,hi)
+  );
+  CREATE TABLE IF NOT EXISTS history_import_lichess_receipts(
+    job_id TEXT NOT NULL REFERENCES history_import_jobs(job_id) ON DELETE CASCADE,
+    game_id TEXT NOT NULL, created_at INTEGER NOT NULL,
+    PRIMARY KEY(job_id,game_id)
+  );
   CREATE TABLE IF NOT EXISTS provider_import_turns(
     provider TEXT PRIMARY KEY CHECK(provider IN ('chesscom','lichess')),
     last_kind TEXT NOT NULL CHECK(last_kind IN ('auto','history'))
@@ -53,7 +63,88 @@ export function installProviderImportJobs(db:Database.Database){
   CREATE TABLE IF NOT EXISTS provider_import_owner_service(
     owner_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
     served_at INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS provider_import_dispatch(
+    provider TEXT PRIMARY KEY CHECK(provider IN ('chesscom','lichess')),
+    last_lane TEXT NOT NULL DEFAULT 'background' CHECK(last_lane IN ('background','manual')),
+    background_until INTEGER NOT NULL DEFAULT 0,
+    cooldown_until INTEGER NOT NULL DEFAULT 0
+  );
+  CREATE TABLE IF NOT EXISTS provider_import_waiters(
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_id INTEGER NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE,
+    provider TEXT NOT NULL CHECK(provider IN ('chesscom','lichess')),
+    token TEXT NOT NULL UNIQUE,deadline INTEGER NOT NULL
   );`);
+}
+
+export function providerCooling(db:Database.Database,provider:Provider,now=Date.now()){
+  return !!db.prepare('SELECT 1 FROM provider_import_dispatch WHERE provider=? AND cooldown_until>?').get(provider,now);
+}
+// A provider-wide backoff is separate from individual job retry. Only a
+// currently owned claim may publish an observed 429.
+export function recordProviderCooldown(db:Database.Database,claim:ProviderClaim,at?:number){
+  return db.transaction(()=>{
+    const now=at??Date.now();
+    if(!providerClaimCurrent(db,claim,now))return false;
+    db.prepare(`INSERT INTO provider_import_dispatch(provider,cooldown_until) VALUES(?,?)
+      ON CONFLICT(provider) DO UPDATE SET cooldown_until=MAX(cooldown_until,excluded.cooldown_until)`).run(claim.provider,now+60_000);
+    return true;
+  }).immediate();
+}
+export function noteBackgroundDemand(db:Database.Database,provider:Provider,ready:boolean,now:number){
+  if(!db.inTransaction)throw Error('provider_service_requires_transaction');
+  db.prepare(`INSERT INTO provider_import_dispatch(provider,background_until) VALUES(?,?)
+    ON CONFLICT(provider) DO UPDATE SET background_until=MAX(background_until,excluded.background_until)`).run(provider,ready?now+10_000:0);
+}
+function pruneWaiters(db:Database.Database,now:number){
+  db.prepare('DELETE FROM provider_import_waiters WHERE deadline<=?').run(now);
+}
+function compatibleWaiter(db:Database.Database,provider:Provider,now:number){
+  return db.prepare(`SELECT w.token FROM provider_import_waiters w WHERE w.provider=? AND w.deadline>?
+    AND NOT EXISTS(SELECT 1 FROM provider_import_leases l WHERE l.owner_id=w.owner_id AND l.lease_until>?)
+    ORDER BY w.seq LIMIT 1`).get(provider,now,now) as {token:string}|undefined;
+}
+export function backgroundYieldsToManual(db:Database.Database,provider:Provider,now:number){
+  pruneWaiters(db,now);
+  const lane=db.prepare('SELECT last_lane FROM provider_import_dispatch WHERE provider=?').get(provider) as {last_lane:string}|undefined;
+  return lane?.last_lane!=='manual'&&!!compatibleWaiter(db,provider,now);
+}
+export function enqueueRecentImport(db:Database.Database,link:ImportLink,at?:number){
+  return db.transaction(()=>{
+    const now=at??Date.now();
+    if(!sameImportLink(db,link))throw Error('linked_account_changed');
+    pruneWaiters(db,now);
+    if(providerCooling(db,link.provider,now)||db.prepare('SELECT 1 FROM provider_import_waiters WHERE owner_id=?').get(link.owner)
+      ||db.prepare('SELECT 1 FROM provider_import_leases WHERE owner_id=? AND lease_until>?').get(link.owner,now)
+      ||(db.prepare('SELECT COUNT(*) n FROM provider_import_waiters').get() as {n:number}).n>=16)return null;
+    const token=randomUUID(),deadline=now+1500;
+    db.prepare('INSERT INTO provider_import_waiters(owner_id,provider,token,deadline) VALUES(?,?,?,?)').run(link.owner,link.provider,token,deadline);
+    return {token,deadline};
+  }).immediate();
+}
+export function cancelRecentImport(db:Database.Database,token:string){
+  db.prepare('DELETE FROM provider_import_waiters WHERE token=?').run(token);
+}
+export function claimRecentImport(db:Database.Database,link:ImportLink,token:string,authority:()=>void,at?:number){
+  return db.transaction(()=>{
+    const now=at??Date.now();
+    authority();
+    if(!sameImportLink(db,link))throw Error('linked_account_changed');
+    pruneWaiters(db,now);
+    if(!db.prepare('SELECT 1 FROM provider_import_waiters WHERE token=? AND owner_id=? AND provider=?').get(token,link.owner,link.provider)
+      ||compatibleWaiter(db,link.provider,now)?.token!==token)return null;
+    const lane=db.prepare('SELECT last_lane,background_until FROM provider_import_dispatch WHERE provider=?').get(link.provider) as {last_lane:string;background_until:number}|undefined;
+    if(lane?.last_lane==='manual'&&lane.background_until>now)return null;
+    const claim=acquireProviderImport(db,link,now);
+    if(!claim)return null;
+    cancelRecentImport(db,token);
+    db.prepare(`INSERT INTO provider_import_dispatch(provider,last_lane) VALUES(?,'manual')
+      ON CONFLICT(provider) DO UPDATE SET last_lane='manual'`).run(link.provider);
+    db.prepare(`INSERT INTO provider_import_owner_service VALUES(?,?) ON CONFLICT(owner_id)
+      DO UPDATE SET served_at=MAX(served_at,excluded.served_at)`).run(link.owner,now);
+    return claim;
+  }).immediate();
 }
 export function captureImportLink(db:Database.Database,owner:number,provider:Provider):ImportLink|null{
   const field=provider==='chesscom'?'chesscom_username':'lichess_username';
@@ -73,6 +164,7 @@ export function acquireProviderImport(db:Database.Database,link:ImportLink,at?:n
   return db.transaction(()=>{
     const now=at??Date.now();
     if(!sameImportLink(db,link))throw Error('linked_account_changed');
+    if(providerCooling(db,link.provider,now))return null;
     db.prepare('DELETE FROM provider_import_leases WHERE lease_until<=?').run(now);
     if(db.prepare('SELECT 1 FROM provider_import_leases WHERE owner_id=? OR provider=?').get(link.owner,link.provider))return null;
     const token=randomUUID();
@@ -111,7 +203,7 @@ export function providerImportPermit(db:Database.Database,claim:ProviderClaim,au
     catch(e){denial=e instanceof Error?e:Error('import_cancelled');controller.abort(denial);clearInterval(timer);}
   },2000);
   timer.unref();
-  return {signal,assert,completedOnly,close(){
+  return {signal,assert,completedOnly,onRateLimit(){recordProviderCooldown(db,claim);},close(){
     if(closed)return;
     closed=true;clearInterval(timer);controller.abort();
     // A stale release cannot delete a replacement claim. Busy SQLite leaves
@@ -149,11 +241,14 @@ export function recordProviderService(db:Database.Database,link:ImportLink,kind:
     .run(link.provider,kind);
   db.prepare('INSERT INTO provider_import_owner_service VALUES(?,?) ON CONFLICT(owner_id) DO UPDATE SET served_at=MAX(served_at,excluded.served_at)')
     .run(link.owner,now);
+  db.prepare(`INSERT INTO provider_import_dispatch(provider,last_lane) VALUES(?,'background')
+    ON CONFLICT(provider) DO UPDATE SET last_lane='background'`).run(link.provider);
 }
 
 export function claimAutomaticImport(db:Database.Database,at?:number,bootSince=0,selected?:ImportLink):AutoImportClaim|null{
   return db.transaction(()=>{
     const now=at??Date.now();
+    if(backgroundYieldsToManual(db,'chesscom',now))return null;
     // Selection is recomputed under the same writer lock. A selected
     // background candidate cannot bypass cooldown, identity or busy checks.
     const links=readyAutomaticImports(db,now,{bootSince,bootOnly:bootSince>0});

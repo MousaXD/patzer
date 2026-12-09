@@ -47,7 +47,7 @@ function OpeningsSession() {
   const tab = searchParams.get('tab') === 'trainer' ? 'trainer' : 'tree';
   // ?line=<id> — straight into one of the built-in lines (the Learn section links here).
   const startLine = searchParams.get('line');
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, isError, refetch } = useQuery({
     queryKey: ['openings-tree',user?.id],
     queryFn: () => api.get<TreeResponse>(`/api/openings/tree?owner_id=${user?.id ?? ''}`),
   });
@@ -56,7 +56,7 @@ function OpeningsSession() {
   const [practice, setPractice] = useState<string[] | null>(null);
 
   function setTab(next: 'tree' | 'trainer') {
-    setSearchParams(next === 'trainer' ? { tab: 'trainer' } : {}, { replace: true });
+    if(next!==tab)setSearchParams(next === 'trainer' ? { tab: 'trainer' } : {});
   }
 
   return (
@@ -79,7 +79,11 @@ function OpeningsSession() {
       <Tabs pill unmountInactive label={t('openings.title')} value={tab}
         onValueChange={next=>setTab(next==='trainer'?'trainer':'tree')} items={[
           {value:'tree',label:<><Compass aria-hidden="true" className="h-4 w-4" /> {t('openings.tabs.tree')}</>,
-            content:isLoading?<Skeleton />:<RepertoireTree data={data} onPractice={(moves) => { setPractice(moves); setTab('trainer'); }} onTrainer={() => setTab('trainer')} />},
+            content:isLoading?<div role="status" aria-label={t('common.loading')}><Skeleton /></div>:
+            isError||!data?<div className="card flex flex-col items-center gap-3 p-8">
+              <p role="alert">{t('openings.loadError',{defaultValue:'Your opening repertoire could not be loaded.'})}</p>
+              <button type="button" className="btn-primary text-sm" onClick={()=>void refetch()}>{t('common.retry',{defaultValue:'Retry'})}</button>
+            </div>:<RepertoireTree data={data} onPractice={(moves) => { setPractice(moves); setTab('trainer'); }} onTrainer={() => setTab('trainer')} />},
           {value:'trainer',label:<><GraduationCap aria-hidden="true" className="h-4 w-4" /> {t('openings.tabs.trainer')}
           <BetaBadge />
           {!!trainer?.due && (
@@ -133,7 +137,7 @@ function RepertoireTree({ data, onPractice, onTrainer }: {
     return (
       <div className="card flex flex-col items-center gap-2 p-10 text-center">
         <Compass className="h-8 w-8 text-chesscom-400" />
-        <div className="text-base font-semibold">
+        <div role="status" className="text-base font-semibold">
           {t('openings.empty', { defaultValue: 'No opening data yet' })}
         </div>
         <div className="max-w-md text-sm text-chesscom-500">
@@ -176,7 +180,10 @@ function RepertoireTree({ data, onPractice, onTrainer }: {
       </section>
 
       {/* Detail pane */}
-      <aside className="space-y-3">
+      <aside className="space-y-3" aria-label={t('openings.selectedLine',{defaultValue:'Selected opening line'})}>
+        <p role="status" aria-atomic="true" className="sr-only">{selectedNode?
+          t('openings.selectionAnnouncement',{defaultValue:'Selected {{move}}. {{count}} games.',move:selectedNode.ply?moveNumberPrefix(selectedNode.ply)+selectedNode.san:t('openings.startPosition'),count:selectedNode.played}):
+          t('openings.selectPrompt',{defaultValue:'Select an opening line.'})}</p>
         <div className={`board-theme-${user?.profile.board_theme ?? 'green'}`}>
           <ChessBoard
             fen={selectedNode?.fen || STARTING_FEN}
@@ -187,7 +194,7 @@ function RepertoireTree({ data, onPractice, onTrainer }: {
 
         <DetailCard
           node={selectedNode}
-          onPractice={() => onPractice(selectedPath ? selectedPath.split('|') : [])}
+          onPractice={() => {if(selectedNode)onPractice(selectedPath ? selectedPath.split('|') : []);}}
         />
       </aside>
     </div>

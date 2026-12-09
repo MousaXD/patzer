@@ -4,6 +4,7 @@ import { mkdtempSync,rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
+import {acquireProviderImport,captureImportLink,releaseProviderImport} from '../src/chess/providerImportJobs.js';
 const dir=mkdtempSync(join(tmpdir(),'patzer-import-grants-'));
 Object.assign(process.env,{DB_PATH:join(dir,'test.db'),HOST:'127.0.0.1',TRUST_PROXY:'false',PUBLIC_BASE_URL:'',
  PATZER_LOCAL_MCP_GRANTS:'true',PATZER_LOCAL_MCP_IMPORTS:'true',PATZER_LOCAL_MCP_LEGACY:'true'});
@@ -53,7 +54,7 @@ beforeAll(async()=>{
  owner=SESSION_COOKIE_NAME+'='+createSession(1);other=SESSION_COOKIE_NAME+'='+createSession(2);
 });
 beforeEach(()=>{
- db.exec('DELETE FROM games; DELETE FROM mcp_import_grants');
+ db.exec('DELETE FROM games; DELETE FROM mcp_import_grants; DELETE FROM provider_import_dispatch; DELETE FROM provider_import_waiters');
  db.prepare("UPDATE profiles SET chesscom_username='public_a',lichess_username='lich_a' WHERE user_id=1").run();
  process.env.PATZER_LOCAL_MCP_IMPORTS='true';
  fetchMock=vi.fn<typeof fetch>(async(input,opts)=>{
@@ -134,6 +135,20 @@ describe('provider-bound public import grant',()=>{
    });
    expect((await req('/api/games/import/chesscom','POST',auth(g),importBody)).status).toBe(403);
    expect(fetchMock).toHaveBeenCalledTimes(2);expect(count()).toBe(0);
+ });
+ it('rechecks grant authority while waiting behind another owner without contacting the provider',async()=>{
+   const g=await grant();
+   const held=acquireProviderImport(writer,captureImportLink(writer,2,'chesscom')!)!;
+   expect(held).not.toBeNull();
+   const pending=req('/api/games/import/chesscom','POST',auth(g),importBody);
+   try{
+     await vi.waitFor(()=>expect(writer.prepare('SELECT owner_id FROM provider_import_waiters').get()).toEqual({owner_id:1}),{timeout:1000,interval:10});
+     writer.prepare('DELETE FROM mcp_import_grants WHERE id=?').run(g.id);
+   }finally{releaseProviderImport(writer,held);}
+   expect((await pending).status).toBe(403);
+   expect(fetchMock).not.toHaveBeenCalled();
+   expect(count()).toBe(0);
+   expect(writer.prepare('SELECT COUNT(*) n FROM provider_import_waiters').get()).toEqual({n:0});
  });
  it('invalidates on linked-account ABA across connections and rejects an expired grant',async()=>{
    const g=await grant('lichess');

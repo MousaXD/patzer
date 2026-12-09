@@ -51,4 +51,13 @@ describe('route-controlled tabs',()=>{
     rerender(<Tabs items={items} value="two" onValueChange={()=>{}} unmountInactive/>);
     expect(document.activeElement).toBe(screen.getByRole('tab',{name:'Two'}));
   });
+  it('restores roving focus on route-driven changes without stealing external focus',()=>{
+    const view=(value:string)=><><button>Outside</button><Tabs items={items} value={value} onValueChange={()=>{}} unmountInactive/></>;
+    const {rerender}=render(view('one'));
+    const one=screen.getByRole('tab',{name:'One'}),two=screen.getByRole('tab',{name:'Two'});
+    one.focus();rerender(view('two'));expect(document.activeElement).toBe(two);
+    screen.getByRole('button',{name:'Outside'}).focus();rerender(view('one'));
+    expect(document.activeElement).toBe(screen.getByRole('button',{name:'Outside'}));
+    expect(one.tabIndex).toBe(0);
+  });
 });

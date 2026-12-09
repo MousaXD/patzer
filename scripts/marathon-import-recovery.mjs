@@ -26,7 +26,7 @@ if(process.argv[2]==='--worker'){
   const app=new Hono();
   app.use('*',grantRouteBoundary);
   app.route('/api/games',(await import('../server/src/routes/games.ts')).default);
-  let calls=0;
+  let calls=0,releaseMonth;
   db.exec('CREATE TABLE IF NOT EXISTS fixture_fetches(seq INTEGER PRIMARY KEY AUTOINCREMENT,owner TEXT NOT NULL,part TEXT NOT NULL,pid INTEGER NOT NULL)');
   globalThis.fetch=async(input)=>{
     calls++;
@@ -41,6 +41,9 @@ if(process.argv[2]==='--worker'){
     if(part==='2025/02'&&process.argv[3]==='abandon'){
       process.send({event:'second-month-entered'});
       return new Promise(()=>{});
+    }
+    if(part==='2025/02'&&name==='fixture3'&&process.argv[3]==='fair-history'&&!releaseMonth){
+      await new Promise(resolve=>{releaseMonth=resolve;process.send({event:'fair-month-entered'});});
     }
     const id=Number(name.slice(-1))*100+Number(part.slice(-2));
     return Response.json({games:[{url:'https://www.chess.com/game/live/'+id,pgn,
@@ -63,6 +66,7 @@ if(process.argv[2]==='--worker'){
       if(msg==='exit-with-claim')process.exit(0);
       if(msg==='close'){server.close(()=>{db.close();process.exit(0);});return;}
       if(msg==='calls')process.send({reply:msg,calls});
+      if(msg==='release-month'){releaseMonth?.();process.send({reply:msg});}
       if(msg==='sweep'){await kickHistoryImports();process.send({reply:msg});}
       if(msg==='enable-auto'){
         enableAutomaticImports(15*60_000,Date.now(),false);
@@ -187,6 +191,27 @@ if(process.argv[2]==='--worker'){
     assert.equal(db.prepare('SELECT COUNT(*) n FROM games WHERE user_id=4').get().n,2);
     assert.equal(db.prepare('SELECT COUNT(*) n FROM provider_import_leases').get().n,0);
     pass('actual two-process scheduler serves another automatic owner between bounded history slices without duplicate month fetches');
+    db.exec('DELETE FROM fixture_fetches; DELETE FROM provider_import_dispatch; DELETE FROM history_import_jobs; DELETE FROM games');
+    db.prepare('UPDATE automatic_import_jobs SET next_attempt_at=?').run(Date.now()+900000);
+    const d=await worker('fair-history');
+    const paused=message(d.child,m=>m.event==='fair-month-entered');
+    assert.equal((await request(d,3,'/import/history/chesscom','POST')).status,202);
+    await paused;
+    const manual=request(b,4,'/import/chesscom','POST',true);
+    try{
+      const end=performance.now()+1000;
+      while(performance.now()<end&&!db.prepare('SELECT 1 FROM provider_import_waiters WHERE owner_id=4').get())await delay(10);
+      assert(db.prepare('SELECT 1 FROM provider_import_waiters WHERE owner_id=4').get());
+    }finally{await command(d,'release-month');}
+    assert.equal((await manual).status,200);
+    await command(d,'sweep');await command(b,'sweep');
+    const resumedManual=await request(d,3,'/import/history/chesscom');
+    assert.equal(resumedManual.body.state,'complete');
+    const interleaved=db.prepare("SELECT owner,part FROM fixture_fetches WHERE part LIKE '2025/%' ORDER BY seq").all();
+    assert.deepEqual(interleaved.filter(x=>x.owner==='fixture3').map(x=>x.part),['2025/01','2025/02','2025/03','2025/04','2025/05']);
+    assert(interleaved.findIndex(x=>x.owner==='fixture4')>interleaved.findIndex(x=>x.owner==='fixture3'&&x.part==='2025/02'));
+    assert(interleaved.findIndex(x=>x.owner==='fixture4')<interleaved.findIndex(x=>x.owner==='fixture3'&&x.part==='2025/03'));
+    pass('actual authenticated MCP recent import receives provider service between another process history slices');
     db.prepare('DELETE FROM games').run();
     await command(b,'analysis-seed');
     assert.equal((await command(b,'analysis-claim')).id,301);

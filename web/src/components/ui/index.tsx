@@ -118,7 +118,8 @@ export function Tabs({ items, value, onValueChange, label = 'Sections', classNam
     const element=document.activeElement;
     const focusedOldPanel=focusedPanel.current===old&&
       (element===document.body||!!(root.current?.contains(element)&&element?.closest('[role="tabpanel"]')));
-    if(pendingFocus.current===active?.value||focusedOldPanel){
+    const focusedInactiveTab=!!(root.current?.contains(element)&&element?.matches('[role="tab"][aria-selected="false"]'));
+    if(pendingFocus.current===active?.value||focusedOldPanel||focusedInactiveTab){
       root.current?.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="true"]')?.focus();
     }
     pendingFocus.current=null;
@@ -155,7 +156,7 @@ export function Tabs({ items, value, onValueChange, label = 'Sections', classNam
           id={baseId + '-tab-' + index} aria-controls={baseId + '-panel-' + index}
           aria-selected={active?.value === item.value}
           disabled={item.disabled} tabIndex={active?.value === item.value ? 0 : -1}
-          onClick={() => onValueChange(item.value)}
+          onClick={() => {if(item.value!==active?.value)onValueChange(item.value);}}
           onKeyDown={event => onKeyDown(event, index)}>{item.label}</button>)}
     </div>
     {items.map((item, index) => <div key={item.value}

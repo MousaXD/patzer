@@ -82,6 +82,16 @@ try{
     await action.waitFor({state:'visible'});
     await action.focus();await action.press('Enter');await check(1);
     assert.equal(new URL(page.url()).searchParams.get('tab'),query);
+    await page.goBack();await check(0);
+    await page.goForward();await check(1);
+    const cdp=await page.context().newCDPSession(page);
+    const {nodes}=await cdp.send('Accessibility.getFullAXTree');
+    const visible=nodes.filter(n=>!n.ignored);
+    assert.equal(visible.filter(n=>n.role?.value==='tab').length,2);
+    assert.equal(visible.filter(n=>n.role?.value==='tabpanel').length,1);
+    assert.equal(visible.filter(n=>n.role?.value==='tab'&&n.properties?.some(p=>p.name==='selected'&&p.value.value===true)).length,1);
+    await cdp.detach();
+    observe(route+'-browser-history-and-ax',{back:true,forward:true,selectedTabs:1,exposedPanels:1});
     observe(route+'-tab-contract',{tabs:snapshot,keyboard:'PASS',reciprocal:true,roving:true,panelFocus:true,unmountFocus:true,url:page.url()});
   }
   // The authenticated empty-state journeys above use the actual API. A
@@ -108,6 +118,12 @@ try{
   assert.equal(await leaf.getAttribute('aria-pressed'),'true');
   assert.equal(await select.getAttribute('aria-pressed'),'false');
   assert.equal(await collapse.getAttribute('aria-expanded'),'true');
+  assert.match(await page.locator('aside[aria-label]').getByRole('status').textContent(),/e4/);
+  const cdp=await page.context().newCDPSession(page);
+  const ax=(await cdp.send('Accessibility.getFullAXTree')).nodes.filter(n=>!n.ignored);
+  assert(ax.some(n=>n.role?.value==='button'&&/e4/.test(n.name?.value??'')&&n.properties?.some(p=>p.name==='pressed'&&String(p.value.value)==='true')));
+  assert(ax.some(n=>n.role?.value==='status'&&n.properties?.some(p=>p.name==='live'&&p.value.value==='polite')));
+  await cdp.detach();
   observe('populated-repertoire-controls',{fixture:true,independentExpandSelect:true,keyboard:true,focus:true});
   console.log(JSON.stringify({status:'COMPLETE',observations,scope:'selected keyboard/ARIA contracts only; no assistive-technology or WCAG certification'}));
 }catch(e){console.error(e);exit=1;}

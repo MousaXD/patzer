@@ -4,7 +4,9 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import Database from 'better-sqlite3';
 import {acquireProviderImport,captureImportLink,claimAutomaticImport,finishAutomaticImport,
-  failAutomaticImport,providerClaimCurrent,renewProviderImport,releaseProviderImport} from '../src/chess/providerImportJobs.js';
+  failAutomaticImport,providerClaimCurrent,renewProviderImport,releaseProviderImport,
+  enqueueRecentImport,claimRecentImport,cancelRecentImport,recordProviderCooldown,providerCooling,
+  noteBackgroundDemand,backgroundYieldsToManual,recordProviderService} from '../src/chess/providerImportJobs.js';
 
 const scratch=mkdtempSync(join(tmpdir(),'patzer-provider-claims-'));
 process.env.DB_PATH=join(scratch,'test.db');
@@ -18,7 +20,7 @@ beforeAll(async()=>{
       .run(owner,'Fixture','public'+owner,'lich'+owner);
   }
 });
-beforeEach(()=>db.exec('DELETE FROM provider_import_leases; DELETE FROM automatic_import_jobs; DELETE FROM history_import_jobs; DELETE FROM provider_import_owner_service; DELETE FROM provider_import_turns; DELETE FROM games;'));
+beforeEach(()=>db.exec('DELETE FROM provider_import_leases; DELETE FROM automatic_import_jobs; DELETE FROM history_import_jobs; DELETE FROM provider_import_owner_service; DELETE FROM provider_import_turns; DELETE FROM provider_import_dispatch; DELETE FROM provider_import_waiters; DELETE FROM games;'));
 afterAll(()=>{other?.close();db?.close();rmSync(scratch,{recursive:true,force:true});});
 describe('provider lane and durable recurring import',()=>{
   it('excludes same provider and same owner across connections, and protects replacement claims',()=>{
@@ -88,5 +90,51 @@ describe('provider lane and durable recurring import',()=>{
     db.transaction(()=>finishAutomaticImport(db,recovered,60000,t+60006)).immediate();
     releaseProviderImport(db,recovered);
     expect(claimAutomaticImport(db,t+180000,boot)).toBeNull();
+  });
+  it('alternates manual and background service across connections, preserving FIFO, authority and owner exclusion',()=>{
+    const one=captureImportLink(db,1,'chesscom')!,two=captureImportLink(other,2,'chesscom')!,three=captureImportLink(db,3,'chesscom')!;
+    const active=acquireProviderImport(db,one,t)!;
+    db.transaction(()=>recordProviderService(db,one,'history',t)).immediate();
+    const a=enqueueRecentImport(other,two,t+1)!;
+    const b=enqueueRecentImport(db,three,t+2)!;
+    expect(enqueueRecentImport(db,captureImportLink(db,2,'lichess')!,t+3)).toBeNull();
+    expect(claimRecentImport(db,three,b.token,()=>{},t+4)).toBeNull();
+    expect(claimRecentImport(other,two,a.token,()=>{},t+4)).toBeNull();
+    releaseProviderImport(db,active);
+    expect(db.transaction(()=>backgroundYieldsToManual(db,'chesscom',t+5)).immediate()).toBe(true);
+    expect(()=>claimRecentImport(other,two,a.token,()=>{throw Error('revoked');},t+5)).toThrow('revoked');
+    cancelRecentImport(other,a.token);
+    const manual=claimRecentImport(db,three,b.token,()=>{},t+6)!;
+    expect(manual.owner).toBe(3);
+    releaseProviderImport(db,manual);
+    db.transaction(()=>noteBackgroundDemand(db,'chesscom',true,t+7)).immediate();
+    const next=enqueueRecentImport(other,two,t+8)!;
+    expect(claimRecentImport(other,two,next.token,()=>{},t+9)).toBeNull();
+    expect(db.transaction(()=>backgroundYieldsToManual(db,'chesscom',t+9)).immediate()).toBe(false);
+    const bg=acquireProviderImport(db,one,t+10)!;
+    db.transaction(()=>recordProviderService(db,one,'auto',t+10)).immediate();
+    releaseProviderImport(db,bg);
+    expect(claimRecentImport(other,two,next.token,()=>{},t+11)?.owner).toBe(2);
+    expect(claimRecentImport(db,three,b.token,()=>{},t+12)).toBeNull();
+  });
+  it('persists provider-wide 429 cooldown without blocking the other provider; stale lease cannot publish it',()=>{
+    const link=captureImportLink(db,1,'chesscom')!,claim=acquireProviderImport(db,link,t)!;
+    expect(recordProviderCooldown(db,claim,t+1)).toBe(true);
+    expect(providerCooling(other,'chesscom',t+2)).toBe(true);
+    releaseProviderImport(db,claim);
+    expect(recordProviderCooldown(db,claim,t+3)).toBe(false);
+    expect(claimAutomaticImport(other,t+3)).toBeNull();
+    expect(enqueueRecentImport(other,captureImportLink(other,2,'chesscom')!,t+3)).toBeNull();
+    expect(acquireProviderImport(other,captureImportLink(other,2,'lichess')!,t+3)?.owner).toBe(2);
+    expect(providerCooling(other,'chesscom',t+60001)).toBe(false);
+    expect(claimAutomaticImport(other,t+60002)?.owner).toBe(1);
+  });
+  it('expires abandoned waiters and fences linked account ABA before admission',()=>{
+    const link=captureImportLink(db,1,'chesscom')!,ticket=enqueueRecentImport(db,link,t)!;
+    expect(claimRecentImport(other,link,ticket.token,()=>{},t+1500)).toBeNull();
+    const next=enqueueRecentImport(other,link,t+1501)!;
+    db.exec("UPDATE profiles SET chesscom_username='different' WHERE user_id=1; UPDATE profiles SET chesscom_username='public1' WHERE user_id=1");
+    expect(()=>claimRecentImport(other,link,next.token,()=>{},t+1502)).toThrow('linked_account_changed');
+    expect(db.prepare('SELECT COUNT(*) n FROM provider_import_leases').get()).toEqual({n:0});
   });
 });

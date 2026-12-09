@@ -86,7 +86,14 @@ try{
     assert(Number.isFinite(rss)&&rss>0);
     return {threads:row.threads,configuredHashMiB:row.hashMb,rssKiB:rss};
   });
-  console.log(JSON.stringify({diagnostic:'actual attached fixture engine RSS',rssSamples}));
+  // Observation only: fixture children are still attached at this point.
+  // Summed RSS double-counts shared pages and is not a release/admission proof.
+  const meminfo=readFileSync('/proc/meminfo','utf8');
+  const kb=name=>Number(new RegExp('^'+name+':\\s+(\\d+)\\s+kB$','m').exec(meminfo)?.[1]);
+  const host={availableKiB:kb('MemAvailable'),swapTotalKiB:kb('SwapTotal'),swapFreeKiB:kb('SwapFree')};
+  assert(Object.values(host).every(Number.isFinite));
+  console.log(JSON.stringify({diagnostic:'actual attached fixture engine RSS',rssSamples,host,
+    attachedRssSumKiB:rssSamples.reduce((sum,s)=>sum+s.rssKiB,0),rssEnforced:false}));
   await denied(a,'hash 65');
   await ok(play,'quit');await ok(a,'threads 1');await ok(a,'hash 16');
   await ok(b,'start analysis');await denied(c,'start analysis');

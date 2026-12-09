@@ -326,4 +326,37 @@ describe('full-history import API', () => {
     }finally{stream?.close();await kickHistoryImports();}
     expect(await finished('lichess')).toMatchObject({state:'complete'});
   });
+
+  it('rejects Lichess records outside the requested snapshot instead of completing coverage',async()=>{
+    const future=Date.now()+60_000;
+    vi.stubGlobal('fetch',vi.fn(async()=>new Response(JSON.stringify({...lichessGame(1900),createdAt:future,lastMoveAt:future})+'\n')));
+    await start('lichess');
+    expect(await finished('lichess')).toMatchObject({state:'error',fetched:0,imported:0});
+    expect(db.prepare('SELECT COUNT(*) n FROM games WHERE user_id=41').get()).toEqual({n:0});
+  });
+
+  it('splits a dense Lichess range, replays overlapping boundaries without recounting, and completes all records',async()=>{
+    const {kickHistoryImports}=await import('../src/chess/historyImportJobs.js');
+    await kickHistoryImports();
+    const now=Date.now(),mid=Math.floor((1356998400070+now+1)/2);
+    const games=Array.from({length:340},(_,i)=>({...lichessGame(2000+i),createdAt:mid+(i<170?-1000:1000),lastMoveAt:mid+(i<170?-999:1001)}));
+    // Three equal-timestamp groups straddle the split. Source honours the
+    // documented date filter, with exclusive bounds, not an ID cursor.
+    games[169]!.createdAt=mid;games[169]!.lastMoveAt=mid;
+    games[170]!.createdAt=mid;games[170]!.lastMoveAt=mid;
+    games.sort((a,b)=>b.createdAt-a.createdAt);
+    const calls:string[]=[];
+    vi.stubGlobal('fetch',vi.fn(async(input:string|URL|Request)=>{
+      const url=new URL(String(input));calls.push(url.toString());
+      const since=Number(url.searchParams.get('since')??0),until=Number(url.searchParams.get('until')??Number.MAX_SAFE_INTEGER);
+      return new Response(games.filter(g=>g.createdAt>since&&g.createdAt<until).map(g=>JSON.stringify(g)).join('\n')+'\n');
+    }));
+    await start('lichess');await kickHistoryImports();await kickHistoryImports();
+    expect(await finished('lichess')).toMatchObject({state:'complete',fetched:340,imported:340,duplicates:0,total:340});
+    expect(db.prepare("SELECT COUNT(*) n FROM games WHERE user_id=41 AND source='lichess'").get()).toEqual({n:340});
+    expect(db.prepare("SELECT COUNT(*) n FROM history_import_lichess_receipts r JOIN history_import_jobs j ON j.job_id=r.job_id WHERE j.owner_id=41").get()).toEqual({n:340});
+    expect(calls).toHaveLength(3);
+    expect(new URL(calls[1]!).searchParams.has('since')).toBe(true);
+    expect(new URL(calls[2]!).searchParams.has('since')).toBe(false);
+  });
 });

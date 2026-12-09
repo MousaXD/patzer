@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
-import { fetchRecentGames, parseNdjson, toImportRow, type FetchLike, type LichessGame } from '../src/chess/lichess.js';
+import { fetchRecentGames, parseNdjson, toImportRow, streamAllGames, type FetchLike, type LichessGame } from '../src/chess/lichess.js';
+import {boundedPublicBody} from '../src/chess/importPermit.js';
 
 // Shape as returned by GET /api/games/user/{username}?pgnInJson=true (NDJSON).
 function game(over: Partial<LichessGame> = {}): LichessGame {
@@ -21,6 +22,26 @@ function game(over: Partial<LichessGame> = {}): LichessGame {
     ...over,
   };
 }
+
+describe('bounded provider streams',()=>{
+  it('cancels a stalled response at the request deadline rather than accepting partial EOF',async()=>{
+    let cancelled=false;
+    const response=new Response(new ReadableStream({cancel(){cancelled=true;}}));
+    const controller=new AbortController();
+    const permit={signal:new AbortController().signal,assert(){}};
+    const pending=boundedPublicBody(response,permit,1024,controller.signal);
+    controller.abort(Error('fixture deadline'));
+    await expect(pending).rejects.toThrow('fixture deadline');
+    expect(cancelled).toBe(true);
+  });
+  it('cancels a stalled history slice and reports a timeout instead of completion',async()=>{
+    let cancelled=false;
+    const fixture=async()=>new Response(new ReadableStream({cancel(){cancelled=true;}}));
+    const read=async()=>{for await(const _ of streamAllGames('fixture',fixture as typeof fetch,undefined,undefined,{maxMs:20})){}};
+    await expect(read()).rejects.toThrow('lichess_slice_timeout');
+    expect(cancelled).toBe(true);
+  });
+});
 
 describe('toImportRow', () => {
   it('maps a game onto Patzer columns from the importing user’s side', () => {

@@ -70,6 +70,23 @@ const corpus=[
     ],
     labelSource:'https://classicchess.com/annotated/edward-lasker-chess-strategy-1921/rotlewi-georg-a-vs-rubinstein-akiba-19071226/',
   },
+  {
+    name:'Anderssen–Dufresne, Berlin 1852',plies:40,
+    source:'https://zeitnot-chess.com/en/musee/anderssen-dufresne-1852',
+    // The period score ends after 20...Nxe7, with mate announced.
+    // Do not count the uncertain four-move continuation as played.
+    pgn:'1. e4 e5 2. Nf3 Nc6 3. Bc4 Bc5 4. b4 Bxb4 5. c3 Ba5 6. d4 exd4 7. O-O d3 8. Qb3 Qf6 9. e5 Qg6 10. Re1 Nge7 11. Ba3 b5 12. Qxb5 Rb8 13. Qa4 Bb6 14. Nbd2 Bb7 15. Ne4 Qf5 16. Bxd3 Qh5 17. Nf6+ gxf6 18. exf6 Rg8 19. Rad1 Qxf3 20. Rxe7+ Nxe7 1-0',
+    anchors:[[33,'Nf6+'],[37,'Rad1'],[38,'Qxf3'],[39,'Rxe7+'],[40,'Nxe7']],mate:false,
+    labels:[
+      [22,'b5','negative','Published modern analysis prefers castling'],
+      [33,'Nf6+','negative','Published modern analysis: loses much of the advantage'],
+      [37,'Rad1','positive','Historical Steinitz praise; alternative Be4 rated higher'],
+      [38,'Qxf3','negative','Allows the decisive combination'],
+      [39,'Rxe7+','positive','Opens the file for the combination'],
+      [40,'Nxe7','negative','Allows immediate forced mate'],
+    ],
+    labelSource:'https://www.chessage.com/famous-games/evergreen-game',
+  },
 ];
 
 const scratch=mkdtempSync(join(tmpdir(),'patzer-real-history-'));

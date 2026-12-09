@@ -5,14 +5,14 @@ import { z } from 'zod';
 import { db } from '../db.js';
 import { requireAuth } from '../auth/middleware.js';
 import { browserWorkGuard } from '../auth/browserWorkGuard.js';
-import { captureImportLink,acquireProviderImport,providerImportPermit,sameImportLink,type ImportLink } from '../chess/providerImportJobs.js';
+import { captureImportLink,enqueueRecentImport,claimRecentImport,cancelRecentImport,providerImportPermit,sameImportLink,type ImportLink } from '../chess/providerImportJobs.js';
 import type { Context } from 'hono';
 import { mcpImportPermit } from '../mcp/importPolicy.js';
 import { getPlayer } from '../chess/chesscom.js';
 import { importChessComGames } from '../chess/chesscomImport.js';
 import { importRecentLichessGames } from '../chess/lichessImport.js';
 import { importPgnArchive, MAX_PGN_ARCHIVE_BYTES, PgnImportError } from '../chess/pgnImport.js';
-import { getHistoryStatus, startHistoryImport } from '../chess/historyImportJobs.js';
+import { getHistoryStatus, startHistoryImport, kickHistoryImports } from '../chess/historyImportJobs.js';
 import { SCORING_VERSION } from '../chess/classifier.js';
 import { admitStoredAnalysis, loadAnalysisSnapshot } from '../chess/analysisSource.js';
 import { USER_ANALYSIS_COLUMNS, CURRENT_USER_EVIDENCE_SQL, type UserAnalysisRow } from '../chess/currentUserAnalysis.js';
@@ -370,26 +370,32 @@ const importSchema = z.object({
 // Automatic background sync keeps its existing independent schedule.
 const chesscomImportsRunning = new Set<number>();
 
-function requestImportPermit(c:Context,link:ImportLink,username:string){
+async function requestImportPermit(c:Context,link:ImportLink,username:string){
   if(link.username!==username.trim().toLowerCase()||!sameImportLink(db,link))throw Error('linked_account_changed');
   const scoped=mcpImportPermit(c,link.owner,link.provider,username);
   const guard=scoped?undefined:browserWorkGuard(c,link.owner);
   const authority=()=>{scoped?.assert();guard?.assert();};
+  let ticket:string|undefined;
   try{
     authority();
-    // Do not allow fresh recent requests to overtake an explicit pending
-    // history job on the same provider or account.
-    const claim=db.transaction(()=>{
-      authority();
-      if(db.prepare("SELECT 1 FROM history_import_jobs WHERE state='running' AND next_attempt_at<=? AND (owner_id=? OR provider=?)").get(Date.now(),link.owner,link.provider))
-        return null;
-      return acquireProviderImport(db,link);
-    }).immediate();
-    if(!claim)throw Error(scoped?'mcp_import_busy':'import_in_progress');
-    const permit=providerImportPermit(db,claim,authority,scoped?.signal??guard?.signal,!!scoped);
     guard?.start();
-    return {...permit,close(){try{permit.close();}finally{guard?.close();scoped?.close();}}};
+    const waiter=enqueueRecentImport(db,link);
+    if(!waiter)throw Error(scoped?'mcp_import_busy':'import_in_progress');
+    ticket=waiter.token;
+    const end=performance.now()+1500;
+    while(performance.now()<end&&Date.now()<waiter.deadline){
+      authority();
+      const claim=claimRecentImport(db,link,ticket,authority);
+      if(claim){
+        ticket=undefined;
+        const permit=providerImportPermit(db,claim,authority,scoped?.signal??guard?.signal,!!scoped);
+        return {...permit,close(){try{permit.close();}finally{guard?.close();scoped?.close();void kickHistoryImports();}}};
+      }
+      await new Promise(resolve=>setTimeout(resolve,50));
+    }
+    throw Error(scoped?'mcp_import_busy':'import_in_progress');
   }catch(e){guard?.close();scoped?.close();throw e;}
+  finally{if(ticket)try{cancelRecentImport(db,ticket);}catch(e){console.warn('[provider-import] waiter cleanup deferred',e instanceof Error?e.message:e);}}
 }
 
 router.post('/import/chesscom', async (c) => {
@@ -409,9 +415,9 @@ router.post('/import/chesscom', async (c) => {
     return c.json({ error: 'import_in_progress' }, 429);
   }
   chesscomImportsRunning.add(user.id);
-  let permit: ReturnType<typeof requestImportPermit>|undefined;
+  let permit: Awaited<ReturnType<typeof requestImportPermit>>|undefined;
   try {
-    permit=requestImportPermit(c,link,username);
+    permit=await requestImportPermit(c,link,username);
     const player = await getPlayer(username,permit);
     permit?.assert();
     if (!player) return c.json({ error: 'player_not_found' }, 404);
@@ -471,9 +477,9 @@ router.post('/import/lichess', async (c) => {
   }
 
   lichessImportsRunning.add(user.id);
-  let permit: ReturnType<typeof requestImportPermit>|undefined;
+  let permit: Awaited<ReturnType<typeof requestImportPermit>>|undefined;
   try {
-    permit=requestImportPermit(c,link,username);
+    permit=await requestImportPermit(c,link,username);
     const counts=await importRecentLichessGames(user.id, username, parsed.data.limit, parsed.data.since,permit);
     permit?.assert();
     return c.json(counts);

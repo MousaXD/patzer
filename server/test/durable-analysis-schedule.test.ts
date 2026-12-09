@@ -18,7 +18,7 @@ beforeAll(async()=>{
   other=new Database(process.env.DB_PATH!);other.pragma('foreign_keys=ON');
   for(const id of [1,2,3,4])db.prepare("INSERT INTO users(id,username,password_hash,role) VALUES(?,?,'unused','user')").run(id,'unified'+id);
 });
-beforeEach(()=>db.exec('DELETE FROM games;'));
+beforeEach(()=>db.exec('DELETE FROM games; DELETE FROM durable_analysis_owner_backoff;'));
 afterAll(()=>{other?.close();db?.close();rmSync(scratch,{recursive:true,force:true});});
 function imported(id:number,owner:number){
   db.prepare("INSERT INTO games(id,user_id,source,external_id,pgn,user_color,result) VALUES(?,?,'chesscom',?,?,'white','win')").run(id,owner,'auto'+id,pgn);
@@ -60,16 +60,34 @@ describe('unified durable analysis selection',()=>{
     const claim=claimDurableAnalysis(db,t)!;
     expect(claim.kind).toBe('auto');
     expect(deferDurableAnalysis(other,claim.kind,claim.job.id,claim.job.token,t+1)).toBe(true);
-    const paired=claimDurableAnalysis(other,t+2)!;
+    expect(claimDurableAnalysis(other,t+2)).toBeNull();
+    // The older import is again eligible after the owner cooldown.
+    const resumed=claimDurableAnalysis(other,t+5002)!;
+    expect(resumed.kind).toBe('auto');
+    if(resumed.kind!=='auto')throw Error('fixture');
+    expect(completeAutoAnalysis(other,resumed.job,fixtureAnalysis(pgn),t+5003)).toBe(true);
+    const paired=claimDurableAnalysis(other,t+5004)!;
     expect(paired.kind).toBe('finished');
-    expect(claimDurableAnalysis(db,t+5002)).toBeNull();
-    const takeover=claimDurableAnalysis(db,t+60003)!;
-    expect(takeover.kind).toBe('auto');expect(takeover.job.id).toBe(50);
+    expect(claimDurableAnalysis(db,t+60003)).toBeNull();
+    const takeover=claimDurableAnalysis(db,t+65005)!;
+    expect(takeover.kind).toBe('finished');expect(takeover.job.id).toBe(51);
     expect(takeover.job.failures).toBe(0);
-    expect(deferDurableAnalysis(other,claim.kind,claim.job.id,claim.job.token,t+60004)).toBe(false);
-    if(claim.kind!=='auto'||takeover.kind!=='auto')throw Error('fixture');
-    expect(completeAutoAnalysis(db,claim.job,fixtureAnalysis(pgn),t+60004)).toBe(false);
-    expect(completeAutoAnalysis(db,takeover.job,fixtureAnalysis(pgn),t+60005)).toBe(true);
+    expect(deferDurableAnalysis(other,paired.kind,paired.job.id,paired.job.token,t+65006)).toBe(false);
+    if(claim.kind!=='auto'||takeover.kind!=='finished'||paired.kind!=='finished')throw Error('fixture');
+    expect(completeAutoAnalysis(db,claim.job,fixtureAnalysis(pgn),t+65006)).toBe(false);
+    expect(completeFinishedAnalysis(db,paired.job,fixtureAnalysis(pgn),t+65006)).toBe(false);
+    expect(completeFinishedAnalysis(db,takeover.job,fixtureAnalysis(pgn),t+65007)).toBe(true);
+  });
+  it('applies paired contention to both owners and allows unrelated owners through',()=>{
+    pair(70);imported(72,1);imported(73,2);imported(74,3);
+    const paired=claimDurableAnalysis(db,t)!;
+    expect(paired.kind).toBe('finished');
+    expect(deferDurableAnalysis(db,paired.kind,paired.job.id,paired.job.token,t+1)).toBe(true);
+    const unrelated=claimDurableAnalysis(other,t+2)!;
+    expect(unrelated.job.id).toBe(74);
+    expect(claimDurableAnalysis(other,t+3)).toBeNull();
+    expect(db.prepare('SELECT owner_id FROM durable_analysis_owner_backoff ORDER BY owner_id').all()).toEqual([{owner_id:1},{owner_id:2}]);
+    expect(claimDurableAnalysis(other,t+5002)?.job.id).toBe(70);
   });
   it('rolls back both paired analyses if the lease expires during the completion transaction',()=>{
     pair(100);

@@ -1,8 +1,8 @@
 /** Explicit background history jobs survive a restart only while their
  * original browser session and linked-account incarnation remain valid.
  * Chess.com commits a durable month receipt with its batch and progress;
- * resumed claims skip those months. Lichess still replays interrupted
- * streams with fresh attempt counters and idempotent game identity.
+ * resumed claims skip those months. Lichess bounded date ranges retain
+ * per-game receipts; interrupted ranges can replay without double counting.
  */
 import { db } from '../db.js';
 import { config } from '../config.js';
@@ -14,6 +14,7 @@ import { streamAllGames, type LichessGame } from './lichess.js';
 import { storeLichessGames } from './lichessImport.js';
 import {captureImportLink,sameImportLink,acquireProviderImport,providerImportPermit,providerClaimCurrent,
   readyAutomaticImports,lastProviderKind,recordProviderService,claimAutomaticImport,finishAutomaticImport,failAutomaticImport,
+  noteBackgroundDemand,backgroundYieldsToManual,providerCooling,
   type AutomaticPolicy,type AutoImportClaim,type ProviderClaim,type Provider} from './providerImportJobs.js';
 import {importChessComGames} from './chesscomImport.js';
 
@@ -37,6 +38,13 @@ type Row={owner_id:number;provider:Provider;username:string;link_revision:number
   session_token:string|null;session_proof:string;state:HistoryStatus['state'];status_json:string;token:string|null;
   failures:number;next_attempt_at:number};
 const clock=()=>new Date().toISOString();
+// The documented Lichess API accepts since/until in epoch milliseconds.
+// Use overlapping complete ranges, not an exclusive timestamp cursor:
+// multiple games can share a creation time. Omit since for the oldest
+// range (account creation can precede the API's explicit minimum).
+const LICHESS_MIN=1356998400070;
+const LICHESS_SLICE=300;
+type DateRange={lo:number;hi:number};
 const initial=(source:Provider,username:string,state:HistoryStatus['state']):HistoryStatus=>({
   source,username,state,fetched:0,imported:0,duplicates:0,skipped:0,enriched:0,completed:0,total:null,
   unit:source==='chesscom'?'months':'games',updatedAt:clock(),
@@ -83,9 +91,7 @@ function claim(provider:Provider):Work|null{
     const rows=db.prepare(`SELECT h.* FROM history_import_jobs h
       LEFT JOIN provider_import_owner_service s ON s.owner_id=h.owner_id
       WHERE h.provider=? AND state='running' AND next_attempt_at<=?
-      AND NOT EXISTS(SELECT 1 FROM provider_import_leases l WHERE l.lease_until>?
-        AND (l.owner_id=h.owner_id OR l.provider=h.provider))
-      ORDER BY COALESCE(s.served_at,h.last_attempt_at),h.last_attempt_at,h.owner_id,h.provider LIMIT 64`).all(provider,now,now) as Row[];
+      ORDER BY COALESCE(s.served_at,h.last_attempt_at),h.last_attempt_at,h.owner_id,h.provider LIMIT 64`).all(provider,now) as Row[];
     const valid:Row[]=[];
     for(const row of rows){
       if(!authorized(row)){
@@ -93,12 +99,16 @@ function claim(provider:Provider):Work|null{
         db.prepare("UPDATE history_import_jobs SET state='error',status_json=?,token=NULL,session_token=NULL,session_proof='' WHERE job_id=?").run(JSON.stringify(status),row.job_id);
         continue;
       }
+      // An active claim is still demand, but not eligible for another lease.
       valid.push(row);
     }
     const policy=provider==='chesscom'?automaticPolicy:null;
+    const allAuto=policy?readyAutomaticImports(db,now,policy,true):[];
+    noteBackgroundDemand(db,provider,valid.length>0||allAuto.length>0,now);
+    if(providerCooling(db,provider,now)||backgroundYieldsToManual(db,provider,now))return null;
     const auto=policy?readyAutomaticImports(db,now,policy)[0]:undefined;
-    if(policy?.bootOnly&&!auto&&!readyAutomaticImports(db,now,policy,true).length)automaticPolicy=null;
-    const history=valid[0];
+    if(policy?.bootOnly&&!auto&&!allAuto.length)automaticPolicy=null;
+    const history=valid.find(row=>!db.prepare('SELECT 1 FROM provider_import_leases WHERE lease_until>? AND (owner_id=? OR provider=?)').get(now,row.owner_id,provider));
     // Alternate ready Chess.com lanes, regardless of the rate of arrivals.
     // Separate provider pumps allow an unrelated owner to progress while
     // a long Lichess export waits on network I/O. The DB still excludes
@@ -113,7 +123,10 @@ function claim(provider:Provider):Work|null{
     const lease=acquireProviderImport(db,link(row),now);
     if(!lease)return null;
     const months=new Set((db.prepare('SELECT archive FROM history_import_months WHERE job_id=?').all(row.job_id) as {archive:string}[]).map(m=>m.archive));
-    const status=row.provider==='chesscom'&&months.size?statusOf(row):initial(row.provider,row.username,'running');
+    const ranges=row.provider==='lichess'&&db.prepare('SELECT 1 FROM history_import_lichess_ranges WHERE job_id=?').get(row.job_id);
+    const status=row.provider==='chesscom'&&months.size||ranges?statusOf(row):initial(row.provider,row.username,'running');
+    if(row.provider==='lichess'&&!ranges)
+      db.prepare('INSERT INTO history_import_lichess_ranges VALUES(?,?,?)').run(row.job_id,0,now+1);
     delete status.error;
     db.prepare('UPDATE history_import_jobs SET token=?,status_json=?,last_attempt_at=? WHERE job_id=?')
       .run(lease.token,JSON.stringify(status),now,row.job_id);
@@ -166,20 +179,66 @@ async function processHistory(row:Row,lease:ProviderClaim,job:HistoryStatus,mont
         return;
       }
     }else{
+      const range=db.prepare('SELECT lo,hi FROM history_import_lichess_ranges WHERE job_id=? ORDER BY hi DESC,lo DESC LIMIT 1').get(row.job_id) as DateRange|undefined;
+      if(!range)throw Error('invalid_export_range');
+      const receipts=db.prepare('SELECT created_at FROM history_import_lichess_receipts WHERE job_id=? AND game_id=?');
+      const remember=db.prepare('INSERT INTO history_import_lichess_receipts VALUES(?,?,?)');
       let batch:LichessGame[]=[];
       const flush=()=>{
         if(!batch.length)return;
         storeLichessGames(row.owner_id,username,batch,permit,result=>{
+          for(const game of batch)remember.run(row.job_id,game.id,game.createdAt);
           job.fetched+=result.total;job.imported+=result.imported;job.duplicates+=result.duplicates;
           job.skipped+=result.skipped;job.enriched+=result.enriched;job.completed++;job.updatedAt=clock();
           saveStatus(row,lease,job);
         });
         batch=[];
       };
-      for await(const game of streamAllGames(username,undefined,undefined,permit)){
-        permit.assert();batch.push(game);if(batch.length>=100)flush();
+      let count=0,split=false;
+      const pending=new Map<string,number>();
+      try{for await(const game of streamAllGames(username,undefined,undefined,permit,{
+        since:range.lo?Math.max(LICHESS_MIN,range.lo-1):undefined,until:range.hi+1,maxMs:45_000
+      })){
+        permit.assert();
+        if(typeof game.id!=='string'||!/^[A-Za-z0-9_-]{1,128}$/.test(game.id)||
+          !Number.isSafeInteger(game.createdAt)||game.createdAt<=0)throw Error('invalid_export');
+        // Accept either inclusive or exclusive API boundaries, but never
+        // certify a range from a response that escaped its requested bounds.
+        if(game.createdAt<(range.lo?Math.max(LICHESS_MIN,range.lo-1):0)||
+          game.createdAt>range.hi+1)throw Error('invalid_export_range');
+        // 301st record is a lookahead, never part of the committed slice.
+        if(count++===LICHESS_SLICE){split=true;break;}
+        const previous=pending.get(game.id)??(receipts.get(row.job_id,game.id) as {created_at:number}|undefined)?.created_at;
+        if(previous!==undefined){if(previous!==game.createdAt)throw Error('invalid_export');continue;}
+        pending.set(game.id,game.createdAt);
+        batch.push(game);if(batch.length>=100)flush();
+      }}catch(e){
+        // A slowly trickling export also yields. With no progress, retry
+        // the same range after durable backoff instead of subdividing forever.
+        if(!(e instanceof Error&&e.message==='lichess_slice_timeout'&&count>0))throw e;
+        split=true;
       }
-      flush();job.total=job.fetched;
+      flush();
+      // Range coverage changes atomically with the job's status. A crash
+      // before this transaction simply repeats a bounded slice; receipts
+      // prevent recounting. A dense unsplittable range is a visible error.
+      db.transaction(()=>{
+        permit.assert();
+        if(split){
+          const lower=range.lo||LICHESS_MIN;
+          const mid=Math.floor((lower+range.hi)/2);
+          if(mid<=lower||mid>=range.hi)throw Error('invalid_export_range_density');
+          db.prepare('INSERT INTO history_import_lichess_ranges VALUES(?,?,?),(?,?,?)')
+            .run(row.job_id,range.lo,mid,row.job_id,mid,range.hi);
+        }
+        if(db.prepare('DELETE FROM history_import_lichess_ranges WHERE job_id=? AND lo=? AND hi=?')
+          .run(row.job_id,range.lo,range.hi).changes!==1)throw Error('import_lease_lost');
+        const more=!!db.prepare('SELECT 1 FROM history_import_lichess_ranges WHERE job_id=?').get(row.job_id);
+        if(!more)job.total=job.fetched;
+        saveStatus(row,lease,{...job,state:more?'running':'complete',updatedAt:clock()});
+        if(more)db.prepare('UPDATE history_import_jobs SET token=NULL,failures=0,next_attempt_at=0 WHERE job_id=? AND token=?').run(row.job_id,lease.token);
+      }).immediate();
+      return;
     }
     db.transaction(()=>{
       permit.assert();
@@ -197,7 +256,7 @@ async function processHistory(row:Row,lease:ProviderClaim,job:HistoryStatus,mont
       const message=error instanceof Error?error.message:String(error);
       const retry=authorized(current)&&current.failures<4&&
         (row.provider==='chesscom'?retryableChessComHistory(error):
-        /^(?:lichess_(?:408|429|500|502|503|504)|rate_limited|fetch failed)$/.test(message));
+        /^(?:lichess_(?:408|429|500|502|503|504|slice_timeout|idle_timeout)|rate_limited|fetch failed)$/.test(message));
       const status={...statusOf(current),state:retry?'running':'error',error:publicError(error,row.provider),updatedAt:clock()};
       const failures=current.failures+1;
       db.prepare(`UPDATE history_import_jobs SET state=?,status_json=?,token=NULL,failures=?,next_attempt_at=?,
@@ -247,7 +306,11 @@ export function startHistoryImport(userId:number,source:HistorySource,username:s
     const next=initial(source,authority.username,'running');
     const token=signedSession.split('.')[0]!;
     const jobId=randomUUID();
-    if(existing)db.prepare('DELETE FROM history_import_months WHERE job_id=?').run(existing.job_id);
+    if(existing){
+      db.prepare('DELETE FROM history_import_months WHERE job_id=?').run(existing.job_id);
+      db.prepare('DELETE FROM history_import_lichess_ranges WHERE job_id=?').run(existing.job_id);
+      db.prepare('DELETE FROM history_import_lichess_receipts WHERE job_id=?').run(existing.job_id);
+    }
     db.prepare(`INSERT INTO history_import_jobs(owner_id,provider,username,link_revision,job_id,session_token,session_proof,state,status_json)
       VALUES(?,?,?,?,?,?,?,'running',?) ON CONFLICT(owner_id,provider) DO UPDATE SET
       username=excluded.username,link_revision=excluded.link_revision,job_id=excluded.job_id,session_token=excluded.session_token,

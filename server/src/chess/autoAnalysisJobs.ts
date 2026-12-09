@@ -20,7 +20,11 @@ export function installAutoAnalysisJobs(db:Database.Database){
     token TEXT,
     lease_until INTEGER NOT NULL DEFAULT 0
   );
-  CREATE INDEX IF NOT EXISTS auto_analysis_jobs_owner ON auto_analysis_jobs(owner_id,lease_until,last_attempt_at)`);
+  CREATE INDEX IF NOT EXISTS auto_analysis_jobs_owner ON auto_analysis_jobs(owner_id,lease_until,last_attempt_at);
+  CREATE TABLE IF NOT EXISTS durable_analysis_owner_backoff(
+    owner_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    until_ms INTEGER NOT NULL
+  )`);
 }
 export interface AutoAnalysisJob {id:number;source:OwnedAnalysisGameSource;token:string;failures:number}
 export function claimAutoAnalysis(db:Database.Database,at?:number):AutoAnalysisJob|null {

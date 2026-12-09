@@ -47,6 +47,7 @@ export function durableCandidates(db:Database.Database,now:number,kind?:DurableC
       LEFT JOIN owner_heads ph ON ph.owner=r.peer
     WHERE (@kind IS NULL OR r.kind=@kind) AND (SELECT COUNT(*) FROM active)<@capacity
       AND NOT EXISTS(SELECT 1 FROM active a WHERE a.owner IN (r.owner,r.peer) OR a.peer IN (r.owner,r.peer))
+      AND NOT EXISTS(SELECT 1 FROM durable_analysis_owner_backoff b WHERE b.owner_id IN (r.owner,r.peer) AND b.until_ms>@now)
       AND (r.peer IS NULL OR ph.head=r.rank)
     ORDER BY r.served_at,r.rank LIMIT @limit`).all({now,kind:kind??null,capacity:MAX_ACTIVE,limit}) as DurableCandidate[];
 }
@@ -57,7 +58,16 @@ export function deferDurableAnalysis(db:Database.Database,kind:DurableCandidate[
   const table=kind==='auto'?'auto_analysis_jobs':'finished_analysis_jobs';
   return db.transaction(()=>{
     const now=at??Date.now();
-    return db.prepare(`UPDATE ${table} SET token=NULL,lease_until=0,next_attempt_at=? WHERE game_id=? AND token=? AND lease_until>?`)
-      .run(now+5000,id,token,now).changes===1;
+    const row=db.prepare(`UPDATE ${table} SET token=NULL,lease_until=0,next_attempt_at=? WHERE game_id=? AND token=? AND lease_until>?
+      RETURNING owner_id,${kind==='finished'?'peer_owner_id':'NULL'} peer`)
+      .get(now+5000,id,token,now) as {owner_id:number;peer:number|null}|undefined;
+    if(!row)return false;
+    // Do not retry a different game for the same blocked owner immediately.
+    // Both sides of a paired job share the cooldown; unrelated work can run.
+    const record=db.prepare(`INSERT INTO durable_analysis_owner_backoff(owner_id,until_ms) VALUES(?,?)
+      ON CONFLICT(owner_id) DO UPDATE SET until_ms=MAX(until_ms,excluded.until_ms)`);
+    record.run(row.owner_id,now+5000);
+    if(row.peer!==null)record.run(row.peer,now+5000);
+    return true;
   }).immediate();
 }
