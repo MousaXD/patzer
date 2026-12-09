@@ -160,6 +160,55 @@ try{
     assert(await page.evaluate(()=>document.activeElement!==document.body));
     observe('promotion-'+color,{orientation,pointer:true,initialFocus:true,tabCycle:true,escape:true,restoredFocus:true,exactKnight:true});
   }
+  // Two actual browser sessions on the disposable instance. The second editor
+  // saves via the real authenticated API while the first keeps a dirty draft.
+  const {db}=await import('../server/src/db.ts');
+  const user=db.prepare('SELECT id FROM users WHERE username=?').get('accessibility');
+  const gameId=Number(db.prepare(`INSERT INTO games(user_id,source,pgn,result,user_color,white,black,notes)
+    VALUES(?,'imported','1. e4 e5 1/2-1/2','draw','white','Fixture','Opponent','initial note')`).run(user.id).lastInsertRowid);
+  const original=db.prepare('SELECT source_revision,analysis_epoch FROM games WHERE id=?').get(gameId);
+  const second=await browser.newContext();
+  try{
+    const headers={'X-Requested-With':'patzer'};
+    const login=await second.request.post(base+'/api/auth/login',{headers,data:{username:'accessibility',password:'fixture-password-1'}});
+    assert.equal(login.status(),200);
+    const revision=()=>db.prepare('SELECT notes_revision FROM games WHERE id=?').get(gameId).notes_revision;
+    const remoteSave=async notes=>{
+      const result=await second.request.patch(base+`/api/games/${gameId}/notes`,{headers,data:{notes,expected_revision:revision(),owner_id:user.id}});
+      assert.equal(result.status(),200);
+    };
+    await page.goto(base+`/review/${gameId}?ply=1`);
+    await page.getByRole('button',{name:'Notes',exact:true}).click();
+    const editor=page.getByPlaceholder('Your private notes on this game…');
+    const conflict=page.locator('[data-review-notes-save-error]');
+    await editor.fill('unsaved first draft');
+    await remoteSave('saved elsewhere');
+    await editor.press('Tab');
+    await conflict.getByText('saved elsewhere',{exact:true}).waitFor({state:'visible'});
+    assert.equal(await editor.inputValue(),'unsaved first draft');
+    await page.getByRole('link',{name:'Back',exact:true}).click();
+    const leave=page.getByRole('alertdialog',{name:'Notes not saved yet'});
+    await leave.waitFor({state:'visible'});
+    assert.equal(await leave.getByRole('button',{name:'Retry save',exact:true}).count(),0);
+    await leave.getByRole('button',{name:'Keep editing',exact:true}).click();
+    assert.equal(await editor.inputValue(),'unsaved first draft');
+    await conflict.getByRole('button',{name:'Use saved version'}).click();
+    assert.equal(await editor.inputValue(),'saved elsewhere');
+    assert.equal(revision(),1);
+    await editor.fill('chosen local draft');
+    await remoteSave('second external edit');
+    await editor.press('Tab');
+    await conflict.getByText('second external edit',{exact:true}).waitFor({state:'visible'});
+    assert.equal(await editor.inputValue(),'chosen local draft');
+    const chosen=page.waitForResponse(response=>response.url().endsWith(`/api/games/${gameId}/notes`)&&response.status()===200);
+    await conflict.getByRole('button',{name:'Save my draft instead'}).click();
+    await chosen;
+    await conflict.waitFor({state:'hidden'});
+    assert.deepEqual(db.prepare('SELECT notes,notes_revision,source_revision,analysis_epoch FROM games WHERE id=?').get(gameId),
+      {...original,notes:'chosen local draft',notes_revision:3});
+    assert(await editor.evaluate(el=>document.activeElement===el));
+    observe('private-note-conflict',{actualSessions:2,keptBoth:true,blockedNavigation:true,explicitUseSaved:true,explicitSaveDraft:true,sourceUnchanged:true,focusRestored:true});
+  }finally{await second.close();}
   console.log(JSON.stringify({status:'COMPLETE',observations,scope:'selected keyboard/ARIA contracts only; no assistive-technology or WCAG certification'}));
 }catch(e){console.error(e);exit=1;}
 finally{await browser?.close();rmSync(dir,{recursive:true,force:true});process.exit(exit);}

@@ -13,7 +13,7 @@ import { decodeStoredReviewJson, needsFreshReviewAnalysis } from '../components/
 import { parseReviewGamePositions } from '../components/review/reviewGamePositions';
 import { buildSavedReviewTimeline } from '../components/review/reviewTimeline';
 import { practiceCandidates } from '../components/review/practiceCandidates';
-import { reconcileReviewNotesDraft } from '../components/review/reviewNotes';
+import { reconcileNoteSnapshot, readNoteConflict, type NoteSnapshot } from '../components/review/reviewNotes';
 import { reviewAnalysisErrorKind } from '../components/review/reviewAnalysisErrors';
 import { isCompleteReviewPayload } from '../components/review/reviewStream';
 import { reviewAccuracyCoverage } from '../components/review/accuracyCoverage';
@@ -46,7 +46,7 @@ import { parseFromPosition, playFromPosition, playFromUrl } from '../lib/fromPos
 import type { AnalysisResult, AnalyzedMove } from '../types';
 
 interface GameDetail {
-  game: { id: number; pgn: string; white: string; black: string; result: string; user_color: 'white' | 'black' | null; eco?: string | null; opening_name?: string | null; bookmarked?: number | null; notes?: string | null; start_fen?: string | null; source_revision: number; analysis_epoch?: number };
+  game: { id: number; pgn: string; white: string; black: string; result: string; user_color: 'white' | 'black' | null; eco?: string | null; opening_name?: string | null; bookmarked?: number | null; notes?: string | null; notes_revision?: number; start_fen?: string | null; source_revision: number; analysis_epoch?: number };
   analysis: {
     scoring_version: number; source_hash: string | null;
     source_revision: number | null; analysis_generation: number;
@@ -1441,6 +1441,7 @@ function GameAnalyzerView() {
             accountId={user?.id}
             bookmarked={!!data.game.bookmarked}
             notes={data.game.notes ?? ''}
+            notesRevision={data.game.notes_revision}
             flipped={flipped}
             onFlip={() => setFlipped((f) => !f)}
             linkCopied={linkCopied}
@@ -1464,13 +1465,14 @@ function GameAnalyzerView() {
   );
 }
 
-function GameMetaToolbar({ gameId, accountId, bookmarked, notes, flipped, onFlip, onShare, shareUrl, linkCopied, shareCopyFailed, shareCopyAttempt, sharingVariation }: { gameId: number; accountId: number | undefined; bookmarked: boolean; notes: string; flipped: boolean; onFlip: () => void; onShare: () => Promise<void>; shareUrl: string; linkCopied: boolean; shareCopyFailed: boolean; shareCopyAttempt: number; sharingVariation: boolean }) {
+function GameMetaToolbar({ gameId, accountId, bookmarked, notes, notesRevision, flipped, onFlip, onShare, shareUrl, linkCopied, shareCopyFailed, shareCopyAttempt, sharingVariation }: { gameId: number; accountId: number | undefined; bookmarked: boolean; notes: string; notesRevision: number | undefined; flipped: boolean; onFlip: () => void; onShare: () => Promise<void>; shareUrl: string; linkCopied: boolean; shareCopyFailed: boolean; shareCopyAttempt: number; sharingVariation: boolean }) {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
   const [saveError, setSaveError] = useState('');
   const [showNotes, setShowNotes] = useState(false);
   const [draft, setDraft] = useState(notes);
   const [acknowledgedDraft, setAcknowledgedDraft] = useState(notes);
+  const [noteConflict, setNoteConflict] = useState<NoteSnapshot | null>(null);
   const [savedAt, setSavedAt] = useState<number | null>(null);
   const [bookmarkRetryTarget, setBookmarkRetryTarget] = useState<boolean | null>(null);
   const bookmarkButtonRef = useRef<HTMLButtonElement>(null);
@@ -1484,12 +1486,17 @@ function GameMetaToolbar({ gameId, accountId, bookmarked, notes, flipped, onFlip
   // ref also prevents repeated Enter/Space from queuing duplicate toggles
   // before the pending React render has committed.
   const bookmarkInFlightRef = useRef(false);
-  const confirmedNotesRef = useRef(notes);
-  useEffect(() => {
-    setDraft((current) => reconcileReviewNotesDraft(current, confirmedNotesRef.current, notes));
-    confirmedNotesRef.current = notes;
-    setAcknowledgedDraft(notes);
-  }, [notes]);
+  const confirmedNotesRef = useRef<NoteSnapshot>({ notes, revision: notesRevision ?? -1 });
+  const noteConflictRef = useRef<NoteSnapshot | null>(null);
+  const recordConflict = (snapshot: NoteSnapshot) => {
+    if (snapshot.revision < confirmedNotesRef.current.revision ||
+        (noteConflictRef.current && snapshot.revision < noteConflictRef.current.revision)) return false;
+    noteConflictRef.current = snapshot;
+    setNoteConflict(snapshot);
+    setSaveError('review.notesConflict');
+    setShowNotes(true);
+    return true;
+  };
 
   const star = useMutation({
     mutationFn: (next: boolean) => {
@@ -1521,19 +1528,33 @@ function GameMetaToolbar({ gameId, accountId, bookmarked, notes, flipped, onFlip
     // Rapid blur/save events may overlap. Serialize them so an older PATCH
     // cannot overwrite a newer note on the server.
     scope: { id: `review-notes:${accountId}:${gameId}` },
-    mutationFn: (text: string) => {
+    mutationFn: async (text: string) => {
       if (accountId == null || useAuth.getState().user?.id !== accountId) throw new Error('account_changed');
-      return api.patch(`/api/games/${gameId}/notes`, { notes: text });
+      // Each queued request takes the last *acknowledged* revision at actual
+      // execution, never one silently adopted from a dirty background refetch.
+      if (noteConflictRef.current) throw new Error('notes_conflict_pending');
+      const revision = confirmedNotesRef.current.revision;
+      if (!Number.isSafeInteger(revision) || revision < 0) throw new Error('missing_notes_revision');
+      const response = await api.patch<{ ok: boolean; notes_revision: number }>(`/api/games/${gameId}/notes`, {
+        notes: text, expected_revision: revision, owner_id: accountId,
+      });
+      if (!response?.ok || !Number.isSafeInteger(response.notes_revision) || response.notes_revision < revision) throw new Error('invalid_notes_acknowledgement');
+      return { notes: text, revision: response.notes_revision };
     },
-    onMutate: () => setSaveError(''),
-    onSuccess: (_response, text) => {
-      setAcknowledgedDraft(text);
-      setSaveError('');
+    onMutate: () => { if (!noteConflictRef.current) setSaveError(''); },
+    onSuccess: (snapshot) => {
+      confirmedNotesRef.current = snapshot;
+      setAcknowledgedDraft(snapshot.notes);
+      if (!noteConflictRef.current) setSaveError('');
       setSavedAt(Date.now()); setTimeout(() => setSavedAt(null), 1400);
       void queryClient.invalidateQueries({ queryKey: ['games'] });
       void queryClient.invalidateQueries({ queryKey: ['game', gameId, accountId] });
     },
-    onError: () => setSaveError('review.notesSaveFailed'),
+    onError: (error) => {
+      const conflict = readNoteConflict(error);
+      if (conflict && recordConflict(conflict)) return;
+      if (!noteConflictRef.current) setSaveError('review.notesSaveFailed');
+    },
     onSettled: (_response, _error, text) => { queuedNoteTextsRef.current.delete(text); },
   });
 
@@ -1541,9 +1562,36 @@ function GameMetaToolbar({ gameId, accountId, bookmarked, notes, flipped, onFlip
     // Blur and an attempted navigation can happen in the same event turn.
     // Keep exactly one outstanding PATCH per draft; different drafts still
     // use the existing ordered mutation scope.
-    if (queuedNoteTextsRef.current.has(text)) return;
+    if (noteConflictRef.current || queuedNoteTextsRef.current.has(text)) return;
     queuedNoteTextsRef.current.add(text);
     saveNotes.mutate(text);
+  };
+  useEffect(() => {
+    // A refetch during a queued save can contain our own just-written text.
+    // Reconcile only when all ordered saves have settled.
+    if (saveNotes.isPending || queuedNoteTextsRef.current.size) return;
+    if (typeof notesRevision !== 'number' || !Number.isSafeInteger(notesRevision) || notesRevision < 0) return;
+    const incoming = { notes, revision: notesRevision };
+    const action = reconcileNoteSnapshot(confirmedNotesRef.current, draft, incoming);
+    if (action === 'ignore') return;
+    if (noteConflictRef.current || action === 'conflict') { recordConflict(incoming); return; }
+    confirmedNotesRef.current = incoming;
+    setAcknowledgedDraft(incoming.notes);
+    setDraft(incoming.notes);
+    setSaveError('');
+  }, [notes, notesRevision, draft, saveNotes.isPending]);
+  const resolveNoteConflict = (keepLocal: boolean) => {
+    const snapshot = noteConflictRef.current;
+    if (!snapshot || saveNotes.isPending || queuedNoteTextsRef.current.size) return;
+    confirmedNotesRef.current = snapshot;
+    setAcknowledgedDraft(snapshot.notes);
+    noteConflictRef.current = null;
+    setNoteConflict(null);
+    setSaveError('');
+    if (keepLocal) {
+      if (draft !== snapshot.notes) submitNotes(draft);
+    } else setDraft(snapshot.notes);
+    notesEditorRef.current?.focus({ preventScroll: true });
   };
   const notesNotSafelyStored = draft !== acknowledgedDraft || saveNotes.isPending || !!saveError;
   const notesBlocker = useBlocker(({ currentLocation, nextLocation }) => {
@@ -1610,7 +1658,7 @@ function GameMetaToolbar({ gameId, accountId, bookmarked, notes, flipped, onFlip
               <button ref={notesStayRef} type="button" className="btn-secondary min-h-11" onClick={stayWithDraft}>
                 {t('settings.keepEditing')}
               </button>
-              {saveError && <button type="button" className="btn-primary min-h-11" onClick={() => submitNotes(draft)}>
+              {saveError && !noteConflict && <button type="button" className="btn-primary min-h-11" onClick={() => submitNotes(draft)}>
                 {t('review.notesRetrySave')}
               </button>}
               {saveError && <button type="button" className="btn-secondary min-h-11" onClick={() => notesBlocker.proceed()}>
@@ -1696,7 +1744,14 @@ function GameMetaToolbar({ gameId, accountId, bookmarked, notes, flipped, onFlip
       {saveError && <div data-review-notes-save-error data-review-notes-collapsed-error={!showNotes ? 'true' : undefined}
         role="alert" className="flex flex-wrap items-center justify-between gap-2 border-t border-red-500/30 px-3 py-2 text-xs text-red-700 dark:text-red-200">
         <span className="min-w-0 flex-1">{t(saveError)}</span>
-        <button type="button" className="btn-secondary min-h-11 px-3 py-2 text-xs" disabled={saveNotes.isPending}
+        {noteConflict ? <div className="w-full space-y-2">
+          <div className="font-semibold">{t('review.notesSavedVersion')}</div>
+          <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-words rounded border border-ink-200 p-2 font-sans dark:border-ink-600">{noteConflict.notes || t('review.notesEmptyVersion')}</pre>
+          <div className="flex flex-wrap gap-2">
+            <button type="button" className="btn-secondary min-h-11 px-3 py-2 text-xs" disabled={saveNotes.isPending} onClick={() => resolveNoteConflict(false)}>{t('review.notesUseSaved')}</button>
+            <button type="button" className="btn-primary min-h-11 px-3 py-2 text-xs" disabled={saveNotes.isPending} onClick={() => resolveNoteConflict(true)}>{t('review.notesKeepMine')}</button>
+          </div>
+        </div> : <button type="button" className="btn-secondary min-h-11 px-3 py-2 text-xs" disabled={saveNotes.isPending}
           onClick={(event) => {
             // The alert disappears after a successful retry. Restore keyboard
             // focus to the open draft editor or, when closed, its durable
@@ -1705,7 +1760,7 @@ function GameMetaToolbar({ gameId, accountId, bookmarked, notes, flipped, onFlip
               (showNotes ? notesEditorRef : notesToggleRef).current?.focus({ preventScroll: true });
             }
             submitNotes(draft);
-          }}>{t('review.notesRetrySave')}</button>
+          }}>{t('review.notesRetrySave')}</button>}
       </div>}
     </div>
   );

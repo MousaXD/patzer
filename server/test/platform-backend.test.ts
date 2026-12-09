@@ -466,6 +466,52 @@ describe('platform API with 1,200 isolated synthetic games plus another user', (
     expect(row.notes).toBeNull();
   });
 
+  it('version-fences private notes from two sessions without invalidating chess evidence', async () => {
+    const {createSession,SESSION_COOKIE_NAME}=await import('../src/auth/sessions.js');
+    const session=()=>`${SESSION_COOKIE_NAME}=${encodeURIComponent(createSession(3))}`;
+    const a=session(), b=session();
+    const id=Number(db.prepare(`INSERT INTO games(user_id,source,pgn,result,user_color,notes) VALUES(3,'imported','1. e4 e5 1/2-1/2','draw','white','original')`).run().lastInsertRowid);
+    const read=()=>db.prepare('SELECT notes,notes_revision,source_revision,analysis_epoch FROM games WHERE id=?').get(id) as {notes:string;notes_revision:number;source_revision:number;analysis_epoch:number};
+    const save=(cookie:string,notes:string,expected_revision?:number,owner_id=3)=>gamesRoute.request(`/${id}/notes`,{method:'PATCH',headers:{Cookie:cookie,'Content-Type':'application/json'},body:JSON.stringify({notes,expected_revision,owner_id})});
+    try {
+      saveFixtureAnalysis(db,id);
+      const before=read(), analysis=db.prepare('SELECT * FROM analyses WHERE game_id=?').get(id);
+      const [ra,rb]=await Promise.all([save(a,'draft A',before.notes_revision),save(b,'draft B',before.notes_revision)]);
+      expect([ra.status,rb.status].sort()).toEqual([200,409]);
+      const winner=read(), losingResponse=ra.status===409?ra:rb;
+      expect(await losingResponse.json()).toEqual({error:'notes_conflict',notes:winner.notes,notes_revision:before.notes_revision+1});
+      const winningResponse=ra.status===200?ra:rb;
+      expect(await winningResponse.json()).toEqual({ok:true,notes_revision:before.notes_revision+1});
+      const retry=await save(a,winner.notes,before.notes_revision);
+      expect(retry.status).toBe(200); expect(await retry.json()).toEqual({ok:true,notes_revision:winner.notes_revision});
+      expect(read()).toEqual(winner);
+      expect((await save(a,'unversioned')).status).toBe(409);
+      expect((await save(a,'wrong owner',winner.notes_revision,1)).status).toBe(404);
+      const foreign=await save(cookie,'foreign',winner.notes_revision,1);
+      expect(foreign.status).toBe(404); expect(await foreign.json()).toEqual({error:'not_found'});
+      expect(read()).toEqual(winner);
+      const replaced=await save(b,'explicitly resolved',winner.notes_revision);
+      expect(replaced.status).toBe(200);
+      const after=read();
+      expect(after).toEqual({...before,notes:'explicitly resolved',notes_revision:before.notes_revision+2});
+      expect(db.prepare('SELECT * FROM analyses WHERE game_id=?').get(id)).toEqual(analysis);
+      const detail=await gamesRoute.request(`/${id}`,{headers:{Cookie:a}});
+      const data=await detail.json() as {game:{notes_revision:number};analysis:unknown};
+      expect(data.game.notes_revision).toBe(after.notes_revision);expect(data.analysis).not.toBeNull();
+      // An external edit and ABA both advance the independent note clock.
+      db.prepare('UPDATE games SET notes=? WHERE id=?').run('external',id);
+      db.prepare('UPDATE games SET notes=? WHERE id=?').run(after.notes,id);
+      expect(read().notes_revision).toBe(after.notes_revision+2);
+      expect((await save(a,'stale after ABA',after.notes_revision)).status).toBe(409);
+      const preDelete=read();
+      db.prepare('DELETE FROM games WHERE id=?').run(id);
+      db.prepare(`INSERT INTO games(id,user_id,source,pgn,notes) VALUES(?,3,'imported','1. d4 *','replacement')`).run(id);
+      expect(read().notes_revision).toBeGreaterThan(preDelete.notes_revision);
+      expect((await save(a,'stale after ID reuse',preDelete.notes_revision)).status).toBe(409);
+      expect(read().notes).toBe('replacement');
+    } finally {db.prepare('DELETE FROM games WHERE id=?').run(id);}
+  });
+
   it('uses numeric zeros and empty groups for accounts without games', async () => {
     const { createSession, SESSION_COOKIE_NAME } = await import('../src/auth/sessions.js');
     const emptyCookie = `${SESSION_COOKIE_NAME}=${encodeURIComponent(createSession(3))}`;

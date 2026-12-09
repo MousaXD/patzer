@@ -4,6 +4,7 @@ import { decodeGameListCursor, encodeGameListCursor } from './gameListCursor.js'
 import { z } from 'zod';
 import { db } from '../db.js';
 import { requireAuth } from '../auth/middleware.js';
+import { sessionBelongsTo } from '../auth/sessions.js';
 import { browserWorkGuard } from '../auth/browserWorkGuard.js';
 import { captureImportLink,enqueueRecentImport,claimRecentImport,cancelRecentImport,providerImportPermit,sameImportLink,type ImportLink } from '../chess/providerImportJobs.js';
 import type { Context } from 'hono';
@@ -295,7 +296,11 @@ router.delete('/live/bot', (c) => {
   return c.json({ ok: true });
 });
 
-const notesSchema = z.object({ notes: z.string().max(4000) });
+const notesSchema = z.object({
+  notes: z.string().max(4000),
+  expected_revision: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
+  owner_id: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional(),
+});
 router.patch('/:id/notes', async (c) => {
   const user = c.get('user');
   const id = parseGameId(c.req.param('id'));
@@ -303,9 +308,28 @@ router.patch('/:id/notes', async (c) => {
   const body = await c.req.json().catch(() => ({}));
   const parsed = notesSchema.safeParse(body);
   if (!parsed.success) return c.json({ error: 'invalid_input' }, 400);
-  const r = db.prepare('UPDATE games SET notes = ? WHERE id = ? AND user_id = ?').run(parsed.data.notes, id, user.id);
-  if (r.changes === 0) return c.json({ error: 'not_found' }, 404);
-  return c.json({ ok: true });
+  return db.transaction(() => {
+    const original = c.get('authenticatedCookie');
+    if (!original || !sessionBelongsTo(original, user.id)) return c.json({ error: 'unauthorized' }, 401);
+    if (parsed.data.owner_id !== undefined && parsed.data.owner_id !== user.id) return c.json({ error: 'not_found' }, 404);
+    const current = db.prepare('SELECT notes,notes_revision FROM games WHERE id=? AND user_id=?').get(id,user.id) as
+      { notes: string | null; notes_revision: number } | undefined;
+    if (!current) return c.json({ error: 'not_found' }, 404);
+    const revision = parsed.data.expected_revision;
+    const conflict = () => c.json({ error: 'notes_conflict', notes: current.notes ?? '', notes_revision: current.notes_revision }, 409);
+    // Legacy clients may still read notes but must reload/update before writing.
+    if (revision === undefined || !Number.isSafeInteger(current.notes_revision) || current.notes_revision < 0) return conflict();
+    // A lost acknowledgement can be retried without a second write. Even a
+    // stale revision can only converge to the already-stored desired text.
+    if (revision <= current.notes_revision && parsed.data.notes === (current.notes ?? '')) {
+      return c.json({ ok: true, notes_revision: current.notes_revision });
+    }
+    if (revision !== current.notes_revision || revision >= Number.MAX_SAFE_INTEGER) return conflict();
+    const changed = db.prepare('UPDATE games SET notes=? WHERE id=? AND user_id=? AND notes_revision=?')
+      .run(parsed.data.notes,id,user.id,revision);
+    if (changed.changes !== 1) return conflict();
+    return c.json({ ok: true, notes_revision: revision + 1 });
+  }).immediate();
 });
 
 const bookmarkSchema = z.object({ bookmarked: z.boolean() });

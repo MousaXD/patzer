@@ -70,7 +70,7 @@ function detail(fullmove: number, revision: number, generation: number, cp: numb
   ];
   return {
     game: { id, user_id: owner, pgn: chess.pgn(), white: 'White ' + owner, black: 'Black ' + owner,
-      result: '*', user_color: 'white', source_revision: revision, notes: 'original notes' },
+      result: '*', user_color: 'white', source_revision: revision, notes: 'original notes', notes_revision: 0 as number | undefined },
     analysis: { source_revision: revision, analysis_generation: generation, source_hash: 'a'.repeat(64),
       scoring_version: 10, depth: 16, accuracy_white: cp, accuracy_black: 90, estimated_elo_white: null,
       estimated_elo_black: null, performance_white: null, performance_black: null,
@@ -169,5 +169,101 @@ describe('render-bound saved review evidence', () => {
     await waitFor(() => expect(screen.getByTestId('score').textContent).toBe('91'));
     expect(client.getQueryData(['game', id, 1])).toEqual(detail(1, 0, 1, 83));
     expect(harness.patch).not.toHaveBeenCalled();
+  });
+});
+
+describe('versioned private notes in Review', () => {
+  function snapshot(notes: string, notes_revision: number) {
+    const value = detail(1, 0, 1, 83);
+    return { ...value, game: { ...value.game, notes, notes_revision } };
+  }
+  const editor = () => screen.getByPlaceholderText('Your private notes on this game…') as HTMLTextAreaElement;
+  async function open() {
+    fireEvent.click(await screen.findByRole('button', { name: 'Notes' }));
+    return editor();
+  }
+
+  it('keeps both drafts on refetch and only writes after explicit conflict resolution', async () => {
+    let saved = snapshot('original notes', 2);
+    harness.get.mockImplementation((url: string) => Promise.resolve(url === `/api/games/${id}` ? saved : { review:null, configured:false }));
+    harness.patch.mockImplementation((_url: string, body: { notes:string;expected_revision:number }) => {
+      saved = snapshot(body.notes, body.expected_revision + 1);
+      return Promise.resolve({ok:true,notes_revision:body.expected_revision + 1});
+    });
+    const client = mount(saved);
+    const input=await open();
+    fireEvent.change(input,{target:{value:'local draft'}});
+    saved=snapshot('other device',3);
+    act(()=>client.setQueryData(['game',id,1],saved));
+    await screen.findByText('review.notesConflict');
+    expect(editor().value).toBe('local draft');
+    expect(screen.getByText('other device')).toBeTruthy();
+    fireEvent.blur(input);
+    expect(harness.patch).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button',{name:'review.notesKeepMine'}));
+    await waitFor(()=>expect(harness.patch).toHaveBeenCalledWith(`/api/games/${id}/notes`,{notes:'local draft',expected_revision:3,owner_id:1}));
+    await waitFor(()=>expect(screen.queryByText('review.notesConflict')).toBeNull());
+    expect(editor().value).toBe('local draft');
+    expect(screen.getByTestId('score').textContent).toBe('83');
+  });
+
+  it('orders queued writes by acknowledged revision, rejects stale overwrite, and accepts saved version', async () => {
+    let saved=snapshot('original notes',2);
+    const pending: {body: { notes:string;expected_revision:number };resolve:(v:unknown)=>void;reject:(v:unknown)=>void}[]=[];
+    harness.get.mockImplementation((url: string) => Promise.resolve(url === `/api/games/${id}` ? saved : { review:null, configured:false }));
+    harness.patch.mockImplementation((_url: string, body: { notes:string;expected_revision:number })=>new Promise((resolve,reject)=>pending.push({body,resolve,reject})));
+    const client=mount(saved);
+    const input=await open();
+    fireEvent.change(input,{target:{value:'first draft'}});fireEvent.blur(input);
+    await waitFor(()=>expect(pending.length).toBe(1));
+    expect(pending[0]?.body.expected_revision).toBe(2);
+    fireEvent.change(input,{target:{value:'newer draft'}});fireEvent.blur(input);
+    expect(pending.length).toBe(1);
+    saved=snapshot('first draft',3);
+    await act(async()=>pending[0]!.resolve({ok:true,notes_revision:3}));
+    await waitFor(()=>expect(pending.length).toBe(2));
+    expect(pending[1]?.body).toMatchObject({notes:'newer draft',expected_revision:3});
+    saved=snapshot('remote saved',4);
+    await act(async()=>pending[1]!.reject(Object.assign(new Error('notes_conflict'),{status:409,data:{error:'notes_conflict',notes:'remote saved',notes_revision:4}})));
+    await screen.findByText('review.notesConflict');
+    expect(editor().value).toBe('newer draft');
+    expect(screen.getByText('remote saved')).toBeTruthy();
+    act(()=>client.setQueryData(['game',id,1],snapshot('stale read',2)));
+    expect(editor().value).toBe('newer draft');
+    fireEvent.click(screen.getByRole('button',{name:'review.notesUseSaved'}));
+    await waitFor(()=>expect(editor().value).toBe('remote saved'));
+    expect(screen.queryByText('review.notesConflict')).toBeNull();
+    expect(pending.length).toBe(2);
+  });
+
+  it('does not issue a versionless write from an incomplete detail snapshot', async () => {
+    const initial=detail(1,0,1,83);
+    initial.game.notes_revision=undefined;
+    mount(initial);
+    const input=await open();
+    fireEvent.change(input,{target:{value:'keep this local'}});fireEvent.blur(input);
+    await screen.findByText('review.notesSaveFailed');
+    expect(editor().value).toBe('keep this local');
+    expect(harness.patch).not.toHaveBeenCalled();
+  });
+
+  it('does not send a queued old-account draft after an account switch', async () => {
+    const original=snapshot('original notes',2);
+    const other=detail(12,0,1,91,2);
+    const pending:{resolve:(value:unknown)=>void}[]=[];
+    harness.get.mockImplementation((url:string)=>Promise.resolve(url===`/api/games/${id}`?other:{review:null,configured:false}));
+    harness.patch.mockImplementation(()=>new Promise(resolve=>pending.push({resolve})));
+    mount(original);
+    const input=await open();
+    fireEvent.change(input,{target:{value:'first account draft'}});fireEvent.blur(input);
+    await waitFor(()=>expect(pending.length).toBe(1));
+    fireEvent.change(input,{target:{value:'queued first account secret'}});fireEvent.blur(input);
+    act(()=>account(2));
+    await waitFor(()=>expect(screen.getByTestId('score').textContent).toBe('91'));
+    await act(async()=>pending[0]!.resolve({ok:true,notes_revision:3}));
+    expect(harness.patch).toHaveBeenCalledTimes(1);
+    expect(screen.queryByDisplayValue('queued first account secret')).toBeNull();
+    await open();
+    expect(editor().value).toBe(other.game.notes);
   });
 });

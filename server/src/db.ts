@@ -226,6 +226,7 @@ ensureColumn('analyses', 'engine_provenance_json', `TEXT`);
 // (one chess.com game imported by two users would have two rows already).
 ensureColumn('games', 'bookmarked', `INTEGER NOT NULL DEFAULT 0`);
 ensureColumn('games', 'notes', `TEXT`);
+ensureColumn('games', 'notes_revision', `INTEGER NOT NULL DEFAULT 0`);
 
 // v7.15 — Lichess import (#28). Existing installs have a CHECK on games.source
 // that predates 'lichess'; widen it once. Runs after every ensureColumn on
@@ -256,6 +257,31 @@ db.exec(`
 `);
 
 installAnalysisEpochTriggers(db);
+// Note edits have their own compare-and-set clock. A changed owner or reused
+// numeric ID must not resurrect authority from an old editor. Keep only a
+// revision floor, never deleted private text. Source/analysis clocks are
+// deliberately independent of this note clock.
+db.exec(`
+  CREATE TABLE IF NOT EXISTS deleted_game_note_floors (
+    game_id INTEGER PRIMARY KEY,
+    notes_revision INTEGER NOT NULL
+  );
+  CREATE TRIGGER IF NOT EXISTS trg_games_notes_revision
+  AFTER UPDATE OF notes,user_id ON games
+  WHEN OLD.notes IS NOT NEW.notes OR OLD.user_id IS NOT NEW.user_id
+  BEGIN UPDATE games SET notes_revision=OLD.notes_revision+1 WHERE id=NEW.id; END;
+  CREATE TRIGGER IF NOT EXISTS trg_games_notes_delete BEFORE DELETE ON games
+  BEGIN
+    INSERT INTO deleted_game_note_floors(game_id,notes_revision) VALUES(OLD.id,OLD.notes_revision)
+    ON CONFLICT(game_id) DO UPDATE SET notes_revision=MAX(notes_revision,excluded.notes_revision);
+  END;
+  CREATE TRIGGER IF NOT EXISTS trg_games_notes_insert AFTER INSERT ON games
+  WHEN EXISTS(SELECT 1 FROM deleted_game_note_floors WHERE game_id=NEW.id)
+  BEGIN
+    UPDATE games SET notes_revision=MAX(notes_revision,(SELECT notes_revision+1 FROM deleted_game_note_floors WHERE game_id=NEW.id))
+    WHERE id=NEW.id;
+  END;
+`);
 // Source kind affects actor attribution. Explicit numeric ID reuse must
 // not resurrect a deleted game's old analysis authority. Retain only a
 // monotonic revision/epoch floor, not the deleted game's contents.

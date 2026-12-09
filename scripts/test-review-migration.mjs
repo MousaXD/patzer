@@ -51,6 +51,7 @@ try {
     if (legacy) {
       const db = new Database(file);
       db.pragma('foreign_keys=OFF');
+      db.exec('DROP TRIGGER trg_games_notes_revision; DROP TRIGGER trg_games_notes_delete; DROP TRIGGER trg_games_notes_insert; DROP TABLE deleted_game_note_floors; ALTER TABLE games DROP COLUMN notes_revision');
       db.exec('DROP TRIGGER trg_games_identity_insert; DROP TRIGGER trg_games_identity_delete; DROP TRIGGER trg_games_source_kind_revision; DROP TABLE deleted_game_identity_floors; DROP TRIGGER trg_games_source_revision; DROP TRIGGER trg_games_owner_revision; DROP TRIGGER trg_games_pair_identity_revision; DROP TABLE finished_analysis_jobs; DROP TRIGGER trg_analysis_epoch_insert; DROP TRIGGER trg_analysis_epoch_update; DROP TRIGGER trg_analysis_epoch_delete; DROP TRIGGER trg_profile_link_floor_delete; DROP TRIGGER trg_profile_link_floor_insert; DROP TABLE profile_link_floors; DROP TABLE history_import_lichess_receipts; DROP TABLE history_import_lichess_ranges; DROP TABLE provider_import_waiters; DROP TABLE provider_import_dispatch; DROP TABLE durable_analysis_owner_backoff; DROP TABLE history_import_months; DROP TABLE provider_import_turns; DROP TABLE provider_import_owner_service; DROP TABLE history_import_jobs; DROP TABLE automatic_import_jobs; DROP TABLE provider_import_leases; DROP TRIGGER trg_profiles_mcp_import_delete; DROP TRIGGER trg_profiles_mcp_import_link_revision; DROP TABLE analysis_personal_summaries; DROP TABLE mcp_import_grants');
       for (const [table, column] of [['profiles', 'mcp_import_link_revision'], ['games', 'analysis_epoch'], ['games', 'source_revision'], ['analyses', 'source_hash'],
         ['analyses', 'source_revision'], ['analyses', 'analysis_generation']]) db.exec(`ALTER TABLE ${table} DROP COLUMN ${column}`);
@@ -88,6 +89,25 @@ try {
   assert.deepEqual(epochDb.prepare('SELECT * FROM analyses ORDER BY game_id').all(),preEpoch);
   epochDb.close();
   console.log('PASS: legacy positive generation initializes epoch once; later corrupt epoch and historical evidence are not rewritten');
+  const noteUpgrade=join(scratch,'note-upgrade.db');
+  seed(noteUpgrade);
+  let noteDb=new Database(noteUpgrade);
+  noteDb.exec('DROP TRIGGER trg_games_notes_revision; DROP TRIGGER trg_games_notes_delete; DROP TRIGGER trg_games_notes_insert; DROP TABLE deleted_game_note_floors; ALTER TABLE games DROP COLUMN notes_revision');
+  const noteBefore=noteDb.prepare('SELECT notes,source_revision,analysis_epoch FROM games WHERE id=1').get();
+  const analysisBefore=noteDb.prepare('SELECT * FROM analyses ORDER BY game_id').all();
+  noteDb.close();
+  const noteBoot=()=>run(['--input-type=module','-e',"const {db}=await import('./server/dist/db.js');db.close();"],{DB_PATH:noteUpgrade});
+  noteBoot();
+  noteDb=new Database(noteUpgrade);
+  assert.deepEqual(noteDb.prepare('SELECT notes,notes_revision,source_revision,analysis_epoch FROM games WHERE id=1').get(),{...noteBefore,notes_revision:0});
+  noteDb.prepare('UPDATE games SET notes=? WHERE id=1').run('updated note');
+  noteDb.close();
+  noteBoot();
+  noteDb=new Database(noteUpgrade);
+  assert.deepEqual(noteDb.prepare('SELECT notes,notes_revision,source_revision,analysis_epoch FROM games WHERE id=1').get(),{...noteBefore,notes:'updated note',notes_revision:1});
+  assert.deepEqual(noteDb.prepare('SELECT * FROM analyses ORDER BY game_id').all(),analysisBefore);
+  noteDb.close();
+  console.log('PASS: legacy private notes preserved; revision advances independently and survives restart');
   const malformed = join(scratch, 'malformed.db');
   seed(malformed);
   let db = new Database(malformed);
