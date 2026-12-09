@@ -395,6 +395,7 @@ All user-facing configuration is done **through the UI** and persisted in SQLite
 | `UPDATE_CHECK` | `1` | Set to `0` to disable the six-hourly "a newer release exists" check for the whole deployment (there's also a toggle in *Admin → System*) |
 | `SESSION_SECRET` | (auto-generated) | Cookie signing secret. Persisted on first run. |
 | `COOKIE_SECURE`  | `false` | Set to `true` when terminating TLS at a reverse proxy so session cookies are flagged `Secure`. |
+| `TRUST_PROXY` | `false` | Honor forwarded public URL metadata only behind a trusted reverse proxy that overwrites incoming forwarded headers. Prefer an explicit public base URL. |
 | `ENGINE_BACKEND` | `local` | `chessapi` sends Game Review positions to the hosted chess-api.com engine instead of the bundled Stockfish (opt-in — for a Pi or a public demo instance) |
 | `CHESSCOM_SYNC_MINUTES` | `15` | Recurring linked Chess.com fetch interval; `0` disables recurring fetches (boot catch-up remains). Durable stored-game analysis and explicit history recovery use separate bounded sweeps. |
 | `DEEPSEEK_API_KEY` | (none) | DeepSeek key for the coach; wins over the key saved in *Admin → System* (handy with Docker secrets) |

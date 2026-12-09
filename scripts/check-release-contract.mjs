@@ -79,3 +79,17 @@ assert.match(dockerfile,/FROM node:22-bookworm-slim AS builder/);
 assert.match(dockerfile,/FROM node:20-bookworm-slim AS prod-deps/);
 assert.match(dockerfile,/FROM node:20-bookworm-slim AS runtime/);
 console.log('PASS: Node22 build and Node20/22 production runtime split');
+
+// The existing non-publishing CI image build must exercise the local artifact,
+// rather than only checking the host build or a mutable registry tag.
+const ciDocker=ci.split(/^  docker:\n/m)[1];
+assert(ciDocker,'CI Docker job missing');
+assert.match(ciDocker,/push: false/);
+assert.match(ciDocker,/load: true/);
+assert.match(ciDocker,/bash scripts\/check-docker-image\.sh "\$\(docker image inspect --format '\{\{\.Id\}\}' patzer:ci\)"/);
+const imageProbe=readFileSync('scripts/check-docker-image.sh','utf8');
+assert.match(imageProbe,/--pull never --network none --restart no/);
+assert.match(imageProbe,/--volumes-from "\$first"/);
+assert.match(imageProbe,/node --input-type=module - fresh/);
+assert.match(imageProbe,/node --input-type=module - reused/);
+console.log('PASS: non-publishing CI image identity and disposable-volume smoke contract');
