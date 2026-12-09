@@ -715,3 +715,20 @@ Explicit ledger section mentions (navigation only): Phase 1av — production-onl
 
 Independent reviewer / revision / environment / evidence / decision: NOT REVIEWED.
 
+
+
+## Phase 1az — separate reviewer findings and addendum
+
+Reviewer: delegated worker-4, separate ChatGPT worker conversation, read-only review. Initial candidate cf00f0d5a1f4330217342207ad033e57a7721d87; application image source 9735c4c957944fd69f132ca48ce8efbee2afb332. Reviewer inspected retained scripts/logs/manifests and source, did not independently execute tests, modify files, access production data, or perform native lifecycle operations. This is a separate AI evidence review, not a human/organizational certification.
+
+| Criterion | Reviewed finding | Full acceptance |
+|---|---|---|
+| PZ-019 | Prior finite charged-memory cgroup, direct-child and authority evidence; normal actual packaged engine search added. Aggregate RSS, universal entrypoint fairness and arbitrary descendants not established. | NOT ACCEPTED |
+| PZ-020 | Prior direct-child lifecycle evidence; normal completed packaged search and awaited ordinary close added. Independent forced timeout, full cancellation/reaping and lazy restart acceptance not established. | NOT ACCEPTED |
+| PZ-061 | Actual AMD64 build/fresh/reused volume, actual published 7.19.0 to candidate normal-entrypoint upgrade and real packaged Stockfish searches demonstrated. Prior synthetic migration inner exit0 retained alongside outer wrapper1. | PARTIAL — in-flight drain, exact published candidate artifact and actual CI/release verification outstanding |
+| PZ-062 | Local synthetic TLS, OIDC, cookie/origin and log-masking observations support local scope. Real operator topology unaudited. | PARTIAL |
+| PZ-063 | Eleven criteria reviewed in this limited evidence pass, not full independent acceptance. | NOT CERTIFIED |
+
+PZ-027/032: reviewed Phase1ar 7290feb bounded numerical oracle and real cohort browser; no representative independent chess corpus. PZ-028/049: reviewed Phase1aq b2dff757 real two-session note and selected keyboard/tab/URL/tree controls; no full accessibility certification. PZ-035: reviewed UTC/Dubai/LA 4/4 each on Phase1aq; source and deterministic ties supported. PZ-058: reviewed Phase1ar offline coalescing/cancellation/negative cache and actual HTTP static policy; not browser cache/remote termination/SLA proof. All six local supplemental assessments retained, canonical OPEN rows unchanged. The remaining 52 criteria were not individually reviewed; unreviewed is not a failing verdict. All 63 canonical independent decisions remain without final independent certification.
+
+Addendum: /tmp/patzer-phase1az.ruR4fs/ old-release-manifest.json, old-image-pull.log, old-image-identity.txt, upgrade.sh, upgrade-seed.mjs, upgrade-verify.mjs, upgrade.log and packaged-engine-smoke.mjs/log independently inspected. Public old image digest sha256:9429190e93dfcc19f4f0e93fec5ec0d1c377d2bf27b5f9bdc7adac2357260d13 matches OCI version 7.19.0 and source b66cf711454b137ca16ca0ddff6ea964af077b50, local v7.19.0 tag commit. No signed supply-chain provenance claim. Exact new local image sha256:9b9ccb45203949adce1f83a7f884f94ddaca7fd48b469cce0e05540241f831ea. Normal old/new entrypoints, same isolated volume, original synthetic account and session retained/revoked, all 29 legacy game values preserved, new source/analysis/note revision columns, intact backup old schema and game rows, integrity/FK checks and authenticated Library; backup account/session rows not individually compared. Fixture cleanup confirmed. Stockfish15.1 ordinary searches with one thread/16MiB hash, legal PVs, mate1 and stalemate, awaited normal close; no forced cancellation or arbitrary tree proof. Old-image-volume and ordinary packaged-engine subgates demonstrated for AMD64. User explicitly excludes ARM64 from personal verification target; ARM64 remains NOT TESTED, not passed. No native restricted pending-release/durable-wait/headroom/unknown reservation-release operations attempted or authorized by review.
