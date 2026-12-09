@@ -189,7 +189,6 @@ export default function Lab() {
         <section className="space-y-3">
           <div className={`mx-auto w-full max-w-[640px] board-theme-${user?.profile.board_theme ?? 'green'}`}>
             <ChessBoard
-              key={tick === 0 ? 'init' : 'live'}
               fen={fen}
               orientation={orientation}
               turnColor={turn}

@@ -28,6 +28,12 @@ interface TreeNode {
   wins: number;
   draws: number;
   losses: number;
+  results_known?: number;
+  other_results?: number;
+  analyzed_games?: number;
+  accuracy_games?: number;
+  unknown_side?: number;
+  hidden_branches?: number;
   avg_accuracy: number | null;
   children: TreeNode[];
 }
@@ -223,21 +229,16 @@ function TreeRow({
   // Show opening_name if it changed from parent (avoid repetition down a line).
   const showName = !isRoot && node.opening_name && node.opening_name !== parentOpeningName;
 
-  const total = node.played || 1;
-  const score = (node.wins + 0.5 * node.draws) / total;
+  const total = node.wins + node.draws + node.losses;
+  const score = total ? (node.wins + 0.5 * node.draws) / total : null;
   const scoreTone =
-    score >= 0.55
+    score !== null && score >= 0.55
       ? 'bg-board-dark/15 text-board-dark'
-      : score <= 0.4
+      : score !== null && score <= 0.4
       ? 'bg-mistake/15 text-mistake'
       : 'bg-chesscom-100 text-chesscom-600 dark:bg-chesscom-700/40 dark:text-chesscom-300';
 
-  // Heuristic: server caps children to 8. Show "+ N more" hint when there
-  // were likely pruned siblings: when children_total < node.played and there
-  // are exactly 8 children. We can't know the true count from the API, so we
-  // approximate by checking sum-of-children-played vs this node's played.
-  const childPlayedSum = node.children.reduce((a, c) => a + c.played, 0);
-  const prunedHint = node.children.length >= 8 && childPlayedSum < node.played;
+  const hiddenBranches = node.hidden_branches ?? 0;
   const nodeName=isRoot?t('openings.startPosition',{defaultValue:'Start position'}):moveNumberPrefix(node.ply)+node.san;
 
   return (
@@ -286,7 +287,7 @@ function TreeRow({
         <span className="ml-auto flex shrink-0 items-center gap-2">
           <span className="font-mono text-xs tabular-nums text-chesscom-500">{node.played}g</span>
           <span className={`rounded px-1.5 py-0.5 font-mono text-[11px] tabular-nums ${scoreTone}`}>
-            {Math.round(score * 100)}%
+            {score === null ? '—' : `${Math.round(score * 100)}%`}
           </span>
         </span>
         </button>
@@ -310,12 +311,12 @@ function TreeRow({
               />
             );
           })}
-          {isExpanded && prunedHint && (
+          {isExpanded && hiddenBranches > 0 && (
             <div
               className="text-xs italic text-chesscom-400"
               style={{ paddingLeft: `${8 + (depth + 1) * 14 + 18}px` }}
             >
-              {t('openings.moreBranches', { defaultValue: '+ more branches (rare lines hidden)' })}
+              {t('openings.hiddenBranches', { defaultValue: '+ {{count}} more branches (rare lines hidden)', count:hiddenBranches })}
             </div>
           )}
         </div>
@@ -333,12 +334,12 @@ function DetailCard({ node, onPractice }: { node: TreeNode | null; onPractice: (
       </div>
     );
   }
-  const total = node.played || 1;
-  const score = (node.wins + 0.5 * node.draws) / total;
+  const total = node.wins + node.draws + node.losses;
+  const score = total ? (node.wins + 0.5 * node.draws) / total : null;
   const scoreTone =
-    score >= 0.55
+    score !== null && score >= 0.55
       ? 'text-board-dark'
-      : score <= 0.4
+      : score !== null && score <= 0.4
       ? 'text-mistake'
       : 'text-chesscom-700 dark:text-chesscom-100';
 
@@ -385,14 +386,17 @@ function DetailCard({ node, onPractice }: { node: TreeNode | null; onPractice: (
 
       <div className="flex items-center justify-between text-xs">
         <span className="text-chesscom-500">{t('openings.score', { defaultValue: 'Score' })}</span>
-        <span className={`font-mono tabular-nums ${scoreTone}`}>{Math.round(score * 100)}%</span>
+        <span className={`font-mono tabular-nums ${scoreTone}`}>{score === null ? '—' : `${Math.round(score * 100)}%`}</span>
       </div>
+      <p className="text-xs text-chesscom-500">{t('openings.resultCoverage',{defaultValue:'{{known}} known results · {{unknown}} unknown',known:total,unknown:node.played-total})}</p>
       <div className="flex items-center justify-between text-xs">
         <span className="text-chesscom-500">{t('openings.avgAccuracy', { defaultValue: 'Avg accuracy' })}</span>
         <span className="font-mono tabular-nums text-chesscom-700 dark:text-chesscom-100">
           {node.avg_accuracy != null ? `${node.avg_accuracy.toFixed(1)}%` : '—'}
         </span>
       </div>
+      {node.analyzed_games !== undefined && <p className="text-xs text-chesscom-500">{t('openings.analysisCoverage',{defaultValue:'{{measured}} measured / {{analyzed}} analyzed / {{played}} replayable games',measured:node.accuracy_games??0,analyzed:node.analyzed_games,played:node.played})}</p>}
+      {!!node.unknown_side && <p className="text-xs text-chesscom-500">{t('openings.unknownSideCoverage',{defaultValue:'{{count}} games with unknown player side',count:node.unknown_side})}</p>}
       <div className="flex items-center justify-between text-xs">
         <span className="text-chesscom-500">{t('openings.played', { defaultValue: 'Played' })}</span>
         <span className="font-mono tabular-nums text-chesscom-700 dark:text-chesscom-100">{node.played}</span>

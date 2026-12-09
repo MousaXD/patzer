@@ -125,6 +125,41 @@ try{
   assert(ax.some(n=>n.role?.value==='status'&&n.properties?.some(p=>p.name==='live'&&p.value.value==='polite')));
   await cdp.detach();
   observe('populated-repertoire-controls',{fixture:true,independentExpandSelect:true,keyboard:true,focus:true});
+  // Actual pointer moves on the authenticated Lab board. No inference or
+  // network engine request: the browser's legal chess move is sufficient.
+  for(const [color,orientation,fen,from,to] of [
+    ['white','white','4k3/P7/8/8/8/8/8/4K3 w - - 0 1','a7','a8'],
+    ['black','black','4k3/8/8/8/8/8/p7/4K3 b - - 0 1','a2','a1'],
+  ]){
+    await page.goto(base+'/lab?promotion='+color+'#'+encodeURI(fen));
+    const container=page.locator('cg-container').first();
+    await container.waitFor({state:'visible'});
+    if(orientation==='black')await page.getByRole('button',{name:'Flip board'}).click();
+    const move=async()=>{
+      const box=await container.boundingBox();assert(box);
+      for(const sq of [from,to]){
+        let file='abcdefgh'.indexOf(sq[0]),rank=8-Number(sq[1]);
+        if(orientation==='black'){file=7-file;rank=7-rank;}
+        await page.mouse.click(box.x+box.width*(file+.5)/8,box.y+box.height*(rank+.5)/8);
+        await delay(150);
+      }
+    };
+    const dialog=page.getByRole('dialog',{name:'Choose promotion piece'});
+    const queen=dialog.getByRole('button',{name:'Promote to Queen'}),knight=dialog.getByRole('button',{name:'Promote to Knight'});
+    await move();await dialog.waitFor({state:'visible'});
+    assert(await queen.evaluate(el=>document.activeElement===el));
+    await page.keyboard.press('Shift+Tab');assert(await knight.evaluate(el=>document.activeElement===el));
+    await page.keyboard.press('Tab');assert(await queen.evaluate(el=>document.activeElement===el));
+    await page.keyboard.press('Escape');await dialog.waitFor({state:'hidden'});
+    assert(await page.evaluate(()=>document.activeElement!==document.body));
+    assert(await page.getByText(fen,{exact:true}).isVisible());
+    await move();await dialog.waitFor({state:'visible'});
+    await page.keyboard.press('Shift+Tab');await page.keyboard.press('Enter');await dialog.waitFor({state:'hidden'});
+    const expected=new Chess(fen);expected.move({from,to,promotion:'n'});
+    await page.getByText(expected.fen(),{exact:true}).waitFor({state:'visible'});
+    assert(await page.evaluate(()=>document.activeElement!==document.body));
+    observe('promotion-'+color,{orientation,pointer:true,initialFocus:true,tabCycle:true,escape:true,restoredFocus:true,exactKnight:true});
+  }
   console.log(JSON.stringify({status:'COMPLETE',observations,scope:'selected keyboard/ARIA contracts only; no assistive-technology or WCAG certification'}));
 }catch(e){console.error(e);exit=1;}
 finally{await browser?.close();rmSync(dir,{recursive:true,force:true});process.exit(exit);}

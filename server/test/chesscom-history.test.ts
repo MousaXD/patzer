@@ -35,6 +35,15 @@ function testDb() {
 afterEach(() => { while (dbs.length) dbs.pop()!.close(); });
 
 describe('one-time Chess.com history', () => {
+  it('keeps valid monthly games when time-control metadata is not a string', async () => {
+    const db = testDb();
+    const malformed = {...sample(1), time_control: {invalid:true}} as unknown as ChessComGame;
+    const result = await importChessComHistory(db, 1, 'testuser', {
+      archives: async () => [archives[0]], month: async () => [malformed, sample(2)], delay: async () => {},
+    });
+    expect(result).toMatchObject({completed:1, imported:2});
+    expect(db.prepare('SELECT time_control FROM games ORDER BY id').all()).toEqual([{time_control:null},{time_control:'600'}]);
+  });
   it('walks all monthly archives, inserts deduplicated standard games and never modifies existing PGNs', async () => {
     const db = testDb();
     const months = new Map([

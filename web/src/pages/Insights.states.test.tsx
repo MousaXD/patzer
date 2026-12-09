@@ -34,6 +34,23 @@ function mount() {
 afterEach(() => { cleanup(); vi.clearAllMocks(); });
 
 describe('Insights data states', () => {
+  it('shows known-outcome scores and explicit sample counts, not false losses for unknown games',async()=>{
+    mocks.get.mockImplementation((url:string)=>Promise.resolve(url==='/api/achievements'?{achievements:[]}: {
+      games_total:7,games_eligible:6,games_analyzed:0,activity_heatmap:[],rating_trajectory:{},time_class_stats:{},
+      opening_repertoire:[{eco:'C20',name:'Kings Pawn',color:'white',played:3,wins:1,draws:1,losses:0,analyzed_games:0,accuracy_games:0,avg_accuracy:null},
+        {eco:'B00',name:'Other opening',color:'black',played:3,wins:0,draws:0,losses:0,analyzed_games:0,accuracy_games:0,avg_accuracy:null}],
+      mistake_taxonomy:{},phase_accuracy:{opening:0,middlegame:0,endgame:0},accuracy_trend:[],
+    }));
+    mount();
+    const known=(await screen.findByText('Kings Pawn')).closest('tr')!;
+    const unknown=screen.getByText('Other opening').closest('tr')!;
+    expect(known.textContent).toContain('75%');
+    expect(known.textContent).toContain('2 known · 1 unknown');
+    expect(unknown.textContent).toContain('0 known · 3 unknown');
+    expect(unknown.textContent).not.toContain('0%');
+    expect(unknown.textContent).toContain('0 measured / 0 analyzed');
+    expect(screen.getByText('6 saved games without a recorded custom start.')).toBeTruthy();
+  });
   it('opens general tactics rather than promising personal puzzles when analyzed games have no playable mistakes', async () => {
     mocks.get.mockImplementation((url: string) => {
       if (url === '/api/achievements') return Promise.resolve({ achievements: [] });

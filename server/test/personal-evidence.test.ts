@@ -167,14 +167,14 @@ describe('current owned personal evidence', () => {
     for (const raw of ['null', '{}', '{', ' '.repeat(256001)]) {
       update.run(raw);
       expect(memory.playerMemory(1).gamesReviewed).toBe(0);
-      expect(await get('/tree')).toMatchObject({ total_games: 0 });
+      expect(await get('/tree')).toMatchObject({ total_games: 1, root:{analyzed_games:0,accuracy_games:0,avg_accuracy:null} });
     }
     update.run(null);
     expect(memory.playerMemory(1).gamesReviewed).toBe(1);
-    expect(await get('/tree')).toMatchObject({ total_games: 1 });
+    expect(await get('/tree')).toMatchObject({ total_games: 1, root:{analyzed_games:1} });
   });
 
-  it('admits only exact current standard-start rows for the tree and repertoire, never imputing an unknown color', async () => {
+  it('counts legal standard-start exposure separately from exact current analysis, never imputing an unknown color', async () => {
     insert(1, trap, 'black', 1, true);
     insert(2, trap, 'black', 1, true);
     insert(3, quiet, null, 1);
@@ -194,13 +194,15 @@ describe('current owned personal evidence', () => {
     db.prepare('UPDATE analyses SET moves_json = ? WHERE game_id = 7').run(JSON.stringify(corrupt));
     db.prepare("UPDATE analyses SET source_hash = NULL WHERE game_id = 9").run();
     db.prepare("INSERT INTO games (id,user_id,source,pgn,user_color) VALUES (11,1,'imported',?,'black')").run(quiet);
+    db.prepare("UPDATE games SET result='win' WHERE id=11").run();
+    db.prepare("INSERT INTO games (id,user_id,source,pgn,user_color) VALUES (12,1,'imported','1. notamove *','black')").run();
     const score = fixtureResult(trap, true).accuracy_black;
     const data = await get('/tree');
-    expect(data).toMatchObject({ total_games: 3, root: { played: 3, avg_accuracy: score } });
+    expect(data).toMatchObject({ total_games: 8, root: { played: 8, analyzed_games:3, accuracy_games:2, unknown_side:1, results_known:1, other_results:7, wins:1, avg_accuracy: score } });
     expect(await get('/tree', 3)).toMatchObject({ total_games: 1, root: { avg_accuracy: null } });
     const repertoire = await get('/trainer/repertoire');
     expect(repertoire).toMatchObject({
-      white: { games: 0 }, black: { games: 2, moves: ['e4', 'e5', 'Qh5', 'Nc6', 'Bc4'], stoppedBefore: 'Nf6' },
+      white: { games: 0, exposure_games:0 }, black: { games: 2, exposure_games:7, moves: ['e4', 'e5', 'Qh5', 'Nc6', 'Bc4'], stoppedBefore: 'Nf6' },
     });
     expect(await get('/trainer/repertoire', 2)).toMatchObject({ black: { games: 1 } });
     expect((await openings.request('/tree')).status).toBe(401);

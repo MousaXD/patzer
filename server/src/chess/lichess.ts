@@ -214,6 +214,10 @@ export async function* streamAllGames(
   range?:{since?:number;until?:number;maxMs?:number},
 ): AsyncGenerator<LichessGame> {
   if (!isValidLichessUsername(username)) throw new Error('invalid_username');
+  // A durable provider claim must not wait indefinitely on an unrelated
+  // process-local legacy stream. Its caller can release and retry the claim.
+  permit?.assert();
+  if(permit&&queued>0)throw Error('lichess_local_busy');
   let release!: () => void;
   const released = new Promise<void>((resolve) => { release = resolve; });
   queued++;
@@ -263,7 +267,7 @@ export async function* streamAllGames(
     controller.signal.addEventListener('abort',cancel,{once:true});
     if(controller.signal.aborted)cancel();
     const decoder = new TextDecoder('utf-8', { fatal: true });
-    let pending = '';
+    let pending = '', bytes = 0;
     function parse(line: string): LichessGame {
       let result: unknown;
       try { result = JSON.parse(line); } catch { throw new Error('invalid_export'); }
@@ -277,17 +281,24 @@ export async function* streamAllGames(
         controller.signal.throwIfAborted();
         permit?.assert();
         if (done) break;
+        bytes += value.byteLength;
+        if(range?.maxMs!==undefined&&bytes>32*1024*1024)throw Error('lichess_slice_too_large');
         pending += decoder.decode(value, { stream: true });
         let end: number;
         while ((end = pending.indexOf('\n')) !== -1) {
           if (end > 1_500_000) throw new Error('invalid_export');
           const line = pending.slice(0, end).trim();
           pending = pending.slice(end + 1);
+          controller.signal.throwIfAborted();
+          permit?.assert();
           if (line) yield parse(line);
         }
         if (pending.length > 1_500_000) throw new Error('invalid_export');
       }
       pending += decoder.decode();
+      controller.signal.throwIfAborted();
+      permit?.assert();
+      if(pending.length>1_500_000)throw Error('invalid_export');
       if (pending.trim()) yield parse(pending.trim());
     } finally {
       // Release an interrupted or malformed export immediately.

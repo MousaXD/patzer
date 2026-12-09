@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { Chessground } from 'chessground';
 import type { Api as CgApi } from 'chessground/api';
 import type { Config } from 'chessground/config';
@@ -203,8 +203,12 @@ function ChessBoardInner({
     if (!promotion) return;
     setPromotion(null);
     analysisMovePendingRef.current = false;
-    // Roll back the chessground visual to the current fen (the piece was moved client-side)
-    apiRef.current?.set({ fen });
+    // Chessground's optimistic move also clears destinations and toggles
+    // its turn. Restore the complete input contract, not just the pieces.
+    apiRef.current?.set({fen,turnColor:analysisMode?sideToMove(fen):turnColor,lastMove,
+      movable:{color:analysisMode?sideToMove(fen):movable?turnColor:undefined,
+        free:false,dests:memoizedDests,showDests:movable||analysisMode}});
+    apiRef.current?.selectSquare(null);
   }
 
   const style: React.CSSProperties = size != null
@@ -215,6 +219,7 @@ function ChessBoardInner({
     <div className="relative">
       <div
         ref={ref}
+        tabIndex={-1}
         style={style}
         onMouseDownCapture={refreshInputBounds}
         onTouchStartCapture={refreshInputBounds}
@@ -226,6 +231,7 @@ function ChessBoardInner({
           orientation={orientation}
           onPick={pickPromotion}
           onCancel={cancelPromotion}
+          returnFocusRef={ref}
         />
       )}
     </div>
@@ -235,18 +241,49 @@ function ChessBoardInner({
 const ChessBoard = memo(ChessBoardInner);
 export default ChessBoard;
 
-export function PromotionPicker({ color, square, orientation, onPick, onCancel }:
-  { color: 'white' | 'black'; square: string; orientation: 'white' | 'black'; onPick: (p: PieceLetter) => void; onCancel: () => void }) {
-  useEffect(() => {
+export function PromotionPicker({ color, square, orientation, onPick, onCancel, returnFocusRef }:
+  { color: 'white' | 'black'; square: string; orientation: 'white' | 'black'; onPick: (p: PieceLetter) => void; onCancel: () => void; returnFocusRef?: RefObject<HTMLElement | null> }) {
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const cancelRef = useRef(onCancel);
+  cancelRef.current = onCancel;
+  useLayoutEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const buttons = () => Array.from(dialog.querySelectorAll<HTMLButtonElement>('button:not(:disabled)'));
+    const focusFirst = () => buttons()[0]?.focus({ preventScroll: true });
+    focusFirst();
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
-        onCancel();
+        e.stopPropagation();
+        cancelRef.current();
+      } else if (e.key === 'Tab') {
+        e.preventDefault();
+        e.stopPropagation();
+        const options = buttons();
+        if (!options.length) return;
+        const current = options.indexOf(document.activeElement as HTMLButtonElement);
+        const next = current < 0 ? (e.shiftKey ? options.length - 1 : 0)
+          : (current + (e.shiftKey ? -1 : 1) + options.length) % options.length;
+        options[next]?.focus({ preventScroll: true });
       }
     };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onCancel]);
+    const onFocus = (e: FocusEvent) => {
+      if (e.target instanceof Node && !dialog.contains(e.target)) focusFirst();
+    };
+    window.addEventListener('keydown', onKey, true);
+    document.addEventListener('focusin', onFocus);
+    return () => {
+      window.removeEventListener('keydown', onKey, true);
+      document.removeEventListener('focusin', onFocus);
+      const active = document.activeElement;
+      if (active === document.body || dialog.contains(active)) {
+        const target = previous?.isConnected && previous !== document.body ? previous : returnFocusRef?.current;
+        if (target?.isConnected) target.focus({ preventScroll: true });
+      }
+    };
+  }, [returnFocusRef]);
 
   const file = square.charCodeAt(0) - 97;
   const rank = parseInt(square[1]!, 10) - 1;
@@ -277,8 +314,9 @@ export function PromotionPicker({ color, square, orientation, onPick, onCancel }
 
   return (
     <>
-      <div className="absolute inset-0 z-30 cursor-pointer" onClick={onCancel} />
+      <div className="absolute inset-0 z-30 cursor-pointer" aria-hidden="true" onClick={onCancel} />
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-label="Choose promotion piece"

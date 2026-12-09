@@ -29,9 +29,10 @@ type Achievement = {
 };
 
 type Color = 'white' | 'black';
-interface OpeningRow { eco: string; name: string; color: Color; played: number; wins: number; draws: number; losses: number; avg_accuracy: number | null }
+interface OpeningRow { eco: string; name: string; color: Color; played: number; wins: number; draws: number; losses: number; analyzed_games?: number; accuracy_games?: number; avg_accuracy: number | null }
 interface InsightsV2 {
   games_total: number;
+  games_eligible?: number;
   games_analyzed: number;
   personal_puzzle_positions?: boolean;
   activity_heatmap: { day: string; games: number; wins: number }[];
@@ -115,9 +116,10 @@ export default function Insights() {
         })}</p>
         <p className="mt-1 text-xs text-chesscom-500 dark:text-chesscom-400">
           {t('insights.statisticsCoverage', {
-            defaultValue: 'Results include your full game history. Openings include games with ECO tags; accuracy and move-quality statistics use analyzed games only.',
+            defaultValue: 'Saved games include custom positions. Statistics below exclude games marked as custom-start; opening rows include ECO-tagged games with a known side. Accuracy and move quality require current admitted analysis.',
           })}
         </p>
+        {data.games_eligible !== undefined && <p className="mt-1 text-xs text-chesscom-500 dark:text-chesscom-400">{t('insights.eligibleCoverage',{defaultValue:'{{count}} saved games without a recorded custom start.',count:data.games_eligible})}</p>}
       </header>
 
       {/* Facts from current-version analyses, translated into a next action. */}
@@ -776,9 +778,9 @@ function OpeningRepertoireCard({ data }: { data: OpeningRow[] }) {
         </thead>
         <tbody>
           {data.map((o) => {
-            const total = Math.max(1, o.played);
-            const score = (o.wins + 0.5 * o.draws) / total;
-            const tone = score >= 0.55 ? 'text-board-dark' : score <= 0.4 ? 'text-mistake' : 'text-chesscom-700 dark:text-chesscom-200';
+            const known = o.wins + o.draws + o.losses;
+            const score = known ? (o.wins + 0.5 * o.draws) / known : null;
+            const tone = score !== null && score >= 0.55 ? 'text-board-dark' : score !== null && score <= 0.4 ? 'text-mistake' : 'text-chesscom-700 dark:text-chesscom-200';
             return (
               <tr key={`${o.color}|${o.eco}`} className="border-t border-chesscom-100 dark:border-chesscom-700/60">
                 <td className="px-3 py-1.5">
@@ -790,10 +792,11 @@ function OpeningRepertoireCard({ data }: { data: OpeningRow[] }) {
                 <td className="px-2 py-1.5 text-center">{o.color === 'white' ? '♔' : '♚'}</td>
                 <td className="px-2 py-1.5 text-right font-mono tabular-nums">{o.played}</td>
                 <td className="px-2 py-1.5 text-right">
-                  <span className={`font-mono tabular-nums ${tone}`}>{(score * 100).toFixed(0)}%</span>
+                  <span className={`font-mono tabular-nums ${tone}`}>{score === null ? '—' : `${(score * 100).toFixed(0)}%`}</span>
                   <span className="ml-1 text-[11px] text-chesscom-400">{o.wins}/{o.draws}/{o.losses}</span>
+                  <span className="block text-[11px] text-chesscom-500">{t('insights.knownResults',{defaultValue:'{{known}} known · {{unknown}} unknown',known,unknown:o.played-known})}</span>
                 </td>
-                <td className="whitespace-nowrap px-2 py-1.5 text-right font-mono tabular-nums">{o.avg_accuracy != null ? `${o.avg_accuracy.toFixed(1)}` : '—'}</td>
+                <td className="whitespace-nowrap px-2 py-1.5 text-right font-mono tabular-nums">{o.avg_accuracy != null ? `${o.avg_accuracy.toFixed(1)}` : '—'}{o.accuracy_games !== undefined && <span className="block text-[11px] text-chesscom-500">{t('insights.measuredCoverage',{defaultValue:'{{measured}} measured / {{analyzed}} analyzed',measured:o.accuracy_games,analyzed:o.analyzed_games??0})}</span>}</td>
               </tr>
             );
           })}

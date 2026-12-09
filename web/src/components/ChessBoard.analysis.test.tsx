@@ -1,12 +1,13 @@
 // @vitest-environment happy-dom
-import { act, fireEvent, render, screen } from '@testing-library/react';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Chessground } from 'chessground';
 
 const fakeApi = {
   set: vi.fn(),
   setShapes: vi.fn(),
   redrawAll: vi.fn(),
+  selectSquare: vi.fn(),
   destroy: vi.fn(),
 };
 const mounted: { config: any } = { config: null };
@@ -20,6 +21,8 @@ import ChessBoard from './ChessBoard';
 const START = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
 const AFTER_E4 = 'rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1';
 const AFTER_E4_E5 = 'rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq e6 0 2';
+
+afterEach(cleanup);
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -88,6 +91,38 @@ describe('ChessBoard opt-in analysis mode', () => {
     expect(onMove).not.toHaveBeenCalled();
     fireEvent.click(screen.getByTitle('N'));
     expect(onMove).toHaveBeenCalledWith('a7a8n');
+  });
+
+  it.each([
+    ['white','white','4k3/P7/8/8/8/8/8/4K3 w - - 0 1','a7','a8'],
+    ['black','black','4k3/8/8/8/8/8/p7/4K3 b - - 0 1','a2','a1'],
+    ['white','black','4k3/P7/8/8/8/8/8/4K3 w - - 0 1','a7','a8'],
+    ['black','white','4k3/8/8/8/8/8/p7/4K3 b - - 0 1','a2','a1'],
+  ] as const)('contains promotion focus for %s with %s orientation and restores it', (_color,orientation,fen,from,to) => {
+    const onMove=vi.fn();
+    const {rerender}=render(<><button>Transport</button><ChessBoard fen={fen} analysisMode orientation={orientation} onMove={onMove}/></>);
+    const transport=screen.getByRole('button',{name:'Transport'});
+    transport.focus();
+    const after=mounted.config.movable.events.after as (from:string,to:string)=>void;
+    act(()=>after(from,to));
+    const queen=screen.getByRole('button',{name:'Promote to Queen'});
+    const knight=screen.getByRole('button',{name:'Promote to Knight'});
+    expect(document.activeElement).toBe(queen);
+    fireEvent.keyDown(queen,{key:'Tab',shiftKey:true});
+    expect(document.activeElement).toBe(knight);
+    fireEvent.keyDown(knight,{key:'Tab'});
+    expect(document.activeElement).toBe(queen);
+    rerender(<><button>Transport</button><ChessBoard fen={fen} analysisMode orientation={orientation} onMove={onMove}/></>);
+    fireEvent.keyDown(queen,{key:'Escape'});
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(document.activeElement).toBe(transport);
+    expect(onMove).not.toHaveBeenCalled();
+    expect(fakeApi.set).toHaveBeenCalledWith(expect.objectContaining({fen,turnColor:_color,movable:expect.objectContaining({color:_color,dests:expect.any(Map)})}));
+    expect(fakeApi.selectSquare).toHaveBeenCalledWith(null);
+    act(()=>after(from,to));
+    fireEvent.click(screen.getByRole('button',{name:'Promote to Rook'}));
+    expect(onMove).toHaveBeenCalledExactlyOnceWith(from+to+'r');
+    expect(document.activeElement).toBe(transport);
   });
 
   it('keeps last-move highlights, arrows, flipping and size changes available', () => {

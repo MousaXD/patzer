@@ -91,7 +91,9 @@ function claim(provider:Provider):Work|null{
     const rows=db.prepare(`SELECT h.* FROM history_import_jobs h
       LEFT JOIN provider_import_owner_service s ON s.owner_id=h.owner_id
       WHERE h.provider=? AND state='running' AND next_attempt_at<=?
-      ORDER BY COALESCE(s.served_at,h.last_attempt_at),h.last_attempt_at,h.owner_id,h.provider LIMIT 64`).all(provider,now) as Row[];
+        AND NOT EXISTS(SELECT 1 FROM provider_import_leases l
+          WHERE l.owner_id=h.owner_id AND l.provider<>h.provider AND l.lease_until>?)
+      ORDER BY COALESCE(s.served_at,h.last_attempt_at),h.last_attempt_at,h.owner_id,h.provider LIMIT 64`).all(provider,now,now) as Row[];
     const valid:Row[]=[];
     for(const row of rows){
       if(!authorized(row)){
@@ -215,7 +217,7 @@ async function processHistory(row:Row,lease:ProviderClaim,job:HistoryStatus,mont
       }}catch(e){
         // A slowly trickling export also yields. With no progress, retry
         // the same range after durable backoff instead of subdividing forever.
-        if(!(e instanceof Error&&e.message==='lichess_slice_timeout'&&count>0))throw e;
+        if(!(e instanceof Error&&['lichess_slice_timeout','lichess_slice_too_large'].includes(e.message)&&count>0))throw e;
         split=true;
       }
       flush();
@@ -254,16 +256,17 @@ async function processHistory(row:Row,lease:ProviderClaim,job:HistoryStatus,mont
       const owns=db.prepare('SELECT 1 FROM provider_import_leases WHERE owner_id=? AND token=? AND lease_until>?').get(lease.owner,lease.token,Date.now());
       if(!owns)return;
       const message=error instanceof Error?error.message:String(error);
-      const retry=authorized(current)&&current.failures<4&&
+      const capacityBusy=row.provider==='lichess'&&message==='lichess_local_busy';
+      const retry=authorized(current)&&(capacityBusy||current.failures<4&&
         (row.provider==='chesscom'?retryableChessComHistory(error):
-        /^(?:lichess_(?:408|429|500|502|503|504|slice_timeout|idle_timeout)|rate_limited|fetch failed)$/.test(message));
+        /^(?:lichess_(?:408|429|500|502|503|504|slice_timeout|idle_timeout)|rate_limited|fetch failed)$/.test(message)));
       const status={...statusOf(current),state:retry?'running':'error',error:publicError(error,row.provider),updatedAt:clock()};
-      const failures=current.failures+1;
+      const failures=current.failures+(capacityBusy?0:1);
       db.prepare(`UPDATE history_import_jobs SET state=?,status_json=?,token=NULL,failures=?,next_attempt_at=?,
         session_token=CASE WHEN ? THEN session_token ELSE NULL END,
         session_proof=CASE WHEN ? THEN session_proof ELSE '' END
         WHERE job_id=? AND token=?`)
-        .run(status.state,JSON.stringify(status),failures,retry?Date.now()+Math.min(3600000,60000*2**(failures-1)):0,Number(retry),Number(retry),row.job_id,lease.token);
+        .run(status.state,JSON.stringify(status),failures,retry?Date.now()+(capacityBusy?5000:Math.min(3600000,60000*2**(failures-1))):0,Number(retry),Number(retry),row.job_id,lease.token);
     }).immediate();
     console.warn('[history-import]',row.provider,row.owner_id,error instanceof Error?error.message:error);
   }finally{permit.close();}

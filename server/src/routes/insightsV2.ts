@@ -84,7 +84,7 @@ router.get('/', (c) => {
           ROW_NUMBER() OVER (PARTITION BY time_class,bucket ORDER BY rating_after DESC,rn ASC) AS hi
         FROM buckets
       )
-      SELECT time_class,created_at,rating_after,n FROM ranked
+      SELECT time_class,strftime('%Y-%m-%dT%H:%M:%fZ',created_at) AS created_at,rating_after,n FROM ranked
       WHERE lo=1 OR hi=1 ORDER BY time_class,rn
     `).iterate(me.id) as IterableIterator<{time_class:string;created_at:string;rating_after:number;n:number}>;
     for (const r of rowsForRating) {
@@ -217,6 +217,7 @@ router.get('/', (c) => {
       const measured=openingEvidence.get(JSON.stringify([e.eco,e.color]))!;
       return {
         eco:e.eco,name:e.name,color:e.color,played:e.played,wins:e.wins,draws:e.draws,losses:e.losses,
+        results_known:e.wins+e.draws+e.losses,other_results:e.played-e.wins-e.draws-e.losses,
         analyzed_games:measured.analyzed,accuracy_games:measured.measured,
         avg_accuracy:measured.measured?Math.round(measured.sum/measured.measured*10)/10:null,
       };

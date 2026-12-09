@@ -118,7 +118,7 @@ function gameRow(game: ChessComGame, username: string) {
     white,
     black,
     result,
-    timeControl: game.time_control ?? null,
+    timeControl: typeof game.time_control === 'string' ? game.time_control : null,
     timeClass: ['bullet', 'blitz', 'rapid', 'daily'].includes(game.time_class) ? game.time_class : null,
     endTime: endDate.toISOString(),
     userColor,

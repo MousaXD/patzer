@@ -90,4 +90,21 @@ describe('complete-history Insights aggregates', () => {
     const json = await res.json() as { games_analyzed: number };
     expect(json.games_analyzed).toBe(230);
   });
+  it('keeps unknown results out of the opening score denominator and reports coverage',async()=>{
+    db.prepare("UPDATE games SET result=NULL WHERE id=260").run();
+    try {
+      const res=await route.request('/',{headers:{Cookie:cookie}});
+      const data=await res.json() as {opening_repertoire:unknown[]};
+      expect(data.opening_repertoire[0]).toMatchObject({played:260,wins:259,results_known:259,other_results:1,analyzed_games:230,accuracy_games:230});
+    } finally {db.prepare("UPDATE games SET result='win' WHERE id=260").run();}
+  });
+  it('normalizes legacy UTC timestamps, offset timestamps and identical instants in stable ID order',async()=>{
+    const insert=db.prepare("INSERT INTO rating_history(game_id,user_id,time_class,rating_before,rating_after,rd_before,rd_after,created_at) VALUES(1,1,'blitz',1000,?,100,100,?)");
+    insert.run(1001,'2026-11-01 08:30:00');
+    insert.run(1002,'2026-11-01T01:30:00-07:00');
+    insert.run(1003,'2026-11-01T01:30:00-08:00');
+    const res=await route.request('/',{headers:{Cookie:cookie}});
+    const data=await res.json() as {rating_trajectory:Record<string,{t:string;r:number}[]>};
+    expect(data.rating_trajectory.blitz).toEqual([{t:'2026-11-01T08:30:00.000Z',r:1001},{t:'2026-11-01T08:30:00.000Z',r:1002},{t:'2026-11-01T09:30:00.000Z',r:1003}]);
+  });
 });

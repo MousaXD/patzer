@@ -26,7 +26,7 @@ export interface TrainerInfo {
   learned: number;
 }
 
-interface RepertoireSide { games: number; moves: string[]; name: string | null; stoppedBefore?: string; branches: Branch[] }
+interface RepertoireSide { games: number; exposure_games?: number; moves: string[]; name: string | null; stoppedBefore?: string; branches: Branch[] }
 interface ReviewItem { id: number; revision: number; line_name: string; line_id: string | null; color: Side; moves: string[]; fen: string; misses: number; streak: number }
 interface ReviewAnswer { correct: boolean; expected_san: string; expected_uci: string; streak: number; learned: boolean }
 /** A first wrong try in the review: nothing given away, one more go. */
@@ -245,7 +245,7 @@ function RepertoireCard({ prefix, onClose, onStart }: {
   useEffect(() => setChosen(null), [key]);
 
   // Preselect the color you actually reach this position with.
-  const color: Side = chosen ?? (data && data.black.games > data.white.games ? 'black' : 'white');
+  const color: Side = chosen ?? (data && (data.black.exposure_games??data.black.games) > (data.white.exposure_games??data.white.games) ? 'black' : 'white');
   const side = data?.[color];
   const own = side ? userMoveCount(side.moves, color) : 0;
 
@@ -290,8 +290,9 @@ function RepertoireCard({ prefix, onClose, onStart }: {
           </div>
 
           {side.games === 0 && own > 0 && (
-            <div className="mt-2 text-xs text-chesscom-500">{t('openings.trainer.notReached')}</div>
+            <div className="mt-2 text-xs text-chesscom-500">{side.exposure_games ? t('openings.trainer.notAnalyzed',{defaultValue:'You have reached this line, but no current admitted analysis supports a personal continuation.'}) : t('openings.trainer.notReached')}</div>
           )}
+          {side.exposure_games !== undefined && <p className="mt-2 text-xs text-chesscom-500">{t('openings.trainer.repertoireCoverage',{defaultValue:'{{analyzed}} analyzed / {{exposure}} replayable games for this side and position.',analyzed:side.games,exposure:side.exposure_games})}</p>}
           {side.stoppedBefore && (
             <div className="mt-2 text-xs text-gold-700 dark:text-gold-300">{t('openings.trainer.stoppedBefore', { san: side.stoppedBefore })}</div>
           )}

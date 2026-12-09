@@ -62,6 +62,27 @@ const lichessGame = (id:number) => ({
 });
 
 describe('full-history import API', () => {
+  it('defers an occupied local Lichess lane without losing the durable job or consuming a failure',async()=>{
+    const {streamAllGames}=await import('../src/chess/lichess.js');
+    const {kickHistoryImports}=await import('../src/chess/historyImportJobs.js');
+    await kickHistoryImports();
+    const payload=JSON.stringify(lichessGame(90001))+'\n';
+    const legacy=streamAllGames(username,async()=>new Response(payload));
+    expect((await legacy.next()).done).toBe(false);
+    const fake=vi.fn(async()=>new Response(payload));
+    vi.stubGlobal('fetch',fake);
+    try {
+      await start('lichess');await kickHistoryImports();
+      expect(await status('lichess')).toMatchObject({state:'running',fetched:0});
+      expect(db.prepare("SELECT failures,token FROM history_import_jobs WHERE owner_id=41 AND provider='lichess'").get()).toEqual({failures:0,token:null});
+      expect(db.prepare('SELECT COUNT(*) n FROM provider_import_leases').get()).toEqual({n:0});
+      expect(fake).not.toHaveBeenCalled();
+    } finally {await legacy.return(undefined);}
+    db.prepare("UPDATE history_import_jobs SET next_attempt_at=0 WHERE owner_id=41 AND provider='lichess'").run();
+    await kickHistoryImports();
+    expect(await finished('lichess')).toMatchObject({state:'complete',imported:1,fetched:1});
+    expect(fake).toHaveBeenCalledTimes(1);
+  });
   it('imports all Chess.com archives, not just 200 games, and deduplicates on retry', async () => {
     const january = `https://api.chess.com/pub/player/${username}/games/2026/01`;
     const february = `https://api.chess.com/pub/player/${username}/games/2026/02`;

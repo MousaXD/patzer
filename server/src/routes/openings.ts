@@ -1,5 +1,5 @@
 import { openingReceipt } from '../chess/openingReceipts.js';
-// Opening tree — a trie built from every analyzed game in the user's history,
+// Opening tree — a trie built from replayable standard-start games in the user's history,
 // keyed by (ply, san-sequence). Each node tells the user "this is how often
 // you reach this position, and how you score from it". Used by the frontend
 // Repertoire view to surface "lines you play well" vs. "lines you bleed in".
@@ -20,7 +20,7 @@ import {
   TRAINER_LINES, LEARNED_AFTER, MAX_LINE_PLIES, MAX_REPERTOIRE_PLIES,
   replayLine, lineName, repertoireLine, repertoireBranches, recordMiss, removeMiss, queueSummary, dueReviews, answerReview, checkReview, dayOf,
 } from '../chess/openingTrainer.js';
-import type { AnalysisResult, Color } from '../types.js';
+import type { Color } from '../types.js';
 
 const router = new Hono();
 router.use('*', requireAuth);
@@ -38,6 +38,8 @@ interface MutableNode {
   wins: number;
   draws: number;
   losses: number;
+  analyzed: number;
+  unknownSide: number;
   accSum: number;
   accN: number;
   children: Map<string, MutableNode>;
@@ -53,6 +55,12 @@ interface TreeNode {
   wins: number;
   draws: number;
   losses: number;
+  results_known: number;
+  other_results: number;
+  analyzed_games: number;
+  accuracy_games: number;
+  unknown_side: number;
+  hidden_branches: number;
   avg_accuracy: number | null;
   children: TreeNode[];
 }
@@ -73,6 +81,8 @@ function makeNode(san: string, ply: number, fen: string): MutableNode {
     wins: 0,
     draws: 0,
     losses: 0,
+    analyzed: 0,
+    unknownSide: 0,
     accSum: 0,
     accN: 0,
     children: new Map(),
@@ -81,7 +91,7 @@ function makeNode(san: string, ply: number, fen: string): MutableNode {
 
 function finalize(node: MutableNode): TreeNode {
   const children = Array.from(node.children.values())
-    .sort((a, b) => b.played - a.played)
+    .sort((a, b) => b.played - a.played || (a.san < b.san ? -1 : a.san > b.san ? 1 : 0))
     .slice(0, MAX_CHILDREN)
     .map(finalize);
   return {
@@ -94,28 +104,40 @@ function finalize(node: MutableNode): TreeNode {
     wins: node.wins,
     draws: node.draws,
     losses: node.losses,
+    results_known: node.wins + node.draws + node.losses,
+    other_results: node.played - node.wins - node.draws - node.losses,
+    analyzed_games: node.analyzed,
+    accuracy_games: node.accN,
+    unknown_side: node.unknownSide,
+    hidden_branches: node.children.size - children.length,
     avg_accuracy: node.accN > 0 ? Math.round((node.accSum / node.accN) * 10) / 10 : null,
     children,
   };
 }
 
-/** Keep the reviewed-game population for now. All-game exposure is a
- * separate coverage contract; never treat an unverified row as measured. */
-function* treeGames(userId: number): Generator<{ row: UserAnalysisRow; analysis: AnalysisResult }> {
-  const rows = db.prepare(`
-    SELECT ${USER_ANALYSIS_COLUMNS}
-    FROM analyses a JOIN games g ON g.id = a.game_id
-    WHERE g.user_id = ? AND (${CURRENT_USER_EVIDENCE_SQL}) AND g.start_fen IS NULL
-    ORDER BY g.end_time DESC, g.id DESC
-  `).iterate(userId) as IterableIterator<UserAnalysisRow>;
+/** Exposure is independent of analysis. Keep the source/evidence reads in
+ * the same snapshot; only an admitted analysis can supply accuracy. */
+function* treeGames(userId: number) {
+  const evidence = db.prepare(`SELECT ${USER_ANALYSIS_COLUMNS} FROM analyses a JOIN games g ON g.id=a.game_id
+    WHERE g.id=? AND g.user_id=? AND (${CURRENT_USER_EVIDENCE_SQL})`);
+  const rows = db.prepare(`SELECT g.id,g.pgn,CAST(g.pgn AS BLOB) AS pgn_bytes,g.user_color,g.result
+    FROM games g WHERE g.user_id=? AND g.start_fen IS NULL AND typeof(g.pgn)='text'
+    AND length(CAST(g.pgn AS BLOB))<=256000 ORDER BY g.end_time DESC,g.id DESC`)
+    .iterate(userId) as IterableIterator<{id:number;pgn:string;pgn_bytes:Buffer;user_color:Color|null;result:string|null}>;
   for (const row of rows) {
-    // A FEN-start PGN may lack the database's start_fen metadata. Exclude
-    // setup games, and require the exact standard starting FEN after replay
-    // admission before using SAN-sequence repertoire helpers.
-    if (/^\s*\[SetUp\s+"1"\]/m.test(row.pgn)) continue;
-    const admitted = admitUserAnalysis(row);
-    if (admitted.status !== 'valid' || admitted.analysis.moves[0]?.fen_before !== standardFen) continue;
-    yield { row, analysis: admitted.analysis };
+    if (!row.pgn_bytes.equals(Buffer.from(row.pgn,'utf8')) || /^\s*\[(?:SetUp\s+"1"|FEN\s+")/m.test(row.pgn)) continue;
+    const candidate = evidence.get(row.id,userId) as UserAnalysisRow|undefined;
+    const admitted = candidate ? admitUserAnalysis(candidate) : null;
+    if (admitted?.status === 'valid' && admitted.analysis.moves[0]?.fen_before === standardFen) {
+      yield {row,analysis:admitted.analysis,moves:admitted.analysis.moves.slice(0,MAX_PLY).map(m=>({san:m.san,fen:m.fen_after}))};
+      continue;
+    }
+    try {
+      const board=new Chess();board.loadPgn(row.pgn,{strict:false});
+      const history=board.history({verbose:true});
+      if (!history.length || history[0]?.before!==standardFen) continue;
+      yield {row,analysis:null,moves:history.slice(0,MAX_PLY).map(m=>({san:m.san,fen:m.after}))};
+    } catch { /* invalid PGN is not repertoire exposure */ }
   }
 }
 
@@ -124,9 +146,10 @@ router.get('/tree', (c) => {
   const expectedOwner = c.req.query('owner_id');
   if (expectedOwner !== undefined && expectedOwner !== String(me.id)) return c.json({error:'account_changed'},409);
 
+  const payload=db.transaction(()=>{
   const root = makeNode('', 0, standardFen);
 
-  for (const { row: r, analysis } of treeGames(me.id)) {
+  for (const { row: r, analysis, moves } of treeGames(me.id)) {
 
     // Per-game outcome from the user's perspective. Anything we don't
     // recognize as win/loss/draw is ignored for W/D/L bookkeeping.
@@ -136,20 +159,23 @@ router.get('/tree', (c) => {
     else if (r.result === 'draw') draw = 1;
 
     const color = r.user_color;
-    const acc = (color === 'white' || color === 'black') && hasMeasuredAccuracy(analysis.moves, color)
+    const acc = analysis && (color === 'white' || color === 'black') && hasMeasuredAccuracy(analysis.moves, color)
       ? color === 'white' ? analysis.accuracy_white : analysis.accuracy_black
       : null;
 
-    // Root counts every game.
-    root.played++;
-    root.wins += win; root.draws += draw; root.losses += loss;
-    if (acc !== null) { root.accSum += acc; root.accN++; }
+    const count=(node:MutableNode)=>{
+      node.played++;node.wins+=win;node.draws+=draw;node.losses+=loss;
+      if(analysis)node.analyzed++;
+      if(color!=='white'&&color!=='black')node.unknownSide++;
+      if(acc!==null){node.accSum+=acc;node.accN++;}
+    };
+    count(root);
 
     let cursor: MutableNode = root;
-    const upper = Math.min(analysis.moves.length, MAX_PLY);
+    const upper = moves.length;
     for (let i = 0; i < upper; i++) {
-      const move = analysis.moves[i]!;
-      const fen = move.fen_after;
+      const move = moves[i]!;
+      const fen = move.fen;
       const ply = i + 1;
       const key = move.san;
       let child = cursor.children.get(key);
@@ -157,17 +183,16 @@ router.get('/tree', (c) => {
         child = makeNode(move.san, ply, fen);
         cursor.children.set(key, child);
       }
-      child.played++;
-      child.wins += win; child.draws += draw; child.losses += loss;
-      if (acc !== null) { child.accSum += acc; child.accN++; }
+      count(child);
       cursor = child;
     }
   }
 
-  return c.json({
+  return {
     total_games: root.played,
     root: finalize(root),
-  });
+  };})();
+  return c.json(payload);
 });
 
 // Master-game statistics for a position, proxied from the Lichess Opening
@@ -215,14 +240,18 @@ router.get('/trainer/repertoire', (c) => {
   if (!replayed) return c.json({ error: 'invalid_line' }, 400);
   const sans = replayed.map((m) => m.san);
 
-  // The same games as the tree, with the analysis' verdict on every move.
-  const byColor: Record<Color, { games: string[][]; flawed: boolean[][]; best: (string | null)[][] }> = {
-    white: { games: [], flawed: [], best: [] },
-    black: { games: [], flawed: [], best: [] },
+  // Exposure is all replayable games; recommendations deliberately retain
+  // the admitted-only population so missing analysis cannot dilute a flaw.
+  const byColor: Record<Color, { exposure: number; games: string[][]; flawed: boolean[][]; best: (string | null)[][] }> = {
+    white: { exposure: 0, games: [], flawed: [], best: [] },
+    black: { exposure: 0, games: [], flawed: [], best: [] },
   };
-  for (const { row: r, analysis } of treeGames(me.id)) {
+  db.transaction(()=>{
+  for (const { row: r, analysis, moves: exposure } of treeGames(me.id)) {
     if (r.user_color !== 'white' && r.user_color !== 'black') continue;
     const color = r.user_color;
+    if (sans.every((san,i)=>exposure[i]?.san===san)) byColor[color].exposure++;
+    if (!analysis) continue;
     // The gate has compared every move's SAN, UCI and before/after FEN to
     // the exact PGN. A coincidentally equal SAN cannot lend a stale verdict.
     const moves = analysis.moves.slice(0, MAX_REPERTOIRE_PLIES);
@@ -230,11 +259,12 @@ router.get('/trainer/repertoire', (c) => {
     byColor[color].flawed.push(moves.map(m => scoredChoice(m, color) && FLAWS.has(m.classification)));
     byColor[color].best.push(moves.map(m => scoredChoice(m, color) ? m.best_move_san : null));
   }
+  })();
   const result = (color: Color) => {
     const { games, flawed, best } = byColor[color];
     const line = repertoireLine(games, sans, undefined, undefined, { color, flawed });
     const branches = repertoireBranches(games, line.moves, sans.length, color, flawed, best);
-    return { ...line, name: lineName(line.moves), branches };
+    return { ...line, exposure_games: byColor[color].exposure, name: lineName(line.moves), branches };
   };
   return c.json({ white: result('white'), black: result('black') });
 });

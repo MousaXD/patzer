@@ -122,7 +122,7 @@ export default function LessonBoard({
 
   return (
     <div className="relative select-none">
-      <div ref={ref} style={{ width: '100%', aspectRatio: '1 / 1' }} />
+      <div ref={ref} tabIndex={-1} style={{ width: '100%', aspectRatio: '1 / 1' }} />
       <Overlay orientation={orientation} stars={stars ?? []} occupied={occupied} found={found ?? []} flashes={flashes ?? []} />
       {promotion && (
         <PromotionPicker
@@ -130,7 +130,14 @@ export default function LessonBoard({
           square={promotion.to}
           orientation={orientation}
           onPick={pick}
-          onCancel={() => { setPromotion(null); apiRef.current?.set({ fen }); }}
+          onCancel={() => {
+            setPromotion(null);
+            const turn=sideToMove(fen);
+            apiRef.current?.set({fen,turnColor:turn,lastMove:lastMove as Key[]|undefined,check:inCheck(fen)?turn:false,
+              movable:{color:dests?turn:undefined,dests:(dests??new Map()) as Map<Key,Key[]>}});
+            apiRef.current?.selectSquare(null);
+          }}
+          returnFocusRef={ref}
         />
       )}
     </div>
