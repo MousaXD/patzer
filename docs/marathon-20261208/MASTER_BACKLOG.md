@@ -145,3 +145,7 @@ Application `7f5c90ba3574cb9f3cb956cee65e89b932131f32`, incorporating `c2ff4458d
 - PZ-060/061/062/063: local migration/release/security evidence only; no Node20/native ABI, isolated Docker old-volume restore, authorized cloud/deployment, independent release or Phase 1 certification.
 
 See REGRESSION_MATRIX, BASELINE and PROGRESS for exact gate outcomes and retained failures. No audit acceptance row is rewritten to reflect partial progress; no push or deployment.
+
+## Phase 1o checkpoint (original acceptance rows unchanged)
+
+Partial implementation advances provider admission/cooldown, bounded history restart accounting, durable analysis contention, request/session/link fences, Training/Openings navigation and accessibility, and diagnostic coverage. Reassess PZ-001/004/005/019/020/023/024/049/052/053/054/055 against evidence, not completion claims. Remaining: universal starvation-resistant weighted compute/provider scheduling; sustained interactive contention and long slice bounds; native teardown failure and abort races/unknown reservation recovery; all-consumer source and account incarnation/evidence fencing; independent representative scoring labels; comprehensive accessibility/assistive technology; scale, Node20/native ABI and isolated Docker old-volume recovery; independent external verification. Retain ledger 17 IMPLEMENTED / 13 IN PROGRESS / 33 OPEN / 0 independently VERIFIED. Phase 1 certification withheld. See REGRESSION_MATRIX for actual checkpoint gate results; prior results are not current certification.
