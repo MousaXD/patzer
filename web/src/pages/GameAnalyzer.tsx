@@ -28,6 +28,7 @@ import GameReportCard, { type MovePick } from '../components/GameReportCard';
 import MoveExplanation from '../components/MoveExplanation';
 import ReviewUnavailable, { reviewUnavailableReason } from '../components/review/ReviewUnavailable';
 import ReviewDisclosureHeader from '../components/ReviewDisclosureHeader';
+import BackgroundAnalysis from '../components/review/BackgroundAnalysis';
 import MistakePractice from '../components/review/MistakePractice';
 import GameReportPanel, { type GameReviewProse } from '../components/GameReportPanel';
 import KeyMomentsList from '../components/KeyMomentsList';
@@ -46,7 +47,7 @@ import { parseFromPosition, playFromPosition, playFromUrl } from '../lib/fromPos
 import type { AnalysisResult, AnalyzedMove } from '../types';
 
 interface GameDetail {
-  game: { id: number; pgn: string; white: string; black: string; result: string; user_color: 'white' | 'black' | null; eco?: string | null; opening_name?: string | null; bookmarked?: number | null; notes?: string | null; notes_revision?: number; start_fen?: string | null; source_revision: number; analysis_epoch?: number };
+  game: { id: number; source?:string; pgn: string; white: string; black: string; result: string; user_color: 'white' | 'black' | null; eco?: string | null; opening_name?: string | null; bookmarked?: number | null; notes?: string | null; notes_revision?: number; start_fen?: string | null; source_revision: number; analysis_epoch?: number };
   analysis: {
     scoring_version: number; source_hash: string | null;
     source_revision: number | null; analysis_generation: number;
@@ -1207,6 +1208,9 @@ function GameAnalyzerView() {
             </button>
           )}
 
+          {!analysis&&!data.analysis_stale&&!data.analysis_unverified&&positions.length>1&&
+            (data.game.source==='imported'||data.game.source==='lichess')&&Number.isSafeInteger(data.game.analysis_epoch)&&
+            <BackgroundAnalysis gameId={gameId} revision={data.game.source_revision} epoch={data.game.analysis_epoch!} onUpdated={()=>void refetch()}/>}
           {/* Engine scores are optional; a legal saved PGN is still a usable
               replay. Never hide its actual move history behind Stockfish
               availability, and never imply that unscored moves are equal. */}

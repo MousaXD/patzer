@@ -40,7 +40,7 @@ describe('private practice and plan data states', () => {
     mount(Train);
     expect(await screen.findByText('Your games have more lessons to uncover')).toBeTruthy();
     expect(screen.getByRole('link', { name: 'Analyze your games' }).getAttribute('href')).toBe('/review');
-    expect(screen.queryByText(/Nothing to train/)).toBeNull();
+    expect(screen.queryByText(/^No current eligible personal positions$/)).toBeNull();
     expect(screen.getByText('Current solves').parentElement?.textContent).toContain('0');
     expect(screen.getByText('Puzzle solve rate').parentElement?.textContent).toContain('—');
     expect(screen.queryByText('100%')).toBeNull();
@@ -56,10 +56,10 @@ describe('private practice and plan data states', () => {
     });
     mount(Train);
     expect((await screen.findByRole('alert')).textContent).toContain('Your personal puzzles could not be loaded');
-    expect(screen.queryByText(/Nothing to train/)).toBeNull();
+    expect(screen.queryByText(/^No current eligible personal positions$/)).toBeNull();
     offline = false;
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
-    expect(await screen.findByText(/Nothing to train/)).toBeTruthy();
+    expect(await screen.findByText(/^No current eligible personal positions$/)).toBeTruthy();
   });
 
   it('does not reuse one account’s personal puzzle queue while another account is loading', async () => {
@@ -71,13 +71,13 @@ describe('private practice and plan data states', () => {
       throw new Error(`Unexpected request: ${url}`);
     });
     const page = mount(Train);
-    expect(await screen.findByText(/Nothing to train/)).toBeTruthy();
+    expect(await screen.findByText(/^No current eligible personal positions$/)).toBeTruthy();
     mocks.account = 2;
     page.rerenderPage();
-    expect(screen.queryByText(/Nothing to train/)).toBeNull();
+    expect(screen.queryByText(/^No current eligible personal positions$/)).toBeNull();
     expect(screen.getByRole('status')).toBeTruthy();
     release({ puzzle: null, due: 0 });
-    expect(await screen.findByText(/Nothing to train/)).toBeTruthy();
+    expect(await screen.findByText(/^No current eligible personal positions$/)).toBeTruthy();
   });
 
   it('separates an unavailable improvement plan from an empty plan and supports retry', async () => {

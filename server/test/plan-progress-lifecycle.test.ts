@@ -1,3 +1,4 @@
+import {randomUUID} from 'node:crypto';
 import { saveFixtureAnalysis } from './fixtures/admittedAnalysis.js';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -50,6 +51,36 @@ afterAll(() => {
 });
 
 describe('weekly Plan uses real play and training progress', () => {
+  it('offers only current distinct recurring evidence, persists explicit objectives and counts exact post-selection verified events',async()=>{
+    const uid=115;
+    db.prepare("INSERT INTO users(id,username,password_hash,role) VALUES(?,'focus-fixture','x','user')").run(uid);
+    db.prepare("INSERT INTO profiles(user_id,display_name) VALUES(?,'Focus fixture')").run(uid);
+    const created=(db.prepare('SELECT created_at FROM users WHERE id=?').get(uid) as {created_at:string}).created_at;
+    const headers={Cookie:cookie(uid),'Content-Type':'application/json','X-Patzer-Account-Created-At':created};
+    const preview=async()=>{const res=await plan.request('/focus',{headers});expect(res.status).toBe(200);return (await res.json() as {offer:{offer_hash:string;objective:{affected_games:number;positions:Array<{game_id:number;ply:number;source_revision:number;analysis_generation:number;analysis_epoch:number}>}}|null}).offer;};
+    expect(await preview()).toBeNull();
+    for(const id of [1151,1152,1153]){
+      db.prepare("INSERT INTO games(id,user_id,source,pgn,user_color,result,end_time) VALUES(?,?,'imported','1. f3 e5 2. g4 0-1','white','loss','2026-12-01')").run(id,uid);
+      saveFixtureAnalysis(db,id,{scores:[0,-500,0,-700],best:{1:'e4',3:'e4'}});
+    }
+    const offer=(await preview())!;expect(offer.objective.affected_games).toBe(3);expect(offer.objective.positions).toHaveLength(3);
+    const event=db.prepare(`INSERT INTO personal_practice_events(user_id,game_id,ply,source_revision,analysis_generation,analysis_epoch,fen,solution_uci,study_day,reported_solved,verification,counted,done,operation_id,request_hash) VALUES(?,?,?,?,?,?,'fixture','e2e4','2026-12-01',1,?,0,1,?,'fixture')`);
+    const record=(p:typeof offer.objective.positions[number],verification='canonical_line')=>event.run(uid,p.game_id,p.ply,p.source_revision,p.analysis_generation,p.analysis_epoch,verification,randomUUID());
+    record(offer.objective.positions[0]!);
+    const post=(command:unknown)=>plan.request('/focus',{method:'POST',headers,body:JSON.stringify(command)});
+    const command={owner_id:uid,operation_id:randomUUID(),offer_hash:offer.offer_hash};
+    expect((await post({...command,offer_hash:'0'.repeat(64)})).status).toBe(409);
+    const accepted=await post(command);expect(accepted.status).toBe(200);const receipt=await accepted.json() as {goal_id:number};
+    expect(await (await post(command)).json()).toEqual(receipt);
+    expect((await post({...command,operation_id:randomUUID()})).status).toBe(409);
+    const progress=async()=> (await goals(uid)).goals.find(g=>g.id===receipt.goal_id)?.progress;
+    expect(await progress()).toBe(0);
+    const p=offer.objective.positions[0]!;record(p,'self_reported');record({...p,analysis_epoch:p.analysis_epoch+1});expect(await progress()).toBe(0);
+    record(p);record(p);expect(await progress()).toBe(1);
+    db.prepare("UPDATE games SET pgn='1. e4 e5 *' WHERE id=?").run(p.game_id);
+    expect(await progress()).toBe(1);
+  });
+
 
   it('credits distinct daily successes within the goal window even after a rated failure', async () => {
     const {computeProgress}=await import('../src/chess/goals.js');

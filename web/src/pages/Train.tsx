@@ -36,6 +36,18 @@ interface Stats {
   practice_events?: {total:number;solved:number;canonical:number;alternatives?:number;self_reported:number;first_failures?:{move:number;hint:number;reveal:number;unknown:number}};
 }
 
+interface PersonalSelection {
+  puzzle: Puzzle|null;
+  due: number;
+  awaiting_analysis?: number;
+  target_status?:'ready'|'stale'|'unavailable';
+  // The server deliberately bounds its game scan. Never call a partial page
+  // "caught up" or assume its awaiting-analysis total is a lifetime total.
+  scan_incomplete?:boolean;
+  scan_cursor?:string|null;
+  scanned_games?:number;
+}
+
 export default function Train() {
   const { t } = useTranslation();
   const {user,sessionEpoch}=useAuth();
@@ -89,16 +101,19 @@ function FromYourGames({ onPuzzles }: { onPuzzles: () => void }) {
   const targetScope=target.toString();
   const targeted=targetScope.length>0;
   const [run, setRun] = useState(0);
+  const [continuation,setContinuation]=useState<{scope:string;cursor:string}|null>(null);
   // Keep an offered puzzle and its pending first-attempt receipt together.
   // A stats update after midnight must not replace the active assignment.
   const [today,setToday]=useState(localDay);
-  const nextRun=()=>{setToday(localDay());setRun(r=>r+1);};
-  const clearTarget=()=>{const next=new URLSearchParams(params);for(const key of targetKeys)next.delete(key);setToday(localDay());setParams(next);};
+  const nextRun=()=>{setContinuation(null);setToday(localDay());setRun(r=>r+1);};
+  const clearTarget=()=>{const next=new URLSearchParams(params);for(const key of targetKeys)next.delete(key);setContinuation(null);setToday(localDay());setParams(next);};
   // Only suppress attempts the player explicitly chose to leave unsaved.
   // This is an account-scoped, in-memory queue filter, NOT saved progress.
   const [skipState, setSkipState] = useState<{ userId: number | null; keys: string[] }>({ userId: null, keys: [] });
   const skipped = skipState.userId === user?.id ? skipState.keys : [];
   const skipParam = skipped.join(',');
+  const selectionScope=JSON.stringify([user?.id,user?.created_at,sessionEpoch,today,run,skipParam,targetScope]);
+  const scanCursor=continuation?.scope===selectionScope&&!targeted?continuation.cursor:null;
 
   function leaveUnsaved(puzzle: Puzzle) {
     const key = `${puzzle.game_id}:${puzzle.ply}`;
@@ -112,10 +127,10 @@ function FromYourGames({ onPuzzles }: { onPuzzles: () => void }) {
   const { data, isLoading, isError, refetch } = useQuery({
     // A personal puzzle contains the player's private game position. Never
     // reuse it across accounts on a shared browser or after the day changes.
-    queryKey: ['train-next', user?.id, user?.created_at, today, run, skipParam,targetScope,sessionEpoch],
+    queryKey: ['train-next', user?.id, user?.created_at, today, run, skipParam,targetScope,sessionEpoch,scanCursor],
     enabled: user?.id != null,
-    queryFn: () => api.get<{ puzzle: Puzzle | null; due: number; awaiting_analysis?: number;target_status?:'ready'|'stale'|'unavailable' }>(
-      `/api/train/next?today=${today}&owner_id=${user?.id}${targetScope?'&'+targetScope:''}${skipParam ? `&skip=${encodeURIComponent(skipParam)}` : ''}`,
+    queryFn: () => api.get<PersonalSelection>(
+      `/api/train/next?today=${today}&owner_id=${user?.id}${targetScope?'&'+targetScope:''}${skipParam ? `&skip=${encodeURIComponent(skipParam)}` : ''}${scanCursor ? `&scan_cursor=${encodeURIComponent(scanCursor)}` : ''}`,
     ),
     staleTime: Infinity,
     gcTime: 0,
@@ -196,12 +211,35 @@ function FromYourGames({ onPuzzles }: { onPuzzles: () => void }) {
       <div role="alert" className="card flex flex-col items-center gap-3 p-8 text-center">
         <div className="text-base font-semibold">{t('train.loadFailed', { defaultValue: 'Your personal puzzles could not be loaded' })}</div>
         <p className="max-w-md text-sm text-chesscom-500">{t('train.loadFailedDesc', { defaultValue: 'This is a loading problem, not a completed practice queue. Your games and earlier attempts are safe.' })}</p>
-        <button type="button" onClick={() => void refetch()} className="btn-primary text-sm">{t('common.retry', { defaultValue: 'Retry' })}</button>
+        {scanCursor?<button type="button" onClick={nextRun} className="btn-primary min-h-11 text-sm">{t('train.mine.restartScan',{defaultValue:'Restart checking saved games'})}</button>:<button type="button" onClick={() => void refetch()} className="btn-primary text-sm">{t('common.retry', { defaultValue: 'Retry' })}</button>}
       </div>
     </div>
   );
 
   if(targeted&&!puzzle)return <div className="mx-auto max-w-2xl space-y-4">{header}{confirmed}{history}<div className="card flex flex-col items-center gap-3 p-8 text-center"><p role="status">{data.target_status==='stale'?t('train.targetStale',{defaultValue:'This reviewed position has changed. Open the current Review to select it again.'}):t('train.targetUnavailable',{defaultValue:'This exact position is no longer available for personal practice.'})}</p><button type="button" className="btn-primary" onClick={clearTarget}>{t('train.clearTarget',{defaultValue:'Return to personal practice queue'})}</button></div></div>;
+  if(!puzzle&&data.scan_incomplete){
+    const cursor=typeof data.scan_cursor==='string'&&data.scan_cursor.length>0&&data.scan_cursor.length<=2048?data.scan_cursor:null;
+    return <div className="mx-auto max-w-2xl space-y-4">
+      {header}{confirmed}{history}
+      <div className="card flex flex-col items-center gap-3 p-8 text-center">
+        <BookOpen className="h-8 w-8 text-board-dark" aria-hidden="true"/>
+        <p role="status" className="text-base font-semibold">
+          {t('train.mine.moreGamesToCheck',{defaultValue:'More saved games remain to be checked for practice.'})}
+        </p>
+        <p className="max-w-md text-sm text-chesscom-600 dark:text-chesscom-300">
+          {t('train.mine.partialScanExplanation',{defaultValue:'No eligible position was found in this batch. Your personal practice queue is not yet known to be complete; checking another batch does not save or count any attempt.'})}
+        </p>
+        {cursor?<button type="button" className="btn-primary min-h-11 text-sm" onClick={()=>setContinuation({scope:selectionScope,cursor})}>
+          {t('train.mine.continueChecking',{defaultValue:'Continue checking saved games'})}
+        </button>:<p role="alert" className="text-sm text-move-mistake">
+          {t('train.mine.continuationUnavailable',{defaultValue:'The next scan page is unavailable. Reload this queue instead of treating it as complete.'})}
+        </p>}
+        <button type="button" className="btn-secondary min-h-11 text-sm" onClick={nextRun}>
+          {t('common.retry',{defaultValue:'Check again from the beginning'})}
+        </button>
+      </div>
+    </div>;
+  }
   if (!puzzle) {
     return (
       <div className="mx-auto max-w-2xl space-y-4">
@@ -216,7 +254,7 @@ function FromYourGames({ onPuzzles }: { onPuzzles: () => void }) {
             ? t('train.mine.sessionSkippedTitle', { defaultValue: 'No more unskipped puzzles in this session' })
             : (data.awaiting_analysis ?? 0) > 0
               ? t('train.mine.needsAnalysisTitle', { defaultValue: 'Your games have more lessons to uncover' })
-            : t('train.allClear', { defaultValue: "Nothing to train — you're caught up." })}</div>
+            : t('train.allClear', { defaultValue: "No current eligible personal positions" })}</div>
           <p className="max-w-md text-sm text-chesscom-600 dark:text-chesscom-300">{skipped.length
             ? t('train.mine.sessionSkippedDesc', {
               defaultValue: 'You chose to continue without recording {{count}} attempts. They are still available when you retry or return later.',
@@ -227,7 +265,7 @@ function FromYourGames({ onPuzzles }: { onPuzzles: () => void }) {
                 count: data.awaiting_analysis,
                 defaultValue: '{{count}} saved games still need a current analysis before Patzer can find personal puzzles in them.',
               })
-            : t('train.allClearDesc', { defaultValue: 'Play more games and analyze them to unlock new puzzles. Every blunder you fix here is a pattern you stop repeating in real games.' })}</p>
+            : t('train.mine.noCurrentEligibleDesc', { defaultValue: 'No current eligible personal positions were found in the games checked. Play or analyze more games to find new practice opportunities; practice does not guarantee a later-game result.' })}</p>
           <div className="mt-2 flex flex-wrap justify-center gap-2">
             {skipped.length > 0 && (
               <button type="button" onClick={() => { setSkipState({ userId: user?.id ?? null, keys: [] }); nextRun(); }} className="btn-primary text-sm">

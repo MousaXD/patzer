@@ -24,12 +24,12 @@ const lobbyHarness = vi.hoisted(() => ({
   forgetChallenge: vi.fn(), recordSentChallenge: vi.fn(),
   online: new Set<number>(), users: [] as unknown[], incoming: [] as unknown[], outgoing: [] as unknown[],
 }));
-const authHarness = vi.hoisted(() => ({ id: 1, coach: false }));
+const authHarness = vi.hoisted(() => ({ id: 1, coach: false,blunderWarning:false,incarnation:'first-account',epoch:0 }));
 const liveHarness = vi.hoisted(() => ({ getLive: vi.fn(), del: vi.fn(), post: vi.fn() }));
 
 vi.mock('../state/auth', () => ({
-  useAuth: () => ({ user: {
-    id: authHarness.id, profile: { display_name: 'Tester', board_theme: 'green', audience: 'beginner', blunder_warning: 0, coach_behavior: authHarness.coach ? 'always_on_pedagogical' : 'silent' },
+  useAuth: () => ({ sessionEpoch:authHarness.epoch,user: {
+    id: authHarness.id,created_at:authHarness.incarnation, profile: { display_name: 'Tester', board_theme: 'green', audience: 'beginner', blunder_warning: authHarness.blunderWarning?1:0, coach_behavior: authHarness.coach ? 'always_on_pedagogical' : 'silent' },
   } }),
 }));
 vi.mock('../state/lobby', () => ({ useLobby: (selector?: (state: typeof lobbyHarness) => unknown) =>
@@ -132,9 +132,102 @@ beforeEach(() => {
   liveHarness.del.mockReset().mockResolvedValue({ ok: true });
   liveHarness.post.mockReset();
 });
-afterEach(() => { cleanup(); socketHarness.current = null; authHarness.id = 1; authHarness.coach = false; });
+afterEach(() => { cleanup(); socketHarness.current = null; authHarness.id = 1; authHarness.coach = false;authHarness.blunderWarning=false;authHarness.incarnation='first-account';authHarness.epoch=0; });
 
 describe('Play authoritative game readiness', () => {
+  it('uses the same socket move for keyboard SAN as Chessground after an authoritative snapshot, never on an unready socket',async()=>{
+    render(<MemoryRouter initialEntries={['/play']}><Play/></MemoryRouter>);
+    await waitFor(()=>expect(screen.getByRole('button',{name:'play.start'})).toHaveProperty('disabled',false));
+    fireEvent.click(screen.getByRole('button',{name:'play.start'}));
+    const ws=socketHarness.current!;
+    const keyboard=screen.getByRole('textbox',{name:'Play a move with your keyboard'}) as HTMLInputElement;
+    expect(keyboard.disabled).toBe(true);
+    expect(keyboard.className).toContain('min-h-11');
+    act(()=>ws.accept());
+    expect(keyboard.disabled).toBe(true);
+    act(()=>ws.receive(snapshot));
+    expect(keyboard.disabled).toBe(false);
+    fireEvent.change(keyboard,{target:{value:'Na9'}});
+    fireEvent.click(screen.getByRole('button',{name:'Play move'}));
+    expect(screen.getByRole('alert').textContent).toContain('Enter a legal move');
+    expect(ws.sent).toHaveLength(0);
+    fireEvent.change(keyboard,{target:{value:'e4'}});
+    fireEvent.click(screen.getByRole('button',{name:'Play move'}));
+    expect(ws.sent).toContainEqual({type:'move',uci:'e2e4'});
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.getByTestId('chess-board').getAttribute('data-fen')).not.toBe(START);
+    act(()=>ws.drop());
+    expect((screen.getByRole('textbox',{name:/keyboard/}) as HTMLInputElement).disabled).toBe(true);
+    expect(ws.sent).toHaveLength(1);
+    act(()=>ws.accept());
+    expect((screen.getByRole('textbox',{name:/keyboard/}) as HTMLInputElement).disabled).toBe(true);
+    act(()=>ws.receive(snapshot));
+    expect((screen.getByRole('textbox',{name:'Play a move with your keyboard'}) as HTMLInputElement).disabled).toBe(false);
+  });
+
+  it('queues a legal keyboard premove through the existing Chessground premove path, not an early socket move',async()=>{
+    render(<MemoryRouter initialEntries={['/play?game=55']}><Play/></MemoryRouter>);
+    const ws=socketHarness.current!;
+    act(()=>{ws.accept();ws.receive({...snapshot,type:'pvp_hello',your_color:'white'});});
+    const input=screen.getByRole('textbox',{name:'Play a move with your keyboard'});
+    fireEvent.change(input,{target:{value:'e4'}});
+    fireEvent.click(screen.getByRole('button',{name:'Play move'}));
+    expect(ws.sent).toEqual([{type:'move',uci:'e2e4'}]);
+    const game=new Chess(START);
+    const white=game.move('e4');
+    act(()=>ws.receive({type:'move_made',fen:game.fen(),san:white.san,uci:white.lan,by:'white'}));
+    const queued=screen.getByRole('textbox',{name:'Queue a premove with your keyboard'});
+    fireEvent.change(queued,{target:{value:'Nf3'}});
+    fireEvent.click(screen.getByRole('button',{name:'Queue premove'}));
+    expect(ws.sent).toEqual([{type:'move',uci:'e2e4'}]);
+    expect(screen.getByText('Nf3')).toBeTruthy();
+    const black=game.move('e5');
+    act(()=>ws.receive({type:'move_made',fen:game.fen(),san:black.san,uci:black.lan,by:'black'}));
+    expect(ws.sent).toContainEqual({type:'move',uci:'g1f3'});
+  });
+
+  it('accepts a legal keyboard underpromotion in a resumed nonstandard starting position',async()=>{
+    const fen='4k3/P7/8/8/8/8/8/4K3 w - - 0 1';
+    render(<MemoryRouter initialEntries={['/play?game=56']}><Play/></MemoryRouter>);
+    const ws=socketHarness.current!;
+    act(()=>{ws.accept();ws.receive({...snapshot,type:'pvp_hello',fen,start_fen:fen,your_color:'white'});});
+    const input=screen.getByRole('textbox',{name:'Play a move with your keyboard'});
+    fireEvent.change(input,{target:{value:'a7a8n'}});
+    fireEvent.click(screen.getByRole('button',{name:'Play move'}));
+    expect(ws.sent).toContainEqual({type:'move',uci:'a7a8n'});
+  });
+
+  it('keeps the live blunder-preview decision when a move comes from the keyboard',async()=>{
+    authHarness.blunderWarning=true;
+    render(<MemoryRouter initialEntries={['/play?game=57']}><Play/></MemoryRouter>);
+    const ws=socketHarness.current!;
+    act(()=>{ws.accept();ws.receive({...snapshot,type:'pvp_hello',your_color:'white'});});
+    const input=screen.getByRole('textbox',{name:'Play a move with your keyboard'});
+    fireEvent.change(input,{target:{value:'e4'}});
+    fireEvent.click(screen.getByRole('button',{name:'Play move'}));
+    expect(ws.sent).toEqual([{type:'preview_move',uci:'e2e4'}]);
+    expect((screen.getByRole('textbox',{name:/keyboard/}) as HTMLInputElement).disabled).toBe(true);
+    act(()=>ws.receive({type:'preview_result',ok:true,uci:'e2e4',classification:'blunder',cp_loss:340,eval_after_cp:-200}));
+    expect(ws.sent).toEqual([{type:'preview_move',uci:'e2e4'}]);
+    expect((screen.getByRole('textbox',{name:/keyboard/}) as HTMLInputElement).disabled).toBe(true);
+  });
+
+  it('retires a live board when the same numeric account is recreated or its session changes',async()=>{
+    const view=()=> <MemoryRouter initialEntries={['/play']}><Play/></MemoryRouter>;
+    const page=render(view());
+    await waitFor(()=>expect(screen.getByRole('button',{name:'play.start'})).toHaveProperty('disabled',false));
+    fireEvent.click(screen.getByRole('button',{name:'play.start'}));
+    const ws=socketHarness.current!;
+    act(()=>{ws.accept();ws.receive(snapshot);});
+    expect((screen.getByRole('textbox',{name:'Play a move with your keyboard'}) as HTMLInputElement).disabled).toBe(false);
+    authHarness.incarnation='new-account-same-id';authHarness.epoch=1;
+    act(()=>page.rerender(view()));
+    expect(ws.disconnectCalls).toBeGreaterThan(0);
+    expect(screen.queryByTestId('chess-board')).toBeNull();
+    expect(screen.queryByRole('textbox',{name:'Play a move with your keyboard'})).toBeNull();
+    expect(screen.getByRole('button',{name:'play.start'})).toBeTruthy();
+    expect(ws.sent).toEqual([]);
+  });
   it('uses the actual earlier Black move FEN for delayed coach classifications and numbers live history from FEN', async () => {
     authHarness.coach = true;
     render(<MemoryRouter initialEntries={['/play']}><Play /></MemoryRouter>);

@@ -68,6 +68,105 @@ beforeEach(() => {
 afterEach(() => { cleanup(); sessionStorage.clear(); localStorage.clear(); vi.resetAllMocks(); vi.unstubAllGlobals(); });
 
 describe('personal puzzle attempt persistence', () => {
+  it('reports only verified exhausted coverage, without claiming that practice guarantees future performance',async()=>{
+    mocks.get.mockImplementation((url:string)=>{
+      if(url.startsWith('/api/train/next'))return Promise.resolve({puzzle:null,due:0,scan_incomplete:false,scan_cursor:null,awaiting_analysis:0});
+      if(url.startsWith('/api/train/stats'))return Promise.resolve({total:0,solved:0,failed:0,accuracy:0,due:0});
+      throw Error(url);
+    });
+    mount();
+    await screen.findByText('No current eligible personal positions');
+    expect(screen.getByText(/No current eligible personal positions were found/)).toBeTruthy();
+    expect(document.body.textContent).not.toContain('a pattern you stop repeating in real games');
+    expect(mocks.post).not.toHaveBeenCalled();
+  });
+  it('never calls a bounded unfinished scan caught up and advances only by an explicit continuation click',async()=>{
+    const reads:string[]=[];
+    mocks.get.mockImplementation((url:string)=>{
+      if(url.startsWith('/api/train/next')){
+        reads.push(url);
+        return Promise.resolve(url.includes('scan_cursor=signed-batch-2')?{puzzle,due:0}:
+          {puzzle:null,due:0,scan_incomplete:true,scan_cursor:'signed-batch-2',scanned_games:128});
+      }
+      if(url.startsWith('/api/train/stats'))return Promise.resolve({total:0,solved:0,failed:0,accuracy:0,due:0});
+      if(url==='/api/coach/status')return Promise.resolve({configured:false});
+      throw Error('unexpected '+url);
+    });
+    mount();
+    expect(await screen.findByText('More saved games remain to be checked for practice.')).toBeTruthy();
+    expect(screen.queryByText(/^No current eligible personal positions$/)).toBeNull();
+    expect(screen.queryByText(/Your games have more lessons to uncover/)).toBeNull();
+    await act(async()=>{await Promise.resolve();});
+    expect(reads).toHaveLength(1);
+    expect(mocks.post).not.toHaveBeenCalled();
+    const continueButton=screen.getByRole('button',{name:'Continue checking saved games'});
+    expect(continueButton.className).toContain('min-h-11');
+    fireEvent.click(continueButton);
+    expect(await screen.findByRole('button',{name:'Play e4'})).toBeTruthy();
+    expect(reads).toHaveLength(2);
+    expect(new URL(reads[1]!,'https://example.test').searchParams.get('scan_cursor')).toBe('signed-batch-2');
+    expect(mocks.post).not.toHaveBeenCalled();
+  });
+
+  it('shows an awaiting-analysis state only once a complete bounded continuation establishes it',async()=>{
+    mocks.get.mockImplementation((url:string)=>{
+      if(url.startsWith('/api/train/next'))return Promise.resolve(url.includes('scan_cursor=page2')
+        ?{puzzle:null,due:0,scan_incomplete:false,scan_cursor:null,awaiting_analysis:4}
+        :{puzzle:null,due:0,scan_incomplete:true,scan_cursor:'page2',scanned_games:128,awaiting_analysis:999});
+      if(url.startsWith('/api/train/stats'))return Promise.resolve({total:0,solved:0,failed:0,accuracy:0,due:0});
+      throw Error(url);
+    });
+    mount();
+    await screen.findByText('More saved games remain to be checked for practice.');
+    expect(screen.queryByText('Your games have more lessons to uncover')).toBeNull();
+    expect(screen.queryByText('No current eligible personal positions')).toBeNull();
+    fireEvent.click(screen.getByRole('button',{name:'Continue checking saved games'}));
+    expect(await screen.findByText('Your games have more lessons to uncover')).toBeTruthy();
+    expect(screen.getByText(/saved games still need a current analysis/)).toBeTruthy();
+    expect(mocks.post).not.toHaveBeenCalled();
+  });
+
+  it('does not forward malformed continuation tokens or call a partial search complete',async()=>{
+    let reads=0;
+    mocks.get.mockImplementation((url:string)=>{
+      if(url.startsWith('/api/train/next')){reads++;return Promise.resolve({puzzle:null,due:0,scan_incomplete:true,scan_cursor:null,scanned_games:128});}
+      if(url.startsWith('/api/train/stats'))return Promise.resolve({total:0,solved:0,failed:0,accuracy:0,due:0});
+      throw Error(url);
+    });
+    mount();
+    expect(await screen.findByRole('alert')).toHaveProperty('textContent',expect.stringContaining('The next scan page is unavailable'));
+    expect(screen.queryByRole('button',{name:'Continue checking saved games'})).toBeNull();
+    expect(screen.queryByText(/^No current eligible personal positions$/)).toBeNull();
+    expect(reads).toBe(1);
+    fireEvent.click(screen.getByRole('button',{name:'Check again from the beginning'}));
+    await waitFor(()=>expect(reads).toBe(2));
+    expect(mocks.post).not.toHaveBeenCalled();
+  });
+  it('discards a late scan page from an older incarnation even when the numeric owner ID is reused',async()=>{
+    let resolveOldPage!:(response:unknown)=>void;
+    const pendingPage=new Promise(resolve=>{resolveOldPage=resolve;});
+    mocks.get.mockImplementation((url:string)=>{
+      if(url.startsWith('/api/train/next')){
+        if(mocks.incarnation==='recreated-same-id')return Promise.resolve({puzzle,due:0});
+        if(url.includes('scan_cursor=old-token'))return pendingPage;
+        return Promise.resolve({puzzle:null,due:0,scan_incomplete:true,scan_cursor:'old-token',scanned_games:128});
+      }
+      if(url.startsWith('/api/train/stats'))return Promise.resolve({total:1,solved:0,failed:0,accuracy:0,due:0});
+      if(url==='/api/coach/status')return Promise.resolve({configured:false});
+      throw Error(url);
+    });
+    const router=mount();
+    await screen.findByText('More saved games remain to be checked for practice.');
+    fireEvent.click(screen.getByRole('button',{name:'Continue checking saved games'}));
+    await waitFor(()=>expect(mocks.get.mock.calls.some(([url])=>String(url).includes('scan_cursor=old-token'))).toBe(true));
+    mocks.incarnation='recreated-same-id';mocks.epoch=1;
+    await act(async()=>{await router.navigate('/train?new-session=1');});
+    expect(await screen.findByRole('button',{name:'Play e4'})).toBeTruthy();
+    await act(async()=>resolveOldPage({puzzle:null,due:0,scan_incomplete:false,scan_cursor:null,awaiting_analysis:0}));
+    expect(screen.queryByText(/^No current eligible personal positions$/)).toBeNull();
+    expect(screen.getByRole('button',{name:'Play e4'})).toBeTruthy();
+    expect(mocks.post).not.toHaveBeenCalled();
+  });
   it('confirms an exact closed-tab command by hash without posting a second attempt',async()=>{
     vi.stubGlobal('crypto',webcrypto);
     mocks.post.mockRejectedValueOnce(Error('lost acknowledgement'));
@@ -343,7 +442,7 @@ describe('personal puzzle attempt persistence', () => {
     await screen.findByRole('alert');
     fireEvent.click(screen.getByRole('button', { name: 'Continue without saving (this puzzle may repeat)' }));
     expect(await screen.findByText('No more unskipped puzzles in this session')).toBeTruthy();
-    expect(screen.queryByText(/Nothing to train/)).toBeNull();
+    expect(screen.queryByText(/^No current eligible personal positions$/)).toBeNull();
     expect(mocks.get.mock.calls.some(([url]) => typeof url === 'string' && url.includes('skip=101%3A1'))).toBe(true);
     expect(mocks.post).toHaveBeenCalledTimes(1);
 

@@ -21,6 +21,7 @@ if (existsSync(envFile)) {
 const apiBase = process.env.PATZER_URL || 'http://127.0.0.1:8800';
 const username = (process.env.PATZER_USERNAME || '').trim();
 const expectedId = process.env.PATZER_OWNER_ID;
+const expectedIncarnation=process.env.PATZER_OWNER_CREATED_AT;
 if (expectedId !== undefined && (!/^[1-9]\d*$/.test(expectedId) || !Number.isSafeInteger(Number(expectedId)))) {
   throw Error('PATZER_OWNER_ID must be a positive integer');
 }
@@ -189,6 +190,7 @@ function verifyOwner(user) {
   if (!user || !Number.isSafeInteger(user.id) || user.id <= 0 || user.username !== username
     || (expectedId !== undefined && user.id !== Number(expectedId))
     || (ownerId !== undefined && user.id !== ownerId)
+    || (expectedIncarnation!==undefined&&user.created_at!==expectedIncarnation)
     || (user.created_at!==undefined&&(typeof user.created_at!=='string'||!user.created_at.length||user.created_at.length>128))
     || (ownerIncarnation!==undefined&&user.created_at!==ownerIncarnation)) {
     revoke('Patzer account identity mismatch; reconnect explicitly');

@@ -34,6 +34,7 @@ export function MetricCoverage({data}:{data:CohortCoverage}){
     <p>{t('insights.cohort.population',{defaultValue:'{{saved}} saved · {{eligible}} without a recorded custom start',saved:data.saved_total,eligible:data.no_recorded_custom_start})}</p>
     <p>{t('insights.cohort.outcomes',{defaultValue:'{{known}} known results · {{unknown}} unknown · W/D/L {{wins}}/{{draws}}/{{losses}}',known:data.known_result,unknown:data.unknown_result,wins:data.wins,draws:data.draws,losses:data.losses})}</p>
     <p>{t('insights.cohort.measurement',{defaultValue:'{{current}} admitted analyses · {{measured}} measured accuracy · {{unverified}} unverified · {{missing}} missing',current:data.current_analysis,measured:data.measured_player_accuracy,unverified:data.unverified_analysis,missing:data.missing_analysis})}</p>
+    <p>{t('insights.cohort.evaluatedMoves',{count:data.evaluated_actor_moves})}</p>
     <p>{t('insights.cohort.identity',{defaultValue:'{{side}} known sides · {{eco}} stored ECO codes · {{opponents}} identified opponents',side:data.player_color_known,eco:data.eco_recognized,opponents:data.identified_opponent})}</p>
   </div>;
 }

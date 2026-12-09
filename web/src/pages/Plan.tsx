@@ -43,8 +43,8 @@ const CTA_HREF: Record<GoalKind, { href: string; label: string }> = {
 };
 
 export default function Plan() {
-  const {user}=useAuth();
-  return <PlanSession key={user?.id ?? 'guest'} />;
+  const {user,sessionEpoch}=useAuth();
+  return <PlanSession key={JSON.stringify([user?.id,user?.created_at,sessionEpoch])} />;
 }
 function PlanSession() {
   const { t } = useTranslation();
@@ -137,6 +137,8 @@ function PlanSession() {
         </div>
       )}
 
+      <FocusSelection onAccepted={()=>void refetch()} disabled={groups.active.concat(groups.completed).some(g=>g.metadata?.focus_version===1&&new Date(g.completes_at).getTime()>Date.now())}/>
+
       {total === 0 ? (
         <div className="card flex flex-col items-center gap-3 p-10 text-center">
           <Sparkles className="h-8 w-8 text-gold-500" />
@@ -204,6 +206,45 @@ function PlanSession() {
   );
 }
 
+type FocusPosition=Record<'game_id'|'ply'|'source_revision'|'analysis_generation'|'analysis_epoch',number>;
+type FocusOffer={offer_hash:string;objective:{pattern:string;affected_games:number;eligible_games:number;positions:FocusPosition[]}};
+function focusPositions(raw:unknown):FocusPosition[]{
+  if(!Array.isArray(raw))return [];
+  const keys=['game_id','ply','source_revision','analysis_generation','analysis_epoch'] as const;
+  return raw.slice(0,3).flatMap(p=>p&&keys.every(k=>Number.isSafeInteger(p[k])&&p[k]>=0)?[Object.fromEntries(keys.map(k=>[k,p[k]])) as FocusPosition]:[]);
+}
+function patternLabel(t:ReturnType<typeof useTranslation>['t'],pattern:string){
+  const keys:Record<string,string>={hung_pieces:'hung',one_move_blunders:'oneMove',back_rank:'backRankSignature',missed_mate:'missedOpportunity',opening_pitfalls:'openingTrap',endgame_drift:'endgameDrift',promising_to_losing:'promisingLosing'};
+  return keys[pattern]?t('insights.tax.'+keys[pattern]):t('plan.focus.goalTitle');
+}
+function FocusSelection({onAccepted,disabled}:{onAccepted:()=>void;disabled:boolean}){
+  const {t}=useTranslation(),{user}=useAuth();
+  const [offer,setOffer]=useState<FocusOffer|null>(null),[state,setState]=useState<'idle'|'loading'|'empty'|'ready'|'saving'|'error'>('idle');
+  const pending=useRef<{owner_id:number;operation_id:string;offer_hash:string}|null>(null),busy=useRef(false);
+  const header={'X-Patzer-Account-Created-At':user?.created_at??''};
+  async function preview(){
+    if(busy.current||!user||pending.current)return;
+    busy.current=true;setState('loading');setOffer(null);
+    try{const result=await api.get<{offer:FocusOffer|null}>('/api/plan/focus',{headers:header});setOffer(result.offer);setState(result.offer?'ready':'empty');}catch{setState('error');}finally{busy.current=false;}
+  }
+  async function accept(){
+    if(busy.current||!user||!offer)return;
+    busy.current=true;setState('saving');
+    const command=pending.current??={owner_id:user.id,operation_id:operationId(),offer_hash:offer.offer_hash};
+    try{const r=await api.post<{operation_id:string;goal_id:number}>('/api/plan/focus',command,{headers:header});if(r.operation_id!==command.operation_id||!Number.isSafeInteger(r.goal_id))throw Error('unconfirmed');pending.current=null;setOffer(null);setState('idle');onAccepted();}
+    catch(e){if((e as {status?:number}).status===409){pending.current=null;setOffer(null);}setState('error');}finally{busy.current=false;}
+  }
+  if(disabled)return null;
+  return <section className="card p-4 space-y-3" aria-label={t('plan.focus.goalTitle')}>
+    <h2 className="font-semibold">{t('plan.focus.goalTitle')}</h2>
+    <p className="text-sm">{t('plan.focus.intro')}</p>
+    {offer&&<p className="text-sm">{t('plan.focus.reason',{affected:offer.objective.affected_games,eligible:offer.objective.eligible_games,pattern:patternLabel(t,offer.objective.pattern)})}</p>}
+    {state==='empty'&&<p role="status">{t('plan.focus.empty')}</p>}
+    {state==='error'&&<p role="alert">{t('plan.focus.error')}</p>}
+    {offer?<button type="button" className="btn-primary min-h-11" disabled={state==='saving'} onClick={()=>void accept()}>{t('plan.focus.accept')}</button>:<button type="button" className="btn-secondary min-h-11" disabled={state==='loading'} onClick={()=>void preview()}>{t('plan.focus.preview')}</button>}
+  </section>;
+}
+
 function SectionHeader({ label, count, tone = 'chesscom-500' }: { label: string; count: number; tone?: string }) {
   return (
     <div className="flex items-baseline gap-2">
@@ -239,7 +280,8 @@ function GoalCard({ goal }: { goal: PlanGoal }) {
   const eco=goal.metadata?.eco,color=goal.metadata?.color;
   const openingScope=goal.kind==='opening_play'&&typeof eco==='string'&&/^[A-E][0-9]{2}$/.test(eco)&&(color==='white'||color==='black')
     ? '/openings?'+new URLSearchParams({eco,color}).toString():null;
-  const measurement=goal.kind==='accuracy'||goal.kind==='review_games'
+  const focus=goal.metadata?.focus_version===1;
+  const measurement=focus?t('plan.focus.measurement'):goal.kind==='accuracy'||goal.kind==='review_games'
     ? t('plan.analysisMeasurement',{defaultValue:'Progress counts analyses made during this plan week while their current, verified game analysis remains available. Older saved games can qualify.'})
     : goal.kind==='opening_play'
       ? t('plan.openingMeasurement',{defaultValue:'Progress counts recorded games with this stored ECO and player color, based on game end time. An ECO tag does not prove an exact variation.'})
@@ -256,11 +298,11 @@ function GoalCard({ goal }: { goal: PlanGoal }) {
         <div className="min-w-0 flex-1">
           <div className="flex items-start justify-between gap-2">
             <h3 className="break-words text-sm font-semibold leading-snug text-chesscom-900 dark:text-chesscom-100">
-              {text.title}
+              {focus?t('plan.focus.goalTitle'):text.title}
             </h3>
             {completed && <Check className="h-4 w-4 shrink-0 text-gold-600" />}
           </div>
-          <p className="mt-0.5 text-xs text-chesscom-600 dark:text-chesscom-300">{text.description}</p>
+          <p className="mt-0.5 text-xs text-chesscom-600 dark:text-chesscom-300">{focus?t('plan.focus.reason',{affected:goal.metadata?.affected_games,eligible:goal.metadata?.eligible_games,pattern:patternLabel(t,String(goal.metadata?.pattern))}):text.description}</p>
           <p className="mt-2 text-[11px] leading-relaxed text-chesscom-500">{measurement}</p>
         </div>
       </div>
@@ -297,7 +339,8 @@ function GoalCard({ goal }: { goal: PlanGoal }) {
       </div>
 
       {!completed&&!expired&&openingScope&&<Link to={openingScope} className="btn-secondary mt-3 w-full text-sm">{t('plan.reviewOpening',{defaultValue:'Study this opening repertoire'})}<ArrowRight className="h-4 w-4" aria-hidden="true" /></Link>}
-      {!completed && !expired && (
+      {!completed&&!expired&&focus&&focusPositions(goal.metadata?.positions).map((pos,i)=><Link key={pos.game_id+':'+pos.ply} to={'/train?'+new URLSearchParams(Object.entries(pos).map(([k,v])=>[k,String(v)])).toString()} className="btn-secondary mt-3 w-full min-h-11 text-sm">{t('plan.focus.position',{number:i+1})}<ArrowRight className="h-4 w-4" aria-hidden="true"/></Link>)}
+      {!completed && !expired && !focus && (
         <Link to={cta.href} className="btn-secondary mt-3 w-full text-sm">
           {t(`plan.cta.${goal.kind}`, { defaultValue: cta.label })}
           <ArrowRight className="h-4 w-4" />

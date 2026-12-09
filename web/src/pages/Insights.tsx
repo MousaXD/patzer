@@ -33,7 +33,7 @@ type Color = 'white' | 'black';
 interface OpeningRow { eco_evidence?:EcoEvidence; eco: string; name: string; color: Color; played: number; wins: number; draws: number; losses: number; analyzed_games?: number; accuracy_games?: number; avg_accuracy: number | null }
 type PatternExample={game_id:number;ply:number;san:string;source_revision:number;analysis_generation:number;analysis_epoch:number;practice_available:boolean};
 interface InsightsV2 {
-  pattern_evidence?:{version:number;denominator:string;categories:Record<string,{affected_games:number;eligible_games:number;tagged_moves:number;eligible_user_moves:number;opportunity_moves?:number|null;opportunity_games?:number|null;examples:PatternExample[];practice_example:PatternExample|null}>};
+  pattern_evidence?:{version:number;denominator:string;missed_opportunities?:{mate_line:{tagged_moves:number;affected_games:number};other:{tagged_moves:number;affected_games:number}};categories:Record<string,{affected_games:number;eligible_games:number;tagged_moves:number;eligible_user_moves:number;opportunity_moves?:number|null;opportunity_games?:number|null;examples:PatternExample[];practice_example:PatternExample|null}>};
   retention?:{scope:string;study_day:string|null;timezone:string|null;
     activity?:{scope:'counted_study_day_receipts';since:string;through:string;window_days:number;days:{day:string;personal:number;openings:number;tactics_daily:number;tactics_recall:number}[]};
     personal:{counted:number;checked_lines:number;checked_alternatives:number;first_failures?:{move:number;hint:number;reveal:number;unknown:number}};tactics:{scheduled:number;due:number;events:{counted:number;verified_solves:number}};openings:{scheduled:number;events:{counted:number;first_answer_correct:number;corrected_after_retry:number}}};
@@ -794,6 +794,7 @@ function MistakeTaxonomyCard({ data,evidence }: { data: InsightsV2['mistake_taxo
                 </div>
                 <div className="mt-0.5 break-words text-[11px] leading-relaxed text-chesscom-600 dark:text-chesscom-300">{b.desc}</div>
                 {v>0&&support&&<p className="mt-1 text-[11px] text-chesscom-500">{t('insights.taxonomyCoverage',{defaultValue:'{{games}} / {{eligible}} measured games · {{moves}} tagged moves',games:support.affected_games,eligible:support.eligible_games,moves:support.tagged_moves})}</p>}
+                {b.key==='missed_mate'&&evidence?.missed_opportunities&&<p className="mt-1 text-[11px] text-chesscom-500">{t('insights.missBreakdown',{mate:evidence.missed_opportunities.mate_line.tagged_moves,other:evidence.missed_opportunities.other.tagged_moves})}</p>}
                 {support?.opportunity_games!=null&&support.opportunity_moves!=null&&<p className="mt-1 text-[11px] text-chesscom-500">{t('insights.phaseOpportunityGames',{defaultValue:'{{games}} games with {{moves}} measured player moves in this phase.',games:support.opportunity_games,moves:support.opportunity_moves})}</p>}
                 {v>0&&(exercise||first)&&<div className="mt-1 flex flex-wrap gap-3 text-xs">
                   {exercise&&<Link to={exercise} className="text-board-dark underline underline-offset-2">{t('insights.practiceTaggedExample',{defaultValue:'Practice a saved example'})}</Link>}

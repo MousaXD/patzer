@@ -2,6 +2,7 @@
 // passed admission may contribute. Never store a trusted bit in the DB or
 // use a matching revision as a substitute for validating the actual bytes.
 import type Database from 'better-sqlite3';
+import {Chess} from 'chess.js';
 import { createHash,createHmac,timingSafeEqual } from 'node:crypto';
 import { admitUserAnalysis, hasMeasuredAccuracy, measuredUserAccuracy, USER_ANALYSIS_COLUMNS,EVIDENCE_TEXT_COLUMNS,CURRENT_USER_EVIDENCE_SQL,type UserAnalysisRow } from './currentUserAnalysis.js';
 import { phaseFor, hasBackRankSignature } from './phases.js';
@@ -32,6 +33,7 @@ export interface PersonalSummary {
   readonly quality: Readonly<Record<Classification,number>>;
   readonly taxonomy: Readonly<Taxonomy>;
   readonly patternExamples:Readonly<Partial<Record<PatternKey,Readonly<PatternExample>>>>;
+  readonly missedMateLine:number;
   readonly legacyHung: number;
   readonly hasPuzzle: boolean;
   readonly brilliant: readonly Readonly<{ply:number;san:string;move_number:number;side:'white'|'black'}>[];
@@ -98,7 +100,7 @@ function deriveValidated(row:PersonalEvidenceInput,analysis:AnalysisResult):Pers
   const quality=emptyQuality(),taxonomy=emptyTaxonomy();
   const brilliant:{ply:number;san:string;move_number:number;side:'white'|'black'}[]=[];
   const patternExamples:Partial<Record<PatternKey,Readonly<PatternExample>>>={};
-  let legacyHung=0,hasPuzzle=false;
+  let legacyHung=0,hasPuzzle=false,missedMateLine=0;
   const color=row.user_color;
   if(color==='white'||color==='black') {
     if(accuracy!==null) for(const phase of PHASES) {
@@ -134,7 +136,16 @@ function deriveValidated(row:PersonalEvidenceInput,analysis:AnalysisResult):Pers
         if(phase==='endgame') tag('endgame_drift');
         if(m.classification==='blunder'&&m.centipawn_loss>=300&&Math.abs(m.eval_before_cp)<200) tag('one_move_blunders');
       }
-      if(m.classification==='miss') tag('missed_mate');
+      if(m.classification==='miss') {
+        tag('missed_mate');
+        // An admitted PV ending in mate witnesses a possible mating line,
+        // not a proof that every defense loses. Do not infer mate from CP.
+        try {
+          const b=new Chess(m.fen_before);
+          for(const san of m.best_pv)b.move(san,{strict:true});
+          if(b.isCheckmate()&&b.turn()!==actor)missedMateLine++;
+        }catch{/* No legal witness. */}
+      }
       if(m.eval_before_cp*sign>=150&&m.eval_after_cp*sign<=50) tag('promising_to_losing');
     }
   }
@@ -143,7 +154,7 @@ function deriveValidated(row:PersonalEvidenceInput,analysis:AnalysisResult):Pers
     accuracy, completeScores, library,
     nonempty:moves.length>0,phaseAccuracy:Object.freeze(phaseAccuracy),
     phaseQuality:Object.freeze(phaseQuality),quality:Object.freeze(quality),
-    taxonomy:Object.freeze(taxonomy),patternExamples:Object.freeze(patternExamples),legacyHung,hasPuzzle,brilliant:Object.freeze(brilliant),
+    taxonomy:Object.freeze(taxonomy),patternExamples:Object.freeze(patternExamples),missedMateLine,legacyHung,hasPuzzle,brilliant:Object.freeze(brilliant),
   });
 }
 
@@ -151,7 +162,7 @@ function deriveValidated(row:PersonalEvidenceInput,analysis:AnalysisResult):Pers
 // database-only edit cannot bless arbitrary evidence or a forged summary:
 // the signature uses the installation's separately stored session secret,
 // domain-separated from session/grant signatures. Rotation causes cold misses.
-export const PERSONAL_SUMMARY_DOMAIN='patzer-personal-evidence-v7';
+export const PERSONAL_SUMMARY_DOMAIN='patzer-personal-evidence-v8';
 const registered=new WeakMap<Database.Database,{secret:string}>();
 const signedReaders=new WeakMap<Database.Database,Database.Statement>();
 export function registerPersonalSummaryDatabase(db:Database.Database,secret:string) {

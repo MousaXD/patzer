@@ -1,4 +1,21 @@
 {
+  "backgroundAnalysis": {
+    "heading": "Background analysis",
+    "consent": "Queue this saved game for local Stockfish at depth 14. It can continue after you leave or sign out, until you cancel it. Existing saved scores are never replaced by this job.",
+    "available": "Available",
+    "unavailable": "Unavailable",
+    "queued": "Queued",
+    "running": "Running",
+    "retry": "Waiting to retry",
+    "complete": "Analysis saved",
+    "obsolete": "Source changed; the old request cannot save a result.",
+    "cancel_requested": "Cancellation recorded; worker settlement may still be pending.",
+    "cancelled": "Cancelled",
+    "queue": "Queue local analysis",
+    "cancel": "Cancel background analysis",
+    "refresh": "Refresh status",
+    "error": "Could not confirm the request. Refresh status before trying again."
+  },
   "app": {
     "name": "Patzer",
     "tagline": "Your games. Your progress. Your next move.",
@@ -132,6 +149,7 @@
     "errPasswordDisabled": "Password sign-in is turned off on this server. Use single sign-on instead"
   },
   "play": {
+    "keyboard": {"queueLabel": "Queue a premove with your keyboard", "queueHelp": "The opponent is on move. A legal move is queued until your turn; cancel with Esc.", "queue": "Queue premove"},
     "newGame": "New Game",
     "gameUnavailable": "This game is no longer available. Start another game or choose a saved one.",
     "difficulty": "Difficulty",
@@ -1056,8 +1074,8 @@
     "nav": "Train",
     "title": "Tactic Trainer",
     "intro": "Personal puzzles drawn from your own analyzed games.",
-    "allClear": "Nothing to train — you're caught up.",
-    "allClearDesc": "Play more games and analyze them to unlock new puzzles. Every blunder you fix here is a pattern you stop repeating in real games.",
+    "allClear": "No current eligible personal positions",
+    "allClearDesc": "Play or analyze more saved games to find new practice opportunities. Practice does not guarantee future results.",
     "solved": "Solved",
     "failed": "Failed",
     "accuracy": "Accuracy",
@@ -1074,6 +1092,12 @@
     "correct": "Correct!",
     "wrong": "Not quite — the engine prefers",
     "mine": {
+      "noCurrentEligibleDesc": "Play or analyze more saved games to find new practice opportunities. Practice does not guarantee future results.",
+      "moreGamesToCheck": "More saved games remain to be checked for practice.",
+      "partialScanExplanation": "No eligible position was found in this batch. Checking the next batch does not save or count an attempt.",
+      "continueChecking": "Continue checking saved games",
+      "continuationUnavailable": "The next scan page is unavailable. Restart checking saved games.",
+      "restartScan": "Restart checking saved games",
       "receiptHistoryRegion": "Confirmed personal practice history",
       "receiptHistoryTitle": "Most recent committed personal attempts (up to 20)",
       "receiptHistoryEmpty": "No committed personal receipts found in this history window.",
@@ -1362,9 +1386,11 @@
     }
   },
   "insights": {
+    "missBreakdown": "{{mate}} with a legal saved line ending in mate · {{other}} other misses (no proof of forced mate)",
     "phaseOpportunityGames": "{{games}} games with {{moves}} measured player moves in this phase.",
     "ratingSource": "Local rated PvP history · dates in UTC",
     "cohort": {
+      "evaluatedMoves": "{{count}} evaluated player moves",
       "openRepertoire": "Explore this cohort’s repertoire",
       "openingReplay": "{{legal}} legal standard-start replays · {{excluded}} excluded among games without a recorded custom start",
       "openingGroups": "{{grouped}} with stored ECO and known side · ECO is not a verified variation",
@@ -1649,6 +1675,17 @@
     }
   },
   "plan": {
+    "focus": {
+      "goalTitle": "Practice selected positions",
+      "intro": "Choose a weekly exercise goal from a recurring measured pattern. No engine runs on preview.",
+      "reason": "{{pattern}} appeared in {{affected}} of {{eligible}} eligible analyzed games.",
+      "empty": "Not enough current recurring evidence with a playable example.",
+      "error": "Could not confirm the request. Retry the same selection or refresh the evidence.",
+      "accept": "Add weekly objective",
+      "preview": "Find a focused objective",
+      "position": "Practice position {{number}}",
+      "measurement": "Counts distinct acknowledged correct solutions to the selected source-bound positions within this week, not additional rating or mastery credit."
+    },
     "nav": "Plan",
     "title": "Improvement plan",
     "subtitle": "A focused set of weekly goals based on your recent play.",

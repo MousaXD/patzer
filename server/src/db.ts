@@ -691,6 +691,14 @@ db.exec(`CREATE TABLE IF NOT EXISTS plan_regeneration_receipts (
   PRIMARY KEY(user_id, operation_id)
 )`);
 
+db.exec(`CREATE TABLE IF NOT EXISTS plan_focus_receipts (
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  operation_id TEXT NOT NULL,
+  offer_hash TEXT NOT NULL,
+  goal_id INTEGER NOT NULL REFERENCES goals(id) ON DELETE CASCADE,
+  PRIMARY KEY(user_id,operation_id)
+)`);
+
 // v7.0.0 — Achievement unlocks (one row per user × achievement). Progress is
 // computed live; this table is just the unlock latch + timestamp.
 db.exec(`CREATE TABLE IF NOT EXISTS achievements_unlocked (

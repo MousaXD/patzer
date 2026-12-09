@@ -7,8 +7,11 @@ import { z } from 'zod';
 import { Chess } from 'chess.js';
 import { db } from '../db.js';
 import { requireAuth } from '../auth/middleware.js';
+import { sessionBelongsTo } from '../auth/sessions.js';
+import { applicationDrain } from '../applicationDrain.js';
+import { requestedAnalysisStatus,enqueueRequestedAnalysis,cancelRequestedAnalysis } from '../chess/requestedAnalysisJobs.js';
 import { mcpComputeGuard, mcpComputeStatus } from '../mcp/computeGuard.js';
-import { createAnalysisEngine, engineBackend } from '../chess/engine.js';
+import { createAnalysisEngine, engineBackend, type EngineBackend } from '../chess/engine.js';
 import { rankedLegalCandidates } from '../chess/searchCandidates.js';
 import { validBoardScore } from '../chess/engineScore.js';
 import { configuredLocalFingerprint, type EngineMultiEval } from '../chess/stockfish.js';
@@ -134,6 +137,51 @@ export interface AnalysisRow extends AnalysisPayloadRow {
 export function rowToAnalysis(row: AnalysisRow): AnalysisResult {
   return canonicalAnalysis(parseAnalysisPayload(row) as AnalysisResult);
 }
+
+// Deliberate persistent, single-game study consent. Existing request-bound
+// /analyze and all MCP grants retain their original behavior.
+const backgroundCommand=z.object({operation_id:z.string().uuid(),source_revision:z.number().int().nonnegative(),
+  analysis_epoch:z.number().int().nonnegative(),confirm:z.literal(true)}).strict();
+const backgroundCancel=z.object({operation_id:z.string().uuid()}).strict();
+router.get('/background/:id',c=>{
+  c.header('Cache-Control','private, no-store');
+  const id=Number(c.req.param('id')),owner=c.get('user');
+  if(c.get('grantScope'))return c.json({error:'forbidden'},403);
+  if(!Number.isSafeInteger(id)||id<1)return c.json({error:'invalid_input'},400);
+  const status=db.transaction(()=>requestedAnalysisStatus(db,owner,id))();
+  return status?c.json(status):c.json({error:'not_found'},404);
+});
+router.post('/background/:id',async c=>{
+  c.header('Cache-Control','private, no-store');
+  if(c.get('grantScope'))return c.json({error:'forbidden'},403);
+  const id=Number(c.req.param('id')),owner=c.get('user'),cookie=c.get('authenticatedCookie');
+  const command=backgroundCommand.safeParse(await c.req.json().catch(()=>null));
+  if(!Number.isSafeInteger(id)||id<1||!command.success)return c.json({error:'invalid_input'},400);
+  if(applicationDrain.draining)return c.json({error:'unavailable'},503);
+  return db.transaction(()=>{
+    if(!cookie||!sessionBelongsTo(cookie,owner.id))return c.json({error:'unauthorized'},401);
+    const result=enqueueRequestedAnalysis(db,owner,id,command.data);
+    if(result==='not_found')return c.json({error:'not_found'},404);
+    if(result==='busy')return c.json({error:'analysis_queue_full'},429);
+    if(result==='invalid')return c.json({error:'invalid_pgn'},422);
+    if(result==='conflict')return c.json({error:'analysis_intent_conflict'},409);
+    return c.json(requestedAnalysisStatus(db,owner,id));
+  }).immediate();
+});
+router.post('/background/:id/cancel',async c=>{
+  c.header('Cache-Control','private, no-store');
+  if(c.get('grantScope'))return c.json({error:'forbidden'},403);
+  const id=Number(c.req.param('id')),owner=c.get('user'),cookie=c.get('authenticatedCookie');
+  const command=backgroundCancel.safeParse(await c.req.json().catch(()=>null));
+  if(!Number.isSafeInteger(id)||id<1||!command.success)return c.json({error:'invalid_input'},400);
+  return db.transaction(()=>{
+    if(!cookie||!sessionBelongsTo(cookie,owner.id))return c.json({error:'unauthorized'},401);
+    const result=cancelRequestedAnalysis(db,owner,id,command.data.operation_id);
+    if(result==='not_found')return c.json({error:'not_found'},404);
+    if(result==='conflict')return c.json({error:'analysis_intent_conflict'},409);
+    return c.json(requestedAnalysisStatus(db,owner,id));
+  }).immediate();
+});
 
 router.post('/', async (c) => {
   const user = c.get('user');
@@ -463,6 +511,7 @@ export async function analyzePgnFull(
   depth: number,
   perf: PerformanceContext,
   signal?: AbortSignal,
+  backend?: EngineBackend,
 ): Promise<AnalysisResult> {
   if (pgn.length > MAX_PGN_LENGTH) throw new Error('pgn_too_large');
   const chess = new Chess();
@@ -473,7 +522,7 @@ export async function analyzePgnFull(
 
   const termination=recordedTermination(chess);
   if(!termination.valid)throw Error('invalid_pgn');
-  const engine = createAnalysisEngine();
+  const engine = createAnalysisEngine(backend);
   const onAbort = () => { void engine.quit().catch(() => undefined); };
   signal?.addEventListener('abort', onAbort, { once: true });
   try {

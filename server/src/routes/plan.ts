@@ -4,12 +4,14 @@
 // set so the page is never empty. POST /regenerate replaces all active goals
 // with a fresh week.
 
+import { createHash } from 'node:crypto';
+import { sessionBelongsTo } from '../auth/sessions.js';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { db } from '../db.js';
 import { requireAuth } from '../auth/middleware.js';
 import type { Color } from '../types.js';
-import { computeProgress, reconcileGoals, parseMeta, measuredAnalysisCount, type GoalKind, type GoalRow } from '../chess/goals.js';
+import { computeProgress, reconcileGoals, parseMeta, measuredAnalysisCount, focusObjective, type GoalKind, type GoalRow } from '../chess/goals.js';
 
 const router = new Hono();
 router.use('*', requireAuth);
@@ -199,6 +201,41 @@ router.get('/', (c) => {
     return listAndScore(me.id);
   }).immediate();
   return c.json({ goals });
+});
+
+// A preview is read-only. Acceptance recomputes the exact current evidence
+// under the same writer transaction as the goal and its immutable receipt.
+function focusOffer(owner:{id:number;created_at:string}) {
+  const objective=focusObjective(db,owner.id);
+  return objective?{objective,offer_hash:createHash('sha256').update(JSON.stringify([owner.id,owner.created_at,objective])).digest('hex')}:null;
+}
+router.get('/focus',c=>{
+  c.header('Cache-Control','private, no-store');
+  if(c.get('grantScope'))return c.json({error:'forbidden'},403);
+  return c.json({offer:db.transaction(()=>focusOffer(c.get('user')))()});
+});
+const focusCommand=z.object({owner_id:z.number().int().positive(),operation_id:z.string().uuid(),offer_hash:z.string().regex(/^[a-f0-9]{64}$/)}).strict();
+router.post('/focus',async c=>{
+  c.header('Cache-Control','private, no-store');
+  const owner=c.get('user'),cookie=c.get('authenticatedCookie');
+  const parsed=focusCommand.safeParse(await c.req.json().catch(()=>null));
+  if(c.get('grantScope'))return c.json({error:'forbidden'},403);
+  if(!parsed.success)return c.json({error:'invalid_input'},400);
+  const command=parsed.data;
+  if(command.owner_id!==owner.id||c.req.header('X-Patzer-Account-Created-At')!==owner.created_at)return c.json({error:'account_changed'},409);
+  return db.transaction(()=>{
+    if(!cookie||!sessionBelongsTo(cookie,owner.id))return c.json({error:'session_revoked'},409);
+    const previous=db.prepare('SELECT offer_hash,goal_id FROM plan_focus_receipts WHERE user_id=? AND operation_id=?').get(owner.id,command.operation_id) as {offer_hash:string;goal_id:number}|undefined;
+    if(previous)return previous.offer_hash===command.offer_hash?c.json({operation_id:command.operation_id,goal_id:previous.goal_id}):c.json({error:'operation_conflict'},409);
+    const offer=focusOffer(owner);
+    if(!offer||offer.offer_hash!==command.offer_hash)return c.json({error:'focus_evidence_changed'},409);
+    const active=db.prepare("SELECT id,metadata FROM goals WHERE user_id=? AND status IN ('active','completed') AND datetime(completes_at)>datetime('now')").all(owner.id) as {id:number;metadata:string|null}[];
+    if(active.some(g=>parseMeta(g.metadata)?.focus_version===1))return c.json({error:'focus_already_selected'},409);
+    const floor=db.prepare('SELECT COALESCE(MAX(id),0) n FROM personal_practice_events WHERE user_id=?').get(owner.id) as {n:number};
+    const [goalId]=insertSeeds(owner.id,[{kind:'puzzles_solve',title:'Practice selected saved positions',description:'Practice the exact positions from this measured recurring pattern during this week.',target:offer.objective.positions.length,metadata:{...offer.objective,event_floor:floor.n}}]);
+    db.prepare('INSERT INTO plan_focus_receipts(user_id,operation_id,offer_hash,goal_id) VALUES(?,?,?,?)').run(owner.id,command.operation_id,command.offer_hash,goalId);
+    return c.json({operation_id:command.operation_id,goal_id:goalId});
+  }).immediate();
 });
 
 const regenerationSchema = z.object({owner_id:z.number().int().positive(),operation_id:z.string().uuid()}).strict();

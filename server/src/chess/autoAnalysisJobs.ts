@@ -2,6 +2,7 @@
 import type Database from 'better-sqlite3';
 import {randomUUID} from 'node:crypto';
 import {loadAnalysisGameSource,persistAnalysisIfFresh,type OwnedAnalysisGameSource} from './analysisSource.js';
+import {REQUESTED_CURRENT_SQL,installRequestedAnalysisJobs} from './requestedAnalysisJobs.js';
 import {SCORING_VERSION} from './classifier.js';
 import type {AnalysisResult} from '../types.js';
 
@@ -9,6 +10,7 @@ import {durableCandidates,DURABLE_LEASE_MS as LEASE_MS} from './durableAnalysisS
 const RETRY_BASE_MS=60_000;
 const RETRY_MAX_MS=6*60*60*1000;
 export function installAutoAnalysisJobs(db:Database.Database){
+  installRequestedAnalysisJobs(db);
   db.exec(`CREATE TABLE IF NOT EXISTS auto_analysis_jobs(
     game_id INTEGER PRIMARY KEY REFERENCES games(id) ON DELETE CASCADE,
     owner_id INTEGER NOT NULL,
@@ -26,7 +28,7 @@ export function installAutoAnalysisJobs(db:Database.Database){
     until_ms INTEGER NOT NULL
   )`);
 }
-export interface AutoAnalysisJob {id:number;source:OwnedAnalysisGameSource;token:string;failures:number}
+export interface AutoAnalysisJob {id:number;source:OwnedAnalysisGameSource;token:string;failures:number;requestId:string|null}
 export function claimAutoAnalysis(db:Database.Database,at?:number):AutoAnalysisJob|null {
   return db.transaction(()=>{
     const now=at??Date.now();
@@ -34,6 +36,8 @@ export function claimAutoAnalysis(db:Database.Database,at?:number):AutoAnalysisJ
     if(!next)return null;
     const source=loadAnalysisGameSource(db,next.id);
     if(!source)return null;
+    const intent=db.prepare(`SELECT r.operation_id FROM requested_analysis_jobs r JOIN games g ON g.id=r.game_id
+      WHERE g.id=? AND g.source IN ('lichess','imported') AND ${REQUESTED_CURRENT_SQL}`).get(next.id) as {operation_id:string}|undefined;
     const token=randomUUID();
     const row=db.prepare(`INSERT INTO auto_analysis_jobs(game_id,owner_id,source_revision,analysis_epoch,last_attempt_at,token,lease_until)
       VALUES(?,?,?,?,?,?,?) ON CONFLICT(game_id) DO UPDATE SET
@@ -42,7 +46,7 @@ export function claimAutoAnalysis(db:Database.Database,at?:number):AutoAnalysisJ
         owner_id=excluded.owner_id,source_revision=excluded.source_revision,analysis_epoch=excluded.analysis_epoch,
         last_attempt_at=excluded.last_attempt_at,token=excluded.token,lease_until=excluded.lease_until,next_attempt_at=0
       RETURNING failures`).get(next.id,source.user_id,source.source_revision,source.analysis_epoch,now,token,now+LEASE_MS) as {failures:number};
-    return {id:next.id,source,token,failures:row.failures};
+    return {id:next.id,source,token,failures:row.failures,requestId:intent?.operation_id??null};
   }).immediate();
 }
 function owns(db:Database.Database,job:AutoAnalysisJob,now:number){
@@ -51,14 +55,28 @@ function owns(db:Database.Database,job:AutoAnalysisJob,now:number){
 }
 function current(db:Database.Database,job:AutoAnalysisJob,now:number){
   if(!owns(db,job,now))return false;
-  return !!db.prepare(`SELECT 1 FROM games g WHERE id=? AND user_id=? AND source='chesscom' AND source_revision=? AND analysis_epoch=?
-    AND NOT EXISTS(SELECT 1 FROM analyses a WHERE a.game_id=g.id)`).get(job.id,job.source.user_id,job.source.source_revision,job.source.analysis_epoch);
+  return !!db.prepare(`SELECT 1 FROM games g WHERE id=? AND user_id=? AND source_revision=? AND analysis_epoch=?
+    AND NOT EXISTS(SELECT 1 FROM analyses a WHERE a.game_id=g.id)
+    AND ((? IS NULL AND g.source='chesscom') OR (g.source IN ('lichess','imported') AND EXISTS(
+      SELECT 1 FROM requested_analysis_jobs r WHERE r.game_id=g.id AND r.operation_id=? AND ${REQUESTED_CURRENT_SQL}
+    )))`).get(job.id,job.source.user_id,job.source.source_revision,job.source.analysis_epoch,job.requestId,job.requestId);
 }
 export function renewAutoAnalysis(db:Database.Database,job:AutoAnalysisJob,at?:number){
   return db.transaction(()=>{
     const now=at??Date.now();
     if(!current(db,job,now))return false;
     return db.prepare('UPDATE auto_analysis_jobs SET lease_until=? WHERE game_id=? AND token=?').run(now+LEASE_MS,job.id,job.token).changes===1;
+  }).immediate();
+}
+// Settle a cancelled/obsolete explicit intent after its worker returns.
+// The token must still be ours; never release an intervening claim.
+export function settleObsoleteRequestedAnalysis(db:Database.Database,job:AutoAnalysisJob,at?:number){
+  if(!job.requestId)return false;
+  return db.transaction(()=>{
+    const now=at??Date.now();
+    if(!owns(db,job,now)||current(db,job,now))return false;
+    db.prepare("UPDATE requested_analysis_jobs SET state='obsolete' WHERE operation_id=? AND state='pending'").run(job.requestId);
+    return db.prepare('UPDATE auto_analysis_jobs SET token=NULL,lease_until=0,next_attempt_at=0 WHERE game_id=? AND token=? AND lease_until>?').run(job.id,job.token,now).changes===1;
   }).immediate();
 }
 export function failAutoAnalysis(db:Database.Database,job:AutoAnalysisJob,at?:number){
@@ -76,6 +94,8 @@ export function completeAutoAnalysis(db:Database.Database,job:AutoAnalysisJob,re
     const now=at??Date.now();
     if(!current(db,job,now))return false;
     if(!persistAnalysisIfFresh(db,job.id,result,job.source,SCORING_VERSION))return false;
+    if(job.requestId&&db.prepare(`UPDATE requested_analysis_jobs SET state='complete',
+      completed_epoch=(SELECT analysis_epoch FROM games WHERE id=?) WHERE operation_id=? AND state='pending'`).run(job.id,job.requestId).changes!==1)throw rejected;
     // Same transaction as the fenced analysis. Retain last-attempt history
     // for fair owner ordering; never label a failed or stale write complete.
     // Validation and evidence materialization can consume the remainder

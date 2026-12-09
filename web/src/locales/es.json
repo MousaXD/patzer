@@ -1,4 +1,21 @@
 {
+  "backgroundAnalysis": {
+    "heading": "Análisis en segundo plano",
+    "consent": "Pon esta partida guardada en la cola local de Stockfish a profundidad 14. Puede continuar tras salir o cerrar sesión hasta que la canceles. No sustituye evaluaciones guardadas.",
+    "available": "Disponible",
+    "unavailable": "No disponible",
+    "queued": "En cola",
+    "running": "En curso",
+    "retry": "Esperando reintento",
+    "complete": "Análisis guardado",
+    "obsolete": "La fuente cambió; la solicitud anterior no puede guardar un resultado.",
+    "cancel_requested": "Cancelación registrada; el proceso puede seguir finalizando.",
+    "cancelled": "Cancelado",
+    "queue": "Encolar análisis local",
+    "cancel": "Cancelar análisis en segundo plano",
+    "refresh": "Actualizar estado",
+    "error": "No se pudo confirmar la solicitud. Actualiza el estado antes de reintentar."
+  },
   "app": {
     "name": "Patzer",
     "tagline": "Tus partidas. Tu progreso. Tu próxima jugada.",
@@ -125,6 +142,7 @@
     "errPasswordDisabled": "El inicio de sesión con contraseña está desactivado en este servidor. Usa el inicio de sesión único"
   },
   "play": {
+    "keyboard": {"queueLabel": "Preparar una jugada con el teclado", "queueHelp": "Es el turno del rival. Una jugada legal queda pendiente hasta tu turno; Esc cancela.", "queue": "Preparar jugada"},
     "newGame": "Juego nuevo",
     "gameUnavailable": "Esta partida ya no está disponible. Empieza otra o elige una partida guardada.",
     "difficulty": "Dificultad",
@@ -906,8 +924,8 @@
     "nav": "Entrenar",
     "title": "Entrenador de táctica",
     "intro": "Problemas personalizados extraídos de tus propias partidas analizadas.",
-    "allClear": "Nada que entrenar — estás al día.",
-    "allClearDesc": "Juega más partidas y analízalas para desbloquear nuevos problemas. Cada error grave que corriges aquí es un patrón que dejarás de repetir en tus partidas reales.",
+    "allClear": "No hay posiciones personales elegibles ahora",
+    "allClearDesc": "Juega o analiza más partidas guardadas para encontrar ejercicios. Practicar no garantiza resultados futuros.",
     "solved": "Resueltos",
     "failed": "Fallados",
     "accuracy": "Precisión",
@@ -971,6 +989,12 @@
       }
     },
     "mine": {
+      "noCurrentEligibleDesc": "Juega o analiza más partidas guardadas para encontrar ejercicios. Practicar no garantiza resultados futuros.",
+      "moreGamesToCheck": "Quedan partidas guardadas por revisar.",
+      "partialScanExplanation": "No se encontró una posición elegible en este lote. Revisar el siguiente no guarda un intento.",
+      "continueChecking": "Seguir revisando partidas",
+      "continuationUnavailable": "La siguiente página no está disponible. Reinicia la revisión.",
+      "restartScan": "Reiniciar revisión de partidas",
       "receiptHistoryRegion": "Historial de práctica personal confirmado",
       "receiptHistoryTitle": "Últimos intentos personales guardados (hasta 20)",
       "receiptHistoryEmpty": "No hay comprobantes personales guardados en este intervalo.",
@@ -1012,9 +1036,11 @@
     }
   },
   "insights": {
+    "missBreakdown": "{{mate}} con línea legal guardada que termina en mate · {{other}} otras oportunidades (sin prueba de mate forzado)",
     "phaseOpportunityGames": "{{games}} partidas con {{moves}} jugadas del jugador medidas en esta fase.",
     "ratingSource": "Historial local de PvP clasificatorio · fechas en UTC",
     "cohort": {
+      "evaluatedMoves": "{{count}} jugadas propias evaluadas",
       "openRepertoire": "Explorar el repertorio de estas partidas",
       "openingReplay": "{{legal}} partidas reproducibles legalmente desde la posición inicial · {{excluded}} excluidas entre las partidas sin inicio personalizado registrado",
       "openingGroups": "{{grouped}} con ECO almacenado y color conocido · ECO no es una variante verificada",
@@ -1145,6 +1171,17 @@
     "trainCta": "Entrenar esto →"
   },
   "plan": {
+    "focus": {
+      "goalTitle": "Practicar posiciones seleccionadas",
+      "intro": "Elige un objetivo semanal basado en un patrón recurrente medido. La vista previa no ejecuta el motor.",
+      "reason": "{{pattern}} apareció en {{affected}} de {{eligible}} partidas analizadas elegibles.",
+      "empty": "No hay suficiente evidencia recurrente actual con una posición practicable.",
+      "error": "No se confirmó la solicitud. Reintenta la selección o actualiza la evidencia.",
+      "accept": "Añadir objetivo semanal",
+      "preview": "Buscar objetivo específico",
+      "position": "Practicar posición {{number}}",
+      "measurement": "Cuenta soluciones correctas confirmadas de posiciones seleccionadas distintas durante esta semana, sin puntos de rating ni crédito de dominio adicionales."
+    },
     "nav": "Plan",
     "title": "Plan de mejora",
     "subtitle": "Un conjunto enfocado de objetivos semanales basados en tu juego reciente.",

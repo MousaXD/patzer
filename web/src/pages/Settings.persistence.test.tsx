@@ -106,6 +106,48 @@ beforeEach(() => {
 afterEach(() => { cleanup(); });
 
 describe('Settings persistence', () => {
+  it('exposes each coach mode as one accessible pressed choice and saves the explicit selection',async()=>{
+    mocks.patch.mockImplementation(async(_url,body:Profile)=>({profile:{...initialProfile,...body}}));
+    mountSettings();
+    const group=screen.getByRole('group',{name:'settings.coachBehavior'});
+    const buttons=Array.from(group.querySelectorAll('button'));
+    expect(buttons).toHaveLength(3);
+    expect(buttons.map(b=>b.getAttribute('aria-pressed'))).toEqual(['false','true','false']);
+    expect(buttons.every(b=>b.className.includes('min-h-11')&&b.className.includes('focus-visible:ring-2'))).toBe(true);
+    expect(group.textContent).toContain('settings.behaviorDesc.on_demand');
+    fireEvent.click(buttons[2]!);
+    expect(buttons.map(b=>b.getAttribute('aria-pressed'))).toEqual(['false','false','true']);
+    expect(screen.getByText('Unsaved changes')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button',{name:'Save'}));
+    await waitFor(()=>expect(useAuth.getState().user?.profile.coach_behavior).toBe('always_on_pedagogical'));
+    expect(mocks.patch.mock.calls[0]![1]).toMatchObject({coach_behavior:'always_on_pedagogical'});
+    expect(buttons.map(b=>b.getAttribute('aria-pressed'))).toEqual(['false','false','true']);
+  });
+
+  it('discards a replaced account incarnation draft and ignores the former same-ID save reply',async()=>{
+    let acknowledge!:(result:{profile:Profile})=>void;
+    mocks.patch.mockImplementationOnce(()=>new Promise(resolve=>{acknowledge=resolve;}))
+      .mockImplementationOnce(async(_url,body:Profile)=>({profile:{...initialProfile,...body,display_name:'New incarnation'}}));
+    mountSettings();
+    const coach=screen.getByRole('group',{name:'settings.coachBehavior'});
+    fireEvent.click(coach.querySelectorAll('button')[0]!); // old incarnation wants silent
+    fireEvent.click(screen.getByRole('button',{name:'Save'}));
+    expect(mocks.patch).toHaveBeenCalledTimes(1);
+    const original=useAuth.getState().user!;
+    act(()=>useAuth.setState({user:{...original,created_at:'2026-12-09T00:00:00.000Z',
+      profile:{...initialProfile,display_name:'New incarnation'}}}));
+    expect(nameInput().value).toBe('New incarnation');
+    expect(screen.getByRole('group',{name:'settings.coachBehavior'}).querySelectorAll('button')[1]?.getAttribute('aria-pressed')).toBe('true');
+    expect(screen.queryByText('Unsaved changes')).toBeNull();
+    fireEvent.click(screen.getByRole('group',{name:'settings.coachBehavior'}).querySelectorAll('button')[2]!);
+    fireEvent.click(screen.getByRole('button',{name:'Save'}));
+    await waitFor(()=>expect(useAuth.getState().user?.profile.coach_behavior).toBe('always_on_pedagogical'));
+    await act(async()=>acknowledge({profile:{...initialProfile,coach_behavior:'silent'}}));
+    expect(useAuth.getState().user?.created_at).toBe('2026-12-09T00:00:00.000Z');
+    expect(useAuth.getState().user?.profile.coach_behavior).toBe('always_on_pedagogical');
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(mocks.patch).toHaveBeenCalledTimes(2);
+  });
   it('refreshes owner learning summaries only after the matching calendar receipt',async()=>{
     const calendar={timezone:'UTC',day:'2026-12-09',revision:1,recall_enabled:false,pending:null};
     mocks.get.mockResolvedValue({calendar});

@@ -1,4 +1,21 @@
 {
+  "backgroundAnalysis": {
+    "heading": "Hintergrundanalyse",
+    "consent": "Dieses gespeicherte Spiel lokal mit Stockfish auf Tiefe 14 analysieren. Die Analyse kann nach dem Verlassen oder Abmelden bis zum Abbruch weiterlaufen. Gespeicherte Bewertungen werden nicht ersetzt.",
+    "available": "Verfügbar",
+    "unavailable": "Nicht verfügbar",
+    "queued": "In Warteschlange",
+    "running": "Läuft",
+    "retry": "Wartet auf Wiederholung",
+    "complete": "Analyse gespeichert",
+    "obsolete": "Quelle geändert; die alte Anfrage kann kein Ergebnis speichern.",
+    "cancel_requested": "Abbruch erfasst; der Worker ist möglicherweise noch aktiv.",
+    "cancelled": "Abgebrochen",
+    "queue": "Lokale Analyse einreihen",
+    "cancel": "Hintergrundanalyse abbrechen",
+    "refresh": "Status aktualisieren",
+    "error": "Anfrage nicht bestätigt. Vor einem neuen Versuch Status aktualisieren."
+  },
   "app": {
     "name": "Patzer",
     "tagline": "Deine Partien. Dein Fortschritt. Dein nächster Zug.",
@@ -132,6 +149,7 @@
     "errPasswordDisabled": "Die Anmeldung mit Passwort ist auf diesem Server deaktiviert. Nutze Single Sign-on"
   },
   "play": {
+    "keyboard": {"queueLabel": "Vorauszug per Tastatur vormerken", "queueHelp": "Der Gegner ist am Zug. Ein legaler Zug wird vorgemerkt; Esc bricht ab.", "queue": "Vorauszug vormerken"},
     "newGame": "Neue Partie",
     "gameUnavailable": "Diese Partie ist nicht mehr verfügbar. Starte eine neue Partie oder wähle eine gespeicherte aus.",
     "difficulty": "Schwierigkeit",
@@ -1056,8 +1074,8 @@
     "nav": "Training",
     "title": "Taktiktrainer",
     "intro": "Persönliche Aufgaben aus deinen eigenen analysierten Partien.",
-    "allClear": "Nichts zu trainieren — du bist auf dem neuesten Stand.",
-    "allClearDesc": "Spiele und analysiere mehr Partien, um neue Aufgaben freizuschalten. Jeder Patzer, den du hier korrigierst, ist ein Muster, das du in echten Partien nicht mehr wiederholst.",
+    "allClear": "Keine aktuell geeigneten eigenen Stellungen",
+    "allClearDesc": "Spiele oder analysiere weitere Partien für neue Übungen. Übung garantiert keine späteren Ergebnisse.",
     "solved": "Gelöst",
     "failed": "Nicht gelöst",
     "accuracy": "Genauigkeit",
@@ -1074,6 +1092,12 @@
     "correct": "Richtig!",
     "wrong": "Nicht ganz — die Engine bevorzugt",
     "mine": {
+      "noCurrentEligibleDesc": "Spiele oder analysiere weitere Partien für neue Übungen. Übung garantiert keine späteren Ergebnisse.",
+      "moreGamesToCheck": "Weitere gespeicherte Partien müssen geprüft werden.",
+      "partialScanExplanation": "Keine geeignete Stellung in diesem Abschnitt. Die nächste Prüfung speichert keinen Versuch.",
+      "continueChecking": "Weitere Partien prüfen",
+      "continuationUnavailable": "Die nächste Seite ist nicht verfügbar. Starte die Prüfung neu.",
+      "restartScan": "Prüfung neu starten",
       "receiptHistoryRegion": "Bestätigter persönlicher Übungsverlauf",
       "receiptHistoryTitle": "Letzte gespeicherte persönliche Versuche (bis zu 20)",
       "receiptHistoryEmpty": "In diesem Zeitraum wurden keine persönlichen Belege gefunden.",
@@ -1362,9 +1386,11 @@
     }
   },
   "insights": {
+    "missBreakdown": "{{mate}} mit legaler gespeicherter Mattvariante · {{other}} andere verpasste Chancen (kein Beweis für erzwungenes Matt)",
     "phaseOpportunityGames": "{{games}} Partien mit {{moves}} gemessenen Spielerzügen in dieser Phase.",
     "ratingSource": "Lokale gewertete PvP-Partien · Datumsangaben in UTC",
     "cohort": {
+      "evaluatedMoves": "{{count}} bewertete eigene Züge",
       "openRepertoire": "Repertoire dieser Partien ansehen",
       "openingReplay": "{{legal}} legale Partieverläufe aus der Grundstellung · {{excluded}} ausgeschlossen unter Partien ohne gespeicherte Sonderstartstellung",
       "openingGroups": "{{grouped}} mit gespeichertem ECO-Code und bekannter Farbe · ECO ist keine verifizierte Variante",
@@ -1649,6 +1675,17 @@
     }
   },
   "plan": {
+    "focus": {
+      "goalTitle": "Ausgewählte Stellungen üben",
+      "intro": "Wähle ein Wochenziel aus einem wiederkehrenden gemessenen Muster. Die Vorschau startet keine Engine.",
+      "reason": "{{pattern}} trat in {{affected}} von {{eligible}} geeigneten analysierten Partien auf.",
+      "empty": "Nicht genug aktuelle wiederkehrende Belege mit einer spielbaren Stellung.",
+      "error": "Anfrage nicht bestätigt. Erneut versuchen oder Belege aktualisieren.",
+      "accept": "Wochenziel hinzufügen",
+      "preview": "Gezieltes Ziel finden",
+      "position": "Stellung {{number}} üben",
+      "measurement": "Zählt bestätigte korrekte Lösungen verschiedener ausgewählter Stellungen dieser Woche, keine zusätzliche Wertung oder Meisterschaft."
+    },
     "nav": "Plan",
     "title": "Trainingsplan",
     "subtitle": "Gezielte Wochenziele auf Grundlage deiner letzten Partien.",

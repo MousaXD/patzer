@@ -39,4 +39,24 @@ describe('keyboard chess move input',()=>{
     expect((screen.getByRole('button',{name:'Play move'}) as HTMLButtonElement).disabled).toBe(true);
     expect(onMove).not.toHaveBeenCalled();
   });
+  it('announces the premove queue honestly, validates against its displayed position and uses a 44px input target',()=>{
+    const onMove=vi.fn();
+    render(<KeyboardChessMove fen={start} enabled queue onMove={onMove}/>);
+    const field=screen.getByRole('textbox',{name:'Queue a premove with your keyboard'});
+    const send=screen.getByRole('button',{name:'Queue premove'});
+    expect(field.getAttribute('aria-describedby')).toBeTruthy();
+    expect(screen.getByText(/queued, not sent until your turn/)).toBeTruthy();
+    expect(field.className).toContain('min-h-11');
+    expect(send.className).toContain('min-h-11');
+    enterPremove('Qh5');
+    expect(onMove).not.toHaveBeenCalled();
+    expect(screen.getByRole('alert').textContent).toContain('Enter a legal move');
+    enterPremove('e2e4');
+    expect(onMove).toHaveBeenCalledExactlyOnceWith('e2e4');
+  });
 });
+
+function enterPremove(notation:string){
+  fireEvent.change(screen.getByRole('textbox',{name:'Queue a premove with your keyboard'}),{target:{value:notation}});
+  fireEvent.click(screen.getByRole('button',{name:'Queue premove'}));
+}

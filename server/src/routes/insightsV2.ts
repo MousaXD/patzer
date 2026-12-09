@@ -142,6 +142,7 @@ export function lifetimeInsights(userId:number) {
 
     // Taxonomy buckets — every bucket counts user-side moves only.
     const tax = emptyTaxonomy();
+    let mateLineMoves=0,mateLineGames=0,otherMissMoves=0,otherMissGames=0;
     type Example=PatternExample&{game_id:number;source_revision:number;analysis_generation:number;analysis_epoch:number};
     const patterns=Object.fromEntries(Object.keys(tax).map(key=>{
       const phaseSpecific=key==='opening_pitfalls'||key==='endgame_drift';
@@ -194,6 +195,10 @@ export function lifetimeInsights(userId:number) {
       for(const key of Object.keys(quality) as Classification[]) quality[key]+=summary.quality[key];
       const measuredMoves=Object.values(summary.quality).reduce((a,b)=>a+b,0);
       evaluatedActorMoves+=measuredMoves;
+      mateLineMoves+=summary.missedMateLine;
+      if(summary.missedMateLine>0)mateLineGames++;
+      const otherMisses=summary.taxonomy.missed_mate-summary.missedMateLine;
+      otherMissMoves+=otherMisses;if(otherMisses>0)otherMissGames++;
       for(const key of Object.keys(tax) as PatternKey[]){
         const n=summary.taxonomy[key],pattern=patterns[key];tax[key]+=n;
         if(measuredMoves>0)pattern.eligible_games++;
@@ -246,7 +251,7 @@ export function lifetimeInsights(userId:number) {
         missed_mate:"classifier_miss_not_proven_forced_mate",opening_pitfalls:"mistake_or_blunder_in_opening_phase",
         endgame_drift:"mistake_or_blunder_in_endgame_phase",one_move_blunders:"high_cost_blunder_from_near_equal_score",
         promising_to_losing:"player_perspective_score_drop_from_advantage_to_at_most_small_advantage"
-      },categories:patterns},
+      },categories:patterns,missed_opportunities:{mate_line:{tagged_moves:mateLineMoves,affected_games:mateLineGames},other:{tagged_moves:otherMissMoves,affected_games:otherMissGames},semantics:"legal_saved_line_ends_in_mate_not_forced_mate_proof"}},
       rating_origin:"local_rating_history",
       phase_measurements:phaseMeasurements(phaseAcc),
       phase_accuracy: {

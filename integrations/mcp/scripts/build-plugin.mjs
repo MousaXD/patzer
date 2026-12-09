@@ -4,8 +4,8 @@ import { writeFileSync, mkdirSync, cpSync } from 'node:fs';
 import { resolve } from 'node:path';
 const base = resolve(import.meta.dirname, '..');
 const tunnelId = process.argv[2];
-if(!/^tunnel_[a-z0-9]{32}$/.test(tunnelId||'')) {
-  console.error('Usage: node integrations/mcp/scripts/build-plugin.mjs tunnel_<32-alphanumeric-lowercase-id>');
+if(!/^tunnel_[0-9a-f]{32}$/.test(tunnelId||'')) {
+  console.error('Usage: node integrations/mcp/scripts/build-plugin.mjs tunnel_<32-lowercase-hex-id>');
   console.error('Create a real tunnel in OpenAI Platform first. Do not use a placeholder.');
   process.exit(1);
 }

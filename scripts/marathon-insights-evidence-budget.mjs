@@ -2,6 +2,10 @@
 // Diagnostic, not a performance acceptance gate. Complete legal synthetic
 // trajectories and synthetic scores; no engine/provider calls or user data.
 // Run from repository root: node --import tsx scripts/marathon-insights-evidence-budget.mjs
+// Optional read-only route diagnostic over independently checked source data:
+//   node --import tsx scripts/marathon-insights-evidence-budget.mjs 300 80 --nonneutral --bench-only --bench-samples=20
+// --bench-only does not replace the default signed/legacy/corruption matrix;
+// 2k/10k full-ply runs should be scheduled alone, not with other heavy gates.
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -82,6 +86,8 @@ if (process.argv[2] === '--read') {
   assert(file.startsWith(join(tmpdir(),'patzer-insights-evidence-budget-')) && file.endsWith('/test.db'));
   Object.assign(process.env,{DB_PATH:file,SESSION_SECRET:process.argv[7]==='rotated'?secret+'-rotated':secret,ENGINE_BACKEND:'local',OIDC_ISSUER:'',OIDC_CLIENT_ID:''});
   const count=Number(process.argv[4]), corrupt=Number(process.argv[5]), order=process.argv[6];
+  const benchmarkSamples=Number(process.argv[8]??0);
+  assert(Number.isSafeInteger(benchmarkSamples)&&benchmarkSamples>=0&&benchmarkSamples<=200);
   const oracle=JSON.parse(readFileSync(join(file,'..','oracle.json'),'utf8'));
   const own=oracle.filter(x=>x.owner===1), valid=own.filter(x=>x.id!==corrupt), measured=valid.filter(x=>x.personal!==null);
   const expectedQuality={brilliant:0,great:0,best:0,excellent:0,good:0,book:0,forced:0,inaccuracy:0,mistake:0,blunder:0,miss:0};
@@ -104,8 +110,10 @@ if (process.argv[2] === '--read') {
       assert.equal(response.status,200);
       const raw=await response.text();
       insightBytes=Buffer.byteLength(raw);
+      // Handler + JSON serialization, not the independent oracle assertions.
+      const elapsed=performance.now()-start;
       const data=JSON.parse(raw);
-      times.push(Math.round(performance.now()-start));insightStall.push(await timer);
+      times.push(Math.round(elapsed));insightStall.push(await timer);
       assert.equal(data.games_total,count);
       assert.equal(data.games_eligible,count);
       assert.equal(data.games_analyzed,valid.length);
@@ -188,12 +196,40 @@ if (process.argv[2] === '--read') {
     assert.equal(otherData.games_total,1);assert.equal(otherData.games_analyzed,1);
     assert.equal(otherData.move_quality.counts.excellent,2);
     assert.equal(otherData.rating_trajectory_counts.rapid,0);
-    console.log(JSON.stringify({order,insights_ms:times,insights_turn_delay_ms:insightStall,library_ms:library,library_turn_delay_ms:stall,insights_bytes:insightBytes,library_bytes:libraryBytes,cohort_ms,cohort_turn_delay_ms,cohort_bytes:Buffer.byteLength(cohortRaw),cohort_oracle:'PASS',max_rss_kib:process.resourceUsage().maxRSS,oracle:'PASS',owner_isolation:'PASS'}));
+    let benchmark=null;
+    if(benchmarkSamples>0){
+      // The cold signed/legacy/read-order controls remain distinct; warm
+      // repeated samples must not be combined with a cold-first measurement.
+      for(let warmup=0;warmup<5;warmup++)await insights();
+      const samples=[],turnDelay=[],rss=[];
+      for(let i=0;i<benchmarkSamples;i++){
+        const at=times.length;await insights();
+        samples.push(times[at]);turnDelay.push(insightStall[at]);
+        rss.push(process.memoryUsage().rss);
+      }
+      const percentile=(values,p)=>[...values].sort((a,b)=>a-b)[Math.ceil(p*values.length)-1];
+      benchmark={samples:benchmarkSamples,warmups:5,scope:'in-process authenticated Hono read; no TCP or production load',
+        route_p50_ms:percentile(samples,.5),route_p95_ms:percentile(samples,.95),route_max_ms:Math.max(...samples),
+        event_loop_turn_p50_ms:percentile(turnDelay,.5),event_loop_turn_p95_ms:percentile(turnDelay,.95),
+        sampled_rss_peak_bytes:Math.max(...rss),process_peak_rss_kib:process.resourceUsage().maxRSS,
+        response_bytes:insightBytes,owner_isolation:'PASS',lifetime_numeric_oracle:'PASS',
+        rating_trajectory_points_at_most:320,all_rating_counts_exact:true};
+    }
+    console.log(JSON.stringify({order,insights_ms:times.slice(0,3),insights_turn_delay_ms:insightStall.slice(0,3),
+      library_ms:library,library_turn_delay_ms:stall,insights_bytes:insightBytes,library_bytes:libraryBytes,
+      cohort_ms,cohort_turn_delay_ms,cohort_bytes:Buffer.byteLength(cohortRaw),cohort_oracle:'PASS',
+      max_rss_kib:process.resourceUsage().maxRSS,oracle:'PASS',owner_isolation:'PASS',
+      ...(benchmark?{benchmark}:{})}));
   } finally {db.close();}
   process.exit(0);
 }
 
 const nonneutral=process.argv.includes('--nonneutral');
+const benchOnly=process.argv.includes('--bench-only');
+const sampleArg=process.argv.find(arg=>arg.startsWith('--bench-samples='));
+const benchmarkSamples=sampleArg===undefined?0:Number(sampleArg.slice('--bench-samples='.length));
+assert(Number.isSafeInteger(benchmarkSamples)&&benchmarkSamples>=0&&benchmarkSamples<=200);
+assert(!benchOnly||benchmarkSamples>0,'--bench-only requires --bench-samples=1..200');
 const count = Number(process.argv[2] ?? 30);
 assert(Number.isSafeInteger(count) && count >= 1 && count <= 12000, 'game count must be 1..12000');
 const maxPlies=Number(process.argv[3]??40);
@@ -250,10 +286,24 @@ try {
     saveFixtureAnalysis(db,count+1);
   })();
   writeFileSync(join(scratch,'oracle.json'),JSON.stringify(oracle));
-  const fresh=(corrupt=0,order='insights-first',key='original')=>JSON.parse(execFileSync(process.execPath,
-    ['--import','tsx',fileURLToPath(import.meta.url),'--read',join(scratch,'test.db'),String(count),String(corrupt),order,key],
+  const fresh=(corrupt=0,order='insights-first',key='original',samples=0)=>JSON.parse(execFileSync(process.execPath,
+    ['--import','tsx',fileURLToPath(import.meta.url),'--read',join(scratch,'test.db'),String(count),String(corrupt),order,key,String(samples)],
     {encoding:'utf8',timeout:300_000}).trim().split('\n').at(-1));
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM analysis_personal_summaries').get().n,count+1);
+  if(benchOnly){
+    const observed=fresh(0,'insights-first','original',benchmarkSamples);
+    // A real source edit invalidates the signed personal summary, and the
+    // independently recomputed lifetime totals must drop exactly that game.
+    const game= db.prepare('SELECT pgn FROM games WHERE user_id=1 AND id=?').get(count);
+    assert(game && game.pgn!=='1. e4 e5 *');
+    db.prepare("UPDATE games SET pgn='1. e4 e5 *' WHERE user_id=1 AND id=?").run(count);
+    const afterSourceEdit=fresh(count);
+    console.log(JSON.stringify({status:'PASS',games:count,plies,max_plies:maxPlies,nonneutral,
+      observed,source_edit_invalidated_summary:afterSourceEdit.oracle==='PASS',
+      source_edit_owner_isolation:afterSourceEdit.owner_isolation,
+      rating_counts_and_series_oracle:'PASS',
+      scope:'disposable synthetic scores, legal full-move PGNs, no engine/provider calls or SLA'}));
+  }else{
   const signed_restart=fresh();
   const signed_library_first_restart=fresh(0,'library-first');
   const rotated_restart=nonneutral?fresh(0,'library-first','rotated'):null;
@@ -287,4 +337,5 @@ try {
   const corrupt_evidence_restart=fresh(count,'library-first');
   console.log(JSON.stringify({games:count,plies,max_plies:maxPlies,nonneutral,signed_restart,legacy_restart,rotated_restart,
     signed_library_first_restart,legacy_library_first_restart,backfill_ms,backfilled_restart,tampered_summary_restart,aba_restart,corrupt_evidence_restart,corruption_control:'PASS'},null,2));
+  }
 } finally { db?.close(); rmSync(scratch, { recursive: true, force: true }); }

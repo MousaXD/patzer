@@ -358,6 +358,41 @@ try{
   assert.deepEqual(db.prepare('SELECT day,solved FROM tactics_daily_completions WHERE user_id=?').get(user.id),savedDaily);
   await page.unroute(attemptUrl);
   observe('daily-practice-receipt',{actualSession:true,actualHint:true,retainedDaily:true,separateRated:true,timezone:pinned.timezone,actualLostAck:true,documentReload:true,noAutomaticResubmit:true,exactReplay:true,immutableReceipt:true,keyboardRetry:true});
+  // Explicitly selected weekly goal, real Plan handler and exact Train link.
+  const focusSeed=db.prepare("INSERT INTO games(user_id,source,pgn,result,user_color,white,black,end_time) VALUES(?,'imported','1. f3 e5 2. g4 0-1','loss','white','Focus fixture','Opponent','2026-12-01')");
+  for(let i=0;i<3;i++){
+    const id=Number(focusSeed.run(user.id).lastInsertRowid);
+    saveFixtureAnalysis(db,id,{scores:[0,-500,0,-700],best:{1:'e4',3:'e4'}});
+  }
+  await page.goto(base+'/plan');
+  await page.getByRole('button',{name:'Find a focused objective',exact:true}).press('Enter');
+  const addFocus=page.getByRole('button',{name:'Add weekly objective',exact:true});
+  await addFocus.waitFor();
+  const focusResponse=page.waitForResponse(r=>r.url().endsWith('/api/plan/focus')&&r.request().method()==='POST');
+  await addFocus.press('Enter');
+  const focusAccepted=await focusResponse;assert.equal(focusAccepted.status(),200);
+  const focusReceipt=await focusAccepted.json();
+  const focusGoal=db.prepare('SELECT metadata FROM goals WHERE id=? AND user_id=?').get(focusReceipt.goal_id,user.id);
+  const focusMeta=JSON.parse(focusGoal.metadata);
+  assert.equal(focusMeta.focus_version,1);assert(focusMeta.affected_games>=3);
+  await page.getByRole('link',{name:'Practice position 1',exact:true}).press('Enter');
+  await page.getByText('Specific position selected from Review',{exact:true}).waitFor();
+  for(const key of ['game_id','ply','source_revision','analysis_generation','analysis_epoch']){
+    assert.equal(new URL(page.url()).searchParams.get(key),String(focusMeta.positions[0][key]));
+  }
+  observe('selected-weekly-objective',{realPlan:true,explicitAccept:true,exactSourceBoundPractice:true,affectedGames:focusMeta.affected_games});
+  // No enrollment until an actual owner click. The worker can run only on
+  // this disposable DB; a separate real-native test exercises completion.
+  const queuedGame=Number(db.prepare("INSERT INTO games(user_id,source,pgn,white,black) VALUES(?,'imported','1. e4 e5 *','Neutral fixture','Opponent')").run(user.id).lastInsertRowid);
+  await page.goto(base+'/review/'+queuedGame);
+  const queue=page.getByRole('button',{name:'Queue local analysis',exact:true});
+  await queue.waitFor();
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM requested_analysis_jobs WHERE game_id=?').get(queuedGame).n,0);
+  const queuedResponse=page.waitForResponse(r=>r.url().endsWith('/api/analyze/background/'+queuedGame)&&r.request().method()==='POST');
+  await queue.press('Enter');const queued=await queuedResponse;assert.equal(queued.status(),200);
+  const queueReceipt=await queued.json();
+  assert.equal(db.prepare('SELECT operation_id FROM requested_analysis_jobs WHERE game_id=?').get(queuedGame).operation_id,queueReceipt.operation_id);
+  observe('explicit-import-analysis',{realReview:true,explicitConsent:true,committedIntent:true});
   // Bounded real-REST check of the production router across the library's
   // 200-card window boundary. These are unfinished synthetic imports only.
   const insertLibrary=db.prepare("INSERT INTO games(user_id,source,pgn,white,black,user_color,end_time) VALUES(?,'imported','1. e4 e5 *',?,'Fixture','white',?)");

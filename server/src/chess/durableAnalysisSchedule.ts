@@ -2,6 +2,7 @@
 // No credential or HTTP response is persisted. Interactive analysis stays
 // request-bound in the shared native admission FIFO, never replayed on boot.
 import type Database from 'better-sqlite3';
+import {REQUESTED_CURRENT_SQL} from './requestedAnalysisJobs.js';
 
 export type DurableCandidate={kind:'auto'|'finished';id:number;owner:number;peer:number|null};
 export const DURABLE_LEASE_MS=60_000;
@@ -29,7 +30,9 @@ export function durableCandidates(db:Database.Database,now:number,kind?:DurableC
       SELECT 'auto' kind,g.id,g.user_id owner,NULL peer
       FROM games g LEFT JOIN analyses a ON a.game_id=g.id
       LEFT JOIN auto_analysis_jobs j ON j.game_id=g.id
-      WHERE g.source='chesscom' AND a.game_id IS NULL AND
+      WHERE (g.source='chesscom' OR (g.source IN ('lichess','imported') AND EXISTS(
+          SELECT 1 FROM requested_analysis_jobs r WHERE r.game_id=g.id AND ${REQUESTED_CURRENT_SQL}
+        ))) AND a.game_id IS NULL AND
         (j.game_id IS NULL OR (j.lease_until<=@now AND (j.owner_id<>g.user_id OR j.source_revision<>g.source_revision
         OR j.analysis_epoch<>g.analysis_epoch OR j.next_attempt_at<=@now)))
       UNION ALL SELECT 'finished',game_id,owner_id,peer_owner_id

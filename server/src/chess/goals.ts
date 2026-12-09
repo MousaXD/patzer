@@ -1,4 +1,4 @@
-import { personalAnalysisSummary } from './personalAnalysisSummary.js';
+import { personalAnalysisSummary, emptyTaxonomy, type PatternKey } from './personalAnalysisSummary.js';
 // Shared goal reconciliation. Accept the initialized database rather than importing
 // db.ts: startup maintenance and HTTP handlers use the same scoring rules.
 import type Database from 'better-sqlite3';
@@ -62,12 +62,51 @@ export function parseMeta(s: string | null): Record<string, unknown> | null {
   try { return JSON.parse(s) as Record<string, unknown>; } catch { return null; }
 }
 
+export type FocusPosition={game_id:number;ply:number;source_revision:number;analysis_generation:number;analysis_epoch:number};
+export type FocusObjective={focus_version:1;pattern:PatternKey;affected_games:number;eligible_games:number;positions:FocusPosition[]};
+export function focusObjective(db:Database.Database,owner:number):FocusObjective|null {
+  const categories=Object.keys(emptyTaxonomy()) as PatternKey[];
+  const samples=categories.map(pattern=>({pattern,affected_games:0,positions:[] as FocusPosition[]}));
+  let eligible_games=0;
+  const rows=db.prepare(`SELECT ${USER_ANALYSIS_COLUMNS} FROM analyses a JOIN games g ON g.id=a.game_id
+    WHERE g.user_id=? AND g.start_fen IS NULL AND (${CURRENT_USER_EVIDENCE_SQL})
+    ORDER BY g.end_time DESC,g.id DESC`).iterate(owner) as Iterable<UserAnalysisRow>;
+  for(const row of rows){
+    const summary=personalAnalysisSummary(row,db);
+    if(!summary||!Object.values(summary.quality).some(n=>n>0))continue;
+    eligible_games++;
+    for(const sample of samples){
+      if(summary.taxonomy[sample.pattern]<=0)continue;
+      sample.affected_games++;
+      const example=summary.patternExamples[sample.pattern];
+      if(example?.practice_available&&row.analysis_generation!==null&&sample.positions.length<3)sample.positions.push({game_id:row.game_id,ply:example.ply,
+        source_revision:row.current_source_revision,analysis_generation:row.analysis_generation,analysis_epoch:row.current_analysis_epoch});
+    }
+  }
+  const selected=samples.filter(s=>s.affected_games>=3&&s.positions.length>0).sort((a,b)=>b.affected_games-a.affected_games)[0];
+  return selected?{focus_version:1,...selected,eligible_games}:null;
+}
+
 // Progress queries — each kind reads only events that happened on or after
 // the goal's creation timestamp. Goals are weekly snapshots; pre-existing
 // activity doesn't count toward the current week.
 export function computeProgress(db: Database.Database, userId: number, row: GoalRow): number {
   switch (row.kind as GoalKind) {
     case 'puzzles_solve': {
+      const meta=parseMeta(row.metadata);
+      if(meta?.focus_version===1){
+        if(!Array.isArray(meta.positions)||meta.positions.length>3)return 0;
+        const found=new Set<string>();
+        const query=db.prepare(`SELECT 1 FROM personal_practice_events WHERE user_id=? AND game_id=? AND ply=?
+          AND source_revision=? AND analysis_generation=? AND analysis_epoch=? AND operation_id IS NOT NULL AND request_hash IS NOT NULL
+          AND id>? AND reported_solved=1 AND (verification='canonical_line' OR alternative_kind IN ('terminal_mate','terminal_draw'))
+          AND datetime(created_at)>=datetime(?) AND datetime(created_at)<datetime(?) LIMIT 1`);
+        for(const p of meta.positions as FocusPosition[]){
+          if(!p||![p.game_id,p.ply,p.source_revision,p.analysis_generation,p.analysis_epoch].every(Number.isSafeInteger))continue;
+          if(query.get(userId,p.game_id,p.ply,p.source_revision,p.analysis_generation,p.analysis_epoch,typeof meta.event_floor==='number'?meta.event_floor:0,row.created_at,row.completes_at))found.add(`${p.game_id}:${p.ply}`);
+        }
+        return found.size;
+      }
       const r = db.prepare(`
         SELECT
           (SELECT COUNT(*) FROM (

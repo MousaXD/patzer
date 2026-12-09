@@ -601,7 +601,7 @@ describe('Review library with large histories', () => {
     await screen.findByText('Showing loaded games 201–240');
     expect(screen.getByRole('alert').textContent).toContain('Bookmark could not be saved');
     expect(card()?.getAttribute('aria-pressed')).toBe('false');
-  });
+  }, 15_000); // Six page loads and repeated 200-card DOM renders; not a latency assertion.
 
   it('uses a stable continuation cursor rather than offset after concurrent library inserts', async () => {
     const original = Array.from({length:90},(_,i)=>makeGame(90-i));

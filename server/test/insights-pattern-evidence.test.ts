@@ -44,6 +44,19 @@ describe('distinct game evidence and blind practice',()=>{
     expect(lifetimeInsights(2).pattern_evidence.categories.hung_pieces.affected_games).toBe(1);
     expect(lifetimeInsights(1).pattern_evidence.categories.opening_pitfalls).toMatchObject({opportunity_games:1,opportunity_moves:2});
   });
+  it('distinguishes a legal mating-line witness from other classifier misses',()=>{
+    const uid=44;
+    db.prepare("INSERT INTO users(id,username,password_hash,role) VALUES(?,'mate-witness','x','user')").run(uid);
+    const pgn='1. e4 e5 2. Qh5 Nc6 3. Bc4 Nf6 4. Qf3 *';
+    db.prepare("INSERT INTO games(id,user_id,source,pgn,user_color,result) VALUES(441,?,'imported',?,'white',NULL)").run(uid,pgn);
+    const result=saveFixtureAnalysis(db,441,{scores:[0,0,0,0,0,0,900,0],best:{7:'Qxf7#'}});
+    expect(result.moves[6]?.classification).toBe('miss');
+    const evidence=lifetimeInsights(uid).pattern_evidence;
+    expect(evidence.missed_opportunities.mate_line).toEqual({tagged_moves:1,affected_games:1});
+    expect(evidence.missed_opportunities.other.tagged_moves).toBe(0);
+    saveFixtureAnalysis(db,441,{scores:[0,0,0,0,0,0,900,0],best:{7:'Qh3'}});
+    expect(lifetimeInsights(uid).pattern_evidence.missed_opportunities).toMatchObject({mate_line:{tagged_moves:0,affected_games:0},other:{tagged_moves:1,affected_games:1}});
+  });
   it('projects no answer, checks actor and owner, and rotates the reference after reanalysis without writing attempts',()=>{
     const before=db.prepare('SELECT COUNT(*) n FROM personal_practice_events').get();
     const prompt=blindPracticePrompt(1,1,3)!;

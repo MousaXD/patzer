@@ -9,10 +9,11 @@
 // retraining a real pattern you got wrong.
 
 import { Hono } from 'hono';
-import { createHash } from 'node:crypto';
+import { createHash,createHmac,timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
 import { Chess } from 'chess.js';
 import { db } from '../db.js';
+import { config } from '../config.js';
 import { requireAuth } from '../auth/middleware.js';
 import { sessionBelongsTo } from '../auth/sessions.js';
 import { browserWorkGuard } from '../auth/browserWorkGuard.js';
@@ -235,6 +236,54 @@ function currentAttemptCoverage(userId: number, today: string, dueOnly = false,
 }
 
 const FINISHED_GAME_SQL = `g.result IS NOT NULL AND g.result <> '*'`;
+// The fresh queue scans at most this many admitted candidate games per HTTP
+// turn. The due-review pass stays exact and takes priority before this scan.
+const TRAIN_CANDIDATE_PAGE = 128;
+type TrainScanAnchor={maxId:number;id:number;endTime:string|null;stamp:string};
+/** Exact ordered metadata fingerprint, streamed without analysis blobs.
+ * In particular, swapping two end dates cannot preserve a cursor stamp.
+ * Attempts can change eligibility without bumping the game's epoch. */
+function trainScanPopulation(owner:number){
+  const hash=createHash('sha256');
+  let maxId=0;
+  for(const row of db.prepare('SELECT id,source_revision,analysis_epoch,end_time FROM games WHERE user_id=? ORDER BY id').iterate(owner) as Iterable<{id:number;source_revision:number;analysis_epoch:number;end_time:string|null}>){
+    maxId=row.id;
+    hash.update(JSON.stringify([row.id,row.source_revision,row.analysis_epoch,row.end_time])).update('\n');
+  }
+  hash.update('attempts\n');
+  for(const row of db.prepare('SELECT game_id,ply,fen,solution_uci,solved,due_on,last_day,recall_stage,recall_line_json FROM puzzle_attempts WHERE user_id=? ORDER BY game_id,ply').iterate(owner)){
+    hash.update(JSON.stringify(row)).update('\n');
+  }
+  return {maxId,stamp:hash.digest('hex').slice(0,24)};
+}
+function trainScanScope(owner:number,incarnation:string|undefined,day:string,excludeSolved:boolean,
+  recall:boolean,skipped:Set<string>){
+  return JSON.stringify([owner,incarnation??null,day,excludeSolved,recall,[...skipped].sort()]);
+}
+function trainScanSignature(scope:string,payload:string){
+  return createHmac('sha256',config.sessionSecret).update('train-candidate-keyset-v1\0')
+    .update(scope).update('\0').update(payload).digest('hex');
+}
+function makeTrainScanCursor(scope:string,anchor:TrainScanAnchor){
+  const payload=Buffer.from(JSON.stringify([1,anchor.maxId,anchor.id,anchor.endTime,anchor.stamp])).toString('base64url');
+  return payload+'.'+trainScanSignature(scope,payload);
+}
+function readTrainScanCursor(scope:string,value:string):TrainScanAnchor|null{
+  if(value.length>512||!/^[A-Za-z0-9_-]+\.[a-f0-9]{64}$/.test(value))return null;
+  try{
+    const [payload,mac]=value.split('.');
+    if(!timingSafeEqual(Buffer.from(mac,'hex'),Buffer.from(trainScanSignature(scope,payload),'hex')))return null;
+    const bytes=Buffer.from(payload,'base64url');
+    if(bytes.toString('base64url')!==payload)return null;
+    const fields:unknown=JSON.parse(bytes.toString('utf8'));
+    if(!Array.isArray(fields)||fields.length!==5||fields[0]!==1||
+      !Number.isSafeInteger(fields[1])||fields[1]<1||
+      !Number.isSafeInteger(fields[2])||fields[2]<1||fields[2]>fields[1]||
+      (fields[3]!==null&&(typeof fields[3]!=='string'||fields[3].length>128))||
+      typeof fields[4]!=='string'||!/^[a-f0-9]{24}$/.test(fields[4]))return null;
+    return {maxId:fields[1],id:fields[2],endTime:fields[3],stamp:fields[4]};
+  }catch{return null;}
+}
 function awaitingAnalysisCount(userId: number, admittedFromFullScan?: number): number {
   const row = db.prepare(`
     SELECT COUNT(*) AS n FROM games g
@@ -301,6 +350,12 @@ router.get('/next', (c) => {
       skipped.add(key);
     }
   }
+  const rawScanCursor=c.req.query('scan_cursor');
+  if(rawScanCursor!==undefined&&(filterGameId!==null||
+    new URL(c.req.url).searchParams.getAll('scan_cursor').length!==1))return c.json({error:'invalid_input'},400);
+  const scanScope=trainScanScope(me.id,me.created_at,today,excludeSolved,recall,skipped);
+  const previousScan=rawScanCursor===undefined?null:readTrainScanCursor(scanScope,rawScanCursor);
+  if(rawScanCursor!==undefined&&!previousScan)return c.json({error:'invalid_cursor'},400);
   // Count and select due reviews in the same admitted, game-grouped pass.
   // Retain only the oldest eligible unskipped candidate, not the owner's
   // entire attempt history or a second list sorted in JavaScript. Resolve
@@ -319,19 +374,39 @@ router.get('/next', (c) => {
     if(puzzle)return c.json({puzzle,due});
   }
 
-  // Search the full analyzed-game library, not just its first 60 games.
-  // A lifelong learner can have hundreds of analyzed games: once the newest
-  // batch is exhausted, older, untried mistakes must still be discoverable.
-  // Stream one bounded analysis at a time rather than materializing all moves.
-  const where = filterGameId != null ? 'AND g.id = ?' : '';
-  const params: unknown[] = [me.id];
-  if (filterGameId != null) params.push(filterGameId);
-  const candidates = db.prepare(`${GAME_SQL} ${where} ORDER BY g.end_time DESC, g.id DESC`);
+  // Exact targeted games remain single-row reads. A source edit, rescore,
+  // delete, import or timeline reorder between keyset pages must restart,
+  // not silently conclude the old cursor exhausts the *current* library.
+  const population=filterGameId===null?trainScanPopulation(me.id):null;
+  if(previousScan&&population&&previousScan.stamp!==population.stamp)
+    return c.json({error:'scan_changed'},409);
+  // For a normal personal queue,
+  // the high-water ID excludes later imports and the ordered keyset resumes
+  // after the last *examined* game (including negative/invalid candidates).
+  // Only a fully completed walk may report an exhausted queue.
+  const maxId=previousScan?.maxId??population?.maxId??0;
+  const params: (string|number)[] = [me.id];
+  const where: string[]=[];
+  if(filterGameId!==null){where.push('g.id=?');params.push(filterGameId);}
+  else {
+    where.push('g.id<=?');params.push(maxId);
+    if(previousScan){
+      if(previousScan.endTime===null){where.push('g.end_time IS NULL AND g.id<?');params.push(previousScan.id);}
+      else {where.push('(g.end_time<? OR (g.end_time=? AND g.id<?) OR g.end_time IS NULL)');
+        params.push(previousScan.endTime,previousScan.endTime,previousScan.id);}
+    }
+  }
+  const candidates=db.prepare(`${GAME_SQL} ${where.map(part=>'AND '+part).join(' ')}
+    ORDER BY g.end_time DESC,g.id DESC ${filterGameId===null?'LIMIT '+(TRAIN_CANDIDATE_PAGE+1):''}`);
   const findAttempt=db.prepare(`SELECT game_id, ply, fen, solution_uci, solved, due_on, last_day,recall_stage,recall_line_json
     FROM puzzle_attempts WHERE user_id=? AND game_id=? AND ply=?`);
 
-  let admittedFinished = 0;
+  let admittedFinished=0,examined=0,moreCandidates=false;
+  let lastExamined:TrainScanAnchor|null=null;
   for (const r of candidates.iterate(...params) as Iterable<PuzzleCandidate>) {
+    if(filterGameId===null&&examined===TRAIN_CANDIDATE_PAGE){moreCandidates=true;break;}
+    examined++;
+    if(population)lastExamined={maxId,id:r.game_id,endTime:r.end_time,stamp:population.stamp};
     // Only an exact, admitted summary can rule out all personal puzzles in
     // this game. A positive hint still requires the full current replay.
     // Legacy, corrupt, changed and unsigned evidence follows admission;
@@ -353,7 +428,14 @@ router.get('/next', (c) => {
       if (puzzle) return c.json({ puzzle, due });
     }
   }
-  return c.json({ puzzle: null, due, awaiting_analysis: awaitingAnalysisCount(me.id, filterGameId === null ? admittedFinished : undefined) });
+  if(moreCandidates&&lastExamined){
+    return c.json({puzzle:null,due,scan_incomplete:true,
+      scan_cursor:makeTrainScanCursor(scanScope,lastExamined),scanned_games:examined});
+  }
+  // A completed continuation knows only the current page's admitted count;
+  // never derive lifetime awaiting-analysis from this partial denominator.
+  return c.json({puzzle:null,due,scan_incomplete:false,scan_cursor:null,
+    awaiting_analysis:awaitingAnalysisCount(me.id,filterGameId===null&&previousScan===null?admittedFinished:undefined)});
   })();
 });
 

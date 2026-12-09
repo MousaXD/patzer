@@ -5,6 +5,7 @@ import { Flag, Lightbulb, Swords, Bot, Users as UsersIcon, Check, X, Loader2, Ch
 import { motion, AnimatePresence, useDragControls, useReducedMotion } from 'framer-motion';
 import { Chess } from 'chess.js';
 import ChessBoard from '../components/ChessBoard';
+import KeyboardChessMove from '../components/KeyboardChessMove';
 import ClassificationBadge from '../components/ClassificationBadge';
 import CoachPanel from '../components/CoachPanel';
 import CapturedPieces from '../components/CapturedPieces';
@@ -186,7 +187,8 @@ interface BlunderPreview { uci: string; classification: Classification; cp_loss:
 
 export default function Play() {
   const { t } = useTranslation();
-  const { user } = useAuth();
+  const { user,sessionEpoch } = useAuth();
+  const identityKey=JSON.stringify([user?.id,user?.created_at,sessionEpoch]);
   // Selecting the whole Zustand store here makes every lobby refresh a new
   // effect dependency. In the friend tab that causes an endless refresh loop:
   // refresh -> store update -> render -> refresh again. Subscribe only to the
@@ -300,7 +302,7 @@ export default function Play() {
   // A search-param change does not unmount Play. Track the game the socket
   // actually belongs to, not just the ?game= URL currently shown.
   const connectedPvpGameRef = useRef<number | null>(null);
-  const accountRef = useRef<number | null>(user?.id ?? null);
+  const accountRef = useRef(identityKey);
   function socket(): ReconnectingSocket {
     if (!socketRef.current) {
       socketRef.current = new ReconnectingSocket({
@@ -336,9 +338,8 @@ export default function Play() {
   // player to another. An active bot/PvP socket, board and resume card belong
   // to the old player and must never survive that identity change.
   useEffect(() => {
-    const nextId = user?.id ?? null;
-    if (accountRef.current === nextId) return;
-    accountRef.current = nextId;
+    if (accountRef.current === identityKey) return;
+    accountRef.current = identityKey;
     setPvpUnavailable(false);
     socketRef.current?.disconnect();
     connectedPvpGameRef.current = null;
@@ -354,7 +355,7 @@ export default function Play() {
     if (pvpGameId) nav('/play', { replace: true });
     // The effect intentionally follows account identity, not route changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [user?.id]);
+  }, [identityKey]);
 
   useEffect(() => {
     let active = true;
@@ -363,7 +364,7 @@ export default function Play() {
       .then((s) => { if (active) setCoachConfigured(s.configured); })
       .catch(() => { if (active) setCoachConfigured(false); });
     return () => { active = false; };
-  }, [user?.id]);
+  }, [identityKey]);
 
   // Once a bot game is over and saved there is nothing left to hold a socket
   // open for — and the server has already deleted the snapshot, so a
@@ -387,7 +388,7 @@ export default function Play() {
       .then((l) => { if (alive) { setLive(l); setLiveStatus('ready'); } })
       .catch(() => { if (alive) { setLive(null); setLiveStatus('error'); } });
     return () => { alive = false; };
-  }, [phase, pvpGameId, user?.id, liveReload]);
+  }, [phase, pvpGameId, identityKey, liveReload]);
 
   // Both starting over and discarding a saved bot game are destructive. A
   // request already in flight belongs to the account that initiated it, and
@@ -397,7 +398,7 @@ export default function Play() {
     setSavedBotConfirm(null);
     setSavedBotDeletePending(false);
     setSavedBotDeleteFailed(false);
-  }, [user?.id]);
+  }, [identityKey]);
   useEffect(() => {
     if (savedBotConfirm !== null) return;
     const trigger = savedBotTriggerRef.current;
@@ -1233,7 +1234,7 @@ export default function Play() {
           </div>
         )}
 
-        {setupTab === 'friend' && <FriendTab key={user?.id} onChallengeAccepted={(gid) => nav(`/play?game=${gid}`)} />}
+        {setupTab === 'friend' && <FriendTab key={identityKey} onChallengeAccepted={(gid) => nav(`/play?game=${gid}`)} />}
 
         <AnimatePresence>
           {savedBotConfirm && live?.bot && (
@@ -1458,6 +1459,14 @@ export default function Play() {
           <div className="my-1 flex items-center justify-between gap-2">
             <CapturedPieces fen={fen} side={userColor} />
           </div>
+          {phase === 'playing' && (
+            <KeyboardChessMove
+              fen={displayedFen}
+              enabled={movable}
+              queue={boardTurn !== userColor || premoves.length > 0}
+              onMove={onBoardMove}
+            />
+          )}
           <ClockBar timeMs={userColor === 'white' ? whiteMs : blackMs} active={phase === 'playing' && canInteract && turn === userColor} label={user?.profile.display_name ?? (userColor === 'white' ? t('play.white') : t('play.black'))} timed={tc !== 'untimed'} waiting={!hasSyncedGame} />
 
           {/* Rewind nav — visible once at least one move has been played */}

@@ -14,14 +14,14 @@ const EMOJIS = ['♟','♞','♝','♜','♛','♚','🦊','🐯','🦁','🐻',
 
 export default function Settings() {
   const { t, i18n } = useTranslation();
-  const { user, setUser } = useAuth();
+  const { user, setUser,sessionEpoch } = useAuth();
   const editRevision = useRef(0);
   const stayButtonRef = useRef<HTMLButtonElement>(null);
   const leaveDialogRef = useRef<HTMLDivElement>(null);
   // A save started under one account must never update the next account's
   // error, saving state or language after sign-out / account switching.
   const accountRevision = useRef(0);
-  const previousUserId = useRef<number | null>(null);
+  const previousIdentity = useRef<string | null>(null);
   const [form, setForm] = useState<Profile | null>(null);
   const [voices, setVoices] = useState<SpeechSynthesisVoice[]>([]);
   const [saved, setSaved] = useState(false);
@@ -77,8 +77,8 @@ export default function Settings() {
 
   useEffect(() => {
     if (!user) {
-      if (previousUserId.current !== null) accountRevision.current += 1;
-      previousUserId.current = null;
+      if (previousIdentity.current !== null) accountRevision.current += 1;
+      previousIdentity.current = null;
       setForm(null);
       setDirty(false);
       setSaving(false);
@@ -86,8 +86,9 @@ export default function Settings() {
       setSaveError(null);
       return;
     }
-    const accountChanged = previousUserId.current !== user.id;
-    previousUserId.current = user.id;
+    const nextIdentity=JSON.stringify([user.id,user.created_at,sessionEpoch]);
+    const accountChanged = previousIdentity.current !== nextIdentity;
+    previousIdentity.current = nextIdentity;
     // Other parts of the app can refresh the profile while this form is being
     // edited. Never replace an unsaved draft for the same signed-in account.
     if (!accountChanged && dirty) return;
@@ -105,7 +106,7 @@ export default function Settings() {
         ? (user.profile.sound_set === 'soft' ? 'board-soft' : 'board')
         : (user.profile.sound_set === 'soft' ? 'soft' : 'natural'));
     setVolume(getAudioVolume());
-  }, [user]);
+  }, [user,sessionEpoch]);
   useEffect(() => onVoicesReady(() => setVoices(getVoices())), []);
   useEffect(() => {
     if (!dirty) return;
@@ -130,7 +131,14 @@ export default function Settings() {
     const submitted = form;
     const submittedRevision = editRevision.current;
     const submittedUserId = user.id;
+    const submittedIncarnation = user.created_at;
+    const submittedSessionEpoch = sessionEpoch;
     const submittedAccountRevision = accountRevision.current;
+    const stillSubmittedAccount=()=>{
+      const state=useAuth.getState();
+      return accountRevision.current===submittedAccountRevision&&state.sessionEpoch===submittedSessionEpoch&&
+        state.user?.id===submittedUserId&&state.user.created_at===submittedIncarnation;
+    };
     setSaving(true);
     setSaveError(null);
     try {
@@ -158,8 +166,7 @@ export default function Settings() {
       // PATCH returns the persisted profile. Updating auth locally avoids a
       // second GET that could fail or overwrite a newer unsaved edit.
       const currentUser = useAuth.getState().user;
-      if (accountRevision.current !== submittedAccountRevision ||
-          currentUser?.id !== submittedUserId || profile.user_id !== submittedUserId) return;
+      if (!stillSubmittedAccount()||currentUser?.id!==submittedUserId||profile.user_id!==submittedUserId) return;
       setUser({ ...currentUser, profile });
       if (editRevision.current === submittedRevision) {
         setForm({ ...profile });
@@ -168,8 +175,7 @@ export default function Settings() {
         window.setTimeout(() => {
           // A previous save's acknowledgement must not clear a newer save's
           // message, especially after a user switch or an intervening edit.
-          if (accountRevision.current === submittedAccountRevision &&
-              editRevision.current === submittedRevision) setSaved(false);
+          if (stillSubmittedAccount()&&editRevision.current===submittedRevision) setSaved(false);
         }, 1800);
       }
       // Language application is separate from persistence. A browser/i18n
@@ -177,11 +183,11 @@ export default function Settings() {
       void i18n.changeLanguage(profile.language).catch(() => undefined);
     } catch {
       // A rejected PATCH keeps the unsaved draft and retry action available.
-      if (accountRevision.current === submittedAccountRevision) {
+      if (stillSubmittedAccount()) {
         setSaveError(t('settings.saveFailed', { defaultValue: 'Unable to save settings. Check your connection and try again.' }));
       }
     } finally {
-      if (accountRevision.current === submittedAccountRevision) setSaving(false);
+      if (stillSubmittedAccount()) setSaving(false);
     }
   }
 
@@ -345,11 +351,11 @@ export default function Settings() {
           </div>
         </div>
         <div className="space-y-3 p-5">
-          <label className="label mb-1 block">{t('settings.coachBehavior')}</label>
-          <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+          <div id="settings-coach-behavior-label" className="label mb-1">{t('settings.coachBehavior')}</div>
+          <div role="group" aria-labelledby="settings-coach-behavior-label" className="grid grid-cols-1 gap-2 sm:grid-cols-3">
             {(['silent','on_demand','always_on_pedagogical'] as const).map((b) => (
-              <button key={b} type="button" onClick={() => set('coach_behavior', b)}
-                className={`rounded-xl border p-3 text-left text-sm transition-colors
+              <button key={b} type="button" aria-pressed={form.coach_behavior===b} onClick={() => set('coach_behavior', b)}
+                className={`min-h-11 rounded-xl border p-3 text-left text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-board-dark focus-visible:ring-offset-2 dark:focus-visible:ring-offset-chesscom-900
                   ${form.coach_behavior === b
                     ? 'border-ink-900 bg-ink-900 text-cream dark:border-cream dark:bg-cream dark:text-ink-900'
                     : 'border-ink-200 bg-white hover:border-ink-300 dark:border-ink-700 dark:bg-ink-800 dark:hover:border-ink-600'}`}>
