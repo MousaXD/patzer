@@ -232,3 +232,37 @@ Scoring v11 actual historical reconciliation and full annotation table in BASELI
 Exact application `1751a832be1ec502d56074eda78997427666b5eb`; evidence `/tmp/patzer-phase1o.P7SmPY/`, prior evidence `/tmp/patzer-phase1n-recovery.GhMbON/`. Initial focused 55/55 and expanded focused 85/85 precede final range validation regression; these are not the final full-suite count. Final candidate patch verified byte-for-byte before commit; final TypeScript exit 0. `checkpoint-reproduction.txt` records isolated environment and serial commands; `checkpoint-gates.tsv` records actual exits. Original eight audits and 63 criteria unchanged; no independent VERIFIED promotions. Results below distinguish observed gates from pending or retained prior-phase evidence.
 
 Checkpoint publication requested before completion of validation. Runtime application `1751a832be1ec502d56074eda78997427666b5eb`; test-only correction `83959deb6b636e984341669f8d04c68c66e17ebc`. Initial full suite 1769/1781 (12 failures after persistent cooldown leaked between independent test scenarios); fixture now asserts same- and other-owner cooldown and expires only scratch cooldown between scenarios. Typecheck retry passed; platform retry 48/48 passed. Full retry started but not complete at documentation capture. Eight other initial gates passed: typecheck, build, accessibility, migration, shared-budget, import-recovery, history8, history12. Historical diagnostic five games/245 plies, 13/21 and 16/21 proposed directional agreement, not independent label validation. Native diagnostic attached RSS 313752 and 254244 KiB; summed RSS 567996 KiB, not enforced; observed child disappearance and synthetic cases distinguished. Remaining Phase 1n operational gates not rerun at this checkpoint. Original failure logs retained. Publication is not acceptance.
+
+
+## Phase 1p frozen application regression
+
+Exact application `8a9a72a907159e2c915000afb8d066f1a2b60be2`, evidence `/tmp/patzer-phase1p.DAqWNb/`. Final patch `candidate-browser-repair.patch` SHA256 `294f348eac40edbb44d0cdcf043349d40ab6127c75a243e27f70de49bb719584`, verified against working diff before commit. `validate-frozen.sh` records exact isolated environment and serial commands. Recovered predecessor `full-retry.log` 1781/1781 (179 files / 191.71s) from `/tmp/patzer-phase1o.P7SmPY/`; predecessor failed logs retained.
+
+| Gate | Actual result |
+|---|---|
+| Initial targeted | 63 passed / 3 failed; mounted duplicate Transport controls from parameterized cases; added explicit cleanup |
+| Expanded targeted | 95/95, 10 files |
+| Initial typecheck | exit 2, two test response types unknown (TS2571); annotations corrected |
+| Final targeted before browser repair | 98/98, 10 files |
+| Initial actual browser | exit 1, second promotion attempt after cancellation did not open dialog within 30s |
+| Corrected typecheck | PASS |
+| Corrected board-focused regression | 14/14, 2 files |
+| Corrected production build | PASS, existing build warning retained |
+| Corrected authenticated Chromium | PASS, both colors and exact knight selection after cancel, tab history/AX and populated repertoire |
+| Full frozen regression | PASS 1794/1794, 179 files, 159.30s |
+| Migration | PASS, online backup, malformed analysis and interrupted backfill rollback controls |
+| Shared native budget | PASS, actual attached fixture engine RSS 313776/251076 KiB (sum 564852 KiB), no RSS enforcement; real PID disappearance distinct from synthetic orphan/unknown cases |
+
+All intermediate failed logs retained. No weakened deadlines or removed assertions. Actual provider import recovery uses fixture upstream, not live providers. No independent certification or original acceptance-row changes.
+
+| Additional serial gate | Actual result |
+|---|---|
+| Import recovery | PASS six actual cross-process/loopback fixture checks, including exit/real lease expiry/takeover, committed month not refetched, revoked queued session never fetched, manual/MCP and automatic interleaving, global durable capacity |
+| Historical depth 8 | PASS five games, 245 plies, ten owner rows, 13/21 mapped directional agreement |
+| Historical depth 12 | PASS same coverage, 16/21 mapped directional agreement |
+| 30 × 40 nonneutral aggregate | PASS nine oracle/owner cases and corruption control |
+| 300 × 40 nonneutral aggregate | PASS nine oracle/owner cases and corruption control |
+| Rating UTC normalization (Asia/Dubai) | PASS selected regression (1 passed / 6 intentionally unselected) |
+| Rating UTC normalization (America/Los_Angeles) | PASS selected regression (1 passed / 6 intentionally unselected) |
+
+All ten frozen serial gate exits zero; final candidate typecheck, build and actual Chromium also zero. Evidence retained for earlier failures. No real-provider SLA, independent representative classifier label set, enforced native RSS/unknown-reservation recovery, universal owner fairness, complete lifetime filters, physical touch/assistive technology, 10k or runtime ABI/Docker restore, cloud/deployment or independent certification. Operational gates not rerun in this checkpoint retain their earlier dated evidence only.
