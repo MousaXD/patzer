@@ -13,7 +13,7 @@ import { openingReceipt } from '../chess/openingReceipts.js';
 import { Hono } from 'hono';
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
-import { openingPrefix,OPENING_SOURCE_SQL,STANDARD_OPENING_FEN,type OpeningSource } from '../chess/openingExposure.js';
+import { OpeningReplayMemo,OPENING_SOURCE_SQL,STANDARD_OPENING_FEN,type OpeningSource } from '../chess/openingExposure.js';
 import { db } from '../db.js';
 import { requireAuth } from '../auth/middleware.js';
 import { sessionBelongsTo } from '../auth/sessions.js';
@@ -141,8 +141,9 @@ function* openingGames(userId: number,filter:CohortFilter={}) {
     FROM games g WHERE ${where} AND ${OPENING_SOURCE_SQL}
     ORDER BY g.end_time DESC,g.id DESC`)
     .iterate(...values) as IterableIterator<OpeningSource&{analysis_epoch:number;user_color:Color|null;result:string|null}>;
+  const replay=new OpeningReplayMemo(db);
   for (const row of rows) {
-    const moves=openingPrefix(db,row);if(moves)yield {row,moves};
+    const moves=replay.read(row);if(moves)yield {row,moves};
   }
 }
 

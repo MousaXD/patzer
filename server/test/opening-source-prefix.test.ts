@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { Chess } from 'chess.js';
 import { importPgnArchive } from '../src/chess/pgnImport.js';
-import { materializeOpeningPrefixBatch,openingPrefix,prepareOpeningReplay,persistOpeningPrefix,registerOpeningExposureDatabase,type OpeningSource } from '../src/chess/openingExposure.js';
+import { materializeOpeningPrefixBatch,openingPrefix,prepareOpeningReplay,persistOpeningPrefix,registerOpeningExposureDatabase,OpeningPopulationAccumulator,type OpeningAnalysisRow,type OpeningSource } from '../src/chess/openingExposure.js';
 
 const scratch=mkdtempSync(join(tmpdir(),'patzer-opening-prefix-test-'));
 process.env.DB_PATH=join(scratch,'test.db');
@@ -86,6 +86,40 @@ describe('source-only signed opening prefix evidence',()=>{
       expect(db.transaction(()=>persistOpeningPrefix(db,1,1,{...proof!})).immediate()).toBe(false);
       expect(db.transaction(()=>persistOpeningPrefix(db,1,1,prepareOpeningReplay(otherPgn).proof)).immediate()).toBe(false);
     }finally{spy.mockRestore();fresh();}
+  });
+  it('shares only exact short replay verdicts within one population scan, keeping all row-specific counts',()=>{
+    const valid='1. a4 e5 *',invalid='1. a4 e5 2. e5 *';
+    const insert=db.prepare("INSERT INTO games(user_id,source,pgn,user_color,result,eco,start_fen) VALUES(?,'imported',?,?,?,?,?)");
+    const ids:number[]=[];
+    try{
+      for(let i=0;i<120;i++)ids.push(Number(insert.run(1,valid,i%3===0?'black':'white',i%3===0?'loss':i%3===1?'win':null,'A00',null).lastInsertRowid));
+      for(let i=0;i<10;i++)ids.push(Number(insert.run(1,invalid,'white','win','A00',null).lastInsertRowid));
+      ids.push(Number(insert.run(1,valid,'white','win','A00',new Chess().fen()).lastInsertRowid));
+      ids.push(Number(insert.run(2,valid,'white','win','A00',null).lastInsertRowid));
+      const rows=ids.map(id=>db.prepare("SELECT id AS game_id,user_id AS evidence_owner_id,source_revision AS current_source_revision,pgn,CAST(pgn AS BLOB) AS evidence_bytes_pgn,start_fen,user_color,result,eco,opening_name AS game_opening_name FROM games WHERE id=?").get(id) as OpeningAnalysisRow);
+      const spy=vi.spyOn(Chess.prototype,'loadPgn');
+      try{
+        fresh();
+        const scan=new OpeningPopulationAccumulator(reader);
+        for(const r of rows.slice(0,-1))scan.observe(r,null);
+        expect(scan.finish(130)).toMatchObject({coverage:{legal_replay:120,excluded_no_custom_start:10,known_side:120,known_result:80,grouped:120},top:[{color:'white',played:80,wins:40,other_results:40,accuracy_games:0,avg_accuracy:null},{color:'black',played:40,losses:40,accuracy_games:0,avg_accuracy:null}]});
+        // One legal and one invalid exact text replay, never source/owner
+        // metadata or an admitted score from another row.
+        expect(spy).toHaveBeenCalledTimes(2);
+        const otherScan=new OpeningPopulationAccumulator(reader);otherScan.observe(rows.at(-1)!,null);
+        expect(otherScan.finish(1).coverage.legal_replay).toBe(1);
+        expect(spy).toHaveBeenCalledTimes(3);
+        // A fresh scan must see changed source bytes, and malformed UTF8
+        // cannot hit a cached verdict just because decoded text matches.
+        writer.prepare("UPDATE games SET pgn=? WHERE id=?").run(invalid,ids[0]);
+        const changed=db.prepare("SELECT id AS game_id,user_id AS evidence_owner_id,source_revision AS current_source_revision,pgn,CAST(pgn AS BLOB) AS evidence_bytes_pgn,start_fen,user_color,result,eco,opening_name AS game_opening_name FROM games WHERE id=?").get(ids[0]) as OpeningAnalysisRow;
+        const next=new OpeningPopulationAccumulator(reader);
+        next.observe(changed,null);next.observe(rows[1]!,null);
+        next.observe({...rows[2]!,evidence_bytes_pgn:Buffer.from('different bytes')},null);
+        expect(next.finish(3).coverage).toMatchObject({legal_replay:1,excluded_no_custom_start:2});
+        expect(db.prepare("SELECT COUNT(*) n FROM opening_source_prefixes WHERE game_id>=?").get(ids[0])).toEqual({n:0});
+      }finally{spy.mockRestore();fresh();}
+    }finally{for(const id of ids)db.prepare("DELETE FROM games WHERE id=?").run(id);}
   });
   it('never signs custom, invalid or mismatched sources and rolls back derived writes with import failure',()=>{
     const fen=new Chess().fen();

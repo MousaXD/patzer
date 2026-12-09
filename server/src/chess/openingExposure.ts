@@ -126,6 +126,31 @@ export function openingPrefix(db:Database.Database,row:OpeningSource):Prefix|nul
   return prefix;
 }
 
+/** Request-local memo of a pure chess trajectory, not a game/analysis
+ * attestation. Repeated exact short PGNs need not be replayed for every
+ * saved game. Check each row's source shape and storage bytes first; the
+ * caller still counts each row, checks its own evidence and stamps its own
+ * identity. No cache reuse across scans or owners, no persisted proof writes.
+ * Bound retained text to 128 * 4096 bytes plus at most 20 moves per entry. */
+export class OpeningReplayMemo {
+  private entries=new Map<string,Prefix|null>();
+  constructor(private db:Database.Database){}
+  read(row:OpeningSource):Prefix|null {
+    if(!openingSourceShape(row))return null;
+    if(row.pgn_bytes.length>4096)return openingPrefix(this.db,row);
+    const key=row.owner_id+'\0'+row.pgn;
+    if(this.entries.has(key)){
+      const value=this.entries.get(key)!;
+      this.entries.delete(key);this.entries.set(key,value);
+      return value;
+    }
+    const value=openingPrefix(this.db,row);
+    this.entries.set(key,value);
+    if(this.entries.size>128)this.entries.delete(this.entries.keys().next().value!);
+    return value;
+  }
+}
+
 type Group={eco:string;name:string;color:'white'|'black';played:number;wins:number;draws:number;losses:number;analyzed_games:number;accuracy_games:number;accuracySum:number};
 export type OpeningPopulation={scope:'legal_standard_start_main_line';legal_replay:number;excluded_no_custom_start:number;known_side:number;stored_eco:number;grouped:number;known_result:number};
 export type OpeningAnalysisRow=UserAnalysisRow&{evidence_bytes_pgn:Buffer;eco:string|null;game_opening_name:string|null};
@@ -141,10 +166,11 @@ export const OPENING_METADATA_COLUMNS=`
 export class OpeningPopulationAccumulator {
   private coverage:OpeningPopulation={scope:'legal_standard_start_main_line',legal_replay:0,excluded_no_custom_start:0,known_side:0,stored_eco:0,grouped:0,known_result:0};
   private groups=new Map<string,Group>();
-  constructor(private db:Database.Database){}
+  private replay:OpeningReplayMemo;
+  constructor(db:Database.Database){this.replay=new OpeningReplayMemo(db);}
   observe(row:OpeningAnalysisRow,summary:PersonalSummary|null){
     const source={id:row.game_id,owner_id:row.evidence_owner_id,source_revision:row.current_source_revision,pgn:row.pgn,pgn_bytes:row.evidence_bytes_pgn,start_fen:row.start_fen};
-    if(summary?!(summary.nonempty&&openingSourceShape(source)):!openingPrefix(this.db,source))return;
+    if(summary?!(summary.nonempty&&openingSourceShape(source)):!this.replay.read(source))return;
     const {coverage,groups}=this;
     coverage.legal_replay++;
     const knownSide=row.user_color==='white'||row.user_color==='black';
