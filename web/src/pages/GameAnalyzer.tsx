@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useParams, Link, useSearchParams, useNavigate, useLocation, useBlocker } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
@@ -153,6 +153,8 @@ function GameAnalyzerView() {
   const [pick, setPick] = useState<MovePick | null>(null);
   const tabsRef = useRef<HTMLDivElement | null>(null);
   const boardFocusRef = useRef<HTMLDivElement | null>(null);
+  const boardRowRef = useRef<HTMLDivElement | null>(null);
+  const [reviewBoardSize, setReviewBoardSize] = useState<number | null>(null);
   const moveSummaryRef = useRef<HTMLDivElement | null>(null);
   const variationTrailRef = useRef<HTMLElement | null>(null);
   // Local UI state for new features.
@@ -171,16 +173,48 @@ function GameAnalyzerView() {
     ? Number(routeAttempt) : null;
   const practicePly = routePracticePly !== null && Number.isSafeInteger(routePracticePly)
     ? routePracticePly : null;
-  const focusFullReviewAfterPickerRef = useRef(false);
-  // Focus only after React has actually committed the full Review heading.
-  // A requestAnimationFrame scheduled directly after setSearchParams could run
-  // while the blind picker was still mounted, silently losing keyboard focus.
+  useLayoutEffect(() => {
+    // Chessground intentionally rounds cg-container down to whole 8-pixel
+    // squares in device pixels. If its responsive frame stays unsnapped, the
+    // rendered board can be up to almost one square-pixel unit smaller than
+    // its classification overlays/focus target, leaving a visible blank edge.
+    // Size the frame itself to Chessground's grid, accounting for the 18px
+    // evaluation bar and the flex gap. Observe the stable row (not the frame
+    // we're resizing), so changing viewport height/width never feeds back.
+    if (!data || practicePicker || practiceTargetRequested) return;
+    const row = boardRowRef.current;
+    const evalBar = row?.firstElementChild;
+    if (!row || !(evalBar instanceof HTMLElement)) return;
+    const fitBoard = () => {
+      const gap = Number.parseFloat(getComputedStyle(row).columnGap) || 0;
+      const available = row.getBoundingClientRect().width - evalBar.getBoundingClientRect().width - gap;
+      const dpr = window.devicePixelRatio || 1;
+      // Layout widths are quantized to 1/64 CSS pixel. At fractional DPR a
+      // nominal 339.2px becomes 339.1875px and Chessground would floor again
+      // to 332.8px. The 1/8px allowance keeps the intended device-pixel grid
+      // representable after layout quantization, including exact track edges.
+      if (available > 150) setReviewBoardSize(Math.floor(available * dpr / 8) * 8 / dpr + 0.125);
+    };
+    const observer = new ResizeObserver(fitBoard);
+    observer.observe(row);
+    window.addEventListener('resize', fitBoard);
+    fitBoard();
+    return () => {
+      observer.disconnect();
+      window.removeEventListener('resize', fitBoard);
+    };
+  }, [data?.game.id, practicePicker, practiceTargetRequested]);
+  const focusReviewAfterBlindRef = useRef<'full-game-review-heading' | 'learn-from-mistake' | null>(null);
+  // Focus only after React has committed the full Review. A frame callback
+  // scheduled directly after setSearchParams can still run while either the
+  // picker or a stale-analysis PracticeUnavailable screen is mounted, leaving
+  // keyboard focus on BODY when those screens disappear.
   useEffect(() => {
-    if (practicePicker || practiceTargetRequested || !focusFullReviewAfterPickerRef.current) return;
-    const heading = document.getElementById('full-game-review-heading');
-    if (heading) {
-      focusFullReviewAfterPickerRef.current = false;
-      heading.focus({ preventScroll: true });
+    if (practicePicker || practiceTargetRequested || !focusReviewAfterBlindRef.current) return;
+    const target = document.getElementById(focusReviewAfterBlindRef.current);
+    if (target) {
+      focusReviewAfterBlindRef.current = null;
+      target.focus({ preventScroll: true });
     }
   }, [practicePicker, practiceTargetRequested, data]);
   // Blind practice must not compete with a previously started full-game
@@ -397,10 +431,8 @@ function GameAnalyzerView() {
       if (restoreSelectedMove && practicePly !== null) setPly(practicePly);
       const next = new URLSearchParams(searchParams);
       next.delete('practicePly');
+      focusReviewAfterBlindRef.current = restoreSelectedMove ? 'learn-from-mistake' : 'full-game-review-heading';
       setSearchParams(next, { replace: true });
-      requestAnimationFrame(() => document.getElementById(
-        restoreSelectedMove ? 'learn-from-mistake' : 'full-game-review-heading',
-      )?.focus());
     }
   };
   const isVariation = variations.activeVariationId !== null;
@@ -895,7 +927,7 @@ function GameAnalyzerView() {
       const next = new URLSearchParams(searchParams);
       next.delete('practice');
       next.delete('practicePly');
-      focusFullReviewAfterPickerRef.current = true;
+      focusReviewAfterBlindRef.current = 'full-game-review-heading';
       setSearchParams(next, { replace: true });
     };
     return <main data-practice-picker="true" className="mx-auto w-full max-w-2xl space-y-4 rounded-xl bg-white p-4 shadow-soft dark:bg-chesscom-800 sm:p-6">
@@ -962,7 +994,7 @@ function GameAnalyzerView() {
           />
           {/* The board fills its responsive grid track. Page-level scrolling
               replaces a short viewport's clipped workspace. */}
-          <div className="relative my-2 flex items-stretch justify-center gap-2">
+          <div ref={boardRowRef} className="relative my-2 flex items-stretch justify-center gap-2">
             <EvalBar cp={currentEvalCp} mate={currentMate} orientation={orientation} ariaLabel={evalBarAriaLabel} />
             <div
               ref={boardFocusRef}
@@ -970,7 +1002,8 @@ function GameAnalyzerView() {
               tabIndex={-1}
               aria-label={t('review.boardLabel', { defaultValue: 'Chessboard' })}
               data-review-live-preview-uci={activeLinesHoverUci ?? undefined}
-              className={`review-board-square relative aspect-square w-full min-w-0 scroll-mt-16 board-theme-${user?.profile.board_theme ?? 'green'}`}
+              style={reviewBoardSize === null ? undefined : { width: reviewBoardSize }}
+              className={`review-board-square relative aspect-square w-full min-w-0 shrink-0 scroll-mt-16 board-theme-${user?.profile.board_theme ?? 'green'}`}
             >
               <ChessBoard
                 fen={currentFen || 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1'}

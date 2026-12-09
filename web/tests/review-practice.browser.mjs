@@ -166,6 +166,43 @@ async function assertLayout(page) {
   assert.ok(dims.boardWidth > 150 && Math.abs(dims.boardWidth - dims.boardHeight) < 3, `bad square ${JSON.stringify(dims)}`);
   assert.ok(dims.left >= 0 && dims.right <= dims.viewport + 2, `offscreen board ${JSON.stringify(dims)}`);
 }
+async function waitForReviewBoardSettled(page, viewportLabel) {
+  try {
+    await page.waitForFunction(() => {
+      const frame = document.querySelector('[data-review-workspace] .review-board-square');
+      const row = frame?.parentElement;
+      const board = frame?.querySelector('cg-board')?.getBoundingClientRect();
+      const bar = row?.firstElementChild?.getBoundingClientRect();
+      if (!row || !board || !bar || board.width <= 150) return false;
+      const available = row.getBoundingClientRect().width - bar.width
+        - (Number.parseFloat(getComputedStyle(row).columnGap) || 0);
+      const expected = Math.floor(available * devicePixelRatio / 8) * 8 / devicePixelRatio;
+      const frameRect = frame.getBoundingClientRect();
+      return Math.abs(board.width - expected) <= 2 && Math.abs(frameRect.width - expected) <= 2;
+    }, null, { timeout: 2500 });
+  } catch (error) {
+    const geometry = await page.evaluate(() => {
+      const measure = (selector) => {
+        const element = document.querySelector(selector);
+        const rect = element?.getBoundingClientRect();
+        const style = element && getComputedStyle(element);
+        return rect && { width: rect.width, height: rect.height, x: rect.x,
+          y: rect.y, inlineStyle: element.getAttribute('style'), className: element.className,
+          computedWidth: style.width, computedHeight: style.height, boxSizing: style.boxSizing,
+          border: style.borderWidth, padding: style.padding };
+      };
+      return { dpr: devicePixelRatio,
+        bar: measure('[data-review-workspace] [role="img"][aria-label]'),
+        board: measure('[data-review-workspace] cg-board'),
+        chessground: measure('[data-review-workspace] .cg-wrap'),
+        container: measure('[data-review-workspace] cg-container'),
+        frame: measure('[data-review-workspace] .review-board-square'),
+        track: measure('[data-review-workspace] .review-board-column'),
+        workspace: measure('[data-review-workspace]') };
+    });
+    throw new Error(`Review board failed to settle at ${viewportLabel}: ${JSON.stringify(geometry)}`, { cause: error });
+  }
+}
 async function tapSquare(page, square) {
   const board = page.locator('cg-board');
   await board.scrollIntoViewIfNeeded();
@@ -216,11 +253,7 @@ try {
       // A viewport promise can resolve before that observer has recomputed
       // its board. Measure the *settled* square, not the preceding viewport's
       // board against the new grid's rail (a false 138px gap).
-      await page.waitForFunction(() => {
-        const board = document.querySelector('[data-review-workspace] cg-board')?.getBoundingClientRect();
-        const frame = document.querySelector('[data-review-workspace] .review-board-square')?.getBoundingClientRect();
-        return board && frame && board.width > 150 && Math.abs(board.width - frame.width) <= 2;
-      }, null, { timeout: 2500 });
+      await waitForReviewBoardSettled(page, `${width}x${height}`);
       const sizes = await page.evaluate(() => {
         const bounds = (selector) => {
           const rect = document.querySelector(selector)?.getBoundingClientRect();
@@ -246,7 +279,7 @@ try {
         assert.ok(gap >= 10 && gap <= 68
           && sizes.rail.width >= (wideRail ? 500 : 355)
           && sizes.rail.width <= (wideRail ? 522 : 446),
-          `Desktop board and rail must form one tight frame: ${JSON.stringify(sizes)}`);
+          `Desktop board and rail must form one tight frame at ${width}x${height}: ${JSON.stringify(sizes)}`);
         assert.ok(sizes.board.bottom <= sizes.documentBottom + 2,
           `Desktop board is clipped beyond the page's scrollable extent: ${JSON.stringify(sizes)}`);
         if (width === 1710) {
@@ -271,13 +304,79 @@ try {
     }
     // Height-only resize at a fixed desktop width: previously the board stayed
     // huge regardless of a shorter window or increased browser zoom.
-    await page.setViewportSize({ width: 1710, height: 720 });
-    const shortBoardWidth = await page.locator('[data-review-workspace] cg-board').evaluate((board) => board.getBoundingClientRect().width);
-    await page.setViewportSize({ width: 1710, height: 860 });
-    const tallBoardWidth = await page.locator('[data-review-workspace] cg-board').evaluate((board) => board.getBoundingClientRect().width);
+    const boardWidthAfterResize = async (height) => {
+      await page.setViewportSize({ width: 1710, height });
+      // The viewport changes synchronously, but React's width measurement and
+      // Chessground's own ResizeObserver each settle on the next rendering tick.
+      await waitForReviewBoardSettled(page, `1710x${height} height-only resize`);
+      return page.locator('[data-review-workspace] cg-board').evaluate((board) => board.getBoundingClientRect().width);
+    };
+    const shortBoardWidth = await boardWidthAfterResize(720);
+    const tallBoardWidth = await boardWidthAfterResize(860);
     assert.ok(tallBoardWidth >= shortBoardWidth + 110,
       `Review board must grow when the window gets taller at the same desktop width: ${shortBoardWidth} -> ${tallBoardWidth}`);
     await page.setViewportSize({ width: 1440, height: 900 });
+  });
+
+  await test('Full Review board, evaluation bar and pointer squares stay aligned across device pixel ratios', async () => {
+    for (const dpr of [1, 1.25, 2]) {
+      const ratioContext = await browser.newContext({
+        viewport: { width: 390, height: 844 }, deviceScaleFactor: dpr,
+      });
+      try {
+        const ratioPage = await logIn(ratioContext);
+        await ratioPage.goto(`${base}/review/${standard.id}`);
+        await ratioPage.locator('[data-review-workspace] cg-board').waitFor();
+        for (const [width, height] of [[390, 844], [1366, 768], [1710, 860], [1710, 720]]) {
+          await ratioPage.setViewportSize({ width, height });
+          await waitForReviewBoardSettled(ratioPage, `${width}x${height} at DPR ${dpr}`);
+          const geometry = await ratioPage.evaluate(() => {
+            const rect = (selector) => {
+              const b = document.querySelector(selector)?.getBoundingClientRect();
+              return b && { x: b.x, y: b.y, right: b.right, bottom: b.bottom,
+                width: b.width, height: b.height };
+            };
+            return {
+              bar: rect('[data-review-workspace] [role="img"][aria-label]'),
+              board: rect('[data-review-workspace] cg-board'),
+              frame: rect('[data-review-workspace] .review-board-square'),
+              overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+            };
+          });
+          const { board, frame, bar } = geometry;
+          assert.ok(board && frame && bar, `DPR ${dpr}: required board, frame and eval bar`);
+          assert.ok(Math.abs(board.width - frame.width) <= 2 && Math.abs(board.height - frame.height) <= 2
+            && Math.abs(board.width - board.height) < 2,
+          `DPR ${dpr} at ${width}x${height}: frame is not the playable square: ${JSON.stringify(geometry)}`);
+          assert.ok(Math.abs(bar.y - board.y) <= 1 && Math.abs(bar.bottom - board.bottom) <= 1
+            && board.x >= bar.right + 6 && board.x - bar.right <= 10 && geometry.overflow <= 2,
+          `DPR ${dpr} at ${width}x${height}: evaluation bar or viewport is misaligned: ${JSON.stringify(geometry)}`);
+          assert.ok(Math.abs(board.width * dpr / 8 - Math.round(board.width * dpr / 8)) < 0.03,
+            `DPR ${dpr} at ${width}x${height}: Chessground lost physical-pixel square alignment: ${JSON.stringify(geometry)}`);
+        }
+        // Input must remain mapped to the same squares after a narrow/short
+        // desktop transition, not just look aligned in a screenshot.
+        const firstMove = ratioPage.locator('[data-move-transport] button').first();
+        if (await firstMove.isEnabled()) await firstMove.click();
+        const board = ratioPage.locator('[data-review-workspace] cg-board');
+        await board.scrollIntoViewIfNeeded();
+        const rect = await board.boundingBox();
+        assert.ok(rect, `DPR ${dpr}: mounted board should have a real box`);
+        const click = (file, rank) => ratioPage.mouse.click(
+          rect.x + (file + 0.5) * rect.width / 8,
+          rect.y + (8.5 - rank) * rect.height / 8,
+        );
+        await click(4, 2); // e2
+        await click(4, 4); // e4
+        await ratioPage.waitForFunction(() => {
+          const pieces = document.querySelectorAll('[data-review-workspace] cg-board piece');
+          return [...pieces].some((piece) => piece.cgKey === 'e4' && piece.cgPiece === 'white pawn');
+        }, null, { timeout: 2500 });
+      } finally {
+        await ratioContext.close();
+      }
+    }
+    assert.equal(db.prepare('SELECT pgn FROM games WHERE id=?').get(standard.id).pgn, baselinePgn);
   });
 
   // Source lifecycle regression: use the real React route, authenticated game
