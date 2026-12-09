@@ -209,6 +209,22 @@ try{
     assert(await editor.evaluate(el=>document.activeElement===el));
     observe('private-note-conflict',{actualSessions:2,keptBoth:true,blockedNavigation:true,explicitUseSaved:true,explicitSaveDraft:true,sourceUnchanged:true,focusRestored:true});
   }finally{await second.close();}
+  const {saveFixtureAnalysis}=await import('../server/test/fixtures/admittedAnalysis.ts');
+  const coachId=Number(db.prepare(`INSERT INTO games(user_id,source,pgn,result,user_color,white,black)
+    VALUES(?,'imported','1. f3 e5 2. g4 0-1','loss','white','Fixture','Opponent')`).run(user.id).lastInsertRowid);
+  saveFixtureAnalysis(db,coachId,{scores:[24,0,0,-700],best:{3:'e4'},pv:{3:['e4']}});
+  await page.goto(base+`/review/${coachId}?ply=0`);
+  await page.getByRole('img',{name:'Evaluation +0.24 for White'}).waitFor({state:'visible'});
+  const timeline=page.getByRole('slider',{name:'Move evaluation timeline'});
+  await timeline.focus();await timeline.press('End');
+  await page.getByText(/The opponent has an immediate checkmate: Qh4#/).waitFor({state:'visible'});
+  await timeline.focus();await timeline.press('Home');
+  await page.getByRole('img',{name:'Evaluation +0.24 for White'}).waitFor({state:'visible'});
+  await page.locator('#review-tab-report').click();
+  await page.getByRole('button',{name:'Write local report'}).click();
+  await page.getByText('Local report from saved engine evidence',{exact:true}).waitFor({state:'visible'});
+  assert.equal(JSON.parse(db.prepare('SELECT prose_json FROM analyses WHERE game_id=?').get(coachId).prose_json).generation_mode,'local');
+  observe('saved-coach-review',{syntheticScores:true,actualSession:true,initialScore:true,keyboardEndpoints:true,legalMateWitness:true,localReport:true});
   console.log(JSON.stringify({status:'COMPLETE',observations,scope:'selected keyboard/ARIA contracts only; no assistive-technology or WCAG certification'}));
 }catch(e){console.error(e);exit=1;}
 finally{await browser?.close();rmSync(dir,{recursive:true,force:true});process.exit(exit);}

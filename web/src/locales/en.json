@@ -568,13 +568,18 @@
     "opening": "Opening",
     "middlegame": "Middlegame",
     "endgame": "Endgame",
-    "gameReportDesc": "A written breakdown of the game by the AI coach. Highlights phases, key moments, and a skill estimate.",
-    "generateReport": "Write AI report",
+    "gameReportDesc": "A local report from saved analysis. No model is needed.",
+    "modelReport": "Request model-assisted report",
+    "localReportSource": "Local report from saved engine evidence",
+    "modelReportSource": "Model-assisted report requested; some sections may use local fallback.",
+    "legacyReportSource": "Older report — generation mode not recorded.",
+    "reportUnknownSide": "A personal report requires an identified player side. You can still review both sides of the game.",
+    "generateReport": "Write local report",
     "gameChanged": "The game changed. Reanalyze it to generate an updated report.",
     "reanalysisRequired": "The engine analysis no longer matches this game. Reanalyze the game before writing a report.",
     "generationCancelled": "Report generation cancelled. You can try again.",
     "generationFailed": "Could not generate the AI report. Please try again.",
-    "generating": "Writing AI report…",
+    "generating": "Writing report…",
     "runEngine": "Run engine analysis",
     "storedAnalysisUnreadable": "The saved engine analysis could not be read. You can still replay this game; run engine analysis again to restore its report.",
     "analysisError": {
@@ -584,7 +589,7 @@
       "unavailable": "Engine analysis could not finish. Retry when Stockfish is available."
     },
     "legacyEvidence": "This saved analysis needs updating. Run engine analysis when ready; doing so replaces its cached analysis and AI report.",
-    "gameReport": "AI report",
+    "gameReport": "Game report",
     "keyMoments": "Key moments",
     "coachIdleHint": "Step into a move to see what the coach has to say.",
     "source": {
@@ -658,7 +663,7 @@
       "miss": "A miss: the position was winning ({{before}}% win chance) and this move let the win slip ({{after}}%). There was a much stronger move on the board.",
       "playFromHere": "Play from here against Patzer"
     },
-    "regenerateReport": "Write it again",
+    "regenerateReport": "Write local report again",
     "fromPosition": "from a position"
   },
   "classification": {
@@ -675,6 +680,7 @@
     "miss": "Miss"
   },
   "coach": {
+    "savedEvidence": "Saved engine evidence",
     "title": "Coach",
     "askExplain": "Why was this move {{cls}}?",
     "askHint": "Give me a hint",

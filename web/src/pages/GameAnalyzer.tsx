@@ -6,12 +6,12 @@ import { ChevronDown, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, Ar
 import ChessBoard from '../components/ChessBoard';
 import EvalBar from '../components/EvalBar';
 import EvalGraph from '../components/EvalGraph';
-import { visibleEngineLines, bestMoveForDisplayedBoard, reviewVariationScoringRequest, reviewVariationScoringKey, verifiedPositionEngineLines, verifiedBestAlternative, verifiedSavedBestMove, verifiedSavedBestContinuation, reviewTerminalPosition } from '../components/review/reviewPosition';
+import { visibleEngineLines, bestMoveForDisplayedBoard, reviewVariationScoringRequest, reviewVariationScoringKey, verifiedPositionEngineLines, verifiedBestAlternative, verifiedSavedBestMove, reviewTerminalPosition } from '../components/review/reviewPosition';
 import { postReviewAnalysis } from '../components/review/reviewAnalysisRequest';
 import { moveActorFromFen, moveSideForPly } from '../components/review/moveHistoryModel';
 import { decodeStoredReviewJson, needsFreshReviewAnalysis } from '../components/review/storedReview';
 import { parseReviewGamePositions } from '../components/review/reviewGamePositions';
-import { buildSavedReviewTimeline } from '../components/review/reviewTimeline';
+import { buildSavedReviewTimeline, savedPositionScore } from '../components/review/reviewTimeline';
 import { practiceCandidates } from '../components/review/practiceCandidates';
 import { reconcileNoteSnapshot, readNoteConflict, type NoteSnapshot } from '../components/review/reviewNotes';
 import { reviewAnalysisErrorKind } from '../components/review/reviewAnalysisErrors';
@@ -139,6 +139,7 @@ function GameAnalyzerView() {
     }
   }, [analyzing, analysisError]);
   const [coachConfigured, setCoachConfigured] = useState(false);
+  const [modelConfigured, setModelConfigured] = useState(false);
   const [requestedDepth, setRequestedDepth] = useState(16);
   const [showDepthControl, setShowDepthControl] = useState(false);
   const [storedProse, setStoredProse] = useState<{ source: string; prose: GameReviewProse } | null>(null);
@@ -331,11 +332,11 @@ function GameAnalyzerView() {
   }, [gameId, practicePicker, practiceTargetRequested, sourceKey]);
 
   useEffect(() => {
-    if (practicePicker || practiceTargetRequested) { setCoachConfigured(false); return; }
+    if (practicePicker || practiceTargetRequested) { setCoachConfigured(false); setModelConfigured(false); return; }
     let active = true;
-    api.get<{ configured: boolean }>('/api/coach/status')
-      .then((s) => { if (active) setCoachConfigured(s.configured); })
-      .catch(() => { if (active) setCoachConfigured(false); });
+    api.get<{ configured: boolean; deterministic_saved?: boolean }>('/api/coach/status')
+      .then((s) => { if (active) { setCoachConfigured(s.deterministic_saved === true); setModelConfigured(s.configured); } })
+      .catch(() => { if (active) { setCoachConfigured(false); setModelConfigured(false); } });
     return () => { active = false; };
   }, [practicePicker, practiceTargetRequested]);
 
@@ -698,11 +699,13 @@ function GameAnalyzerView() {
     ? (baseOrientation === 'white' ? 'black' : 'white')
     : baseOrientation;
   // Never claim a drawn (0.00) position when a variation has not been scored.
-  const currentEvalCp = isVariation ? (variationQuality?.eval_after_cp ?? null) : (move?.eval_after_cp ?? null);
+  const origin = (!isVariation || !branchMove) && positions[ply]?.fen === currentFen
+    ? savedPositionScore(positions, analysis?.moves ?? [], ply) : null;
+  const currentEvalCp = isVariation && branchMove ? (variationQuality?.eval_after_cp ?? null) : (origin?.cp ?? null);
   // Saved and source-matched exploratory reports use White-perspective mate
   // signs. Zero is ambiguous after checkmate, so leave that to the signed cp
   // fallback rather than mistakenly showing a Black mate.
-  const currentMate = displayableMate(isVariation ? variationQuality?.mate_after : move?.mate_after, currentEvalCp);
+  const currentMate = displayableMate(isVariation && branchMove ? variationQuality?.mate_after : origin?.mate, currentEvalCp);
   const variationScorePending = isVariation && !!branchMove && !qualityError && !variationQuality;
   const currentScoreLabel = formatReviewMate(currentMate) ?? (currentEvalCp === null ? null : fmtCp(currentEvalCp));
   const evalStatusText = currentScoreLabel ?? (variationScorePending ? t('review.variationAnalyzing') : '—');
@@ -715,30 +718,11 @@ function GameAnalyzerView() {
       ? (variationScorePending ? t('review.variationAnalyzing') : t('review.variationEvalUnavailable'))
       : t('review.evalBarScoreWhite', { score: currentScoreLabel });
 
-  const historySoFar = analysis?.moves.slice(0, ply - 1).map((m) => m.san) ?? [];
-  const coachReq = move && reviewedMoveSide && move.fen_before === positions[ply - 1]?.fen ? () => ({
-    url: '/api/coach/explain',
-    body: {
-      fen: move.fen_before,
-      player: reviewedMoveSide === 'white' ? 'White' : 'Black',
-      played_san: move.san,
-      // The displayed coaching card and the model's FACTS must agree: an
-      // unsupported cached best SAN/PV cannot be smuggled into LLM context
-      // after the visible advice was suppressed by source verification.
-      best_san: currentSavedBest?.san ?? null,
-      classification: move.classification,
-      cp_loss: move.centipawn_loss,
-      // Sending eval before/after lets the server build win-probability and
-      // a natural-language eval state into FACTS — strong grounding so a
-      // small local model stops inventing winning attacks from training data.
-      eval_before_cp: move.eval_before_cp,
-      eval_after_cp: move.eval_after_cp,
-      pv_san: verifiedSavedBestContinuation(move, positions[ply - 1]?.fen),
-      history: historySoFar,
-      // Your own moves get "you" and your history (past mistakes of the same
-      // kind, weakest phase, the opening trainer); the opponent's get neither.
-      user_perspective: !!data.game.user_color && reviewedMoveSide === data.game.user_color,
-    },
+  const coachReq = move && reviewedMoveSide && user?.id != null && data.analysis && Number.isSafeInteger(data.game.analysis_epoch) ? () => ({
+    url: '/api/coach/saved-explain',
+    body: { game_id: gameId, ply: move.ply, owner_id: user.id,
+      source_revision: data.game.source_revision, analysis_generation: data.analysis!.analysis_generation,
+      analysis_epoch: data.game.analysis_epoch },
   }) : null;
 
   // Scores refer to the position before a move. Only the NEXT move's
@@ -1236,7 +1220,7 @@ function GameAnalyzerView() {
                   requestAnimationFrame(() => document.getElementById(`review-tab-${next}`)?.focus());
                 }} className="flex items-center gap-0.5 border-b border-chesscom-100 bg-chesscom-50/40 px-1 dark:border-chesscom-700 dark:bg-chesscom-900/40 sm:gap-1 sm:px-2">
                   <TabBtn id="review-tab-moves" active={tab === 'moves'} onClick={() => setTab('moves')} icon={ListOrdered} label={t('review.moves', { defaultValue: 'Moves' })} />
-                  <TabBtn id="review-tab-report" active={tab === 'report'} onClick={() => setTab('report')} icon={FileText} label={t('review.gameReport', { defaultValue: 'AI report' })} />
+                  <TabBtn id="review-tab-report" active={tab === 'report'} onClick={() => setTab('report')} icon={FileText} label={t('review.gameReport', { defaultValue: 'Game report' })} />
                   <TabBtn id="review-tab-moments" active={tab === 'moments'} onClick={() => setTab('moments')} icon={Sparkles} label={t('review.keyMoments', { defaultValue: 'Key moments' })} />
                   <button onClick={() => setShowDepthControl((s) => !s)} aria-label={t('review.depth', { defaultValue: 'Engine depth settings' })} aria-expanded={showDepthControl} className="btn-ghost ml-auto flex min-h-11 min-w-9 shrink-0 items-center justify-center p-1.5 focus-visible:outline focus-visible:outline-2 focus-visible:outline-gold-500" title={t('review.depth')}>
                     <SettingsIcon className="h-3.5 w-3.5" />
@@ -1281,7 +1265,7 @@ function GameAnalyzerView() {
                         move.best_move_uci, move.best_move_san, move.best_pv], move.ply])}
                       move={move}
                       userColor={data.game.user_color}
-                      coachConfigured={coachConfigured}
+                      coachConfigured={coachConfigured && !!coachReq}
                       coachRequest={coachReq}
                       playFrom={playOn ?? undefined}
                       onShowBestMove={!isVariation && verifiedBestAlternative(move, positions[ply - 1]?.fen)
@@ -1326,6 +1310,7 @@ function GameAnalyzerView() {
                       key={sourceKey ?? `unavailable:${gameId}`}
                       gameId={gameId}
                       initial={reviewProse}
+                      modelConfigured={modelConfigured}
                       sourceReady={!!sourceKey && !data.analysis_stale && !cachedAnalysisInvalid}
                       sourceChanged={sourceNotice}
                       onMomentJump={selectMoment}

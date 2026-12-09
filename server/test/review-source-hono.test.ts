@@ -64,8 +64,8 @@ async function get(id = 1, cookie = ownerCookie) {
   return { status: response.status, body: await response.json() as Record<string, unknown> };
 }
 
-async function generate(id = 1, cookie = ownerCookie) {
-  const response = await route(`/${id}/review`, { method: 'POST', headers: { cookie } });
+async function generate(id = 1, cookie = ownerCookie, mode: 'local'|'model'='local') {
+  const response = await route(`/${id}/review?mode=${mode}`, { method: 'POST', headers: { cookie } });
   const body = await response.text();
   return { status: response.status, body };
 }
@@ -121,6 +121,18 @@ afterAll(() => {
 });
 
 describe('authenticated Review source consistency (actual Hono + SQLite)', () => {
+  it('defaults to local report even with a configured model and records requested mode', async () => {
+    model.enabled=true;
+    let entered=false;
+    model.entered=()=>{entered=true;};
+    const result=await generate();
+    expect(result.body).toContain('event: done');
+    expect(entered).toBe(false);
+    expect((await get()).body.review).toMatchObject({generation_mode:'local'});
+    model.enabled=false;
+    expect((await generate(1,ownerCookie,'model')).status).toBe(409);
+  });
+
   it('caches only authenticated current prose, and retains it after harmless metadata edits', async () => {
     const result = await generate();
     expect(result.status).toBe(200);
@@ -149,7 +161,7 @@ describe('authenticated Review source consistency (actual Hono + SQLite)', () =>
       const refreshed = analysisRow()?.prose_json;
       model.enabled = true;
       const entered = new Promise<void>(resolve => { model.entered = resolve; });
-      const pending = generate();
+      const pending = generate(1,ownerCookie,'model');
       await entered;
       aba();
       const outcome = await pending;
@@ -273,7 +285,7 @@ describe('authenticated Review source consistency (actual Hono + SQLite)', () =>
   it('aborts obsolete model work after PGN changes during an SSE report, with no persisted prose', async () => {
     model.enabled = true;
     const entered = new Promise<void>((resolve) => { model.entered = resolve; });
-    const request = generate();
+    const request = generate(1,ownerCookie,'model');
     await entered;
     // The model hangs indefinitely until the server aborts it. This proves
     // the watchdog, not merely the final compare-and-swap, ends obsolete work.

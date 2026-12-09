@@ -1,10 +1,9 @@
 // Automatic post-game review. When a game finishes, ws/play.ts calls
 // kickAutoReview() right after writing the analysis row; this worker then
-// writes the AI Game Review (prose) for every game that has an analysis but no
+// writes the local Game Review (prose) for every game that has an analysis but no
 // cached review yet — so a finished game gets its full review without a second
 // click. One worker runs at a time and kicks while it is busy coalesce into a
-// single re-sweep, so a flurry of finished games never spawns N concurrent LLM
-// pipelines.
+// single re-sweep. Automatic reports never request a model.
 
 import { db } from './db.js';
 import { llmConfigured } from './coach/llm.js';
@@ -58,8 +57,8 @@ export function kickAutoReview(): void {
 }
 
 async function sweep(): Promise<void> {
-  // No LLM configured means there is nothing to write — leave the review for
-  // whenever the operator wires one up (the manual Review button still works).
+  // Preserve the existing automatic-work admission policy for now; every
+  // installation can request a local report manually without a model.
   if (!llmConfigured()) return;
 
   // Process one unreviewed analysis at a time so we never load hundreds of
@@ -118,6 +117,7 @@ async function sweep(): Promise<void> {
         audience,
         userColor,
         userId: row.user_id,
+        llmEnabled: false,
         signal: controller.signal,
         onProgress: () => {
           if (!stillCurrent()) throw new Error('review_source_changed');

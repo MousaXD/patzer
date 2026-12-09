@@ -11,6 +11,7 @@ import { isCompleteReviewPayload, parseReviewProgress, takeReviewEvents, type Re
 
 export interface GameReviewProse {
   version: number;
+  generation_mode?: 'local' | 'model_requested';
   /** Historic prose was written using the old, inflated accuracy model. */
   accuracy_model_version?: number;
   language: Language;
@@ -35,6 +36,7 @@ export interface GameReviewProse {
 
 interface Props {
   gameId: number;
+  modelConfigured?: boolean;
   /** Existing cached review, if any. */
   initial: GameReviewProse | null;
   /** Whether saved engine evidence has been verified against this PGN. */
@@ -50,7 +52,7 @@ interface Props {
   startFen?: string;
 }
 
-export default function GameReportPanel({ gameId, initial, sourceReady = true, sourceChanged = false, onMomentJump, onGenerated, userColor, startFen }: Props) {
+export default function GameReportPanel({ gameId, initial, modelConfigured = false, sourceReady = true, sourceChanged = false, onMomentJump, onGenerated, userColor, startFen }: Props) {
   const { t } = useTranslation();
   const [review, setReview] = useState<GameReviewProse | null>(initial);
   const [busy, setBusy] = useState(false);
@@ -71,8 +73,8 @@ export default function GameReportPanel({ gameId, initial, sourceReady = true, s
     setError(t('review.generationCancelled', { defaultValue: 'Report generation cancelled. You can try again.' }));
   }
 
-  async function generate() {
-    if (!sourceReady) {
+  async function generate(mode: 'local' | 'model' = 'local') {
+    if (!sourceReady || userColor === null) {
       setError(t('review.reanalysisRequired', { defaultValue: 'The engine analysis no longer matches this game. Reanalyze the game before writing a report.' }));
       return;
     }
@@ -82,7 +84,7 @@ export default function GameReportPanel({ gameId, initial, sourceReady = true, s
     setBusy(true); setError(null); setProgress(null);
     let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
     try {
-      const res = await fetch(`/api/games/${gameId}/review`, {
+      const res = await fetch(`/api/games/${gameId}/review${mode === 'model' ? '?mode=model' : ''}`, {
         method: 'POST',
         credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'patzer' },
@@ -160,14 +162,16 @@ export default function GameReportPanel({ gameId, initial, sourceReady = true, s
   if (!review && !busy) {
     return (
       <div className="flex flex-col gap-3">
-        <p className="text-xs text-chesscom-500">{t('review.gameReportDesc', { defaultValue: 'A written breakdown of the game by the AI coach. Highlights phases, key moments, and a skill estimate.' })}</p>
+        <p className="text-xs text-chesscom-500">{t('review.gameReportDesc', { defaultValue: 'A local report from saved analysis. No model is needed.' })}</p>
         {(sourceChanged || !sourceReady) && <p role="status" className="rounded-lg border border-amber-500/40 p-2 text-sm">{sourceReady
           ? t('review.gameChanged', { defaultValue: 'The game changed. Reanalyze it to generate an updated report.' })
           : t('review.reanalysisRequired', { defaultValue: 'The engine analysis no longer matches this game. Reanalyze the game before writing a report.' })}</p>}
-        <button onClick={generate} disabled={!sourceReady} className="btn-primary w-full text-sm">
+        <button onClick={() => void generate()} disabled={!sourceReady || userColor === null} className="btn-primary w-full text-sm">
           <Sparkles className="h-4 w-4" />
-          {t('review.generateReport', { defaultValue: 'Write AI report' })}
+          {t('review.generateReport', { defaultValue: 'Write local report' })}
         </button>
+        {userColor === null && <p role="status">{t('review.reportUnknownSide', {defaultValue:'A personal report requires an identified player side. You can still review both sides of the game.'})}</p>}
+        {modelConfigured && userColor !== null && <button type="button" disabled={!sourceReady} onClick={() => void generate('model')} className="btn-secondary">{t('review.modelReport',{defaultValue:'Request model-assisted report'})}</button>}
         {error && <div role="alert" className="rounded-lg border border-bad/30 bg-bad/10 px-3 py-2 text-xs text-bad">{error}</div>}
       </div>
     );
@@ -180,7 +184,7 @@ export default function GameReportPanel({ gameId, initial, sourceReady = true, s
       <div className="flex flex-col gap-3">
         <div className="flex items-center gap-2">
           <Loader2 className="h-4 w-4 animate-spin text-gold-500" />
-          <span className="text-sm font-semibold">{t('review.generating', { defaultValue: 'Writing AI report…' })}</span>
+          <span className="text-sm font-semibold">{t('review.generating', { defaultValue: 'Writing report…' })}</span>
         </div>
         <div className="h-2 overflow-hidden rounded-full bg-chesscom-100 dark:bg-chesscom-800">
           <div className="h-full bg-gold-500 transition-all duration-200" style={{ width: `${pct}%` }} />
@@ -197,6 +201,7 @@ export default function GameReportPanel({ gameId, initial, sourceReady = true, s
 
   return (
     <div className="flex flex-col gap-3">
+      <p className="text-xs text-chesscom-500">{review.generation_mode === 'local' ? t('review.localReportSource',{defaultValue:'Local report from saved engine evidence'}) : review.generation_mode === 'model_requested' ? t('review.modelReportSource',{defaultValue:'Model-assisted report requested; some sections may use local fallback.'}) : t('review.legacyReportSource',{defaultValue:'Older report — generation mode not recorded.'})}</p>
       {review.accuracy_model_version !== undefined && review.accuracy_model_version < 10 && (
         <div className="flex flex-col gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-chesscom-800 dark:text-chesscom-200">
           <p>This AI report uses the old accuracy formula, so the percentages in its text may be outdated. Your game analysis is preserved.</p>
@@ -262,14 +267,15 @@ export default function GameReportPanel({ gameId, initial, sourceReady = true, s
         </div>
       )}
       {error && <div role="alert" className="rounded-lg border border-bad/30 bg-bad/10 px-3 py-2 text-xs text-bad">{error}</div>}
-      {busy && <p role="status" className="text-xs text-chesscom-500">Updating the AI report…</p>}
+      {busy && <p role="status" className="text-xs text-chesscom-500">Updating the report…</p>}
       {busy && <button type="button" onClick={cancelGeneration} className="btn-ghost self-start px-2 py-1 text-xs">
         {t('review.cancelGeneration', { defaultValue: 'Cancel generation' })}
       </button>}
-      <button onClick={generate} disabled={busy} className="btn-ghost self-start px-2 py-1 text-xs">
+      <button onClick={() => void generate()} disabled={busy} className="btn-ghost self-start px-2 py-1 text-xs">
         {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
-        {t('review.regenerateReport', { defaultValue: 'Write it again' })}
+        {t('review.regenerateReport', { defaultValue: 'Write local report again' })}
       </button>
+      {modelConfigured && userColor !== null && <button type="button" disabled={busy || !sourceReady} onClick={() => void generate('model')} className="btn-secondary self-start">{t('review.modelReport',{defaultValue:'Request model-assisted report'})}</button>}
     </div>
   );
 }

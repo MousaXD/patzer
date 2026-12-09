@@ -122,6 +122,7 @@ try {
   ({db}=await import('../server/src/db.ts'));
   const {analyzePgnFull}=await import('../server/src/routes/analyze.ts');
   const {SCORING_VERSION}=await import('../server/src/chess/classifier.ts');
+  const {savedExplanation}=await import('../server/src/coach/savedExplanation.ts');
   const {loadAnalysisGameSource,persistAnalysisIfFresh,loadAnalysisSnapshot,admitStoredAnalysis}=await import('../server/src/chess/analysisSource.ts');
   const {createSession,SESSION_COOKIE_NAME}=await import('../server/src/auth/sessions.ts');
   const insights=(await import('../server/src/routes/insightsV2.ts')).default;
@@ -173,7 +174,15 @@ try {
       const item={game:g.name,ply,san,depth,expectedDirection,note,source:url??g.labelSource,
         actual:move.classification,direction,agreement:direction===expectedDirection,
         cp_before:move.eval_before_cp,cp_after:move.eval_after_cp,mate_before:move.mate_before,mate_after:move.mate_after,
-        cp_loss:move.centipawn_loss};
+        cp_loss:move.centipawn_loss,actor:history[ply-1].color,played_uci:move.uci,best_uci:move.best_move_uci,
+        annotation_kind:g.name.startsWith('Anderssen')&&ply===37?'historical_praise_not_exclusive_best':'directional_interpretation'};
+      if(!item.agreement || (g.name.startsWith('Reti')&&ply===16)){
+        const explanation=savedExplanation(move,depth,null,'en');
+        assert(explanation);
+        item.coach=explanation.text;
+        item.root=p.positions[ply-1];item.child=p.positions[ply];
+        if(g.name.startsWith('Reti')&&ply===16&&move.best_move_uci===move.uci)assert(explanation.text.includes('evaluation disagrees'));
+      }
       assessments.push(item);
       console.log(JSON.stringify({annotation_assessment:item}));
     }

@@ -433,8 +433,8 @@ function OwnPuzzle({ puzzle, onNext, onLeaveUnsaved }: { puzzle: Puzzle; onNext:
   }, [played, yourTurn, hint, puzzle, n]);
 
   const { data: coach } = useQuery({
-    queryKey: ['coach-status'],
-    queryFn: () => api.get<{ configured: boolean }>('/api/coach/status'),
+    queryKey: ['coach-status', user?.id],
+    queryFn: () => api.get<{ configured: boolean; deterministic_saved?: boolean }>('/api/coach/status'),
     staleTime: 5 * 60_000,
   });
   const boardFen = shown?.fen ?? pos.fen;
@@ -594,10 +594,11 @@ function OwnPuzzle({ puzzle, onNext, onLeaveUnsaved }: { puzzle: Puzzle; onNext:
               {t('train.mine.coachTitle', { best: puzzle.best_san, played: puzzle.played_san })}
             </div>
             <CoachPanel
-              systemConfigured={coach?.configured ?? false}
-              request={() => coachRequest(puzzle)}
+              systemConfigured={coach?.deterministic_saved === true && !!user?.id && Number.isSafeInteger(puzzle.analysis_epoch)}
+              request={user?.id && Number.isSafeInteger(puzzle.analysis_epoch) ? () => coachRequest(puzzle, user.id) : null}
               autoPlay
-              triggerKey={`${puzzle.game_id}:${puzzle.ply}`}
+              triggerKey={`${user?.id}:${puzzle.game_id}:${puzzle.ply}:${puzzle.analysis_epoch}`}
+              deterministicSaved
               compact
             />
           </div>

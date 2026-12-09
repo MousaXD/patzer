@@ -39,20 +39,7 @@ export function playedMoveArrow(p: GamePuzzle, atStart: boolean): { orig: string
 /** The coach's "why the engine's move beats yours" — the same request Game
  *  Review makes for your own move, so the answer is in your language and
  *  pitched at your audience (Settings), checked against the engine. */
-export function coachRequest(p: GamePuzzle): { url: string; body: Record<string, unknown> } {
-  return {
-    url: '/api/coach/explain',
-    body: {
-      fen: p.fen,
-      player: p.side_to_move === 'white' ? 'White' : 'Black',
-      played_san: p.played_san,
-      best_san: p.best_san,
-      classification: p.classification,
-      cp_loss: p.centipawn_loss,
-      ...(p.eval_before_cp != null ? { eval_before_cp: p.eval_before_cp } : {}),
-      ...(p.eval_after_cp != null ? { eval_after_cp: p.eval_after_cp } : {}),
-      pv_san: p.best_pv,
-      user_perspective: true,
-    },
-  };
+export function coachRequest(p: GamePuzzle, ownerId: number): { url: string; body: Record<string, unknown> } {
+  return {url: '/api/coach/saved-explain',body:{game_id:p.game_id,ply:p.ply,owner_id:ownerId,
+    source_revision:p.source_revision,analysis_generation:p.analysis_generation,analysis_epoch:p.analysis_epoch}};
 }

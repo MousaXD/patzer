@@ -117,6 +117,7 @@ export default function MoveExplanation({ move, userColor, coachConfigured, coac
             <div className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-chesscom-500 dark:text-chesscom-300">{t('review.why.coachSays')}</div>
             <CoachPanel
               systemConfigured={coachConfigured}
+              deterministicSaved
               request={coachRequest}
               autoPlay
               triggerKey={move.ply}

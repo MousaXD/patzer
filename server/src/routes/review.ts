@@ -2,6 +2,7 @@ import { Hono } from 'hono';
 import { streamSSE } from 'hono/streaming';
 import { db } from '../db.js';
 import { requireAuth } from '../auth/middleware.js';
+import { sessionBelongsTo } from '../auth/sessions.js';
 import { llmConfigured } from '../coach/llm.js';
 import { buildGameReview, isMarkedReviewScoringStale, reviewCacheKey, type GameReview } from '../coach/review.js';
 import { isReviewSourceUnchanged, saveReviewIfFresh, type ReviewCacheSource } from '../coach/reviewCache.js';
@@ -106,6 +107,11 @@ router.post('/:id/review', async (c) => {
   const userColor = game.user_color;
   const language = user.profile.language;
   const audience = user.profile.audience;
+  const mode=c.req.query('mode')??'local';
+  if(mode!=='local'&&mode!=='model')return c.json({error:'invalid_input'},400);
+  if(mode==='model'&&!llmConfigured())return c.json({error:'model_unavailable'},409);
+  const cookie=c.get('authenticatedCookie');
+  const authorized=()=>!!cookie&&sessionBelongsTo(cookie,user.id);
 
   return streamSSE(c, async (stream) => {
     const controller = new AbortController();
@@ -116,7 +122,7 @@ router.post('/:id/review', async (c) => {
     const assertStillCurrent = () => {
       if (controller.signal.aborted) return false;
       try {
-        if (isReviewSourceUnchanged(db, id, row, game, language, audience)) return true;
+        if (authorized()&&isReviewSourceUnchanged(db, id, row, game, language, audience)) return true;
       } catch { /* DB became unavailable: never continue on unverified evidence */ }
       obsolete = true;
       controller.abort('review_source_changed');
@@ -127,9 +133,10 @@ router.post('/:id/review', async (c) => {
     const watch = setInterval(() => { assertStillCurrent(); }, 750);
     watch.unref();
     try {
+      if(!assertStillCurrent())throw new Error('review_source_changed');
       const review = await buildGameReview({
         pgn: game.pgn, analysis, language, audience, userColor, userId: user.id,
-        llmEnabled: llmConfigured(),
+        llmEnabled: mode==='model',
         signal: controller.signal,
         onProgress: async (ev) => {
           if (!assertStillCurrent()) throw new Error('review_source_changed');
@@ -140,7 +147,7 @@ router.post('/:id/review', async (c) => {
       if (!assertStillCurrent()) throw new Error('review_source_changed');
       // A re-analysis, score migration, game update or newer report may have
       // arrived while the model was generating. Never overwrite its cache.
-      if (!saveReviewIfFresh(db, id, row, game, review, language, audience, true)) {
+      if (!db.transaction(()=>authorized()&&saveReviewIfFresh(db, id, row, game, review, language, audience, true)).immediate()) {
         throw new Error('review_source_changed');
       }
       clearInterval(watch);

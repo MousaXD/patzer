@@ -38,7 +38,7 @@ describe('Game Review report stream lifecycle', () => {
     const done = 'event: done\r\ndata: ' + JSON.stringify({ review }) + '\r\n\r\n';
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(reply(done.slice(0, 22), done.slice(22))));
     render(<GameReportPanel gameId={1} initial={null} onGenerated={onGenerated} />);
-    fireEvent.click(screen.getByText('Write AI report'));
+    fireEvent.click(screen.getByText('Write local report'));
     await waitFor(() => expect(screen.getByText('A completed chess report')).toBeTruthy());
     expect(onGenerated).toHaveBeenCalledWith(review);
   });
@@ -55,9 +55,9 @@ describe('Game Review report stream lifecycle', () => {
     }));
 
     render(<GameReportPanel gameId={11} initial={null} onGenerated={onGenerated} />);
-    fireEvent.click(screen.getByText('Write AI report'));
+    fireEvent.click(screen.getByText('Write local report'));
     await waitFor(() => expect(screen.getByText('A completed chess report')).toBeTruthy());
-    await waitFor(() => expect((screen.getByText('Write it again') as HTMLButtonElement).disabled).toBe(false));
+    await waitFor(() => expect((screen.getByText('Write local report again') as HTMLButtonElement).disabled).toBe(false));
     expect(read).toHaveBeenCalledTimes(1);
     expect(cancel).toHaveBeenCalledTimes(1);
     expect(onGenerated).toHaveBeenCalledOnce();
@@ -68,15 +68,15 @@ describe('Game Review report stream lifecycle', () => {
       'event: progress\ndata: {"done":1,"total":2}\n\n',
     )));
     render(<GameReportPanel gameId={2} initial={null} />);
-    fireEvent.click(screen.getByText('Write AI report'));
+    fireEvent.click(screen.getByText('Write local report'));
     await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('Could not generate'));
-    expect(screen.getByText('Write AI report')).toBeTruthy();
+    expect(screen.getByText('Write local report')).toBeTruthy();
   });
 
   it('shows a regeneration failure while keeping the previously completed report', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(reply('event: error\ndata: busy\n\n')));
     render(<GameReportPanel gameId={3} initial={review} />);
-    fireEvent.click(screen.getByText('Write it again'));
+    fireEvent.click(screen.getByText('Write local report again'));
     await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('Could not generate'));
     expect(screen.getByRole('alert').textContent).not.toContain('busy');
     expect(screen.getByText('A completed chess report')).toBeTruthy();
@@ -89,11 +89,11 @@ describe('Game Review report stream lifecycle', () => {
     }));
     vi.stubGlobal('fetch', fetcher);
     render(<GameReportPanel gameId={4} initial={null} onGenerated={onGenerated} />);
-    fireEvent.click(screen.getByText('Write AI report'));
+    fireEvent.click(screen.getByText('Write local report'));
     await waitFor(() => expect(screen.getByText('Cancel generation')).toBeTruthy());
     fireEvent.click(screen.getByText('Cancel generation'));
     await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('cancelled'));
-    expect(screen.getByText('Write AI report')).toBeTruthy();
+    expect(screen.getByText('Write local report')).toBeTruthy();
     expect((fetcher.mock.calls[0]?.[1] as RequestInit).signal?.aborted).toBe(true);
     expect(onGenerated).not.toHaveBeenCalled();
   });
@@ -103,10 +103,10 @@ describe('Game Review report stream lifecycle', () => {
       init.signal?.addEventListener('abort', () => reject(new DOMException('cancelled', 'AbortError')));
     })));
     render(<GameReportPanel gameId={5} initial={review} />);
-    fireEvent.click(screen.getByText('Write it again'));
+    fireEvent.click(screen.getByText('Write local report again'));
     fireEvent.click(screen.getByText('Cancel generation'));
     expect(screen.getByText('A completed chess report')).toBeTruthy();
     expect(screen.getByRole('alert').textContent).toContain('cancelled');
-    expect((screen.getByText('Write it again') as HTMLButtonElement).disabled).toBe(false);
+    expect((screen.getByText('Write local report again') as HTMLButtonElement).disabled).toBe(false);
   });
 });

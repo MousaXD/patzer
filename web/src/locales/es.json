@@ -315,6 +315,14 @@
     }
   },
   "review": {
+    "gameReportDesc": "Un informe local del análisis guardado. No necesita un modelo.",
+    "generateReport": "Escribir informe local",
+    "generating": "Escribiendo informe…",
+    "modelReport": "Solicitar informe asistido por modelo",
+    "localReportSource": "Informe local de la evidencia guardada del motor",
+    "modelReportSource": "Informe asistido por modelo solicitado; algunas secciones pueden ser locales.",
+    "legacyReportSource": "Informe anterior — modo de generación no registrado.",
+    "reportUnknownSide": "Un informe personal requiere conocer el color del jugador. Puedes revisar ambos bandos.",
     "title": "Análisis de partida",
     "pgnImportHeading": "Importar archivo PGN",
     "importMoreGames": "Importar más partidas",
@@ -409,7 +417,7 @@
     "evalBarMateWhite": "Mate en {{count}} a favor de las blancas",
     "evalBarMateBlack": "Mate en {{count}} a favor de las negras",
     "evalBarScoreWhite": "Evaluación {{score}} desde la perspectiva de las blancas",
-    "gameReport": "Informe de IA",
+    "gameReport": "Informe de partida",
     "keyMoments": "Momentos clave",
     "jumpToMoveDetails": "Detalles de la jugada",
     "jumpToGameActions": "Acciones de la partida",
@@ -612,7 +620,7 @@
       "miss": "Una oportunidad perdida: la posición estaba ganada ({{before}}% de ganar) y esta jugada dejó escapar la victoria ({{after}}%). Había una jugada mucho más fuerte.",
       "playFromHere": "Jugar desde aquí contra Patzer"
     },
-    "regenerateReport": "Escribirlo de nuevo",
+    "regenerateReport": "Volver a escribir informe local",
     "fromPosition": "desde una posición"
   },
   "classification": {
@@ -629,6 +637,7 @@
     "miss": "Oportunidad perdida"
   },
   "coach": {
+    "savedEvidence": "Evidencia guardada del motor",
     "title": "Entrenador",
     "askExplain": "¿Por qué esta jugada fue {{cls}}?",
     "askHint": "Dame una pista",

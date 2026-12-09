@@ -568,13 +568,18 @@
     "opening": "Eröffnung",
     "middlegame": "Mittelspiel",
     "endgame": "Endspiel",
-    "gameReportDesc": "Eine schriftliche Auswertung der Partie durch den KI-Coach — mit Partiephasen, Schlüsselmomenten und einer Einschätzung der Spielstärke.",
-    "generateReport": "KI-Bericht schreiben",
+    "gameReportDesc": "Ein lokaler Bericht aus gespeicherter Analyse. Kein Modell erforderlich.",
+    "modelReport": "Modellgestützten Bericht anfordern",
+    "localReportSource": "Lokaler Bericht aus gespeicherten Engine-Daten",
+    "modelReportSource": "Modellgestützter Bericht angefordert; manche Abschnitte können lokal erstellt sein.",
+    "legacyReportSource": "Älterer Bericht — Erstellungsmodus nicht gespeichert.",
+    "reportUnknownSide": "Ein persönlicher Bericht erfordert eine bekannte Spielerseite. Beide Seiten können weiterhin analysiert werden.",
+    "generateReport": "Lokalen Bericht schreiben",
     "gameChanged": "Die Partie hat sich geändert. Analysiere sie erneut, um einen aktuellen Bericht zu erstellen.",
     "reanalysisRequired": "Die Engine-Analyse passt nicht mehr zu dieser Partie. Bitte erneut analysieren.",
     "generationCancelled": "Berichterstellung abgebrochen. Du kannst es erneut versuchen.",
     "generationFailed": "Der KI-Bericht konnte nicht erstellt werden. Bitte erneut versuchen.",
-    "generating": "KI-Bericht wird geschrieben…",
+    "generating": "Bericht wird geschrieben…",
     "runEngine": "Engine-Analyse starten",
     "storedAnalysisUnreadable": "Die gespeicherte Engine-Analyse konnte nicht gelesen werden. Du kannst die Partie weiterhin nachspielen. Starte die Analyse erneut, um den Bericht wiederherzustellen.",
     "analysisError": {
@@ -584,7 +589,7 @@
       "unavailable": "Die Engine-Analyse konnte nicht abgeschlossen werden. Versuche es erneut, wenn Stockfish verfügbar ist."
     },
     "legacyEvidence": "Diese gespeicherte Analyse muss aktualisiert werden. Starte die Engine-Analyse, wenn du bereit bist. Dabei werden die gespeicherte Analyse und der KI-Bericht ersetzt.",
-    "gameReport": "KI-Bericht",
+    "gameReport": "Partiebericht",
     "keyMoments": "Schlüsselmomente",
     "coachIdleHint": "Wähle einen Zug aus, um zu hören, was der Coach dazu sagt.",
     "source": {
@@ -658,7 +663,7 @@
       "miss": "Verpasst: Die Stellung war gewonnen ({{before}} % Gewinnchance), und dieser Zug ließ den Sieg entgleiten ({{after}} %). Es gab einen viel stärkeren Zug.",
       "playFromHere": "Ab hier gegen Patzer spielen"
     },
-    "regenerateReport": "Neu schreiben",
+    "regenerateReport": "Lokalen Bericht erneut schreiben",
     "fromPosition": "ab Stellung"
   },
   "classification": {
@@ -675,6 +680,7 @@
     "miss": "Verpasst"
   },
   "coach": {
+    "savedEvidence": "Gespeicherte Engine-Daten",
     "title": "Coach",
     "askExplain": "Warum war dieser Zug „{{cls}}“?",
     "askHint": "Gib mir einen Tipp",

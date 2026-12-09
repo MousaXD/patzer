@@ -31,4 +31,9 @@ describe('Game Review evaluation timeline', () => {
   it('uses each move’s actual ply even with sparse sample numbering', () => {
     expect(evalPlyAtRatio([{ ply: 6, cp: 0 }, { ply: 9, cp: 100 }], 1)).toBe(9);
   });
+  it('retains geometry and selection when a measured initial sample exists',()=>{
+    const withStart=[{ply:0,cp:-90},...evals];
+    expect(buildEvalGraphPoints(withStart).map(p=>p.x)).toEqual([0,25,50,75,100]);
+    expect([0,.25,.5,.75,1].map(r=>evalPlyAtRatio(withStart,r))).toEqual([0,1,2,3,4]);
+  });
 });

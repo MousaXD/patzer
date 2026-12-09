@@ -70,7 +70,7 @@ function detail(fullmove: number, revision: number, generation: number, cp: numb
   ];
   return {
     game: { id, user_id: owner, pgn: chess.pgn(), white: 'White ' + owner, black: 'Black ' + owner,
-      result: '*', user_color: 'white', source_revision: revision, notes: 'original notes', notes_revision: 0 as number | undefined },
+      result: '*', user_color: 'white', source_revision: revision, analysis_epoch:generation, notes: 'original notes', notes_revision: 0 as number | undefined },
     analysis: { source_revision: revision, analysis_generation: generation, source_hash: 'a'.repeat(64),
       scoring_version: 10, depth: 16, accuracy_white: cp, accuracy_black: 90, estimated_elo_white: null,
       estimated_elo_black: null, performance_white: null, performance_black: null,
@@ -128,7 +128,7 @@ describe('render-bound saved review evidence', () => {
     const client = mount(a);
     expect((await screen.findByTestId('score')).textContent).toBe('83');
     expect(screen.getByTestId('report').textContent).toBe('83');
-    expect(screen.getByTestId('coach').textContent).toContain('e4');
+    expect(JSON.parse(screen.getByTestId('coach').textContent!)).toEqual({url:'/api/coach/saved-explain',body:{game_id:id,ply:1,owner_id:1,source_revision:0,analysis_generation:1,analysis_epoch:1}});
     fireEvent.click(screen.getByRole('button', { name: 'Notes' }));
     const notes = screen.getByPlaceholderText('Your private notes on this game…');
     fireEvent.change(notes, { target: { value: 'my unsaved draft' } });
@@ -143,7 +143,7 @@ describe('render-bound saved review evidence', () => {
     act(() => { client.setQueryData(['game', id, 1], b); });
     await waitFor(() => expect(screen.getByTestId('score').textContent).toBe('91'));
     expect(screen.getByTestId('report').textContent).toBe('91');
-    expect(screen.getByTestId('coach').textContent).toContain('0 12');
+    expect(JSON.parse(screen.getByTestId('coach').textContent!).body).toMatchObject({source_revision:1,analysis_generation:2,analysis_epoch:2});
     harness.commits.length = 0;
     act(() => { client.setQueryData(['game', id, 1], detail(12, 1, 3, 97)); });
     await waitFor(() => expect(screen.getByTestId('score').textContent).toBe('97'));

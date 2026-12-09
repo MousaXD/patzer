@@ -38,9 +38,10 @@ interface Props {
   debounceMs?: number;
   /** Compact rendering for tight spaces. */
   compact?: boolean;
+  deterministicSaved?: boolean;
 }
 
-export default function CoachPanel({ systemConfigured, request, autoPlay, triggerKey, debounceMs = 600, compact }: Props) {
+export default function CoachPanel({ systemConfigured, request, autoPlay, triggerKey, debounceMs = 600, compact, deterministicSaved = false }: Props) {
   const { t } = useTranslation();
   const { user } = useAuth();
   const [text, setText] = useState('');
@@ -71,7 +72,7 @@ export default function CoachPanel({ systemConfigured, request, autoPlay, trigge
   const timerRef = useRef<number | null>(null);
 
   async function ask() {
-    if (!request) return;
+    if (!request || !systemConfigured) return;
     cancelSpeak(); setSpeaking(false);
     abortRef.current?.abort();
     const ac = new AbortController(); abortRef.current = ac;
@@ -157,12 +158,12 @@ export default function CoachPanel({ systemConfigured, request, autoPlay, trigge
 
   // Always-on mode: re-fetch (debounced) when triggerKey changes
   useEffect(() => {
-    if (!autoPlay || !request || muted) return;
+    if (!systemConfigured || !autoPlay || !request || muted) return;
     if (timerRef.current) clearTimeout(timerRef.current);
     timerRef.current = window.setTimeout(() => { void ask(); }, debounceMs);
     return () => { if (timerRef.current) clearTimeout(timerRef.current); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [triggerKey, autoPlay, muted]);
+  }, [triggerKey, autoPlay, muted, systemConfigured]);
 
   useEffect(() => () => { abortRef.current?.abort(); cancelSpeak(); }, []);
 
@@ -179,7 +180,7 @@ export default function CoachPanel({ systemConfigured, request, autoPlay, trigge
       <div className="mb-2 flex items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-2 font-semibold">
           <Sparkles className="h-4 w-4 shrink-0 text-accent-500" />
-          <span className="truncate">{t('coach.title')}</span>
+          <span className="truncate">{deterministicSaved ? t('coach.savedEvidence', {defaultValue:'Saved engine evidence'}) : t('coach.title')}</span>
         </div>
         <div className="flex shrink-0 items-center gap-1">
           {!autoPlay && request && (

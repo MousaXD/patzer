@@ -42,6 +42,7 @@ import { systemPrompt, sanToNatural, pvToNaturalSan, verdictPhrase, boardPiecesN
 import { explainCoaching } from './coaching.js';
 import { contradiction } from './coaching.js';
 import { momentEvidence, screenCoachProse, screenUnanchoredProse } from './claims.js';
+import { savedExplanation } from './savedExplanation.js';
 import { Chess } from 'chess.js';
 import { moveActor } from '../chess/moveActor.js';
 import { cpToWinPct } from '../chess/classifier.js';
@@ -338,6 +339,7 @@ export interface KeyMomentProse extends KeyMomentSummary {
 
 export interface GameReview {
   version: number;
+  generation_mode?: 'local'|'model_requested';
   language: Language;
   audience: Audience;
   opening: { eco: string; name: string; prose: string } | null;
@@ -605,7 +607,12 @@ async function callKeyMoment(
   const evidence = momentEvidence(moment.fen_before, moment.san, moment.best_san, moment.best_pv);
   const byUser = evidence.actor === userColor;
   const safe = () => ({ ...moment, title: text.keyMoment, prose: fallbackMoment(moment, byUser, language, audience), by_user: byUser });
-  if (args.llmEnabled === false || evidence.status !== 'verified' || evidence.actor !== moment.side) return safe();
+  if (args.llmEnabled === false) {
+    const move=moves.find(m=>m.ply===moment.ply&&m.fen_before===moment.fen_before&&m.san===moment.san);
+    const local=move&&evidence.actor===moment.side?savedExplanation(move,args.analysis.depth,userColor,language):null;
+    return local?{...moment,title:text.keyMoment,prose:local.text,by_user:byUser}:safe();
+  }
+  if (evidence.status !== 'verified' || evidence.actor !== moment.side) return safe();
   try {
     const facts = await keyMomentFacts(moment, moves, userColor, language, audience, args.userId);
     const sys = systemPrompt(audience, language) + text.jsonHard;
@@ -821,6 +828,7 @@ export async function buildGameReview(args: BuildReviewArgs): Promise<GameReview
 
   return {
     version: REVIEW_PROSE_VERSION,
+    generation_mode: args.llmEnabled===false?'local':'model_requested',
     language: args.language,
     audience: args.audience,
     opening: args.analysis.opening_name && args.analysis.opening_eco

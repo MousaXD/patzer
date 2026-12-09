@@ -2,7 +2,7 @@ import { Chess } from 'chess.js';
 import { describe, expect, it } from 'vitest';
 import type { AnalyzedMove } from '../../types';
 import { parseReviewGamePositions } from './reviewGamePositions';
-import { buildSavedReviewTimeline } from './reviewTimeline';
+import { buildSavedReviewTimeline, savedPositionScore } from './reviewTimeline';
 
 function replay(sans: string[], fen?: string) {
   const chess = new Chess(fen);
@@ -17,6 +17,14 @@ function scored(positions: ReturnType<typeof replay>, ply: number, uci: string, 
 }
 
 describe('saved game timeline with partial engine coverage', () => {
+  it('uses the exact first-before score for the initial position including Black-first setups', () => {
+    const positions=replay(['e5','e4'],'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR b KQkq - 0 12');
+    const move={...scored(positions,1,'e7e5',-20),eval_before_cp:-83,mate_before:null};
+    expect(savedPositionScore(positions,[move],0)).toEqual({ply:0,cp:-83,mate:null});
+    expect(buildSavedReviewTimeline(positions,[move]).evals[0]).toEqual({ply:0,cp:-83,mate:null});
+    expect(savedPositionScore(positions,[{...move,fen_after:positions[0]!.fen}],0)).toBeNull();
+    expect(savedPositionScore(positions,[{...move,eval_before_cp:null}],0)?.cp).toBeNull();
+  });
   it('keeps the complete PGN navigable when only its opening was scored', () => {
     const positions = replay(['e4', 'e5', 'Nf3', 'Nc6', 'Bb5', 'a6']);
     const timeline = buildSavedReviewTimeline(positions, [
