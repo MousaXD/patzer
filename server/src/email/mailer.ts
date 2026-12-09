@@ -89,7 +89,7 @@ export async function sendMail(opts: {
     // Never let a mail failure throw into a request handler — signup/reset must
     // still complete (or fail gracefully) regardless of the relay's mood.
     const msg = err instanceof Error ? err.message : String(err);
-    console.error(`[mail] send_failed to=${opts.to} subject="${opts.subject}" err=${msg}`);
+    console.error('[mail] send_failed');
     return { ok: false, error: msg };
   }
 }

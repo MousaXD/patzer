@@ -104,6 +104,83 @@ describe('masterStats', () => {
     expect(await masterStats(E4,fetcher)).toMatchObject({ok:true,cached:true});
     expect(fetcher).toHaveBeenCalledTimes(1);
   });
+  it('keeps per-provider concurrent flights independent for the same position',async()=>{
+    const original=process.env.LICHESS_EXPLORER_URL;
+    let release!:()=>void;
+    const gate=new Promise<void>(r=>{release=r;});
+    const fetcher=vi.fn<FetchLike>(async()=>{await gate;return {ok:true,status:200,json:async()=>LICHESS_BODY};});
+    try{
+      process.env.LICHESS_EXPLORER_URL='http://first.invalid';
+      const first=masterStats(E4,fetcher);
+      process.env.LICHESS_EXPLORER_URL='http://second.invalid';
+      const second=masterStats(E4,fetcher);
+      expect(fetcher).toHaveBeenCalledTimes(2);
+      expect(fetcher.mock.calls.map(c=>new URL(c[0]).host)).toEqual(['first.invalid','second.invalid']);
+      release();
+      expect((await Promise.all([first,second])).every(r=>r.ok)).toBe(true);
+      expect(await masterStats(E4,fetcher)).toMatchObject({ok:true,cached:true});
+      process.env.LICHESS_EXPLORER_URL='http://first.invalid';
+      expect(await masterStats(E4,fetcher)).toMatchObject({ok:true,cached:true});
+      expect(fetcher).toHaveBeenCalledTimes(2);
+    }finally{
+      release();
+      if(original===undefined)delete process.env.LICHESS_EXPLORER_URL;
+      else process.env.LICHESS_EXPLORER_URL=original;
+    }
+  });
+  it('isolates subscriber abort from same-key remaining subscribers and preserves a successful cache',async()=>{
+    const departing=new AbortController();
+    let release!:()=>void;
+    const gate=new Promise<void>(r=>{release=r;});
+    const fetcher=vi.fn<FetchLike>(async()=>{await gate;return {ok:true,status:200,json:async()=>LICHESS_BODY};});
+    const first=masterStats(E4,fetcher,departing.signal);
+    const others=Array.from({length:9},()=>masterStats(E4,fetcher));
+    departing.abort();
+    expect(await first).toEqual({ok:false,reason:'unavailable',cached:false});
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    release();
+    expect((await Promise.all(others)).every(r=>r.ok)).toBe(true);
+    expect(await masterStats(E4,fetcher)).toMatchObject({ok:true,cached:true});
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+  it('does not negative-cache the fully abandoned flight when it eventually rejects',async()=>{
+    const departed=new AbortController();
+    let reject!: (error:Error)=>void;
+    const gate=new Promise<never>((_,fail)=>{reject=fail;});
+    const fetcher=vi.fn<FetchLike>(async()=>gate);
+    const first=masterStats(E4,fetcher,departed.signal);
+    departed.abort();
+    expect(await first).toMatchObject({ok:false,cached:false});
+    reject(Error('late disconnected upstream'));
+    // Let the abandoned flight settle before testing the new cache miss.
+    await new Promise(r=>setTimeout(r,0));
+    const restored=vi.fn<FetchLike>(async()=>({ok:true,status:200,json:async()=>LICHESS_BODY}));
+    expect(await masterStats(E4,restored)).toMatchObject({ok:true,cached:false});
+    expect(restored).toHaveBeenCalledTimes(1);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+  it('coalesces ten failed requests and expires the shared negative result at sixty seconds',async()=>{
+    vi.useFakeTimers({toFake:['Date']});
+    vi.setSystemTime(new Date('2026-12-09T00:00:00.000Z'));
+    let release!:()=>void;
+    const gate=new Promise<void>(r=>{release=r;});
+    const fetcher=vi.fn<FetchLike>(async()=>{
+      await gate;
+      return {ok:false,status:503,json:async()=>null};
+    });
+    try{
+      const pending=Array.from({length:10},()=>masterStats(E4,fetcher));
+      expect(fetcher).toHaveBeenCalledTimes(1);
+      release();
+      expect((await Promise.all(pending)).every(r=>!r.ok&&!r.cached)).toBe(true);
+      vi.setSystemTime(new Date('2026-12-09T00:00:59.999Z'));
+      expect(await masterStats(E4,fetcher)).toEqual({ok:false,reason:'unavailable',cached:true});
+      expect(fetcher).toHaveBeenCalledTimes(1);
+      vi.setSystemTime(new Date('2026-12-09T00:01:00.000Z'));
+      expect(await masterStats(E4,fetcher)).toEqual({ok:false,reason:'unavailable',cached:false});
+      expect(fetcher).toHaveBeenCalledTimes(2);
+    }finally{release();vi.useRealTimers();}
+  });
   it('cancels only the departing waiter and preserves another caller',async()=>{
     const a=new AbortController();
     let resolve!:()=>void,upstream!:AbortSignal;

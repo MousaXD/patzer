@@ -30,7 +30,7 @@ import {
   SESSION_COOKIE_NAME,
   SESSION_MAX_AGE_SECONDS,
 } from '../auth/sessions.js';
-import { beginOidcLogin, finishOidcLogin, resolveOidcUser, oidcLogoutUrl, OidcError, logSafe } from '../auth/oidc.js';
+import { beginOidcLogin, finishOidcLogin, resolveOidcUser, oidcLogoutUrl, OidcError } from '../auth/oidc.js';
 import type { Profile, Role } from '../types.js';
 
 const router = new Hono();
@@ -133,7 +133,7 @@ router.post('/login', async (c) => {
   const ip = clientIp(c);
   const limit = rateLimit(ip, username);
   if (!limit.allowed) {
-    console.warn(`[auth] rate_limited ip=${ip} user=${username}`);
+    console.warn(`[auth] rate_limited`);
     c.header('Retry-After', String(limit.retryAfter));
     return c.json({ error: 'rate_limited', retry_after: limit.retryAfter }, 429);
   }
@@ -145,12 +145,12 @@ router.post('/login', async (c) => {
     | undefined;
 
   if (!row) {
-    console.warn(`[auth] login_failed ip=${ip} user=${username} reason=unknown_user`);
+    console.warn(`[auth] login_failed reason=invalid_credentials`);
     return c.json({ error: 'invalid_credentials' }, 401);
   }
   const ok = await verifyPassword(password, row.password_hash);
   if (!ok) {
-    console.warn(`[auth] login_failed ip=${ip} user=${username} reason=bad_password`);
+    console.warn(`[auth] login_failed reason=invalid_credentials`);
     return c.json({ error: 'invalid_credentials' }, 401);
   }
 
@@ -175,7 +175,7 @@ router.post('/login', async (c) => {
   }).immediate();
   if ('error' in outcome) return c.json({ error: outcome.error }, outcome.status);
   setCookie(c, SESSION_COOKIE_NAME, outcome.cookie, sessionCookieOpts());
-  console.log(`[auth] login_ok ip=${ip} user=${username} role=${outcome.user.role}`);
+  console.log(`[auth] login_ok user_id=${outcome.user.id} role=${outcome.user.role}`);
   return c.json({ user: outcome.user });
 });
 
@@ -202,7 +202,7 @@ router.get('/oidc/start', async (c) => {
     return c.redirect(await beginOidcLogin(c));
   } catch (err) {
     const code = err instanceof OidcError ? err.code : 'failed';
-    console.error(`[auth] sso_start_failed reason=${code}: ${logSafe((err as Error).message)}`);
+    console.error(`[auth] sso_start_failed reason=${code}`);
     return c.redirect(`/login?sso_error=${code}`);
   }
 });
@@ -217,7 +217,7 @@ router.get('/oidc/callback', async (c) => {
   if (userCount() === 0 && !config.oidc.only) return c.redirect('/');
   const ip = clientIp(c);
   if (ssoRateLimited(ip)) {
-    console.warn(`[auth] sso_rate_limited ip=${logSafe(ip)}`);
+    console.warn(`[auth] sso_rate_limited`);
     return c.redirect('/login?sso_error=rate_limited');
   }
 
@@ -226,7 +226,7 @@ router.get('/oidc/callback', async (c) => {
     login = await finishOidcLogin(c);
   } catch (err) {
     const code = err instanceof OidcError ? err.code : 'failed';
-    console.warn(`[auth] sso_failed ip=${logSafe(ip)} reason=${code}: ${logSafe((err as Error).message)}`);
+    console.warn(`[auth] sso_failed reason=${code}`);
     return c.redirect(`/login?sso_error=${code}`);
   }
 
@@ -241,7 +241,7 @@ router.get('/oidc/callback', async (c) => {
     ssoOnly: config.oidc.only,
   });
   if ('error' in result) {
-    console.warn(`[auth] sso_rejected ip=${logSafe(ip)} sub=${logSafe(identity.subject)} user=${logSafe(identity.username ?? '-')} reason=${result.error}`);
+    console.warn(`[auth] sso_rejected reason=${result.error}`);
     return c.redirect(`/login?sso_error=${result.error}`);
   }
 
@@ -250,7 +250,7 @@ router.get('/oidc/callback', async (c) => {
   if (existing) destroySession(existing);
   setCookie(c, SESSION_COOKIE_NAME, createSession(result.userId, { oidcIdToken: login.idToken }), sessionCookieOpts());
   const notes = [result.roleChanged && 'role_changed', result.emailAdded && 'email_added'].filter(Boolean).join(' ');
-  console.log(`[auth] sso_login_ok ip=${logSafe(ip)} user_id=${result.userId} sub=${logSafe(identity.subject)} account=${result.outcome} role=${result.role}${notes ? ` ${notes}` : ''}`);
+  console.log(`[auth] sso_login_ok user_id=${result.userId} account=${result.outcome} role=${result.role}${notes ? ` ${notes}` : ''}`);
   return c.redirect('/');
 });
 
@@ -400,14 +400,14 @@ router.post('/register', async (c) => {
   if (requireVerification) {
     // Don't hand out a session until they prove the email; the front-end shows
     // a "check your inbox" screen.
-    console.log(`[auth] register_pending_verification user=${username}`);
+    console.log(`[auth] register_pending_verification user_id=${userId}`);
     return c.json({ ok: true, verification_required: true });
   }
 
   // Otherwise log them straight in, same as a normal login.
   const cookie = createSession(userId);
   setCookie(c, SESSION_COOKIE_NAME, cookie, sessionCookieOpts());
-  console.log(`[auth] register_ok ip=${ip} user=${username} email=${email ? 'yes' : 'no'} invite=${invite ? invite.id : 'none'}`);
+  console.log(`[auth] register_ok user_id=${userId}`);
   const profile = db.prepare('SELECT * FROM profiles WHERE user_id = ?').get(userId) as Profile;
   return c.json({ user: { id: userId, username, role: 'user' as Role, profile }, verification_required: false });
 });

@@ -192,7 +192,7 @@ export async function finishOidcLogin(c: Context): Promise<{ identity: OidcIdent
   try {
     info = { ...info, ...(await client.fetchUserInfo(cfg, tokens.access_token, claims.sub)) };
   } catch (err) {
-    console.warn(`[oidc] userinfo failed, using ID token claims only: ${logSafe((err as Error).message)}`);
+    console.warn('[oidc] userinfo failed, using ID token claims only');
   }
 
   return {
@@ -401,7 +401,7 @@ export async function oidcLogoutUrl(c: Context, idToken: string): Promise<string
       post_logout_redirect_uri: `${publicBaseUrl(c)}/login`,
     }).href;
   } catch (err) {
-    console.warn(`[oidc] could not build the logout URL: ${logSafe((err as Error).message)}`);
+    console.warn('[oidc] could not build the logout URL');
     return null;
   }
 }

@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import { serve } from '@hono/node-server';
-import { logger } from 'hono/logger';
+import { requestAudit, requestError } from './requestAudit.js';
 import { cors } from 'hono/cors';
 import { config } from './config.js';
 import './db.js';
@@ -41,7 +41,8 @@ import { attachLobbyWebSocket } from './ws/lobby.js';
 import { prepareSsoOnlyFirstRun, warnIfNoPublicBaseUrl } from './auth/oidc.js';
 
 const app = new Hono();
-app.use('*', logger());
+app.onError(requestError);
+app.use('*', requestAudit());
 app.use('*', grantRouteBoundary);
 app.use('*', legacyMcpBoundary);
 

@@ -72,14 +72,17 @@ function FromYourGames({ onPuzzles }: { onPuzzles: () => void }) {
   for(const key of targetKeys){const value=params.get(key);if(value!==null)target.set(key,value);}
   const targetScope=target.toString();
   const targeted=targetScope.length>0;
-  const clearTarget=()=>{const next=new URLSearchParams(params);for(const key of targetKeys)next.delete(key);setParams(next);};
   const [run, setRun] = useState(0);
+  // Keep an offered puzzle and its pending first-attempt receipt together.
+  // A stats update after midnight must not replace the active assignment.
+  const [today,setToday]=useState(localDay);
+  const nextRun=()=>{setToday(localDay());setRun(r=>r+1);};
+  const clearTarget=()=>{const next=new URLSearchParams(params);for(const key of targetKeys)next.delete(key);setToday(localDay());setParams(next);};
   // Only suppress attempts the player explicitly chose to leave unsaved.
   // This is an account-scoped, in-memory queue filter, NOT saved progress.
   const [skipState, setSkipState] = useState<{ userId: number | null; keys: string[] }>({ userId: null, keys: [] });
   const skipped = skipState.userId === user?.id ? skipState.keys : [];
   const skipParam = skipped.join(',');
-  const today = localDay();
 
   function leaveUnsaved(puzzle: Puzzle) {
     const key = `${puzzle.game_id}:${puzzle.ply}`;
@@ -87,7 +90,7 @@ function FromYourGames({ onPuzzles }: { onPuzzles: () => void }) {
       const keys = prev.userId === user?.id ? prev.keys : [];
       return { userId: user?.id ?? null, keys: [...new Set([...keys, key])].slice(-200) };
     });
-    if(targeted)clearTarget();else setRun((r) => r + 1);
+    if(targeted)clearTarget();else nextRun();
   }
 
   const { data, isLoading, isError, refetch } = useQuery({
@@ -196,7 +199,7 @@ function FromYourGames({ onPuzzles }: { onPuzzles: () => void }) {
             : t('train.allClearDesc', { defaultValue: 'Play more games and analyze them to unlock new puzzles. Every blunder you fix here is a pattern you stop repeating in real games.' })}</p>
           <div className="mt-2 flex flex-wrap justify-center gap-2">
             {skipped.length > 0 && (
-              <button type="button" onClick={() => { setSkipState({ userId: user?.id ?? null, keys: [] }); setRun((r) => r + 1); }} className="btn-primary text-sm">
+              <button type="button" onClick={() => { setSkipState({ userId: user?.id ?? null, keys: [] }); nextRun(); }} className="btn-primary text-sm">
                 <RotateCcw className="h-4 w-4" aria-hidden="true" />
                 {t('train.mine.retrySkipped', { defaultValue: 'Retry skipped puzzles' })}
               </button>
@@ -225,8 +228,8 @@ function FromYourGames({ onPuzzles }: { onPuzzles: () => void }) {
     <div className="mx-auto w-full min-w-0 max-w-5xl">
       {header}
       {targeted&&<div className="mb-3 flex flex-wrap items-center justify-between gap-2 card p-3"><p role="status">{t('train.reviewTarget',{defaultValue:'Specific position selected from Review'})}</p><button type="button" onClick={clearTarget} className="btn-secondary text-sm">{t('train.clearTarget',{defaultValue:'Return to personal practice queue'})}</button></div>}
-      <OwnPuzzle key={`${user.id}:${puzzle.game_id}:${puzzle.ply}:${puzzle.source_revision}:${puzzle.analysis_generation}:${puzzle.analysis_epoch}:${run}`} puzzle={puzzle}
-        onNext={() => targeted?clearTarget():setRun((r) => r + 1)} onLeaveUnsaved={() => leaveUnsaved(puzzle)} />
+      <OwnPuzzle key={`${user.id}:${puzzle.game_id}:${puzzle.ply}:${puzzle.source_revision}:${puzzle.analysis_generation}:${puzzle.analysis_epoch}:${today}:${run}`} puzzle={puzzle} assignmentDay={today}
+        onNext={() => targeted?clearTarget():nextRun()} onLeaveUnsaved={() => leaveUnsaved(puzzle)} />
     </div>
   );
 }
@@ -253,7 +256,7 @@ function isObsoletePuzzleError(error: unknown): boolean {
   return status === 404 || status === 409;
 }
 
-function OwnPuzzle({ puzzle, onNext, onLeaveUnsaved }: { puzzle: Puzzle; onNext: () => void; onLeaveUnsaved: () => void }) {
+function OwnPuzzle({ puzzle, assignmentDay, onNext, onLeaveUnsaved }: { puzzle: Puzzle; assignmentDay:string;onNext: () => void; onLeaveUnsaved: () => void }) {
   const { t } = useTranslation();
   const { user } = useAuth();
   const qc = useQueryClient();
@@ -339,7 +342,7 @@ function OwnPuzzle({ puzzle, onNext, onLeaveUnsaved }: { puzzle: Puzzle; onNext:
     const body: AttemptPayload = {
       game_id: puzzle.game_id, ply: puzzle.ply,
       source_revision: puzzle.source_revision, analysis_generation: puzzle.analysis_generation, analysis_epoch: puzzle.analysis_epoch,evidence_digest:puzzle.evidence_digest,
-      solved, attempted_uci: attempted, today: alternative?.today??localDay(),study_day:puzzle.study_day,study_offer:puzzle.study_offer,owner_id:user.id,operation_id:alternative?.operation_id??operationId(),played_line,alternative_receipt:alternative?.alternative_receipt,first_failure,
+      solved, attempted_uci: attempted, today: alternative?.today??assignmentDay,study_day:puzzle.study_day,study_offer:puzzle.study_offer,owner_id:user.id,operation_id:alternative?.operation_id??operationId(),played_line,alternative_receipt:alternative?.alternative_receipt,first_failure,
     };
     attemptRef.current = body;
     persist(body);
@@ -415,7 +418,7 @@ function OwnPuzzle({ puzzle, onNext, onLeaveUnsaved }: { puzzle: Puzzle; onNext:
       return;
     }
     const tried = { san: m.san, fen: chess.fen(), lastMove: [m.from, m.to] as [string, string] };
-    if(!checkRef.current||checkRef.current.step!==n||checkRef.current.uci!==uci)checkRef.current={step:n,uci,operation_id:operationId(),today:localDay()};
+    if(!checkRef.current||checkRef.current.step!==n||checkRef.current.uci!==uci)checkRef.current={step:n,uci,operation_id:operationId(),today:assignmentDay};
     const checkOperation=checkRef.current.operation_id;
     const checkDay=checkRef.current.today;
     setTrying(tried);

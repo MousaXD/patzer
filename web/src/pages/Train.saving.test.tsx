@@ -1,11 +1,11 @@
 // @vitest-environment happy-dom
 import { StrictMode } from 'react';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { createMemoryRouter, Link, RouterProvider } from 'react-router-dom';
 
-const mocks = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn() }));
+const mocks = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn(), day:"2026-12-08" }));
 vi.mock('../api', () => ({ api: { get: mocks.get, post: mocks.post } }));
 vi.mock('../state/auth', () => ({ useAuth: Object.assign(() => ({ user: { id: 17, profile: { board_theme: 'green' } } }),{getState:()=>({user:{id:17}})}) }));
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string, options?: { defaultValue?: string }) => options?.defaultValue ?? key }) }));
@@ -21,7 +21,9 @@ vi.mock('../components/ChessBoard', () => ({ default: ({ onMove, fen, movable }:
   </>
 ) }));
 
+vi.mock('../lib/openingTrainer',async importOriginal=>({...await importOriginal<typeof import('../lib/openingTrainer')>(),localDay:()=>mocks.day}));
 import Train from './Train';
+let lastClient:QueryClient;
 
 const puzzle = {
   game_id: 101, ply: 1, source_revision: 0, analysis_generation: 1, analysis_epoch:1,
@@ -36,6 +38,7 @@ const puzzle = {
 
 function mount(path = '/train') {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  lastClient=qc;
   const router = createMemoryRouter([
     { path: '/train', element: <><Link to="/">Global Home</Link><Train /></> },
     { path: '/', element: <div>Home reached</div> },
@@ -45,6 +48,7 @@ function mount(path = '/train') {
 }
 
 beforeEach(() => {
+  mocks.day='2026-12-08';
   mocks.get.mockImplementation((url: string) => {
     if (url.startsWith('/api/train/next')) return Promise.resolve({ puzzle, due: 0 });
     if (url.startsWith('/api/train/stats')) return Promise.resolve({ total: 1, solved: 0, failed: 0, accuracy: 0, due: 0 });
@@ -56,6 +60,27 @@ beforeEach(() => {
 afterEach(() => { cleanup(); vi.resetAllMocks(); });
 
 describe('personal puzzle attempt persistence', () => {
+  it('keeps the offered day and exact pending receipt through midnight and advances day only on explicit next',async()=>{
+    let acknowledge!:(r:unknown)=>void;
+    mocks.post.mockImplementationOnce(()=>new Promise(resolve=>{acknowledge=resolve;}));
+    mount();
+    const solve=await screen.findByRole('button',{name:'Play e4'});
+    await waitFor(()=>expect(lastClient.getQueryData(['train-stats',17,'2026-12-08'])).toBeTruthy());
+    mocks.day='2026-12-09';
+    fireEvent.click(solve);
+    await screen.findByText('Saving your practice result…');
+    const body=mocks.post.mock.calls[0]![1];
+    expect(body.today).toBe('2026-12-08');
+    // A stats refetch triggers a parent render while the save is pending.
+    act(()=>{lastClient.setQueryData(['train-stats',17,'2026-12-08'],{total:2,solved:0,failed:0,accuracy:0,due:0});});
+    await screen.findByText('Saving your practice result…');
+    expect(mocks.get.mock.calls.filter(([url])=>url.startsWith('/api/train/next')).every(([url])=>url.includes('today=2026-12-08'))).toBe(true);
+    acknowledge({operation_id:body.operation_id,counted:true,done:true,due_on:null,verification:'canonical_line'});
+    await screen.findByText('train.mine.learned');
+    fireEvent.click(screen.getByRole('button',{name:/Next puzzle/}));
+    await waitFor(()=>expect(mocks.get.mock.calls.some(([url])=>url.startsWith('/api/train/next?today=2026-12-09'))).toBe(true));
+    expect(mocks.post).toHaveBeenCalledTimes(1);
+  });
   it('shows a stale selected position rather than silently substituting a queue puzzle',async()=>{
     mocks.get.mockImplementation((url:string)=>{
       if(url.startsWith('/api/train/next'))return Promise.resolve(url.includes('game_id=101')?{puzzle:null,due:0,target_status:'stale'}:{puzzle,due:0});
