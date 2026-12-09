@@ -274,3 +274,58 @@ Material unresolved PZ-024 discrepancy: Reti–Tartakower 8...Nxe4 has White-rel
 Supplemental actual Chromium keyboard/ARIA diagnostic, test-only revision f07ee3890e36299c2fc1007e442e497d7b19c49b: [{"name": "username-password-keyboard-order", "value": true}, {"name": "invalid-credentials-alert", "value": "assertive"}, {"name": "skip-link-focus-target", "value": "patzer-main"}, {"name": "/train-tab-contract", "value": {"tabs": [{"name": "From your games", "selected": "true", "controls": null, "tabindex": 0}, {"name": "PuzzlesBeta", "selected": "false", "controls": null, "tabindex": 0}], "arrowMoves": false, "panels": 0, "gap": true}}, {"name": "/openings-tab-contract", "value": {"tabs": [{"name": "Repertoire", "selected": "true", "controls": null, "tabindex": 0}, {"name": "TrainerBeta", "selected": "false", "controls": null, "tabindex": 0}], "arrowMoves": false, "panels": 0, "gap": true}}]. Observed gaps not silently passed or certified; no assistive technology, promotion focus, contrast, mobile-device or comprehensive WCAG acceptance.
 
 Raw local evidence: /tmp/patzer-phase1m.NSvqtR; application.sha, gates.tsv, reproduction.txt, all logs, browser screenshots, historical assessments and prior failure artifacts. Pinned engine SHA256 4c22bce76bb3b08b20d761e5c268b802df2d52bdbbd98494d558e880bd6beceb. No controlled cross-revision speedup or production SLA inference. Prior 1k evidence retained; 10k deferred. Original eight independent audit files and all 63 original backlog rows byte-for-byte unchanged. 17 IMPLEMENTED / 13 IN PROGRESS / 33 OPEN / 0 independently VERIFIED. Phase 1 certification withheld.
+
+## Phase 1n recovered baseline — exact application 7f5c90ba3574cb9f3cb956cee65e89b932131f32
+
+Prior Phase 1m documentation `0eae8c6c0427c5cb471144551a2bc2c87442ab85`, application `6b3793936f36be7a2a5ddbcf81b871d75c36d44b`, supplemental accessibility revision `f07ee3890e36299c2fc1007e442e497d7b19c49b`; raw evidence /tmp/patzer-phase1m.NSvqtR. Incomplete Phase 1n `c2ff4458d3ff77b3cf8ca9d4fb18c3e0a93d57d5` had 1765/1767 full tests, stopped before build/remaining gates. Recovery exact candidate passes 1771/1771 tests in 179 files (211.96s), typecheck, build and all 20 serial gates. Evidence /tmp/patzer-phase1n-recovery.GhMbON, application.sha, gates.tsv, reproduction.txt, raw logs and screenshots. Pinned Stockfish SHA256 4c22bce76bb3b08b20d761e5c268b802df2d52bdbbd98494d558e880bd6beceb; Node 22.23.2. Build retains large bundle warning. Host observed 13 GiB RAM, ~6–7 GiB swap in use, disk 97% used / 15 GiB available. No installed Node20 or relevant local Docker image identified; no heavy download/build, isolated old-volume restore or cloud gate attempted. Prior 1k retained, 10k not run.
+
+Synthetic nonneutral exact aggregate oracle: 30 games / 1200 plies and 300 games / 12000 plies, each 9/9 oracle and owner isolation plus corruption control. Materialization 676 ms and 3720 ms respectively. Measured requests in milliseconds, three observations per scenario; not p95, sustained SLA or controlled cross-revision comparison. RSS below is application diagnostic peak, not engine memory enforcement.
+
+| Games / plies | Scenario | Insights ms | Library ms | Turn delay ms (Insights / Library) | Peak RSS KiB | Bytes (Insights / Library) |
+|---|---|---|---|---|---|---|
+| 30 / 1200 | signed_restart | 47/11/10 | 12/7/9 | 47/11/10 / 14/7/11 | 122140 | 6197 / 14565 |
+| 30 / 1200 | legacy_restart | 906/9/9 | 12/6/6 | 906/9/9 / 13/6/6 | 123888 | 6197 / 14565 |
+| 30 / 1200 | rotated_restart | 9/8/7 | 855/6/8 | 9/8/7 / 855/6/8 | 125208 | 6197 / 14565 |
+| 30 / 1200 | signed_library_first_restart | 13/11/10 | 46/9/8 | 15/16/10 / 46/9/8 | 116516 | 6197 / 14565 |
+| 30 / 1200 | legacy_library_first_restart | 9/8/9 | 746/7/6 | 12/8/10 / 746/7/6 | 130656 | 6197 / 14565 |
+| 30 / 1200 | backfilled_restart | 50/14/13 | 11/7/12 | 50/14/13 / 22/7/13 | 119368 | 6197 / 14565 |
+| 30 / 1200 | tampered_summary_restart | 9/8/6 | 96/9/8 | 9/8/6 / 96/9/8 | 123200 | 6197 / 14565 |
+| 30 / 1200 | aba_restart | 12/9/11 | 126/14/10 | 13/9/11 / 126/15/10 | 122824 | 6197 / 14565 |
+| 30 / 1200 | corrupt_evidence_restart | 10/6/7 | 96/11/7 | 11/6/8 / 97/12/7 | 125692 | 6138 / 14577 |
+| 300 / 12000 | signed_restart | 111/42/41 | 10/7/6 | 111/42/42 / 10/7/7 | 128880 | 17295 / 19531 |
+| 300 / 12000 | legacy_restart | 4087/43/47 | 11/7/5 | 4087/43/47 / 11/8/5 | 151328 | 17295 / 19531 |
+| 300 / 12000 | rotated_restart | 2940/30/31 | 657/6/5 | 2940/30/31 / 657/6/5 | 153900 | 17295 / 19531 |
+| 300 / 12000 | signed_library_first_restart | 68/39/33 | 37/6/6 | 68/39/33 / 37/7/6 | 132208 | 17295 / 19531 |
+| 300 / 12000 | legacy_library_first_restart | 3398/48/47 | 729/7/6 | 3398/48/47 / 729/7/6 | 155820 | 17295 / 19531 |
+| 300 / 12000 | backfilled_restart | 95/38/34 | 7/5/6 | 95/38/34 / 7/5/6 | 130280 | 17295 / 19531 |
+| 300 / 12000 | tampered_summary_restart | 72/40/43 | 89/6/5 | 73/41/43 / 89/6/5 | 132004 | 17295 / 19531 |
+| 300 / 12000 | aba_restart | 75/39/38 | 87/7/7 | 75/39/39 / 87/8/7 | 134768 | 17295 / 19531 |
+| 300 / 12000 | corrupt_evidence_restart | 66/34/40 | 62/7/5 | 66/34/40 / 62/7/5 | 136072 | 17295 / 19544 |
+
+Actual attached native child RSS samples: 313784 KiB for two threads / configured 64 MiB hash; 250980 KiB for one thread / 32 MiB hash. Configured hash is not total RSS; no enforced RSS or headroom cap. Actual native weighted-cap and play reserve pass, actual attached PID disappearance observed. Synthetic orphan/PID reuse/unknown-attachment cases are distinct; no arbitrary pre-attach crash recovery proof.
+
+Public historical engine diagnostic: four games / 205 played plies / eight owner-perspective rows per depth, depth 8 and 12. Exact trajectory, raw history/provenance, classifier and aggregate actor checks passed. Published annotations predate this implementation, but selected and mapped by implementer, not independent blinded expert adjudication. Depth 8 agreement 10/15, depth 12 12/15; all disagreements retained. Full source URLs, actual before/after cp and mate and root/child evidence in history8.log and history12.log. Raw UCI holdout separately passed 60 comparisons across 10 cases, depths 8/12 and 30000 requested nodes, 3 history/FEN rank-one differences. No threshold calibration or comprehensive classifier quality certificate.
+
+| Game | Ply / move | Published direction | Depth 8 label / cp loss | Depth 12 label / cp loss |
+|---|---|---|---|---|
+| Morphy consultation game, Paris 1858 | 15 Nc3 | positive | inaccuracy / 89 | good / 28 |
+| Morphy consultation game, Paris 1858 | 19 Nxb5 | positive | best / 0 | best / 0 |
+| Morphy consultation game, Paris 1858 | 31 Qb8+ | positive | excellent / 0 | great / 0 |
+| Reti–Tartakower, Vienna 1910 | 10 e5 | negative | best / 15 | good / 43 |
+| Reti–Tartakower, Vienna 1910 | 15 O-O-O | positive | excellent / 0 | best / 53 |
+| Reti–Tartakower, Vienna 1910 | 16 Nxe4 | negative | blunder / 1000 | blunder / 1000 |
+| Capablanca–Tartakower, New York 1924 | 67 Bxf5 | positive | best / 0 | best / 0 |
+| Capablanca–Tartakower, New York 1924 | 69 Kg3 | positive | best / 0 | best / 0 |
+| Rotlewi–Rubinstein, Lodz 1907 | 19 Qd2 | negative | good / 46 | good / 31 |
+| Rotlewi–Rubinstein, Lodz 1907 | 21 Bd3 | negative | inaccuracy / 100 | inaccuracy / 85 |
+| Rotlewi–Rubinstein, Lodz 1907 | 30 Ne5 | positive | inaccuracy / 60 | excellent / 0 |
+| Rotlewi–Rubinstein, Lodz 1907 | 33 f4 | negative | inaccuracy / 85 | inaccuracy / 60 |
+| Rotlewi–Rubinstein, Lodz 1907 | 40 Ng4 | positive | brilliant / 0 | best / 0 |
+| Rotlewi–Rubinstein, Lodz 1907 | 44 Rxc3 | positive | miss / 221 | best / 28 |
+| Rotlewi–Rubinstein, Lodz 1907 | 46 Rd2 | positive | great / 0 | inaccuracy / 139 |
+
+Réti–Tartakower 8...Nxe4: Black-to-move root -16 cp at d8 / -55 cp at d12, both root best f6e4; child White mate in 3, White-relative 9970 cp; normalized loss 1000. v10 best contradicted child evidence; v11 blunder at both depths. Legal-move witness Qd8+ Kxd8 Bg5+; Ke8 Rd8# or Kc7 Bd8#, not appended to recorded resignation score. Remaining annotation disagreements retained; no independent global quality claim.
+
+Actual Chromium accessibility: keyboard order/login invalid assertive alert/skip link, Training and Openings reciprocal tab/panel IDs, roving tab stops, Arrow/Home/End/Tab, route query, focus restoration on unmount; populated repertoire with controlled fixture separate expand/select keyboard and focus checks. Not comprehensive assistive technology, mobile or WCAG proof.
+
+Original eight independent audits and 63 acceptance rows unchanged; 17 IMPLEMENTED / 13 IN PROGRESS / 33 OPEN / 0 independently VERIFIED. Phase 1 certification withheld.
