@@ -1769,7 +1769,7 @@
   "explorer": {
     "title": "Master games",
     "show": "Show master stats",
-    "unavailable": "Lichess master database unreachable right now.",
+    "unavailable": "Master-game statistics are temporarily unavailable.",
     "noGames": "No master games from this position.",
     "games_one": "{{count}} master game",
     "games_other": "{{count}} master games",

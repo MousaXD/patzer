@@ -1229,7 +1229,7 @@
   "explorer": {
     "title": "Partidas de maestros",
     "show": "Mostrar estadísticas",
-    "unavailable": "La base de datos de maestros de Lichess no está disponible ahora mismo.",
+    "unavailable": "Las estadísticas de partidas de maestros no están disponibles temporalmente.",
     "noGames": "No hay partidas de maestros desde esta posición.",
     "games_one": "{{count}} partida de maestros",
     "games_other": "{{count}} partidas de maestros",

@@ -1769,7 +1769,7 @@
   "explorer": {
     "title": "Meisterpartien",
     "show": "Meister-Statistik zeigen",
-    "unavailable": "Die Lichess-Meisterdatenbank ist gerade nicht erreichbar.",
+    "unavailable": "Meisterpartie-Statistiken sind vorübergehend nicht verfügbar.",
     "noGames": "Keine Meisterpartien aus dieser Stellung.",
     "games_one": "{{count}} Meisterpartie",
     "games_other": "{{count}} Meisterpartien",
