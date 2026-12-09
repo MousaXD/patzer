@@ -81,6 +81,7 @@ try {
     for (const [table, column] of [
       ['games', 'source_revision'], ['analyses', 'source_hash'],
       ['analyses', 'source_revision'], ['analyses', 'analysis_generation'],
+      ['games', 'analysis_epoch'], ['profiles', 'mcp_import_link_revision'],
     ]) {
       const columns = db.prepare(`PRAGMA table_info(${table})`).all();
       assert(columns.some((x) => x.name === column), `Missing schema column ${table}.${column}`);
@@ -88,6 +89,10 @@ try {
     const trigger = db.prepare(`SELECT name FROM sqlite_master WHERE type='trigger'
       AND name='trg_games_source_revision'`).get();
     assert(trigger, 'Source-revision trigger did not survive the legacy table rebuild');
+    for (const name of ['trg_analysis_epoch_insert', 'trg_analysis_epoch_update', 'trg_analysis_epoch_delete', 'trg_profiles_mcp_import_delete', 'trg_profiles_mcp_import_link_revision'])
+      assert(db.prepare("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name=?").get(name), `Missing trigger ${name}`);
+    for (const name of ['analysis_personal_summaries', 'mcp_import_grants'])
+      assert(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name), `Missing table ${name}`);
     for (const [table, records] of Object.entries(beforeRows)) {
       // Existing fields in every table must survive additive startup migration.
       // Session activity is intentionally initialized by older startup migrations.
@@ -144,7 +149,15 @@ try {
     assert.equal(after.v10, before.v10 + before.old, 'Unexpected scoring-version row changes');
     postApply = snapshot(copy);
     for (const [table, records] of Object.entries(preApply)) {
-      if (table !== 'analyses') assert(isDeepStrictEqual(postApply[table], records), `Backfill changed ${table}`);
+      if (table === 'games') {
+        // Each v9 evidence mutation must advance its monotonic write epoch;
+        // all other game fields and all non-migrated games stay byte-exact.
+        const migrated = new Map(preApply.analyses.filter(a => a.scoring_version === 9).map(a => [a.game_id, a]));
+        const expected = records.map(game => migrated.has(game.id)
+          ? { ...game, analysis_epoch: Math.max(game.analysis_epoch + 1, migrated.get(game.id).analysis_generation) }
+          : game);
+        assert.deepEqual(postApply[table], expected, 'Unexpected game mutation or analysis epoch during backfill');
+      } else if (table !== 'analyses') assert(isDeepStrictEqual(postApply[table], records), `Backfill changed ${table}`);
     }
     for (let i = 0; i < preApply.analyses.length; i++) {
       const old = preApply.analyses[i], current = postApply.analyses[i];

@@ -14,6 +14,9 @@
 // dayOf), so the queue turns over at the user's midnight, not at UTC's.
 
 import { Chess } from 'chess.js';
+import { createHash } from 'node:crypto';
+import { studyCalendar,studyOffer } from './studyCalendar.js';
+import { RECALL_INTERVALS } from './gamePuzzles.js';
 import { db } from '../db.js';
 import { fenToEpd, lookupOpeningByEpd } from './openings.js';
 import type { Color } from '../types.js';
@@ -320,7 +323,12 @@ export function repertoireBranches(
 // ---- Missed moves and the daily review queue -----------------------------
 
 interface MissRow {
+  incarnation:string|null;
+  position:string;
+  last_study_day:string|null;
+  recall_stage:number|null;
   id: number;
+  revision: number;
   line_name: string;
   user_color: Color;
   moves: string;
@@ -332,7 +340,10 @@ interface MissRow {
 }
 
 export interface ReviewItem {
+  study_day?:string;
+  study_offer?:string;
   id: number;
+  revision: number;
   line_name: string;
   /** The built-in line this move belongs to, so the page can show its name
    *  in the user's language; null for repertoire lines. */
@@ -364,6 +375,8 @@ export function recordMiss(
   userId: number,
   input: { moves: string[]; color: Color; lineName?: string | null },
   today = dayOf(),
+  operationId?:string,
+  calendarRevision?:number,
 ): 'ok' | 'invalid' | 'full' {
   const replayed = replayLine(input.moves);
   if (!replayed || replayed.length === 0 || replayed.length > MAX_LINE_PLIES) return 'invalid';
@@ -385,13 +398,17 @@ export function recordMiss(
     INSERT INTO opening_misses (user_id, line_name, user_color, moves, position, expected_san, expected_uci, due_on)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(user_id, position, expected_uci) DO UPDATE SET
+      revision = opening_misses.revision + 1,
       misses = opening_misses.misses + 1,
       streak = 0,
-      due_on = excluded.due_on,
+      recall_stage=CASE WHEN opening_misses.recall_stage IS NULL THEN NULL ELSE 0 END,
+      due_on = CASE WHEN opening_misses.last_study_day>=excluded.due_on THEN date(opening_misses.last_study_day,'+1 day') ELSE excluded.due_on END,
       line_name = excluded.line_name,
       moves = excluded.moves,
       user_color = excluded.user_color
   `).run(userId, name, input.color, prefix.join(' '), position, expected.san, expected.uci, today);
+  const row=db.prepare('SELECT id,revision,incarnation FROM opening_misses WHERE user_id=? AND position=? AND expected_uci=?').get(userId,position,expected.uci) as {id:number;revision:number;incarnation:string};
+  db.prepare("INSERT INTO opening_practice_events(user_id,card_id,card_revision,incarnation,position,expected_uci,study_day,verdict,operation_id,study_calendar_revision) VALUES(?,?,?,?,?,?,?,'miss',?,?)").run(userId,row.id,row.revision,row.incarnation,position,expected.uci,today,operationId??null,calendarRevision??null);
   return 'ok';
 }
 
@@ -417,8 +434,11 @@ function toItem(r: MissRow): ReviewItem | null {
   if (!replayed) return null;
   const chess = new Chess();
   for (const m of replayed) chess.move(m.san);
+  const expected=sanOf(chess.fen(),r.expected_uci);
+  if(expected!==r.expected_san||fenToEpd(chess.fen())!==r.position||chess.turn()!==(r.user_color==='white'?'w':'b'))return null;
   return {
     id: r.id,
+    revision: r.revision,
     line_name: r.line_name,
     line_id: TRAINER_LINES.find((l) => l.name === r.line_name)?.id ?? null,
     color: r.user_color,
@@ -430,15 +450,19 @@ function toItem(r: MissRow): ReviewItem | null {
 }
 
 /** Today's queue, oldest first. */
-export function dueReviews(userId: number, today = dayOf(), limit = 50): ReviewItem[] {
+export function dueReviews(userId: number, today = dayOf(), limit = 50,calendar=studyCalendar(userId)): ReviewItem[] {
   const rows = db.prepare(`
-    SELECT id, line_name, user_color, moves, expected_san, expected_uci, misses, streak, due_on
+    SELECT id, revision, incarnation,position,last_study_day,recall_stage,line_name, user_color, moves, expected_san, expected_uci, misses, streak, due_on
     FROM opening_misses
     WHERE user_id = ? AND due_on IS NOT NULL AND due_on <= ?
     ORDER BY due_on, id
     LIMIT ?
   `).all(userId, today, limit) as MissRow[];
-  return rows.map(toItem).filter((x): x is ReviewItem => x !== null);
+  return rows.flatMap(row=>{
+    const item=toItem(row);
+    if(!item)return [];
+    return [{...item,...(calendar?{study_day:today,study_offer:studyOffer(userId,today,openingDigest(row),calendar.revision)}:{})}];
+  });
 }
 
 export interface ReviewAnswer {
@@ -447,11 +471,13 @@ export interface ReviewAnswer {
   expected_uci: string;
   streak: number;
   learned: boolean;
+  due_on?:string|null;
+  assisted?:boolean;
 }
 
-function reviewRow(userId: number, id: number, today: string): (MissRow & { is_due: number; fen: string }) | null {
+export function reviewRow(userId: number, id: number, today: string): (MissRow & { is_due: number; fen: string }) | null {
   const row = db.prepare(`
-    SELECT id, line_name, user_color, moves, expected_san, expected_uci, misses, streak, due_on,
+    SELECT id, revision, incarnation,position,last_study_day,recall_stage,line_name, user_color, moves, expected_san, expected_uci, misses, streak, due_on,
            (due_on IS NOT NULL AND due_on <= ?) AS is_due
     FROM opening_misses WHERE id = ? AND user_id = ?
   `).get(today, id, userId) as (MissRow & { is_due: number }) | undefined;
@@ -460,7 +486,7 @@ function reviewRow(userId: number, id: number, today: string): (MissRow & { is_d
 }
 
 /** The SAN of board move `uci` in `fen`, or null when it's illegal. */
-function sanOf(fen: string, uci: string): string | null {
+export function sanOf(fen: string, uci: string): string | null {
   try {
     return new Chess(fen).move({ from: uci.slice(0, 2), to: uci.slice(2, 4), promotion: uci.slice(4, 5) || undefined }).san;
   } catch {
@@ -480,24 +506,53 @@ export function checkReview(userId: number, id: number, uci: string): boolean | 
  *  null means "show me the move" — that counts as not knowing it. Returns null
  *  when the move isn't the user's. An item that isn't due (answered twice, or
  *  from a stale page) is checked but not rescheduled. */
-export function answerReview(userId: number, id: number, uci: string | null, today = dayOf()): ReviewAnswer | null {
+export function openingDigest(row:MissRow):string{
+  return createHash('sha256').update(JSON.stringify([row.id,row.revision,row.incarnation,row.position,row.user_color,row.moves,row.expected_uci,row.expected_san])).digest('hex');
+}
+function firstOpeningMiss(userId:number,row:MissRow,today:string):boolean{
+  // A same-position drill can revise a card without changing the actual
+  // question. Neither a refreshed offer nor another session makes its
+  // already observed first wrong answer independent recall again.
+  return !!db.prepare("SELECT 1 FROM opening_practice_events WHERE user_id=? AND card_id=? AND incarnation IS ? AND study_day=? AND position=? AND expected_uci=? AND verdict='first_miss' LIMIT 1").get(userId,row.id,row.incarnation,today,row.position,row.expected_uci);
+}
+export function recordFirstOpeningMiss(userId:number,row:MissRow,uci:string,today:string,operationId?:string,calendarRevision?:number){
+  if(firstOpeningMiss(userId,row,today))return;
+  db.prepare("INSERT INTO opening_practice_events(user_id,card_id,card_revision,incarnation,position,expected_uci,attempted_uci,study_day,verdict,operation_id,study_calendar_revision) VALUES(?,?,?,?,?,?,?,?,'first_miss',?,?)").run(userId,row.id,row.revision,row.incarnation,row.position,row.expected_uci,uci,today,operationId??null,calendarRevision??null);
+}
+export function answerReview(userId: number, id: number, uci: string | null, today = dayOf(),operationId?:string,calendarRevision?:number,reportedRetry=false): ReviewAnswer | null {
   const row = reviewRow(userId, id, today);
   if (!row) return null;
   const correct = !!uci && sanOf(row.fen, uci) === row.expected_san;
 
-  if (!row.is_due) {
+  if (!row.is_due || (row.last_study_day!==null&&row.last_study_day>=today)) {
     return { correct, expected_san: row.expected_san, expected_uci: row.expected_uci, streak: row.streak, learned: row.due_on === null };
   }
 
-  const streak = correct ? row.streak + 1 : 0;
-  const learned = correct && streak >= LEARNED_AFTER;
+  const assisted=reportedRetry||firstOpeningMiss(userId,row,today);
+  const enabled=studyCalendar(userId)?.recall_enabled??false;
+  const independent=correct&&!assisted;
+  const streak = correct&&(!enabled||independent) ? row.streak + 1 : 0;
+  const stage=enabled?(independent?Math.min(5,(row.recall_stage??0)+1):0):null;
+  const learned = !enabled&&correct && streak >= LEARNED_AFTER;
+  const due=learned?null:new Date(Date.parse(today+'T00:00:00Z')+(stage?RECALL_INTERVALS[stage-1]!:1)*86400000).toISOString().slice(0,10);
   db.prepare(`
     UPDATE opening_misses SET
+      revision = revision + 1,
       streak = ?,
       misses = misses + ?,
-      due_on = CASE WHEN ? THEN NULL ELSE date(?, '+1 day') END,
+      due_on = ?, recall_stage=?,last_study_day=?,
       last_reviewed_at = datetime('now')
-    WHERE id = ?
-  `).run(streak, correct ? 0 : 1, learned ? 1 : 0, today, row.id);
-  return { correct, expected_san: row.expected_san, expected_uci: row.expected_uci, streak, learned };
+    WHERE id = ? AND user_id = ?
+  `).run(streak, correct ? 0 : 1,due,stage,today,row.id,userId);
+  db.prepare('INSERT INTO opening_practice_events(user_id,card_id,card_revision,incarnation,position,expected_uci,attempted_uci,study_day,verdict,operation_id,counted,due_on,recall_stage,study_calendar_revision) VALUES(?,?,?,?,?,?,?,?,?,?,1,?,?,?)').run(userId,row.id,row.revision,row.incarnation,row.position,row.expected_uci,uci,today,uci===null?'reveal':correct?(assisted?'assisted_recall':'independent_recall'):'miss',operationId??null,due,stage,calendarRevision??null);
+  return { correct, expected_san: row.expected_san, expected_uci: row.expected_uci, streak, learned,assisted,...(enabled?{due_on:due}:{}) };
+}
+
+export function openingPracticeSummary(owner:number){
+  const events=db.prepare(`SELECT COUNT(*) AS observations,COALESCE(SUM(counted),0) AS counted,
+    COALESCE(SUM(CASE WHEN counted=1 AND verdict='independent_recall' THEN 1 ELSE 0 END),0) AS first_answer_correct,
+    COALESCE(SUM(CASE WHEN counted=1 AND verdict='assisted_recall' THEN 1 ELSE 0 END),0) AS corrected_after_retry
+    FROM opening_practice_events WHERE user_id=?`).get(owner);
+  const scheduled=db.prepare('SELECT COUNT(*) AS n FROM opening_misses WHERE user_id=? AND recall_stage IS NOT NULL AND due_on IS NOT NULL').get(owner) as {n:number};
+  return {scheduled:scheduled.n,events};
 }

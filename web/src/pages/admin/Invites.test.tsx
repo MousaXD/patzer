@@ -33,7 +33,7 @@ beforeEach(() => {
   vi.clearAllMocks();
 });
 // Without vitest globals, testing-library can't register its own cleanup.
-afterEach(cleanup);
+afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
 describe('Admin → Users → Invites', () => {
   it('lists invites with their state, and who used them', async () => {
@@ -72,7 +72,8 @@ describe('Admin → Users → Invites', () => {
   it('withdraws an invite only after asking', async () => {
     get.mockResolvedValue({ signup_mode: 'invite', invites: [invite({})] });
     post.mockResolvedValue({ ok: true });
-    const confirm = vi.spyOn(window, 'confirm').mockReturnValueOnce(false).mockReturnValueOnce(true);
+    const confirm = vi.fn().mockReturnValueOnce(false).mockReturnValueOnce(true);
+    vi.stubGlobal('confirm',confirm);
     renderSection();
 
     const revoke = await screen.findByRole('button', { name: 'Einladung zurückziehen' });

@@ -1,3 +1,5 @@
+import {randomUUID} from 'node:crypto';
+import { saveFixtureAnalysis } from './fixtures/admittedAnalysis.js';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -49,6 +51,76 @@ afterAll(() => {
 });
 
 describe('weekly Plan uses real play and training progress', () => {
+  it('offers only current distinct recurring evidence, persists explicit objectives and counts exact post-selection verified events',async()=>{
+    const uid=115;
+    db.prepare("INSERT INTO users(id,username,password_hash,role) VALUES(?,'focus-fixture','x','user')").run(uid);
+    db.prepare("INSERT INTO profiles(user_id,display_name) VALUES(?,'Focus fixture')").run(uid);
+    const created=(db.prepare('SELECT created_at FROM users WHERE id=?').get(uid) as {created_at:string}).created_at;
+    const headers={Cookie:cookie(uid),'Content-Type':'application/json','X-Patzer-Account-Created-At':created};
+    const preview=async()=>{const res=await plan.request('/focus',{headers});expect(res.status).toBe(200);return (await res.json() as {offer:{offer_hash:string;objective:{affected_games:number;positions:Array<{game_id:number;ply:number;source_revision:number;analysis_generation:number;analysis_epoch:number}>}}|null}).offer;};
+    expect(await preview()).toBeNull();
+    for(const id of [1151,1152,1153]){
+      db.prepare("INSERT INTO games(id,user_id,source,pgn,user_color,result,end_time) VALUES(?,?,'imported','1. f3 e5 2. g4 0-1','white','loss','2026-12-01')").run(id,uid);
+      saveFixtureAnalysis(db,id,{scores:[0,-500,0,-700],best:{1:'e4',3:'e4'}});
+    }
+    const offer=(await preview())!;expect(offer.objective.affected_games).toBe(3);expect(offer.objective.positions).toHaveLength(3);
+    const event=db.prepare(`INSERT INTO personal_practice_events(user_id,game_id,ply,source_revision,analysis_generation,analysis_epoch,fen,solution_uci,study_day,reported_solved,verification,counted,done,operation_id,request_hash) VALUES(?,?,?,?,?,?,'fixture','e2e4','2026-12-01',1,?,0,1,?,'fixture')`);
+    const record=(p:typeof offer.objective.positions[number],verification='canonical_line')=>event.run(uid,p.game_id,p.ply,p.source_revision,p.analysis_generation,p.analysis_epoch,verification,randomUUID());
+    record(offer.objective.positions[0]!);
+    const post=(command:unknown)=>plan.request('/focus',{method:'POST',headers,body:JSON.stringify(command)});
+    const command={owner_id:uid,operation_id:randomUUID(),offer_hash:offer.offer_hash};
+    expect((await post({...command,offer_hash:'0'.repeat(64)})).status).toBe(409);
+    const accepted=await post(command);expect(accepted.status).toBe(200);const receipt=await accepted.json() as {goal_id:number};
+    expect(await (await post(command)).json()).toEqual(receipt);
+    expect((await post({...command,operation_id:randomUUID()})).status).toBe(409);
+    const progress=async()=> (await goals(uid)).goals.find(g=>g.id===receipt.goal_id)?.progress;
+    expect(await progress()).toBe(0);
+    const p=offer.objective.positions[0]!;record(p,'self_reported');record({...p,analysis_epoch:p.analysis_epoch+1});expect(await progress()).toBe(0);
+    record(p);record(p);expect(await progress()).toBe(1);
+    db.prepare("UPDATE games SET pgn='1. e4 e5 *' WHERE id=?").run(p.game_id);
+    expect(await progress()).toBe(1);
+  });
+
+
+  it('credits distinct daily successes within the goal window even after a rated failure', async () => {
+    const {computeProgress}=await import('../src/chess/goals.js');
+    db.prepare("INSERT INTO users(id,username,password_hash,role) VALUES(113,'daily-goal','x','user')").run();
+    const insert=db.prepare('INSERT INTO tactics_attempts(user_id,puzzle_id,solved,rating_before,rating_after,created_at) VALUES(113,?,?,1200,1200,?)');
+    insert.run('one',0,'2026-11-02');insert.run('two',1,'2026-11-03');
+    const assignment=db.prepare("INSERT INTO tactics_daily_assignments(user_id,day,timezone,cutoff_utc,selection_rating,eligible_count) VALUES(113,?,'UTC',?,1200,1)");
+    const complete=db.prepare("INSERT INTO tactics_daily_completions(user_id,day,puzzle_id,solved,verification,operation_id,completed_at) VALUES(113,?,?,1,'canonical_line',?,?)");
+    for(const [day,id] of [['2026-11-04','one'],['2026-11-05','two'],['2026-11-08','outside']]){assignment.run(day,day);complete.run(day,id,id,day);}
+    expect(computeProgress(db,113,{id:1,user_id:113,kind:'puzzles_solve',title:'',description:'',target:3,metadata:null,status:'active',created_at:'2026-11-01',completes_at:'2026-11-08',completed_at:null})).toBe(2);
+  });
+
+  it('maintenance reconciles overdue earned goals before expiring them', async () => {
+    const { pruneStaleRows } = await import('../src/db.js');
+    db.prepare(`INSERT INTO goals(user_id,kind,title,description,target,status,created_at,completes_at)
+      VALUES(4,'win_streak','Maintenance goal','Past week',1,'active',datetime('now','-9 days'),datetime('now','-2 days'))`).run();
+    db.prepare(`INSERT INTO games(id,user_id,source,pgn,white,black,result,end_time,user_color)
+      VALUES(4401,4,'played','','Other Player','Bot','win',datetime('now','-4 days'),'white')`).run();
+    pruneStaleRows();
+    expect(db.prepare("SELECT status FROM goals WHERE title='Maintenance goal'").get()).toEqual({status:'completed'});
+    pruneStaleRows();
+    expect(db.prepare("SELECT status FROM goals WHERE title='Maintenance goal'").get()).toEqual({status:'completed'});
+  });
+
+  it('regenerate latches earned goals and rolls back closure when seeding fails', async () => {
+    db.prepare(`INSERT INTO goals(user_id,kind,title,description,target,status,created_at,completes_at)
+      VALUES(4,'win_streak','Earned before regenerate','Current week',1,'active',datetime('now','-1 day'),datetime('now','+6 days'))`).run();
+    db.prepare(`INSERT INTO games(id,user_id,source,pgn,white,black,result,end_time,user_color)
+      VALUES(4402,4,'played','','Other Player','Bot','win',datetime('now','-1 hour'),'white')`).run();
+    db.exec("CREATE TRIGGER fail_goal_seed BEFORE INSERT ON goals WHEN NEW.user_id=4 BEGIN SELECT RAISE(ABORT,'injected seed failure'); END");
+    try {
+      const response=await plan.request('/regenerate',{method:'POST',headers:{Cookie:cookie(4)}});
+      expect(response.status).toBe(500);
+      expect(db.prepare("SELECT status FROM goals WHERE title='Earned before regenerate'").get()).toEqual({status:'active'});
+    } finally { db.exec('DROP TRIGGER fail_goal_seed'); }
+    const response=await plan.request('/regenerate',{method:'POST',headers:{Cookie:cookie(4)}});
+    expect(response.status).toBe(200);
+    expect(db.prepare("SELECT status FROM goals WHERE title='Earned before regenerate'").get()).toEqual({status:'completed'});
+  });
+
   it('credits one solved Lichess tactic plus one solved personal puzzle without double counting', async () => {
     db.prepare(`INSERT INTO goals
       (user_id,kind,title,description,target,status,created_at,completes_at)
@@ -192,8 +264,12 @@ describe('weekly Plan uses real play and training progress', () => {
     const initial = (await goals(10)).goals;
     expect(initial.some((g) => g.kind === 'accuracy')).toBe(false);
 
-    db.prepare(`UPDATE analyses SET source_hash='fresh-fixture',source_revision=0,analysis_generation=1
-      WHERE game_id=1001`).run();
+    // A current stamp alone cannot make an empty analysis valid.
+    db.prepare(`UPDATE analyses SET source_hash='fresh-fixture',source_revision=0,analysis_generation=1 WHERE game_id=1001`).run();
+    const invalid = await plan.request('/regenerate',{method:'POST',headers:{Cookie:cookie(10)}});
+    expect((await invalid.json() as {goals:{kind:string;status:string}[]}).goals.some(g=>g.kind==='accuracy'&&g.status==='active')).toBe(false);
+    saveFixtureAnalysis(db,1001);
+    db.prepare("UPDATE analyses SET created_at=datetime('now','-1 minute') WHERE game_id=1001").run();
     const regenerate = await plan.request('/regenerate', { method: 'POST', headers: { Cookie: cookie(10) } });
     expect(regenerate.status).toBe(200);
     const result = await regenerate.json() as { goals: { kind: string; status: string; progress: number }[] };
@@ -214,9 +290,11 @@ describe('weekly Plan uses real play and training progress', () => {
     db.prepare(`UPDATE games SET pgn='1. d4 d5' WHERE id=1101`).run();
 
     expect((await goals(11)).goals).toMatchObject([{ kind: 'accuracy',status: 'active',progress: 0 }]);
-    db.prepare(`UPDATE analyses SET source_hash='current-fixture',
-      source_revision=(SELECT source_revision FROM games WHERE id=1101),
-      analysis_generation=analysis_generation+1 WHERE game_id=1101`).run();
+    saveFixtureAnalysis(db,1101);
+    // A corrupt scalar with an otherwise valid stamp must not earn a latch.
+    db.prepare('UPDATE analyses SET accuracy_white=91 WHERE game_id=1101').run();
+    expect((await goals(11)).goals).toMatchObject([{kind:'accuracy',status:'active',progress:0}]);
+    saveFixtureAnalysis(db,1101);
     expect((await goals(11)).goals).toMatchObject([{ kind: 'accuracy',status: 'completed',progress: 1 }]);
   });
 
@@ -235,7 +313,7 @@ describe('weekly Plan uses real play and training progress', () => {
       (game_id,depth,moves_json,scoring_version,source_hash,source_revision,analysis_generation)
       VALUES (?,14,'[]',?,?,0,?)`);
     addAnalysis.run(1201,SCORING_VERSION,null,0);  // Legacy/unverified
-    addAnalysis.run(1202,SCORING_VERSION,'valid-current-source',1);
+    saveFixtureAnalysis(db,1202);
 
     expect((await goals(12)).goals).toMatchObject([{
       kind: 'review_games', progress: 1, status: 'active',
@@ -245,18 +323,47 @@ describe('weekly Plan uses real play and training progress', () => {
       kind: 'review_games', progress: 0, status: 'active',
     }]);
 
-    db.prepare(`UPDATE analyses SET source_hash='reanalyzed-current-source',
-      source_revision=(SELECT source_revision FROM games WHERE id=1202),
-      analysis_generation=analysis_generation+1 WHERE game_id=1202`).run();
+    saveFixtureAnalysis(db,1202);
     expect((await goals(12)).goals).toMatchObject([{
       kind: 'review_games', progress: 1, status: 'active',
     }]);
 
-    db.prepare(`UPDATE analyses SET source_hash='proven-current-source',
-      source_revision=(SELECT source_revision FROM games WHERE id=1201),
-      analysis_generation=1 WHERE game_id=1201`).run();
+    saveFixtureAnalysis(db,1201);
     expect((await goals(12)).goals).toMatchObject([{
       kind: 'review_games', progress: 2, status: 'completed',
     }]);
+  });
+});
+
+describe('owner-scoped plan regeneration receipts', () => {
+  it('rolls back closure and seeds on receipt failure, deduplicates retries, and preserves later plans', async () => {
+    const userId = 13;
+    db.prepare("INSERT INTO users(id,username,password_hash,role) VALUES(13,'receipt-player','x','user')").run();
+    db.prepare("INSERT INTO profiles(user_id,display_name) VALUES(13,'Receipt Player')").run();
+    const post = (operation_id: string, owner_id = userId) => plan.request('/regenerate', {
+      method:'POST', headers:{Cookie:cookie(userId),'Content-Type':'application/json'}, body:JSON.stringify({operation_id,owner_id}),
+    });
+    const first = '00000000-0000-4000-8000-000000000001';
+    const second = '00000000-0000-4000-8000-000000000002';
+    const old = await goals(userId);
+    db.exec("CREATE TRIGGER fail_regeneration_receipt BEFORE INSERT ON plan_regeneration_receipts WHEN NEW.user_id=13 BEGIN SELECT RAISE(ABORT,'injected receipt failure'); END");
+    try {
+      expect((await post(first)).status).toBe(500);
+      expect((await goals(userId)).goals).toEqual(old.goals);
+    } finally { db.exec('DROP TRIGGER fail_regeneration_receipt'); }
+    expect((await post(first, 12)).status).toBe(409);
+    const replies = await Promise.all([post(first),post(first)]);
+    expect(replies.map(r=>r.status)).toEqual([200,200]);
+    const [a,b] = await Promise.all(replies.map(r=>r.json())) as {regeneration:{goal_ids:number[]}}[];
+    expect(a.regeneration).toEqual(b.regeneration);
+    const count = (db.prepare('SELECT COUNT(*) n FROM goals WHERE user_id=13').get() as {n:number}).n;
+    expect(count).toBe(old.goals.length+a.regeneration.goal_ids.length);
+    expect(db.prepare("SELECT COUNT(DISTINCT created_at || ':' || completes_at) n FROM goals WHERE user_id=13 AND status='active'").get()).toEqual({n:1});
+    expect((await post(second)).status).toBe(200);
+    const later = await goals(userId);
+    const replay = await post(first);
+    expect(replay.status).toBe(200);
+    expect(await replay.json()).toMatchObject({regeneration:a.regeneration,goals:later.goals});
+    expect((await goals(userId)).goals).toEqual(later.goals);
   });
 });

@@ -75,12 +75,12 @@ describe('ThreatPanel', () => {
 });
 
 describe('ExplorerPanel', () => {
-  it('collapses to the unavailable message when the explorer is down', async () => {
+  it('announces temporary unavailability without attributing it to an upstream outage', async () => {
     get.mockResolvedValue({ available: false });
     render(<ExplorerPanel fen="startpos" />);
     fireEvent.click(screen.getByRole('button', { name: 'Master games' }));
 
-    expect(await screen.findByText('Lichess master database unreachable right now.')).toBeTruthy();
+    expect((await screen.findByText('Master-game statistics are temporarily unavailable.')).getAttribute('role')).toBe('status');
     expect(screen.queryByRole('button', { name: /Preview master move/ })).toBeNull();
   });
 

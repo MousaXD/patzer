@@ -81,11 +81,10 @@ describe('20,000-game isolated API regression', () => {
     expect(oldest.games[0]?.id).toBe(last.games.at(-1)?.id);
   });
 
-  it('filters current-version analyses and returns null for stale/unscored games', async () => {
+  it('filters stamped candidates but does not expose fabricated scores from them', async () => {
     const analyzed = await list('/?analyzed=1&limit=1');
     expect(analyzed.total).toBe(5_000);
-    expect(analyzed.games[0]?.analyzed).toBe(1);
-    expect(analyzed.games[0]?.accuracy_white).toBe(83);
+    expect(analyzed.games[0]).toMatchObject({analysis_candidate:1,analyzed:0,accuracy_white:null,analysis_status:'invalid_or_stale'});
     const missing = await list('/?analyzed=0&limit=1');
     expect(missing.total).toBe(15_000);
     expect(missing.games[0]?.analyzed).toBe(0);
@@ -101,8 +100,8 @@ describe('20,000-game isolated API regression', () => {
       games_total: number; games_eligible: number; games_analyzed: number;
       time_class_stats: Record<string, { games: number; analyzed_games: number; avg_accuracy: number | null }>;
     };
-    expect(data).toMatchObject({ games_total: 20_000, games_eligible: 20_000, games_analyzed: 5_000 });
-    expect(data.time_class_stats.rapid).toMatchObject({ games: 10_000, analyzed_games: 5_000, avg_accuracy: 83 });
+    expect(data).toMatchObject({ games_total: 20_000, games_eligible: 20_000, games_analyzed: 0 });
+    expect(data.time_class_stats.rapid).toMatchObject({ games: 10_000, analyzed_games: 0, avg_accuracy: null });
     expect(data.time_class_stats.blitz).toMatchObject({ games: 10_000, analyzed_games: 0, avg_accuracy: null });
   });
 });

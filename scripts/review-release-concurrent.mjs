@@ -124,7 +124,7 @@ try{
  const readRaw=()=>db.prepare('SELECT prose_json FROM analyses WHERE game_id=1').get().prose_json;
  assert.equal(readRaw(),null);
  const startReview=async()=>{
-  const response=await deadline(api.request('http://localhost/api/games/1/review',{
+  const response=await deadline(api.request('http://localhost/api/games/1/review?mode=model',{
    method:'POST',headers:header(authorized)
   }),3500,'review_setup');
   assert.equal(response.status,200);

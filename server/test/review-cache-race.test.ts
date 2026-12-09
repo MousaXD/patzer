@@ -1,6 +1,7 @@
 import { afterAll, beforeEach, describe, expect, it } from 'vitest';
 import Database from 'better-sqlite3';
-import { saveReviewIfFresh, type ReviewCacheGame, type ReviewCacheSource } from '../src/coach/reviewCache.js';
+import { installAnalysisEpochTriggers } from '../src/chess/analysisEpoch.js';
+import { isReviewSourceUnchanged, saveReviewIfFresh, type ReviewCacheGame, type ReviewCacheSource } from '../src/coach/reviewCache.js';
 import { REVIEW_PROSE_VERSION } from '../src/coach/review.js';
 
 // Disposable, purely in-memory SQLite. This tests the *same conditional SQL*
@@ -8,13 +9,13 @@ import { REVIEW_PROSE_VERSION } from '../src/coach/review.js';
 const db = new Database(':memory:');
 db.exec(`
   CREATE TABLE games (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, pgn TEXT NOT NULL, user_color TEXT, result TEXT,
-    start_fen TEXT, opponent_rating_before REAL, user_rd_before REAL, source_revision INTEGER NOT NULL DEFAULT 0);
+    start_fen TEXT, opponent_rating_before REAL, user_rd_before REAL, source_revision INTEGER NOT NULL DEFAULT 0, analysis_epoch INTEGER NOT NULL DEFAULT 0);
   CREATE TABLE profiles (user_id INTEGER PRIMARY KEY, language TEXT NOT NULL, audience TEXT NOT NULL);
   CREATE TABLE analyses (
     game_id INTEGER PRIMARY KEY, depth INTEGER NOT NULL, scoring_version INTEGER NOT NULL,
     created_at TEXT,
     source_hash TEXT, source_revision INTEGER, analysis_generation INTEGER NOT NULL DEFAULT 0,
-    moves_json TEXT NOT NULL, key_moments_json TEXT, phase_split_json TEXT,
+    moves_json TEXT NOT NULL, key_moments_json TEXT, phase_split_json TEXT, engine_provenance_json TEXT,
     accuracy_white REAL, accuracy_black REAL,
     estimated_elo_white REAL, estimated_elo_black REAL,
     performance_white REAL, performance_black REAL,
@@ -23,8 +24,10 @@ db.exec(`
   );
 `);
 
+installAnalysisEpochTriggers(db);
+
 const game: ReviewCacheGame = { pgn: '[Result "1-0"] 1.e4', user_color: 'white', user_id: 1, result: 'win',
-  start_fen: null, opponent_rating_before: null, user_rd_before: null, current_source_revision: 0 };
+  start_fen: null, opponent_rating_before: null, user_rd_before: null, current_source_revision: 0, current_analysis_epoch: 1 };
 const original: ReviewCacheSource = {
   created_at: '2026-11-11 00:00:00',
   source_hash: 'synthetic-cas-source-hash', source_revision: 0, analysis_generation: 1,
@@ -90,11 +93,23 @@ describe('written Game Review atomic compare-and-swap cache', () => {
     ['source_hash', 'other-synthetic-analysis'],
     ['source_revision', 1],
     ['analysis_generation', 2],
+    ['engine_provenance_json', '{"version":1}'],
   ] as const)('refuses a stale report if %s changed while it was generated', (column, newValue) => {
     // Column names are static test-controlled input, never user data.
     db.prepare(`UPDATE analyses SET ${column} = ? WHERE game_id = 1`).run(newValue);
     expect(save()).toBe(false);
     expect(cache().prose_json).toBeNull();
+  });
+
+  it('rejects exact analysis byte ABA even when the generation is unchanged', () => {
+    expect(isReviewSourceUnchanged(db, 1, original, game, 'en', 'beginner')).toBe(true);
+    db.prepare('UPDATE analyses SET moves_json = ? WHERE game_id = 1').run('[]');
+    db.prepare('UPDATE analyses SET moves_json = ? WHERE game_id = 1').run(original.moves_json);
+    expect(isReviewSourceUnchanged(db, 1, original, game, 'en', 'beginner')).toBe(false);
+    expect(save()).toBe(false);
+    expect(save(original, { ...game, current_analysis_epoch: undefined })).toBe(false);
+    expect(save(original, { ...game, current_analysis_epoch: 3 })).toBe(true);
+    expect(db.prepare('SELECT analysis_epoch FROM games WHERE id=1').get()).toEqual({ analysis_epoch: 3 });
   });
 
   it('never overwrites a newer concurrent review, even if its analysis has not changed', () => {
@@ -132,7 +147,7 @@ describe('written Game Review atomic compare-and-swap cache', () => {
     const current = { ...original, accuracy_white: null, opening_name: null };
     db.prepare('UPDATE analyses SET accuracy_white = NULL, opening_name = NULL WHERE game_id = 1').run();
     expect(save(original)).toBe(false);
-    expect(save(current)).toBe(true);
+    expect(save(current, { ...game, current_analysis_epoch: 2 })).toBe(true);
   });
 
   it('does not overwrite an obsolete language/audience while a report is generating', () => {

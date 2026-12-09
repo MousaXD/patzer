@@ -14,6 +14,7 @@ interface GoalLike {
 
 export function goalText(t: TFunction, goal: GoalLike): { title: string; description: string } {
   const meta = goal.metadata ?? {};
+  if (meta.focus_version === 1) return { title: t("plan.focus.goalTitle"), description: t("plan.focus.measurement") };
   const color = meta.color === 'white' || meta.color === 'black' ? t(`play.${meta.color}`) : '';
   const vars = {
     target: goal.target,

@@ -3,11 +3,12 @@
 
 import { db } from '../db.js';
 import { fetchRecentGames, type ChessComGame } from './chesscom.js';
-import { Chess } from 'chess.js';
+import { completedPublicPgn, type ImportPermit } from './importPermit.js';
+import { prepareOpeningReplay,persistOpeningPrefix,type PreparedOpening } from './openingExposure.js';
 import { importOpeningMetadata, prepareImportedOpeningEnrichment } from './importOpening.js';
 
-export async function importChessComGames(userId: number, username: string, limit: number): Promise<{ imported: number; total: number; skipped: number; duplicates: number; enriched: number }> {
-  const games = await fetchRecentGames(username, limit);
+export async function importChessComGames(userId: number, username: string, limit: number,permit?:ImportPermit,onCommit?:()=>void): Promise<{ imported: number; total: number; skipped: number; duplicates: number; enriched: number }> {
+  const games = await fetchRecentGames(username, limit,permit);
   // Imported chess.com games are NEVER rated in Patzer's pool — they have their
   // own chess.com rating that lives there. Only PvP games inside Patzer count.
   const stmt = db.prepare(`
@@ -21,7 +22,7 @@ export async function importChessComGames(userId: number, username: string, limi
   const rows: ImportRow[] = [];
   for (const game of games) {
     const row = validImportRow(game, username);
-    if (row) rows.push(row);
+    if (row && (!permit||permit.completedOnly===false||completedPublicPgn(row.pgn,row.userColor,row.result))) rows.push(row);
   }
   const skipped = games.length - rows.length;
 
@@ -30,6 +31,7 @@ export async function importChessComGames(userId: number, username: string, limi
   // cannot be attributed to the newly linked username. A failed insert rolls
   // back the whole manual/auto-sync batch instead of leaving partial claims.
   return db.transaction(() => {
+    permit?.assert();
     const linked = db.prepare('SELECT chesscom_username AS username FROM profiles WHERE user_id = ?')
       .get(userId) as { username: string | null } | undefined;
     if (linked?.username?.toLowerCase() !== username.toLowerCase()) throw new Error('linked_account_changed');
@@ -39,14 +41,19 @@ export async function importChessComGames(userId: number, username: string, limi
     for (const row of rows) {
       const r = stmt.run(userId, row.url, row.pgn, row.white, row.black, row.result,
         row.timeControl, row.timeClass, row.endTime, row.userColor, row.eco, row.openingName);
-      if (r.changes > 0) imported++;
+      if (r.changes > 0) {
+        imported++;
+        persistOpeningPrefix(db,Number(r.lastInsertRowid),userId,row.openingProof);
+      }
       else {
         duplicates++;
         if (enrichOpening(userId, 'chesscom', row.url, row.pgn, {eco: row.eco, openingName: row.openingName})) enriched++;
       }
     }
+    permit?.assert();
+    onCommit?.();
     return { imported, total: games.length, skipped, duplicates, enriched };
-  })();
+  }).immediate();
 }
 
 
@@ -62,6 +69,7 @@ interface ImportRow {
   userColor: 'white' | 'black';
   eco: string | null;
   openingName: string | null;
+  openingProof: PreparedOpening|null;
 }
 
 function validImportRow(game: ChessComGame, username: string): ImportRow | null {
@@ -72,17 +80,19 @@ function validImportRow(game: ChessComGame, username: string): ImportRow | null 
       !Number.isFinite(game.end_time) ||
       typeof game.white?.username !== 'string' || !game.white.username ||
       typeof game.black?.username !== 'string' || !game.black.username) return null;
+  let openingProof:PreparedOpening|null;
   try {
     const url = new URL(game.url);
     if (url.protocol !== 'https:' || url.host !== 'www.chess.com' || url.username || url.password) return null;
     // Never store corrupt PGNs: later analysis/review assumes legal chess.
-    new Chess().loadPgn(game.pgn, { strict: false });
+    openingProof=prepareOpeningReplay(game.pgn).proof;
   } catch { return null; }
   const endDate = new Date(game.end_time * 1000);
   if (!Number.isFinite(endDate.getTime())) return null;
   const lc = username.toLowerCase();
-  const userColor = game.white.username.toLowerCase() === lc ? 'white'
-    : game.black.username.toLowerCase() === lc ? 'black' : null;
+  const isWhite=game.white.username.toLowerCase()===lc;
+  const isBlack=game.black.username.toLowerCase()===lc;
+  const userColor=isWhite===isBlack?null:isWhite?'white':'black';
   if (!userColor) return null;
 
   const outcome = userColor === 'white' ? game.white.result : game.black.result;
@@ -98,6 +108,7 @@ function validImportRow(game: ChessComGame, username: string): ImportRow | null 
     result, timeControl: typeof game.time_control === 'string' ? game.time_control : null,
     timeClass: ['bullet', 'blitz', 'rapid', 'daily'].includes(game.time_class) ? game.time_class : null,
     endTime: endDate.toISOString(), userColor,
+    openingProof,
     ...importOpeningMetadata(game.pgn),
   };
 }

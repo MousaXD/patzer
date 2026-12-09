@@ -31,7 +31,9 @@ afterAll(() => {
 
 /** Pretend a day went by: everything scheduled for tomorrow is due now. */
 function nextDay() {
-  db.prepare(`UPDATE opening_misses SET due_on = date('now') WHERE due_on IS NOT NULL`).run();
+  // Advance the fixture's relative day, including the persisted last study day.
+  // The actual clock is unchanged, so shift both dates back one day.
+  db.prepare(`UPDATE opening_misses SET due_on=date(due_on,'-1 day'),last_study_day=date(last_study_day,'-1 day')`).run();
 }
 
 describe('built-in lines', () => {

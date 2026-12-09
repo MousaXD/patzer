@@ -5,6 +5,10 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Chess } from 'chess.js';
+import { SCORING_VERSION, classifyByWpDrop, cpLossForPly, cpToWinPct, normalizeEval, refineClassification, winDropForPly } from '../src/chess/classifier.js';
+import { recalculateAnalysisFromMoves } from '../src/chess/accuracyBackfill.js';
+import { loadAnalysisGameSource, persistAnalysisIfFresh } from '../src/chess/analysisSource.js';
+import type { AnalysisResult, AnalyzedMove, PhaseSplit } from '../src/types.js';
 
 // The coach as a coach: why a move is good or bad, the better idea, the
 // player's history, next steps — and never contradicting the engine.
@@ -26,6 +30,60 @@ const SCHOLAR = at(HISTORY);
 const AFTER_NF6 = at([...HISTORY, 'Nf6']);
 const PRAISE_37 = 'Great development bringing that knight out. But the queen on h5 is now hunting your king. That blunder leaves you in a losing position.';
 const GOOD_ANSWER = 'That was a blunder: it lets the queen take on f7 with checkmate. The pawn to g6 stops that and hits the queen. Before every move, check the checks your opponent has.';
+
+/** Legal synthetic engine evidence: use the real score model, legal moves,
+ * exact source provenance and complete position timeline. */
+function trapAnalysis(cycles: number, customStart = false): { pgn: string; result: AnalysisResult } {
+  const board = new Chess(customStart ? SCHOLAR : undefined);
+  const moves: AnalyzedMove[] = [];
+  let previous = 0, previousMate: number | null = null;
+  const play = (san: string) => {
+    const fen_before = board.fen();
+    const side = board.turn() === 'w' ? 'white' : 'black';
+    const legalMoveCount = board.moves().length;
+    const played = board.move(san);
+    const fen_after = board.fen();
+    const mate = san === 'Nf6' ? 1 : null;
+    const next = mate === null ? 0 : normalizeEval(null, mate, board.turn());
+    const sign = side === 'white' ? 1 : -1;
+    const before = sign * previous, after = sign * next;
+    const loss = cpLossForPly(before, after);
+    const uci = played.from + played.to + (played.promotion ?? '');
+    const best = san === 'Nf6' ? 'g7g6' : san === 'Qf3' ? 'h5f7' : null;
+    const bestSan = san === 'Nf6' ? 'g6' : san === 'Qf3' ? 'Qxf7#' : null;
+    const base = classifyByWpDrop(winDropForPly(before, after, cpToWinPct(before), cpToWinPct(after)), loss, uci === best);
+    const ply = moves.length + 1;
+    const classification = refineClassification({
+      base, isBest: uci === best, cpLoss: loss, fenBefore: fen_before, fenAfter: fen_after,
+      sideToMove: side, playerEvalBeforeCp: before, playerEvalAfterCp: after,
+      ply, legalMoveCount, candidatePlayerCps: [], inBook: false,
+    });
+    moves.push({
+      ply, san: played.san, uci, fen_before, fen_after, eval_before_cp: previous, eval_after_cp: next,
+      mate_before: previousMate, mate_after: mate, best_move_uci: best, best_move_san: bestSan,
+      best_pv: bestSan ? [bestSan] : [], centipawn_loss: loss, classification,
+    });
+    previous = next;
+    previousMate = mate;
+  };
+  if (!customStart) for (const san of HISTORY) play(san);
+  for (let i = 0; i < cycles; i++) {
+    play('Nf6');
+    if (i < cycles - 1) for (const san of ['Qf3', 'Ng8', 'Qh5']) play(san);
+  }
+  const split: PhaseSplit | null = customStart ? null : {
+    opening: { from_ply: 1, to_ply: moves.length, accuracy_white: 0, accuracy_black: 0, acpl_white: 0, acpl_black: 0 },
+    middlegame: null, endgame: null,
+  };
+  const summary = recalculateAnalysisFromMoves(moves, { userColor: 'black', result: null, opponentRating: null }, split);
+  return { pgn: board.pgn(), result: {
+    depth: 16, moves, key_moments: [], phase_split: summary.phaseSplit,
+    accuracy_white: summary.accuracyWhite, accuracy_black: summary.accuracyBlack,
+    estimated_elo_white: summary.estimatedEloWhite, estimated_elo_black: summary.estimatedEloBlack,
+    performance_white: summary.performanceWhite, performance_black: summary.performanceBlack,
+    opening_eco: null, opening_name: null,
+  } };
+}
 
 type Coaching = typeof import('../src/coach/coaching.js');
 type Memory = typeof import('../src/coach/memory.js');
@@ -92,24 +150,12 @@ beforeAll(async () => {
   dbm.db.prepare(`INSERT INTO profiles (user_id, display_name, language, audience) VALUES (1, 'K', 'en', 'beginner'), (2, 'N', 'en', 'beginner')`).run();
   cookie = `${SESSION_COOKIE_NAME}=${encodeURIComponent(createSession(1))}`;
 
-  // Player 1 has played Black into the same trap in four games, and plays
-  // the endgame far worse than the opening.
-  const { SCORING_VERSION } = await import('../src/chess/classifier.js');
-  const blunder = {
-    ply: 6, san: 'Nf6', uci: 'g8f6', fen_before: SCHOLAR, fen_after: AFTER_NF6,
-    eval_before_cp: 20, eval_after_cp: 10000, mate_before: null, mate_after: 1,
-    best_move_uci: 'g7g6', best_move_san: 'g6', best_pv: ['g6'], centipawn_loss: 9000, classification: 'blunder',
-  };
-  const split = {
-    opening: { from_ply: 1, to_ply: 20, accuracy_white: 90, accuracy_black: 85, acpl_white: 10, acpl_black: 20 },
-    middlegame: { from_ply: 21, to_ply: 60, accuracy_white: 80, accuracy_black: 75, acpl_white: 30, acpl_black: 40 },
-    endgame: { from_ply: 61, to_ply: 90, accuracy_white: 80, accuracy_black: 55, acpl_white: 30, acpl_black: 90 },
-  };
+  // Player 1 has played Black into the same trap in four complete legal games.
+  const trap = trapAnalysis(1);
   for (let i = 1; i <= 4; i++) {
-    dbm.db.prepare(`INSERT INTO games (id, user_id, source, pgn, user_color, end_time) VALUES (?, 1, 'played', '', 'black', ?)`)
-      .run(i, `2026-09-2${i}T10:00:00Z`);
-    dbm.db.prepare(`INSERT INTO analyses (game_id, depth, moves_json, phase_split_json, scoring_version) VALUES (?, 16, ?, ?, ?)`)
-      .run(i, JSON.stringify([blunder]), JSON.stringify(split), SCORING_VERSION);
+    dbm.db.prepare(`INSERT INTO games (id, user_id, source, pgn, user_color, end_time) VALUES (?, 1, 'played', ?, 'black', ?)`)
+      .run(i, trap.pgn, `2026-09-2${i}T10:00:00Z`);
+    expect(persistAnalysisIfFresh(dbm.db, i, trap.result, loadAnalysisGameSource(dbm.db, i)!, SCORING_VERSION)).toBe(true);
   }
   dbm.db.prepare(`INSERT INTO opening_misses (user_id, line_name, user_color, moves, position, expected_san, expected_uci, misses)
     VALUES (1, 'Scholar', 'black', 'e4 e5 Qh5 Nc6 Bc4', ?, 'g6', 'g7g6', 2)`).run(SCHOLAR.split(' ').slice(0, 4).join(' '));
@@ -289,30 +335,33 @@ describe('memory', () => {
     const m = memory.playerMemory(1);
     expect(m.gamesReviewed).toBe(4);
     expect(m.mistakeGames.allowed_mate).toBe(4);
-    expect(m.phaseAccuracy).toEqual({ opening: 85, middlegame: 75, endgame: 55 });
-    expect(memory.weakestPhase(m)).toEqual({ weak: 'endgame', weakAcc: 55, best: 'opening', bestAcc: 85 });
+    expect(m.phaseAccuracy).toEqual({ opening: Math.round(trapAnalysis(1).result.accuracy_black) });
+    expect(memory.weakestPhase({ ...m, phaseAccuracy: { opening: 85, middlegame: 75, endgame: 55 } }))
+      .toEqual({ weak: 'endgame', weakAcc: 55, best: 'opening', bestAcc: 85 });
   });
 
   it('stays fast on a full history (30 games, 20 mistakes each)', async () => {
     // mateInOne used to play out every legal move; memory runs it for every
     // mistake in 30 games, which took 17.8 s on a real account.
     const dbm = await import('../src/db.js');
-    const { SCORING_VERSION } = await import('../src/chess/classifier.js');
     dbm.db.prepare(`INSERT INTO users (id, username, password_hash, role) VALUES (3, 'busy', 'x', 'user')`).run();
-    const moves = Array.from({ length: 20 }, () => ({
-      ply: 6, san: 'Nf6', uci: 'g8f6', fen_before: SCHOLAR, fen_after: AFTER_NF6, eval_before_cp: 20, eval_after_cp: 10000,
-      mate_before: null, mate_after: 1, best_move_uci: 'g7g6', best_move_san: 'g6', best_pv: [], centipawn_loss: 900, classification: 'mistake',
-    }));
+    const trap = trapAnalysis(20, true);
     for (let i = 0; i < 30; i++) {
       const id = 100 + i;
-      dbm.db.prepare(`INSERT INTO games (id, user_id, source, pgn, user_color) VALUES (?, 3, 'played', '', 'black')`).run(id);
-      dbm.db.prepare(`INSERT INTO analyses (game_id, depth, moves_json, scoring_version) VALUES (?, 16, ?, ?)`).run(id, JSON.stringify(moves), SCORING_VERSION);
+      dbm.db.prepare(`INSERT INTO games (id, user_id, source, pgn, user_color) VALUES (?, 3, 'played', ?, 'black')`).run(id, trap.pgn);
+      expect(persistAnalysisIfFresh(dbm.db, id, trap.result, loadAnalysisGameSource(dbm.db, id)!, SCORING_VERSION)).toBe(true);
     }
     const t = Date.now();
     const m = memory.playerMemory(3);
     expect(m.mistakeGames.allowed_mate).toBe(30);
-    expect(Date.now() - t).toBeLessThan(6000);
-  });
+    const cold = Date.now() - t;
+    const warmStart = Date.now();
+    expect(memory.playerMemory(3)).toEqual(m);
+    const warm = Date.now() - warmStart;
+    console.log(`memory evidence: 30 games, 600 Black mistakes, cold=${cold}ms warm=${warm}ms`);
+    expect(cold).toBeLessThan(6000);
+    expect(warm).toBeLessThan(1000);
+  }, 30_000);
 
   it('knows nothing about a player without games', () => {
     expect(memory.playerMemory(2).gamesReviewed).toBe(0);

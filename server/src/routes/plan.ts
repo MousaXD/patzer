@@ -4,30 +4,17 @@
 // set so the page is never empty. POST /regenerate replaces all active goals
 // with a fresh week.
 
+import { createHash } from 'node:crypto';
+import { sessionBelongsTo } from '../auth/sessions.js';
 import { Hono } from 'hono';
+import { z } from 'zod';
 import { db } from '../db.js';
 import { requireAuth } from '../auth/middleware.js';
-import { SCORING_VERSION } from '../chess/classifier.js';
 import type { Color } from '../types.js';
+import { computeProgress, reconcileGoals, parseMeta, measuredAnalysisCount, focusObjective, type GoalKind, type GoalRow } from '../chess/goals.js';
 
 const router = new Hono();
 router.use('*', requireAuth);
-
-type GoalKind = 'puzzles_solve' | 'opening_play' | 'review_games' | 'accuracy' | 'win_streak';
-
-interface GoalRow {
-  id: number;
-  user_id: number;
-  kind: string;
-  title: string;
-  description: string;
-  target: number;
-  metadata: string | null;
-  status: 'active' | 'completed' | 'expired';
-  created_at: string;
-  completes_at: string;
-  completed_at: string | null;
-}
 
 interface GoalOut {
   id: number;
@@ -50,94 +37,6 @@ const ICON_BY_KIND: Record<GoalKind, string> = {
   accuracy: 'TrendingUp',
   win_streak: 'Flame',
 };
-
-// Progress based on engine quality must never use a row made obsolete by a
-// game edit or a legacy analysis without authoritative source provenance.
-// Reuse the same current-source gate as Insights and personal Training.
-const CURRENT_ANALYSIS_SQL = `a.scoring_version >= ? AND a.source_hash IS NOT NULL
-  AND a.source_revision = g.source_revision AND a.analysis_generation > 0`;
-
-function parseMeta(s: string | null): Record<string, unknown> | null {
-  if (!s) return null;
-  try { return JSON.parse(s) as Record<string, unknown>; } catch { return null; }
-}
-
-// Progress queries — each kind reads only events that happened on or after
-// the goal's creation timestamp. Goals are weekly snapshots; pre-existing
-// activity doesn't count toward the current week.
-function computeProgress(userId: number, row: GoalRow): number {
-  switch (row.kind as GoalKind) {
-    case 'puzzles_solve': {
-      const r = db.prepare(`
-        SELECT
-          (SELECT COUNT(*) FROM puzzle_attempts
-            WHERE user_id = ? AND solved = 1 AND created_at >= ? AND created_at < ?)
-          +
-          (SELECT COUNT(*) FROM tactics_attempts
-            WHERE user_id = ? AND solved = 1 AND created_at >= ? AND created_at < ?) AS c
-      `).get(userId, row.created_at, row.completes_at,
-        userId, row.created_at, row.completes_at) as { c: number };
-      return r.c;
-    }
-    case 'opening_play': {
-      const meta = parseMeta(row.metadata);
-      const eco = typeof meta?.eco === 'string' ? meta.eco : null;
-      const color = typeof meta?.color === 'string' ? meta.color : null;
-      if (!eco || !color) return 0;
-      const r = db.prepare(`
-        SELECT COUNT(*) AS c FROM games
-        WHERE user_id = ? AND eco = ? AND user_color = ?
-          AND result IN ('win', 'loss', 'draw') AND end_time IS NOT NULL
-          AND datetime(end_time) >= datetime(?) AND datetime(end_time) < datetime(?)
-      `).get(userId, eco, color, row.created_at, row.completes_at) as { c: number };
-      return r.c;
-    }
-    case 'review_games': {
-      const r = db.prepare(`
-        SELECT COUNT(*) AS c FROM analyses a
-        JOIN games g ON g.id = a.game_id
-        WHERE g.user_id = ? AND a.created_at >= ? AND a.created_at < ?
-          AND (${CURRENT_ANALYSIS_SQL})
-      `).get(userId, row.created_at, row.completes_at, SCORING_VERSION) as { c: number };
-      return r.c;
-    }
-    case 'accuracy': {
-      const meta = parseMeta(row.metadata);
-      const min = typeof meta?.min_accuracy === 'number' ? meta.min_accuracy : 75;
-      const r = db.prepare(`
-        SELECT COUNT(*) AS c FROM analyses a
-        JOIN games g ON g.id = a.game_id
-        WHERE g.user_id = ? AND a.created_at >= ? AND a.created_at < ?
-          AND (${CURRENT_ANALYSIS_SQL})
-          AND ((g.user_color='white' AND a.accuracy_white >= ?)
-            OR (g.user_color='black' AND a.accuracy_black >= ?))
-      `).get(userId, row.created_at, row.completes_at, SCORING_VERSION, min, min) as { c: number };
-      return r.c;
-    }
-    case 'win_streak': {
-      // A weekly goal is earned by the *best* run within its window, not the
-      // current ongoing run. Later losses must not erase a streak already
-      // achieved, especially if the player only opens Plan days afterward.
-      interface ResRow { result: string | null }
-      const rows = db.prepare(`
-        SELECT result FROM games
-        WHERE user_id = ? AND end_time IS NOT NULL
-          AND datetime(end_time) >= datetime(?) AND datetime(end_time) < datetime(?)
-          AND result IS NOT NULL
-        ORDER BY datetime(end_time) ASC, id ASC
-      `).all(userId, row.created_at, row.completes_at) as ResRow[];
-      let streak = 0;
-      let best = 0;
-      for (const g of rows) {
-        if (g.result === 'win') streak++;
-        else streak = 0;
-        if (streak > best) best = streak;
-      }
-      return best;
-    }
-  }
-  return 0;
-}
 
 // Pick which kinds to seed for this user. We always want 3-4 goals; choose
 // kinds that match the user's data so the plan feels personalized:
@@ -166,14 +65,9 @@ function pickSeedGoals(userId: number): SeedSpec[] {
 
   // Weakest-opening detection: any (eco, color) pair played at least 3 times
   // with the worst win-rate. Skip if user has fewer than 5 analyzed games.
-  const analyzedCount = db.prepare(`
-    SELECT COUNT(*) AS c FROM analyses a
-    JOIN games g ON g.id = a.game_id
-    WHERE g.user_id = ? AND g.user_color IN ('white','black')
-      AND (${CURRENT_ANALYSIS_SQL})
-  `).get(userId, SCORING_VERSION) as { c: number };
+  const analyzedCount = measuredAnalysisCount(db,userId);
 
-  if (analyzedCount.c >= 5) {
+  if (analyzedCount >= 5) {
     interface WeakRow { eco: string; opening_name: string | null; color: Color; played: number; wins: number; score: number }
     const weak = db.prepare(`
       SELECT g.eco AS eco, g.opening_name AS opening_name, g.user_color AS color,
@@ -183,8 +77,8 @@ function pickSeedGoals(userId: number): SeedSpec[] {
                 + SUM(CASE WHEN g.result='draw' THEN 0.5 ELSE 0 END))
                / NULLIF(COUNT(*), 0) ) AS score
       FROM games g
-      WHERE g.user_id = ? AND g.eco IS NOT NULL AND g.user_color IS NOT NULL
-        AND g.result IS NOT NULL
+      WHERE g.user_id = ? AND g.eco IS NOT NULL AND g.user_color IN ('white','black') AND g.start_fen IS NULL
+        AND g.result IN ('win','loss','draw')
       GROUP BY g.eco, g.user_color
       HAVING played >= 3
       ORDER BY score ASC, played DESC
@@ -196,9 +90,9 @@ function pickSeedGoals(userId: number): SeedSpec[] {
       seeds.push({
         kind: 'opening_play',
         title: `Play 3 games in ${name}`,
-        description: `You've been struggling with ${name} as ${weak.color}. Play it 3 more times this week to break the pattern.`,
+        description: `Your score was ${Math.round(weak.score*100)}% across ${weak.played} recorded results in ${name} as ${weak.color}. Practise it in 3 games this week. Results alone do not identify the cause.`,
         target: 3,
-        metadata: { eco: weak.eco, opening_name: name, color: weak.color },
+        metadata: { eco: weak.eco, opening_name: name, color: weak.color, sample_games:weak.played, sample_score:weak.score },
       });
     }
   }
@@ -211,11 +105,11 @@ function pickSeedGoals(userId: number): SeedSpec[] {
     metadata: null,
   });
 
-  if (analyzedCount.c >= 1) {
+  if (analyzedCount >= 1) {
     seeds.push({
       kind: 'accuracy',
-      title: 'Score 75%+ accuracy in 5 games',
-      description: 'Focus on accuracy: play 5 games where you stay above 75% on your side.',
+      title: 'Analyze 5 games with 75%+ measured accuracy',
+      description: 'Analyze five saved or newly played games this week. Count each only while its current, verified analysis measures at least 75% on your side.',
       target: 5,
       metadata: { min_accuracy: 75 },
     });
@@ -235,15 +129,14 @@ function pickSeedGoals(userId: number): SeedSpec[] {
   return seeds.slice(0, 4);
 }
 
-function insertSeeds(userId: number, seeds: SeedSpec[]): void {
+function insertSeeds(userId: number, seeds: SeedSpec[]): number[] {
   // 7-day window. Use SQLite's datetime so it matches the comparison column.
+  const window = db.prepare("SELECT datetime('now') AS start, datetime('now','+7 days') AS deadline").get() as {start:string;deadline:string};
   const stmt = db.prepare(`
-    INSERT INTO goals (user_id, kind, title, description, target, metadata, status, completes_at)
-    VALUES (?, ?, ?, ?, ?, ?, 'active', datetime('now', '+7 days'))
+    INSERT INTO goals (user_id, kind, title, description, target, metadata, status, created_at, completes_at)
+    VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?)
   `);
-  for (const s of seeds) {
-    stmt.run(userId, s.kind, s.title, s.description, s.target, s.metadata ? JSON.stringify(s.metadata) : null);
-  }
+  return seeds.map(s => Number(stmt.run(userId, s.kind, s.title, s.description, s.target, s.metadata ? JSON.stringify(s.metadata) : null, window.start, window.deadline).lastInsertRowid));
 }
 
 function listAndScore(userId: number): GoalOut[] {
@@ -260,7 +153,7 @@ function listAndScore(userId: number): GoalOut[] {
   for (const r of rows) {
     // Completed goals are latched achievements, not live streaks. A later
     // loss cannot make a verified completion display 0 / target.
-    let progress = r.status === 'completed' ? r.target : computeProgress(userId, r);
+    let progress = r.status === 'completed' ? r.target : computeProgress(db, userId, r);
     let status = r.status;
     if (status === 'active' && progress >= r.target) {
       db.prepare(`UPDATE goals SET status='completed', completed_at=datetime('now') WHERE id = ?`).run(r.id);
@@ -295,43 +188,90 @@ function listAndScore(userId: number): GoalOut[] {
 
 router.get('/', (c) => {
   const me = c.get('user');
-  // Check the bounded activity *before* closing an overdue week. A player
-  // may have earned a goal during its window without opening Plan to see it.
-  const overdue = db.prepare(`SELECT id,user_id,kind,title,description,target,metadata,status,
-    created_at,completes_at,completed_at FROM goals
-    WHERE user_id = ? AND status = 'active' AND completes_at <= datetime('now')
-  `).all(me.id) as GoalRow[];
-  const closeOverdue = db.transaction(() => {
-    for (const row of overdue) {
-      if (computeProgress(me.id, row) >= row.target) {
-        // Exact success time is not stored for all goal kinds. The deadline
-        // is a grounded latest-possible completion time, not the read time.
-        db.prepare(`UPDATE goals SET status='completed', completed_at=completes_at
-          WHERE id=? AND user_id=? AND status='active'`).run(row.id, me.id);
-      } else {
-        db.prepare(`UPDATE goals SET status='expired'
-          WHERE id=? AND user_id=? AND status='active'`).run(row.id, me.id);
-      }
-    }
-  });
-  closeOverdue();
-  // A completed goal still within its week prevents duplicate auto-seeding.
-  const current = db.prepare(`SELECT COUNT(*) AS c FROM goals
-    WHERE user_id = ? AND (
-      status = 'active' OR (status = 'completed' AND completes_at > datetime('now'))
-    )`).get(me.id) as { c: number };
-  if (current.c === 0) {
-    insertSeeds(me.id, pickSeedGoals(me.id));
-  }
-  return c.json({ goals: listAndScore(me.id) });
+  const owner = c.req.query('owner_id');
+  if (owner !== undefined && owner !== String(me.id)) return c.json({error:'account_changed'},409);
+  const goals = db.transaction(() => {
+    reconcileGoals(db, me.id);
+    // A completed goal still within its week prevents duplicate auto-seeding.
+    const current = db.prepare(`SELECT COUNT(*) AS c FROM goals
+      WHERE user_id = ? AND (
+        status = 'active' OR (status = 'completed' AND datetime(completes_at) > datetime('now'))
+      )`).get(me.id) as { c: number };
+    if (current.c === 0) insertSeeds(me.id, pickSeedGoals(me.id));
+    return listAndScore(me.id);
+  }).immediate();
+  return c.json({ goals });
 });
 
-router.post('/regenerate', (c) => {
+// A preview is read-only. Acceptance recomputes the exact current evidence
+// under the same writer transaction as the goal and its immutable receipt.
+function focusOffer(owner:{id:number;created_at:string}) {
+  const objective=focusObjective(db,owner.id);
+  return objective?{objective,offer_hash:createHash('sha256').update(JSON.stringify([owner.id,owner.created_at,objective])).digest('hex')}:null;
+}
+router.get('/focus',c=>{
+  c.header('Cache-Control','private, no-store');
+  if(c.get('grantScope'))return c.json({error:'forbidden'},403);
+  return c.json({offer:db.transaction(()=>focusOffer(c.get('user')))()});
+});
+const focusCommand=z.object({owner_id:z.number().int().positive(),operation_id:z.string().uuid(),offer_hash:z.string().regex(/^[a-f0-9]{64}$/)}).strict();
+router.post('/focus',async c=>{
+  c.header('Cache-Control','private, no-store');
+  const owner=c.get('user'),cookie=c.get('authenticatedCookie');
+  const parsed=focusCommand.safeParse(await c.req.json().catch(()=>null));
+  if(c.get('grantScope'))return c.json({error:'forbidden'},403);
+  if(!parsed.success)return c.json({error:'invalid_input'},400);
+  const command=parsed.data;
+  if(command.owner_id!==owner.id||c.req.header('X-Patzer-Account-Created-At')!==owner.created_at)return c.json({error:'account_changed'},409);
+  return db.transaction(()=>{
+    if(!cookie||!sessionBelongsTo(cookie,owner.id))return c.json({error:'session_revoked'},409);
+    const previous=db.prepare('SELECT offer_hash,goal_id FROM plan_focus_receipts WHERE user_id=? AND operation_id=?').get(owner.id,command.operation_id) as {offer_hash:string;goal_id:number}|undefined;
+    if(previous)return previous.offer_hash===command.offer_hash?c.json({operation_id:command.operation_id,goal_id:previous.goal_id}):c.json({error:'operation_conflict'},409);
+    const offer=focusOffer(owner);
+    if(!offer||offer.offer_hash!==command.offer_hash)return c.json({error:'focus_evidence_changed'},409);
+    const active=db.prepare("SELECT id,metadata FROM goals WHERE user_id=? AND status IN ('active','completed') AND datetime(completes_at)>datetime('now')").all(owner.id) as {id:number;metadata:string|null}[];
+    if(active.some(g=>parseMeta(g.metadata)?.focus_version===1))return c.json({error:'focus_already_selected'},409);
+    const floor=db.prepare('SELECT COALESCE(MAX(id),0) n FROM personal_practice_events WHERE user_id=?').get(owner.id) as {n:number};
+    const [goalId]=insertSeeds(owner.id,[{kind:'puzzles_solve',title:'Practice selected saved positions',description:'Practice the exact positions from this measured recurring pattern during this week.',target:offer.objective.positions.length,metadata:{...offer.objective,event_floor:floor.n}}]);
+    db.prepare('INSERT INTO plan_focus_receipts(user_id,operation_id,offer_hash,goal_id) VALUES(?,?,?,?)').run(owner.id,command.operation_id,command.offer_hash,goalId);
+    return c.json({operation_id:command.operation_id,goal_id:goalId});
+  }).immediate();
+});
+
+const regenerationSchema = z.object({owner_id:z.number().int().positive(),operation_id:z.string().uuid()}).strict();
+
+router.post('/regenerate', async (c) => {
   const me = c.get('user');
-  // Mark prior active goals as expired (preserves history of completed ones).
-  db.prepare(`UPDATE goals SET status='expired' WHERE user_id = ? AND status = 'active'`).run(me.id);
-  insertSeeds(me.id, pickSeedGoals(me.id));
-  return c.json({ goals: listAndScore(me.id) });
+  const raw=await c.req.text();
+  let command: z.infer<typeof regenerationSchema>|null=null;
+  if (raw.trim()) {
+    if (raw.length>4096) return c.json({error:'invalid_input'},400);
+    let value:unknown;
+    try { value=JSON.parse(raw); } catch { return c.json({error:'invalid_input'},400); }
+    const parsed=regenerationSchema.safeParse(value);
+    if (!parsed.success) return c.json({error:'invalid_input'},400);
+    command=parsed.data;
+    if (command.owner_id!==me.id) return c.json({error:'account_changed'},409);
+  }
+  // Receipt and replacement plan commit under one write lock. A retry
+  // returns the original seeded IDs plus today's goal view, without changing
+  // windows or expiring a more recent plan. Legacy clients may omit a body.
+  const result=db.transaction(()=>{
+    let goalIds:number[]|undefined;
+    if (command) {
+      const existing=db.prepare('SELECT goal_ids_json FROM plan_regeneration_receipts WHERE user_id=? AND operation_id=?')
+        .get(me.id,command.operation_id) as {goal_ids_json:string}|undefined;
+      if (existing) goalIds=JSON.parse(existing.goal_ids_json) as number[];
+    }
+    if (!goalIds) {
+      reconcileGoals(db,me.id,true);
+      goalIds=insertSeeds(me.id,pickSeedGoals(me.id));
+      if (command) db.prepare('INSERT INTO plan_regeneration_receipts(user_id,operation_id,goal_ids_json) VALUES(?,?,?)')
+        .run(me.id,command.operation_id,JSON.stringify(goalIds));
+    }
+    return {goals:listAndScore(me.id),...(command?{regeneration:{operation_id:command.operation_id,goal_ids:goalIds}}:{})};
+  }).immediate();
+  return c.json(result);
 });
 
 export default router;

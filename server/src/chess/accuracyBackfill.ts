@@ -83,14 +83,14 @@ export function recalculateAnalysisFromMoves(
 ): RecalculatedAnalysis {
   if (moves.length > 2048) throw new Error('too_many_plies_in_cached_analysis');
   const full = summarize(moves);
-  const color = game.userColor ?? 'white';
-  const score = playerScore(game.result, color);
+  const color = game.userColor;
+  const score = color ? playerScore(game.result, color) : null;
   const estimatedEloWhite = full.eligibleWhiteCount ? estimateElo(full.accuracyWhite, full.acplWhite) : null;
   const estimatedEloBlack = full.eligibleBlackCount ? estimateElo(full.accuracyBlack, full.acplBlack) : null;
   let performanceWhite: number | null = null;
   let performanceBlack: number | null = null;
   const playerHasEvidence = color === 'white' ? full.eligibleWhiteCount > 0 : full.eligibleBlackCount > 0;
-  if (score !== null && playerHasEvidence) {
+  if (color !== null && score !== null && playerHasEvidence) {
     const perf = estimateGamePerformance({
       accuracy: color === 'white' ? full.accuracyWhite : full.accuracyBlack,
       acpl: color === 'white' ? full.acplWhite : full.acplBlack,

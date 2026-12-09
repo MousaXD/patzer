@@ -1,0 +1,45 @@
+import {afterAll,expect,it,vi} from 'vitest';
+import {mkdtempSync,rmSync} from 'node:fs';
+import {join} from 'node:path';
+import {tmpdir} from 'node:os';
+const scratch=mkdtempSync(join(tmpdir(),'patzer-import-drain-'));
+process.env.DB_PATH=join(scratch,'test.db');
+const {db}=await import('../src/db.js');
+const {applicationDrain}=await import('../src/applicationDrain.js');
+const {createSession}=await import('../src/auth/sessions.js');
+const {startHistoryImport,kickHistoryImports}=await import('../src/chess/historyImportJobs.js');
+afterAll(()=>{vi.unstubAllGlobals();db.close();rmSync(scratch,{recursive:true,force:true});});
+it('keeps the committed archive checkpoint and authorization after cooperative cancellation',async()=>{
+  const username='drainfixture';
+  db.prepare("INSERT INTO users(id,username,password_hash,role) VALUES(41,'fixture','unused','user')").run();
+  db.prepare('INSERT INTO profiles(user_id,display_name,chesscom_username) VALUES(?,?,?)').run(41,'Fixture',username);
+  const jan='https://api.chess.com/pub/player/'+username+'/games/2026/01',feb=jan.replace('/01','/02');
+  const game={url:'https://www.chess.com/game/live/123',pgn:'[White "drainfixture"]\n[Black "opponent"]\n[Result "1-0"]\n\n1. e4 e5 1-0',rules:'chess',time_control:'600',end_time:1760000001,rated:true,time_class:'rapid',white:{username,rating:1234,result:'win'},black:{username:'opponent',rating:1200,result:'checkmated'}};
+  let settle!:(error:Error)=>void,signal:AbortSignal|undefined;
+  const fake=vi.fn(async(input:string|URL|Request,init?:RequestInit)=>{
+    const url=String(input);
+    if(url.endsWith('/games/archives'))return Response.json({archives:[jan,feb]});
+    if(url===jan)return Response.json({games:[game]});
+    if(url===feb){signal=init?.signal??undefined;return new Promise<Response>((_resolve,reject)=>{settle=reject;});}
+    if(url.endsWith('/'+username))return Response.json({username});
+    throw Error('unexpected fixture URL');
+  });
+  vi.stubGlobal('fetch',fake);
+  startHistoryImport(41,'chesscom',username,createSession(41));
+  const sweep=kickHistoryImports();
+  await vi.waitFor(()=>expect(signal).toBeDefined());
+  const job=()=>db.prepare("SELECT state,failures,job_id,token,session_token,status_json FROM history_import_jobs WHERE owner_id=41 AND provider='chesscom'").get() as {state:string;failures:number;job_id:string;token:string;session_token:string;status_json:string};
+  const original=job();
+  expect(JSON.parse(original.status_json)).toMatchObject({completed:1,imported:1});
+  expect(db.prepare('SELECT archive FROM history_import_months WHERE job_id=?').all(original.job_id)).toEqual([{archive:jan}]);
+  applicationDrain.begin();
+  expect(signal?.aborted).toBe(true);expect(job()).toEqual(original);
+  expect(db.prepare('SELECT COUNT(*) n FROM provider_import_leases').get()).toEqual({n:1});
+  settle(Error('fixture cancelled'));
+  await sweep;
+  expect(applicationDrain.active).toBe(0);
+  expect(job()).toEqual(original);
+  expect(db.prepare('SELECT COUNT(*) n FROM provider_import_leases').get()).toEqual({n:0});
+  expect(db.prepare('SELECT COUNT(*) n FROM games WHERE user_id=41').get()).toEqual({n:1});
+  await kickHistoryImports();expect(fake).toHaveBeenCalledTimes(4);
+});

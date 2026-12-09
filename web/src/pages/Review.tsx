@@ -1,13 +1,14 @@
-import { useState, useEffect, useRef, type Ref } from 'react';
+import { useState, useEffect, useRef, useMemo, type Ref } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link, useLocation, useNavigationType, useSearchParams } from 'react-router-dom';
-import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useInfiniteQuery, useMutation, useMutationState, useQuery, useQueryClient, skipToken, type InfiniteData } from '@tanstack/react-query';
 import { Download, Upload, Trophy, Frown, Equal, BookOpen, Inbox, Settings as SettingsIcon, Star, Search, X, RefreshCw, SlidersHorizontal, CalendarDays } from 'lucide-react';
 import { api } from '../api';
 import { useAuth } from '../state/auth';
 import { fmtAccuracy, fmtTimeControl } from '../lib/utils';
 import { cn } from '../lib/utils';
 import type { GameRow } from '../types';
+import {LIBRARY_RETAINED_PAGES, coherentLibraryWindow, emptyLibraryTrail, nextLibraryRequest, previousLibraryRequest, recordLibraryPage, sameLibraryRequest, type LibraryTrail} from '../lib/libraryPagination';
 
 type ImportSource = 'chesscom' | 'lichess';
 type HistoryStatus = {
@@ -28,6 +29,7 @@ type HistoryStatus = {
 // The platform branch supports stable offset pagination; keep the legacy
 // cumulative-limit fallback until its API is integrated into main.
 const PAGE_SIZE = 40;
+const MOUNTED_GAME_LIMIT = 200;
 const LEGACY_MAX_VISIBLE = 200;
 const MAX_SEARCH_LENGTH = 120;
 const MAX_PGN_FILE_BYTES = 4 * 1024 * 1024;
@@ -36,7 +38,7 @@ const FILTER_OPTIONS = {
   source: [['', 'All sources'], ['chesscom', 'Chess.com'], ['lichess', 'Lichess'], ['played', 'Played'], ['pvp', 'Friends'], ['imported', 'PGN import']],
   time_class: [['', 'All speeds'], ['bullet', 'Bullet'], ['blitz', 'Blitz'], ['rapid', 'Rapid'], ['daily', 'Daily']],
   result: [['', 'All results'], ['win', 'Wins'], ['draw', 'Draws'], ['loss', 'Losses']],
-  analyzed: [['', 'Any status'], ['1', 'Analyzed'], ['0', 'Not analyzed']],
+  analyzed: [['', 'Any status'], ['1', 'Current analysis record'], ['0', 'No current record']],
   sort: [['newest', 'Newest first'], ['oldest', 'Oldest first']],
 } as const;
 type FilterName = keyof typeof FILTER_OPTIONS;
@@ -80,7 +82,7 @@ function isOwnHistoryQuery(queryKey: readonly unknown[], accountId: number | und
     (queryKey[0] === 'games' && queryKey[1] === 'openings' && queryKey[2] === accountId) ||
     (queryKey[0] === 'games' && queryKey[1] === 'opponents' && queryKey[2] === accountId) ||
     (queryKey[0] === 'stats' && queryKey[1] === 'me' && queryKey[2] === accountId) ||
-    (queryKey[0] === 'insights-v2' && queryKey[1] === accountId) ||
+    ((queryKey[0] === 'insights-v2' || queryKey[0] === 'insights-cohort') && queryKey[1] === accountId) ||
     ((queryKey[0] === 'achievements' || queryKey[0] === 'achievements-home' ||
       queryKey[0] === 'plan-home') && queryKey[1] === accountId);
 }
@@ -113,7 +115,11 @@ export default function Review() {
   const loadMoreRef = useRef<HTMLButtonElement | null>(null);
   const retryMoreRef = useRef<HTMLButtonElement | null>(null);
   const firstAppendedGameRef = useRef<HTMLAnchorElement | null>(null);
-  const keyboardPageStartRef = useRef<{start: number; scope: string} | null>(null);
+  const firstVisibleGameRef = useRef<HTMLAnchorElement | null>(null);
+  const nextWindowRef = useRef<HTMLButtonElement | null>(null);
+  const restartWindowRef = useRef<HTMLButtonElement | null>(null);
+  const pageRequestRef = useRef<{start: number; scope: string; windowStart: number; keyboard: boolean; trigger: HTMLButtonElement} | null>(null);
+  const windowFocusRef = useRef<{start: number; scope: string; trigger: Element | null} | null>(null);
   const [exploreMode, setExploreMode] = useState<ExploreMode>(searchParams.has('opponent') ? 'opponents' : 'openings');
   const [importMsg, setImportMsg] = useState<{ text: string; error?: boolean; scope: 'provider' | 'pgn' } | null>(null);
   const [bookmarkFailures, setBookmarkFailures] = useState<{id:number; players:string}[]>([]);
@@ -204,8 +210,12 @@ export default function Review() {
     next.delete('to_date');
     setSearchParams(next, {replace:true});
   }, [fromDate, requestedToDate, searchParams, setSearchParams]);
-  const filterSignature = [...Object.values(filters), fromDate, toDate, selectedOpening, selectedOpponent].join('|');
-  const paginationScope = JSON.stringify([user?.id, bookmarkedOnly, q, filterSignature]);
+  const filterSignature = JSON.stringify([...Object.values(filters), fromDate, toDate, selectedOpening, selectedOpponent]);
+  const paginationScope = JSON.stringify([user?.id, user?.created_at, bookmarkedOnly, q, filterSignature]);
+  const currentPaginationScope = useRef(paginationScope);
+  const paginationGeneration = useRef(0);
+  if (currentPaginationScope.current !== paginationScope) paginationGeneration.current += 1;
+  currentPaginationScope.current = paginationScope;
   const activeFilters = !!fromDate || !!toDate || !!selectedOpening || !!selectedOpponent ||
     Object.entries(filters).some(([key, value]) => value && !(key === 'sort' && value === 'newest'));
   // Only count fields in the advanced panel. Opening/opponent and Starred
@@ -300,15 +310,23 @@ export default function Review() {
     return () => window.clearTimeout(timer);
   }, [searchDraft, q, searchParams, setSearchParams]);
 
+  const libraryKey = ['games', 'library', user?.id, { incarnation:user?.created_at, bookmarkedOnly, q, filterSignature }] as const;
+  const trailKey = ['library-window-checkpoints', paginationScope] as const;
+  const {data:trail} = useQuery({queryKey:trailKey, queryFn:skipToken, initialData:emptyLibraryTrail, gcTime:60_000});
   const {
     data, isLoading, isFetching, isError, isFetchingNextPage,
-    isFetchNextPageError, hasNextPage, fetchNextPage, refetch,
-  } = useInfiniteQuery({
+    isFetchNextPageError, hasNextPage, fetchNextPage, fetchPreviousPage, refetch,
+  } = useInfiniteQuery<GamePage,Error,InfiniteData<GamePage,PageRequest>,typeof libraryKey,PageRequest>({
     // Never reuse another account's cached library after a logout/login.
-    queryKey: ['games', 'library', user?.id, { bookmarkedOnly, q, filterSignature }],
+    queryKey: libraryKey,
     enabled: user?.id != null,
+    // Keep recent filter history available for Back, but release inactive pages
+    // sooner than the global cache default. Bound active rows to 15 pages;
+    // compact cursor checkpoints permit explicit recovery of evicted groups.
+    gcTime: 60_000,
+    maxPages: LIBRARY_RETAINED_PAGES,
     initialPageParam: { offset: 0, limit: PAGE_SIZE } as PageRequest,
-    queryFn: ({ pageParam }) => {
+    queryFn: async ({ pageParam, signal, direction }) => {
       const params = new URLSearchParams({ limit: String(pageParam.limit) });
       if (pageParam.cursor) params.set('cursor', pageParam.cursor);
       else if (pageParam.offset) params.set('offset', String(pageParam.offset));
@@ -321,28 +339,22 @@ export default function Review() {
       if (toDate) params.set('to_date', toDate);
       if (selectedOpening) params.set('opening', selectedOpening);
       if (selectedOpponent) params.set('opponent', selectedOpponent);
-      return api.get<GamePage>(`/api/games?${params.toString()}`);
-    },
-    getNextPageParam: (lastPage, _pages, lastRequest): PageRequest | undefined => {
-      if (typeof lastPage.has_more === 'boolean') {
-        if (!lastPage.has_more || lastPage.games.length === 0) return undefined;
-        // New servers issue a stable continuation cursor. Keep offset
-        // compatibility with older deployments that omit next_cursor.
-        if (typeof lastPage.next_cursor === 'string' && lastPage.next_cursor) {
-          return {cursor:lastPage.next_cursor, offset:lastRequest.offset + lastPage.games.length,
-            limit:PAGE_SIZE};
-        }
-        const nextOffset = (lastPage.offset ?? lastRequest.offset) + lastPage.games.length;
-        return nextOffset <= 1_000_000 ? { offset: nextOffset, limit: PAGE_SIZE } : undefined;
+      const result=await api.get<GamePage>(`/api/games?${params.toString()}`, { signal });
+      signal.throwIfAborted();
+      if(!coherentLibraryWindow([result],[pageParam]))throw Error('library_window_changed');
+      const next=nextLibraryRequest(result,pageParam);
+      if(direction==='backward'){
+        const first=qc.getQueryData<InfiniteData<GamePage,PageRequest>>(libraryKey)?.pageParams[0];
+        // The previous cursor must still connect to the current first page.
+        // A live deletion or changed cursor must never splice incompatible
+        // snapshots together. Keep the existing rows and offer a restart.
+        if(!sameLibraryRequest(next,first))throw Error('library_window_changed');
       }
-      // Older servers ignore offset and expose neither offset nor has_more.
-      // Grow only the requested limit, never append duplicate pages or imply
-      // that older results past the 200-record cap are accessible.
-      if (lastRequest.limit >= LEGACY_MAX_VISIBLE ||
-          lastPage.games.length < lastRequest.limit ||
-          lastPage.games.length >= lastPage.total) return undefined;
-      return { offset: 0, limit: Math.min(LEGACY_MAX_VISIBLE, lastRequest.limit + PAGE_SIZE) };
+      if(typeof result.has_more==='boolean')qc.setQueryData<LibraryTrail>(trailKey,old=>recordLibraryPage(old??emptyLibraryTrail(),pageParam,next,result.games.length,direction==='backward'));
+      return result;
     },
+    getNextPageParam: (lastPage, _pages, lastRequest) => nextLibraryRequest(lastPage,lastRequest),
+    getPreviousPageParam: (_first,_pages,firstRequest) => previousLibraryRequest(qc.getQueryData<LibraryTrail>(trailKey)??emptyLibraryTrail(),firstRequest),
   });
 
   const {
@@ -590,47 +602,159 @@ export default function Review() {
   const pages = data?.pages ?? [];
   const paginated = typeof pages[0]?.has_more === 'boolean';
   const lastPage = pages[pages.length - 1];
-  const games = paginated
-    ? [...new Map(pages.flatMap((page) => page.games).map((game) => [game.id, game])).values()]
-    : (lastPage?.games ?? []);
+  const games = useMemo(() => {
+    const loaded = data?.pages ?? [];
+    if (typeof loaded[0]?.has_more !== 'boolean') return loaded.at(-1)?.games ?? [];
+    const unique = new Map<number, GameRow>();
+    for (const page of loaded) for (const game of page.games) unique.set(game.id, game);
+    return [...unique.values()];
+  }, [data?.pages]);
+  // History state belongs to the exact account/filter scope. Only one group
+  // is mounted; the bounded active pages may be restored by exact cursor.
+  const retainedStart=paginated?(data?.pageParams[0]?.offset??0):0;
+  const retainedEnd=retainedStart+games.length;
+  const visitedCount=paginated?Math.max(retainedEnd,trail?.highWater??0):games.length;
+  const savedWindow = location.state?.libraryWindow;
+  const validSavedWindow = savedWindow?.scope === paginationScope && Number.isSafeInteger(savedWindow.start) &&
+    savedWindow.start >= 0 && savedWindow.start % MOUNTED_GAME_LIMIT === 0 ? savedWindow.start as number : null;
+  const lastWindowStart = Math.floor(Math.max(0, retainedEnd - 1) / MOUNTED_GAME_LIMIT) * MOUNTED_GAME_LIMIT;
+  const firstCompleteWindow=Math.ceil(retainedStart/MOUNTED_GAME_LIMIT)*MOUNTED_GAME_LIMIT;
+  const lastVisitedWindow=Math.floor(Math.max(0,visitedCount-1)/MOUNTED_GAME_LIMIT)*MOUNTED_GAME_LIMIT;
+  const windowStart = validSavedWindow === null ? firstCompleteWindow
+    : Math.max(firstCompleteWindow,Math.min(validSavedWindow,lastWindowStart));
+  // The route may survive after inactive query/checkpoint eviction or a live
+  // import/delete can shift the retained window. Never silently clamp the
+  // requested 401–600 group into a different 1–40 or 201–400 group.
+  const coherentPages=!paginated||coherentLibraryWindow(pages,data?.pageParams??[]);
+  const savedWindowUnavailable=validSavedWindow!==null && (
+    windowStart!==validSavedWindow || validSavedWindow<retainedStart ||
+    Math.min(validSavedWindow+MOUNTED_GAME_LIMIT,visitedCount)>retainedEnd);
+  const invalidPageWindow=paginated&&(!coherentPages || (lastPage?.total??0)<retainedEnd);
+  const windowUnavailable=!isLoading && (savedWindowUnavailable||invalidPageWindow);
+  const mountedGames = windowUnavailable ? [] : games.slice(windowStart-retainedStart,windowStart-retainedStart+MOUNTED_GAME_LIMIT);
+  const atLastWindow = windowStart === lastWindowStart && windowStart>=lastVisitedWindow;
+  const [restoringWindow,setRestoringWindow]=useState(false);
+  const [windowFailure,setWindowFailure]=useState<{scope:string;start:number}|null>(null);
+  const restoreLock=useRef<string|null>(null);
+  const pendingBookmarks = useMutationState({
+    filters: {mutationKey:['library-bookmark', user?.id], status:'pending'},
+    select: mutation => mutation.options.mutationKey?.[2],
+  });
+  const pendingBookmarkIds = new Set(pendingBookmarks);
   const total = lastPage?.total ?? 0;
   const initialError = isError && games.length === 0;
   const firstUseEmpty = !isLoading && !initialError && games.length === 0 &&
     !q && !activeFilters && !bookmarkedOnly;
   const emptyFilteredResults = !isLoading && !initialError && games.length === 0 && !firstUseEmpty;
   const importControlsVisible = firstUseEmpty || importPanelOpen || historyRunning;
-  const hiddenBookmarkFailures = bookmarkFailures.filter(failure => !games.some(game => game.id === failure.id));
+  const hiddenBookmarkFailures = bookmarkFailures.filter(failure => !mountedGames.some(game => game.id === failure.id));
+  function selectWindow(start: number, trigger: Element | null = document.activeElement) {
+    windowFocusRef.current = {start, scope:paginationScope, trigger};
+    setSearchParams(searchParams, {replace:true, state:{...location.state, libraryWindow:{start, scope:paginationScope}}});
+  }
+  async function restoreWindow(start:number){
+    if(restoreLock.current===paginationScope||start<0)return;
+    if(!coherentPages||invalidPageWindow){setWindowFailure({scope:paginationScope,start});return;}
+    // An evicted group can require several network round trips. Capture the
+    // initiating control before them, not whichever control is focused when
+    // the final page arrives: the player may have moved to Search meanwhile.
+    const trigger=document.activeElement;
+    if(start>=retainedStart&&Math.min(start+MOUNTED_GAME_LIMIT,visitedCount)<=retainedEnd){selectWindow(start,trigger);return;}
+    const scope=paginationScope;
+    const generation=paginationGeneration.current;
+    restoreLock.current=scope;setRestoringWindow(true);setWindowFailure(null);
+    try{
+      let cached=data;
+      const targetEnd=Math.min(start+MOUNTED_GAME_LIMIT,visitedCount);
+      // A navigation spans one 200-row group; allow six 40-row requests,
+      // including the boundary page. Keep the visible group during recovery.
+      for(let n=0;n<6;n++){
+        if(currentPaginationScope.current!==scope||paginationGeneration.current!==generation)return;
+        if(qc.getQueryData(libraryKey)!==cached||!cached||!coherentLibraryWindow(cached.pages,cached.pageParams))
+          throw Error('library_window_changed');
+        const first=cached?.pageParams[0]?.offset??0;
+        const last=cached?.pageParams.at(-1);
+        const end=(last?.offset??0)+(cached?.pages.at(-1)?.games.length??0);
+        if(first<=start&&end>=targetEnd){selectWindow(start,trigger);return;}
+        const result=first>start?await fetchPreviousPage({cancelRefetch:false}):await fetchNextPage({cancelRefetch:false});
+        if(currentPaginationScope.current!==scope||paginationGeneration.current!==generation)return;
+        if(result.isError||result.data===cached||result.data!==qc.getQueryData(libraryKey)||
+          !result.data||!coherentLibraryWindow(result.data.pages,result.data.pageParams))
+          throw Error('library_window_changed');
+        cached=result.data;
+      }
+      if(currentPaginationScope.current!==scope||paginationGeneration.current!==generation)return;
+      const first=cached?.pageParams[0]?.offset??0,last=cached?.pageParams.at(-1);
+      if(first<=start&&(last?.offset??0)+(cached?.pages.at(-1)?.games.length??0)>=targetEnd){selectWindow(start,trigger);return;}
+      throw Error('library_window_changed');
+    }catch{if(currentPaginationScope.current===scope&&paginationGeneration.current===generation)setWindowFailure({scope,start});}
+    finally{if(restoreLock.current===scope){restoreLock.current=null;setRestoringWindow(false);}}
+  }
+  async function restartPaging(){
+    setWindowFailure(null);pageRequestRef.current=null;
+    // The reset empties the active query before its first page commits. Keep
+    // the focus request until React has rendered that new page and its link.
+    windowFocusRef.current={start:0,scope:paginationScope,trigger:document.activeElement};
+    setSearchParams(searchParams,{replace:true,state:{...location.state,libraryWindow:{start:0,scope:paginationScope}}});
+    qc.setQueryData(trailKey,emptyLibraryTrail());
+    await qc.resetQueries({queryKey:libraryKey,exact:true});
+  }
   useEffect(() => {
-    const requested = keyboardPageStartRef.current;
+    const requested = windowFocusRef.current;
+    if (!requested) return;
+    if (requested.scope !== paginationScope) { windowFocusRef.current = null; return; }
+    if (requested.start !== windowStart || !data || isLoading || windowUnavailable || !mountedGames.length) return;
+    windowFocusRef.current = null;
+    // A late cursor restore/restart must not steal keyboard focus after the
+    // player intentionally selected another control while the list was busy.
+    if(document.activeElement===document.body||document.activeElement===requested.trigger)
+      firstVisibleGameRef.current?.focus();
+  }, [paginationScope, windowStart, data, isLoading, windowUnavailable, mountedGames.length]);
+  useEffect(()=>{
+    if(windowUnavailable&&document.activeElement===document.body)restartWindowRef.current?.focus({preventScroll:true});
+  },[windowUnavailable]);
+  useEffect(() => {
+    const requested = pageRequestRef.current;
     if (requested == null) return;
     // Once the player changes accounts or any URL-owned filter, an old page's
     // focus request must never affect the newly selected Library query.
-    if (requested.scope !== paginationScope) {
-      keyboardPageStartRef.current = null;
+    if (requested.scope !== paginationScope || requested.windowStart !== windowStart) {
+      pageRequestRef.current = null;
       return;
     }
     if (isFetchingNextPage) return;
     if (isFetchNextPageError) {
-      keyboardPageStartRef.current = null;
-      if (document.activeElement === document.body || document.activeElement === loadMoreRef.current) {
+      pageRequestRef.current = null;
+      if (requested.keyboard && (document.activeElement === document.body || document.activeElement === requested.trigger)) {
         retryMoreRef.current?.focus();
       }
       return;
     }
     const start = requested.start;
-    if (games.length < start || (games.length === start && !hasNextPage)) {
-      keyboardPageStartRef.current = null;
+    if (retainedEnd < start || (retainedEnd === start && !hasNextPage)) {
+      pageRequestRef.current = null;
+      // A live cursor may reach an empty final page after games are removed.
+      // The continuation button then disappears without mounting a new card.
+      // Return keyboard users to the current group, unless they moved away.
+      if (requested.keyboard && (document.activeElement === document.body || document.activeElement === requested.trigger)) {
+        (firstVisibleGameRef.current ?? searchInputRef.current)?.focus();
+      }
       return;
     }
-    if (games.length === start) return;
-    keyboardPageStartRef.current = null;
+    if (retainedEnd === start) return;
+    pageRequestRef.current = null;
     // A keyboard-activated continuation disables its own button. Restore it
     // for another page, or focus the first new game if the final page removes
     // Load more entirely. Never redirect someone who has focused elsewhere.
-    if (document.activeElement !== document.body && document.activeElement !== loadMoreRef.current) return;
-    if (hasNextPage) loadMoreRef.current?.focus();
-    else firstAppendedGameRef.current?.focus();
-  }, [paginationScope, games.length, hasNextPage, isFetchingNextPage, isFetchNextPageError]);
+    if (document.activeElement !== document.body && document.activeElement !== requested.trigger && document.activeElement !== loadMoreRef.current) return;
+    if (start >= windowStart + MOUNTED_GAME_LIMIT) {
+      selectWindow(windowStart + MOUNTED_GAME_LIMIT);
+    } else if (requested.keyboard) {
+      if (!atLastWindow) nextWindowRef.current?.focus();
+      else if (hasNextPage) loadMoreRef.current?.focus();
+      else firstAppendedGameRef.current?.focus();
+    }
+  }, [paginationScope, windowStart, retainedEnd, hasNextPage, isFetchingNextPage, isFetchNextPageError]);
 
   function toggleBookmarkedOnly() {
     const next = new URLSearchParams(searchParams);
@@ -1058,9 +1182,9 @@ export default function Review() {
           {isLoading ? t('common.loading', { defaultValue: 'Loading games…' }) : initialError
             ? t('review.loadError', { defaultValue: 'Could not load games' })
             : t('review.libraryVisibleCount', {
-              visible: games.length.toLocaleString(i18n?.language || 'en'),
+              visible: visitedCount.toLocaleString(i18n?.language || 'en'),
               total: total.toLocaleString(i18n?.language || 'en'),
-              defaultValue: `${games.length.toLocaleString()} of ${total.toLocaleString()} ${t('review.games', { defaultValue: 'games' })}`,
+              defaultValue: `${visitedCount.toLocaleString()} of ${total.toLocaleString()} ${t('review.games', { defaultValue: 'games' })}`,
             })}
           {isFetching && !isLoading && <span className="sr-only"> · {t('review.libraryUpdating', {defaultValue:'Updating'})}</span>}
         </span>
@@ -1110,6 +1234,10 @@ export default function Review() {
         {(activeFilters || bookmarkedOnly || q) && !emptyFilteredResults && <button type="button" className="btn-secondary col-span-2 text-xs sm:w-auto"
           onClick={clearLibraryFilters}>{t('review.clearLibraryFilters', { defaultValue: 'Clear filters' })}</button>}
       </div>
+
+      {filters.analyzed && <p role="status" className="text-xs text-chesscom-500">
+        {t('review.libraryAnalysisFilterHelp', {defaultValue:'This filter checks stored analysis records, not verified scores. Some records may need reanalysis.'})}
+      </p>}
 
       {hiddenBookmarkFailures.length > 0 && (
         <div role="alert" className="card flex flex-wrap items-center justify-between gap-2 border-bad/30 p-3">
@@ -1162,10 +1290,28 @@ export default function Review() {
         </div>
       )}
 
-      {!isLoading && !initialError && games.length > 0 && (
+      {!isLoading && !initialError && games.length > 0 && !windowUnavailable && (
+        <>
+        {visitedCount > MOUNTED_GAME_LIMIT && (
+          <div className="flex flex-wrap items-center justify-between gap-2" role="group"
+            aria-label={t('review.libraryLoadedNavigation', {defaultValue:'Loaded game groups'})}>
+            <p className="text-xs text-chesscom-500" role="status" aria-atomic="true">
+              {t('review.libraryLoadedRange', {from:(windowStart+1).toLocaleString(i18n?.language || 'en'),
+                to:(windowStart+mountedGames.length).toLocaleString(i18n?.language || 'en'),
+                defaultValue:`Showing loaded games ${windowStart+1}–${windowStart+mountedGames.length}`})}
+            </p>
+            <div className="flex flex-wrap gap-2">
+              <button type="button" className="btn-secondary min-h-11 text-xs" disabled={windowStart === 0 || isFetching || restoringWindow}
+                onClick={() => void restoreWindow(windowStart-MOUNTED_GAME_LIMIT)}>{t('review.libraryPreviousLoaded', {defaultValue:'Previous loaded games'})}</button>
+              <button ref={nextWindowRef} type="button" className="btn-secondary min-h-11 text-xs" disabled={windowStart>=lastVisitedWindow || isFetching || restoringWindow}
+                onClick={() => void restoreWindow(windowStart+MOUNTED_GAME_LIMIT)}>{t('review.libraryNextLoaded', {defaultValue:'Next loaded games'})}</button>
+            </div>
+          </div>
+        )}
         <div className="grid min-w-0 grid-cols-1 gap-2" aria-busy={isFetching}>
-          {games.map((g, index) => <GameCard key={g.id} g={g} accountId={user?.id} starredOnly={bookmarkedOnly}
-            focusLinkRef={index === keyboardPageStartRef.current?.start ? firstAppendedGameRef : undefined}
+          {mountedGames.map((g, index) => <GameCard key={`${user?.id}:${g.id}`} g={g} accountId={user?.id} starredOnly={bookmarkedOnly}
+            bookmarkError={bookmarkFailures.some(failure => failure.id === g.id)} bookmarkPending={pendingBookmarkIds.has(g.id)}
+            focusLinkRef={index === 0 ? firstVisibleGameRef : index+windowStart === pageRequestRef.current?.start ? firstAppendedGameRef : undefined}
             restoreKeyboardFocus={() => starredFilterRef.current?.focus()}
             onBookmarkAttempt={(gameId) => setBookmarkFailures(current => current.filter(failure => failure.id !== gameId))}
             onBookmarkFailure={(gameId, players) => {
@@ -1173,26 +1319,41 @@ export default function Review() {
                 current.some(failure => failure.id === gameId) ? current : [...current, {id:gameId, players}]);
             }} />)}
         </div>
+        {visitedCount > MOUNTED_GAME_LIMIT && (
+          <div className="flex flex-wrap justify-center gap-2" role="group"
+            aria-label={t('review.libraryLoadedNavigationEnd', {defaultValue:'Loaded game groups at end of list'})}>
+            <button type="button" className="btn-secondary min-h-11 text-xs" disabled={windowStart === 0 || isFetching || restoringWindow}
+              onClick={() => void restoreWindow(windowStart-MOUNTED_GAME_LIMIT)}>{t('review.libraryPreviousLoaded', {defaultValue:'Previous loaded games'})}</button>
+            <button type="button" className="btn-secondary min-h-11 text-xs" disabled={windowStart>=lastVisitedWindow || isFetching || restoringWindow}
+              onClick={() => void restoreWindow(windowStart+MOUNTED_GAME_LIMIT)}>{t('review.libraryNextLoaded', {defaultValue:'Next loaded games'})}</button>
+          </div>
+        )}
+        </>
       )}
-      {!isLoading && !initialError && isFetchNextPageError && (
+      {restoringWindow&&<p role="status" className="text-center text-sm text-chesscom-500">{t('common.loading',{defaultValue:'Loading games…'})}</p>}
+      {(windowUnavailable||windowFailure?.scope===paginationScope)&&<div role="alert" className="card flex flex-wrap items-center justify-center gap-3 border-bad/30 p-3">
+        <span className="text-sm text-bad">{t('review.libraryRestoreFailed',{defaultValue:'Could not restore this group. Retry or restart paging to refresh the library.'})}</span>
+        {!windowUnavailable&&windowFailure?.scope===paginationScope&&
+          <button className="btn-secondary min-h-11 text-sm" onClick={()=>void restoreWindow(windowFailure.start)}>{t('common.retry',{defaultValue:'Retry'})}</button>}
+        <button ref={restartWindowRef} className="btn-secondary min-h-11 text-sm" onClick={()=>void restartPaging()}>{t('review.libraryRestartPaging',{defaultValue:'Restart library paging'})}</button>
+      </div>}
+      {!windowUnavailable && !restoringWindow && !isLoading && !initialError && atLastWindow && isFetchNextPageError && (
         <div role="alert" className="card flex flex-wrap items-center justify-center gap-3 border-bad/30 p-3">
           <span className="text-sm text-bad">{t('review.moreFailed', { defaultValue: 'Could not load more games. Your loaded games are still available.' })}</span>
           <button ref={retryMoreRef} type="button" className="btn-secondary min-h-11 shrink-0 text-sm"
             onClick={(event) => {
-              keyboardPageStartRef.current = event.detail === 0
-                ? {start:games.length,scope:paginationScope} : null;
+              pageRequestRef.current = {start:retainedEnd,scope:paginationScope,windowStart,keyboard:event.detail===0,trigger:event.currentTarget};
               void fetchNextPage();
             }}>
             {t('review.retryMore', { defaultValue: 'Retry' })}
           </button>
         </div>
       )}
-      {!isLoading && !initialError && hasNextPage && !isFetchNextPageError && (
+      {!windowUnavailable && !restoringWindow && !isLoading && !initialError && atLastWindow && hasNextPage && !isFetchNextPageError && (
         <div className="flex justify-center">
           <button ref={loadMoreRef} type="button" className="btn-secondary min-h-11 px-5 text-sm" disabled={isFetchingNextPage}
             onClick={(event) => {
-              keyboardPageStartRef.current = event.detail === 0
-                ? {start:games.length,scope:paginationScope} : null;
+              pageRequestRef.current = {start:retainedEnd,scope:paginationScope,windowStart,keyboard:event.detail===0,trigger:event.currentTarget};
               void fetchNextPage();
             }}>
             {isFetchingNextPage ? t('common.loading', { defaultValue: 'Loading games…' }) : t('review.loadMore', { defaultValue: 'Load more games' })}
@@ -1208,8 +1369,9 @@ export default function Review() {
   );
 }
 
-function GameCard({ g, accountId, starredOnly, focusLinkRef, restoreKeyboardFocus, onBookmarkAttempt, onBookmarkFailure }: {
+function GameCard({ g, accountId, starredOnly, bookmarkError, bookmarkPending, focusLinkRef, restoreKeyboardFocus, onBookmarkAttempt, onBookmarkFailure }: {
   g: GameRow; accountId: number | undefined; starredOnly: boolean;
+  bookmarkError: boolean; bookmarkPending: boolean;
   focusLinkRef?: Ref<HTMLAnchorElement>;
   restoreKeyboardFocus: () => void;
   onBookmarkAttempt: (id: number) => void; onBookmarkFailure: (id: number, players: string) => void;
@@ -1224,11 +1386,10 @@ function GameCard({ g, accountId, starredOnly, focusLinkRef, restoreKeyboardFocu
   const bookmarkButtonRef = useRef<HTMLButtonElement | null>(null);
   const keyboardBookmarkRef = useRef(false);
   const retryKeyboardFocusRef = useRef(false);
-  const [bookmarkError, setBookmarkError] = useState(false);
   const star = useMutation({
+    mutationKey:['library-bookmark', accountId, g.id],
     mutationFn: (next: boolean) => api.patch(`/api/games/${g.id}/bookmark`, { bookmarked: next }),
     onMutate: async (next: boolean) => {
-      setBookmarkError(false);
       onBookmarkAttempt(g.id);
       await qc.cancelQueries({ predicate: ({ queryKey }) => isOwnGameQuery(queryKey, accountId) });
       // A pending removal in Starred only must not display an unstarred card
@@ -1246,7 +1407,6 @@ function GameCard({ g, accountId, starredOnly, focusLinkRef, restoreKeyboardFocu
         qc.setQueriesData({ predicate: ({ queryKey }) => isOwnGameQuery(queryKey, accountId) },
           (old) => updateBookmarkInCache(old, g.id, next ? 0 : 1));
       }
-      setBookmarkError(true);
       onBookmarkFailure(g.id, `${whiteName} ${t('players.vs')} ${blackName}`);
     },
     onSuccess: (_result, next) => {
@@ -1313,7 +1473,7 @@ function GameCard({ g, accountId, starredOnly, focusLinkRef, restoreKeyboardFocu
           </div>
         ) : (
           <span className="badge hidden shrink-0 gap-1 bg-chesscom-100 text-chesscom-500 dark:bg-chesscom-700 dark:text-chesscom-300 sm:inline-flex">
-            <BookOpen aria-hidden="true" className="h-3 w-3" /> {t('review.analyze', { defaultValue: 'Analyze' })}
+            <BookOpen aria-hidden="true" className="h-3 w-3" /> {g.analysis_candidate ? t('review.reanalyze', {defaultValue:'Re-analyze'}) : t('review.analyze', { defaultValue: 'Analyze' })}
           </span>
         )}
       </Link>
@@ -1322,7 +1482,7 @@ function GameCard({ g, accountId, starredOnly, focusLinkRef, restoreKeyboardFocu
           {g.analyzed && g.user_color
             ? `${t('review.accuracy')}: ${fmtAccuracy(g.user_color === 'black' ? g.accuracy_black : g.accuracy_white)}`
             : g.analyzed ? t('review.analysisReady', { defaultValue: 'Analysis available' })
-              : t('review.notAnalyzed', { defaultValue: 'Not reviewed yet' })}
+              : g.analysis_candidate ? t('review.reanalyze', {defaultValue:'Re-analyze'}) : t('review.notAnalyzed', { defaultValue: 'Not reviewed yet' })}
         </span>
       {g.analyzed && g.end_time && g.result !== '*' && g.result !== 'ongoing' ? (
         <Link to={`/review/${g.id}?practice=1`}
@@ -1341,7 +1501,7 @@ function GameCard({ g, accountId, starredOnly, focusLinkRef, restoreKeyboardFocu
         title={isStarred ? t('review.removeBookmark', { defaultValue: 'Remove bookmark' }) : t('review.bookmarkGame', { defaultValue: 'Bookmark game' })}
         aria-label={isStarred ? t('review.removeBookmark', { defaultValue: 'Remove bookmark' }) : t('review.bookmarkGame', { defaultValue: 'Bookmark game' })}
         aria-pressed={isStarred}
-        disabled={star.isPending || accountId == null}
+        disabled={star.isPending || bookmarkPending || accountId == null}
         className={cn(
           'min-h-11 min-w-11 shrink-0 rounded-md p-2 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-gold-500',
           isStarred

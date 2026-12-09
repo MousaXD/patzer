@@ -545,6 +545,13 @@ select[data-shell-language] { background-image:none; }
   .review-side-rail { width:100%; max-width:444px; justify-self:start; }
 }
 @media (min-width:1540px) {
+  /* Wide workspaces can keep the full board square and offer a readable
+     report/line rail. Preserve the narrower 444px rail on laptops. */
+  .review-workspace {
+    width:min(100%,calc(var(--review-board-track) + 24px + 520px));
+    grid-template-columns:minmax(0,1fr) minmax(500px,520px);
+  }
+  .review-side-rail { max-width:none; }
   /* The global breadcrumb already identifies this route. On wide desktop,
      keep Back clickable in the unused left gutter instead of dedicating a
      second full-height title row above the board; player names remain in the

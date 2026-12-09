@@ -15,9 +15,13 @@ import {
   ArrowLeft, ArrowRight, BookMarked, BookOpen, Check, Lightbulb, RotateCcw, SkipForward, Star, Volume2, X, Eye, Trophy, List,
 } from 'lucide-react';
 import LessonBoard, { type Flash } from './LessonBoard';
+import LessonReceiptHistory from './LessonReceiptHistory';
 import { LogoMark } from '../Logo';
 import LessonIcon, { PieceIcon } from './LessonIcon';
 import { api } from '../../api';
+import { operationId } from '../../lib/operationId';
+import {restoreLessonCommand,retainLessonCommand,clearLessonCommand,lessonReceiptHash,type LessonResult as Result,type LessonCommand as Command,type LessonScope} from '../../learn/lessonRecovery';
+import { invalidateLearningProjections } from '../../lib/learningQueries';
 import { useAuth } from '../../state/auth';
 import i18n from '../../i18n';
 import { normalizeLanguage } from '../../lib/languages';
@@ -234,6 +238,7 @@ export interface PlayerProps {
   refInfo: LessonRef;
   /** Where to start: 0, or where an unfinished run stopped. */
   resume: { step: number; flawed: number };
+  revision?:number;
   bestStars: number;
   totalStars: number;
   next: LessonRef | null;
@@ -241,10 +246,10 @@ export interface PlayerProps {
   onExit: () => void;
 }
 
-export default function LessonPlayer({ refInfo, resume, bestStars, totalStars, next, onOpenLesson, onExit }: PlayerProps) {
+export default function LessonPlayer({ refInfo, resume, revision=0, totalStars, next, onOpenLesson, onExit }: PlayerProps) {
   const { t } = useTranslation();
   const { t: tl } = useTranslation('learn');
-  const { user } = useAuth();
+  const { user,sessionEpoch } = useAuth();
   const qc = useQueryClient();
   const { lesson, course, level } = refInfo;
   const { text, has } = useLessonText(lesson.id);
@@ -258,8 +263,20 @@ export default function LessonPlayer({ refInfo, resume, bestStars, totalStars, n
   const [solved, setSolved] = useState<null | { clean: boolean }>(null);
   // With the best result and the star total from before this run: saving
   // updates both props, and the end screen shows what this run changed.
-  const [finished, setFinished] = useState<null | { stars: 1 | 2 | 3; bestBefore: number; totalBefore: number }>(null);
-  const [saveStatus, setSaveStatus] = useState<ProgressSaveStatus>('idle');
+  const [finished, setFinished] = useState<null | { stars: 1 | 2 | 3; totalBefore: number }>(null);
+  const owner=user?.id;
+  const incarnation=user?.created_at;
+  const scope:LessonScope|null=owner!=null&&typeof incarnation==='string'&&incarnation.length>0?{owner,incarnation,lesson:lesson.id}:null;
+  const [recovered,setRecovered]=useState(()=>restoreLessonCommand(scope));
+  const [confirmed,setConfirmed]=useState(false);
+  const [volatile,setVolatile]=useState(false);
+  const [saveStatus, setSaveStatus] = useState<ProgressSaveStatus>(recovered?'error':'idle');
+  const [saveError,setSaveError]=useState('');
+  const [receiptCheck,setReceiptCheck]=useState<'idle'|'missing'|'unavailable'|'error'>('idle');
+  const [reloading,setReloading]=useState(false);
+  const [queueGeneration,setQueueGeneration]=useState(0);
+  const [gained,setGained]=useState<number|null>(null);
+  const progressRevision=useRef(revision);
   const [run, setRun] = useState(0);
   // The last explanation before a task, to look up again while solving it.
   const [recall, setRecall] = useState(false);
@@ -278,27 +295,114 @@ export default function LessonPlayer({ refInfo, resume, bestStars, totalStars, n
   // order so an older response can never overwrite the next step or final
   // stars. Keep a failed write queued for explicit retry instead of silently
   // treating an unsaved run as persisted.
-  const savesRef = useRef<LessonProgressQueue<object> | null>(null);
-  useEffect(() => {
-    // Construct inside the effect: React Strict Mode invokes a development
-    // cleanup/setup cycle at mount. Constructing in useMemo and disposing in
-    // cleanup permanently disabled the queue before the first real click.
-    const saves = new LessonProgressQueue<object>(
-      (body) => api.post(`/api/learn/${lesson.id}`, body),
-      setSaveStatus,
-      () => {
-        void qc.invalidateQueries({ queryKey: LEARN_QUERY_KEY });
-        void qc.invalidateQueries({ queryKey: ['achievements-home'] });
-        void qc.invalidateQueries({ queryKey: ['achievements'] });
-      },
-    );
-    savesRef.current = saves;
-    return () => {
-      saves.dispose();
-      if (savesRef.current === saves) savesRef.current = null;
-    };
-  }, [lesson.id, qc]);
-  const save = useCallback((body: object) => savesRef.current?.enqueue(body), []);
+  type Ack={owner_id:number;operation_id:string;verification:string;stars_gained:number;progress:{lesson_id:string;revision:number;step:number;flawed:number;stars:number;completed_at:string|null;updated_at:string}};
+  const savesRef=useRef<LessonProgressQueue<Result>|null>(null);
+  const dispatched=useRef<Command|null>(null);
+  const stillOwner=()=>{const current=useAuth.getState(),active=current.user;return current.sessionEpoch===sessionEpoch&&owner!=null&&active?.id===owner&&active.created_at===incarnation;};
+  function validateAck(ack:Ack,command:Command){
+    const p=ack?.progress;
+    if(ack?.owner_id!==owner||ack.operation_id!==command.operation_id||ack.verification!=='self_reported'||
+      !p||p.lesson_id!==lesson.id||p.revision!==command.revision+1||
+      !Number.isInteger(p.stars)||p.stars<0||p.stars>3||!Number.isInteger(ack.stars_gained)||ack.stars_gained<0||ack.stars_gained>p.stars||
+      ('stars' in command?(p.step!==0||p.flawed!==0||p.stars<command.stars||!p.completed_at||ack.stars_gained>command.stars):(p.step!==command.step||p.flawed!==command.flawed||ack.stars_gained!==0)))
+      throw Error('missing_acknowledgement');
+    return p;
+  }
+  useEffect(()=>{
+    let live=true;
+    const same=()=>live&&stillOwner();
+    // Identity is assigned once at first dispatch, after the previous command
+    // has been acknowledged. Retrying a lost response never rebases a command.
+    const commands=new WeakMap<Result,Command>();
+    const saves=new LessonProgressQueue<Result>(async result=>{
+      if(!same()||owner==null)throw Error('account_changed');
+      let command=commands.get(result);
+      if(!command){command={...result,owner_id:owner,revision:progressRevision.current,operation_id:operationId()};commands.set(result,command);}
+      dispatched.current=command;setVolatile(!retainLessonCommand(scope,command));
+      try{
+        const ack=await api.post<Ack>('/api/learn/'+lesson.id,command,scope?{headers:{'X-Patzer-Account-Created-At':scope.incarnation}}:undefined);
+        if(!same())throw Error('account_changed');
+        const p=validateAck(ack,command);
+        clearLessonCommand(scope,command);dispatched.current=null;setVolatile(false);
+        progressRevision.current=p.revision;
+        if('stars' in command)setGained(ack.stars_gained);
+        setSaveError('');
+      }catch(error){
+        if(same())setSaveError(error instanceof Error?error.message:'save_failed');
+        throw error;
+      }
+    },status=>{if(same())setSaveStatus(status);},()=>{
+      if(!same())return;
+      void qc.invalidateQueries({queryKey:[...LEARN_QUERY_KEY,owner]});
+      void invalidateLearningProjections(qc,owner!);
+    });
+    savesRef.current=saves;
+    return()=>{live=false;saves.dispose();if(savesRef.current===saves)savesRef.current=null;};
+  },[lesson.id,owner,incarnation,sessionEpoch,qc,queueGeneration]);
+  const save=useCallback((body:Result)=>{setConfirmed(false);savesRef.current?.enqueue(body);},[]);
+  const conflict=saveError==='stale_lesson'||saveError==='lesson_client_update_required'||saveError==='operation_conflict';
+  // A definitive conflict cannot be fixed by replaying with a new revision.
+  // Discard only on explicit request and after an owner-bound current read.
+  // A restored command might have committed before reload, and newer
+  // progress may already exist. Retry exactly, then read current progress.
+  // Do not celebrate the historical receipt as a new star award.
+  const recovering=useRef(false);
+  async function reloadLesson(retryRecovered=false,readOnly=false){
+    if(recovering.current||reloading||!stillOwner()||owner==null)return;
+    const queue=savesRef.current;
+    const pending=recovered??dispatched.current;
+    recovering.current=true;setReloading(true);setReceiptCheck('idle');
+    try{
+      let floor=Math.max(progressRevision.current,pending?.revision??0);
+      if(retryRecovered&&recovered){
+        let ack:Ack;
+        if(readOnly){
+          if(!scope)throw Error('account_changed');
+          const hash=await lessonReceiptHash(scope.lesson,recovered);
+          if(!stillOwner()||queue!==savesRef.current)return;
+          ack=await api.get<Ack>('/api/learn/receipts?'+new URLSearchParams({owner_id:String(scope.owner),account_created_at:scope.incarnation,lesson_id:scope.lesson,operation_id:recovered.operation_id,request_hash:hash}));
+        }else ack=await api.post<Ack>('/api/learn/'+lesson.id,recovered,scope?{headers:{'X-Patzer-Account-Created-At':scope.incarnation}}:undefined);
+        if(!stillOwner()||queue!==savesRef.current)return;
+        floor=Math.max(floor,validateAck(ack,recovered).revision);
+        progressRevision.current=floor;
+        setSaveError('');
+        void invalidateLearningProjections(qc,owner);
+      }
+      const response=await api.get<{lessons:Ack['progress'][]}>('/api/learn?'+new URLSearchParams({owner_id:String(owner),...(scope?{account_created_at:scope.incarnation}:{})}));
+      if(!stillOwner()||queue!==savesRef.current)return;
+      if(!Array.isArray(response?.lessons))throw Error('invalid_progress');
+      const row=response.lessons.find(r=>r.lesson_id===lesson.id);
+      const r=row?.revision??0;
+      if(!Number.isSafeInteger(r)||r<floor||(!retryRecovered&&saveError==='stale_lesson'&&r<=(pending?.revision??floor))||
+        row&&(!Number.isInteger(row.step)||row.step<0||!Number.isInteger(row.flawed)||row.flawed<0||row.flawed>row.step||
+          !Number.isInteger(row.stars)||row.stars<0||row.stars>3))
+        throw Error('invalid_progress');
+      if(pending)clearLessonCommand(scope,pending);
+      queue?.dispose();dispatched.current=null;
+      // Another tab may have independently dispatched a command for this
+      // lesson. Resolve one operation at a time; never overwrite or rebase it.
+      const remaining=restoreLessonCommand(scope);
+      setRecovered(remaining);setVolatile(false);setConfirmed(retryRecovered);
+      progressRevision.current=r;
+      const index=row&&row.step<steps.length?row.step:0;
+      setIndex(index);setFlawed(index?row!.flawed:0);setResumed(index>0);setSolved(null);setFinished(null);setGained(null);setRun(n=>n+1);
+      if(blocker.state==='blocked')blocker.reset();
+      setQueueGeneration(n=>n+1);setSaveError('');setSaveStatus(remaining?'error':'idle');
+      void qc.invalidateQueries({queryKey:[...LEARN_QUERY_KEY,owner]});
+    }catch(error){
+      if(stillOwner()&&queue===savesRef.current){
+        const message=error instanceof Error?error.message:'save_failed';
+        // Keep a restored exact retry available even if the current GET
+        // fails; a definitive POST conflict must use explicit discard.
+        if(readOnly){
+          if(message==='operation_conflict')setSaveError(message);
+          else setReceiptCheck(message==='receipt_not_found'?'missing':message==='secure_hash_unavailable'?'unavailable':'error');
+        }else if(retryRecovered)setSaveError(message);
+        else if(!recovered)setSaveError('stale_lesson');
+      }
+    }finally{recovering.current=false;if(stillOwner()&&queue===savesRef.current)setReloading(false);}
+  }
+  function retrySave(){if(recovered)void reloadLesson(true);else savesRef.current?.retry();}
 
   // Patzer uses a data router. Block *all* in-app route changes while writes
   // are unacknowledged, not just this lesson's Back/Next buttons: the shared
@@ -335,7 +439,7 @@ export default function LessonPlayer({ refInfo, resume, bestStars, totalStars, n
   }, [user]);
 
   function advance() {
-    if (!solved) return;
+    if (!solved || conflict || reloading || recovered) return;
     const nextFlawed = flawed + (isTask(step) && !solved.clean ? 1 : 0);
     setFlawed(nextFlawed);
     setSolved(null);
@@ -345,7 +449,8 @@ export default function LessonPlayer({ refInfo, resume, bestStars, totalStars, n
       save({ step: index + 1, flawed: nextFlawed });
     } else {
       const stars = lessonStars(tasks, nextFlawed);
-      setFinished({ stars, bestBefore: bestStars, totalBefore: totalStars });
+      setGained(null);
+      setFinished({ stars, totalBefore: totalStars });
       save({ stars });
       playSound('promotion');
     }
@@ -373,6 +478,8 @@ export default function LessonPlayer({ refInfo, resume, bestStars, totalStars, n
   }, []);
 
   function restart() {
+    if(conflict||reloading||saveStatus!=='idle')return;
+    setGained(null);
     setIndex(0);
     setFlawed(0);
     setSolved(null);
@@ -398,11 +505,14 @@ export default function LessonPlayer({ refInfo, resume, bestStars, totalStars, n
   const saveNotice = saveStatus === 'error' ? (
     <div role="alert" className="card mx-auto mb-3 flex w-full max-w-[980px] flex-wrap items-center justify-between gap-3 border border-amber-500/40 p-3 text-sm">
       <p className="min-w-0 flex-1 text-chesscom-700 dark:text-chesscom-200">
-        {t('learn.saveFailed', { defaultValue: "Your latest lesson progress couldn't be saved. Retry before leaving, or recent work may be lost." })}
+        {recovered&&!conflict?t('learn.recoveredCommand',{defaultValue:'A dispatched save from this lesson is unconfirmed. Retry that exact save or load current progress. Steps not yet sent may be lost.'}):conflict?t('learn.progressConflict',{defaultValue:'This lesson changed in another session. Load saved progress to discard the unsaved run; it will not overwrite the newer result.'}):t('learn.saveFailed', { defaultValue: "Your latest lesson progress couldn't be saved. Retry before leaving, or recent work may be lost." })}
       </p>
-      <button type="button" onClick={() => savesRef.current?.retry()} className="btn-primary min-h-11 text-sm">
-        {t('learn.retrySave', { defaultValue: 'Retry saving' })}
+      <button type="button" disabled={reloading} onClick={()=>conflict?void reloadLesson():retrySave()} className="btn-primary min-h-11 text-sm">
+        {conflict?t('learn.reloadProgress',{defaultValue:'Discard unsaved run and load saved progress'}):t('learn.retrySave',{defaultValue:'Retry saving'})}
       </button>
+      {recovered&&!conflict&&<button type="button" disabled={reloading} onClick={()=>void reloadLesson()} className="btn-secondary min-h-11 text-sm">{t('learn.reloadProgress',{defaultValue:'Discard unsaved run and load saved progress'})}</button>}
+      {recovered&&!conflict&&<button type="button" disabled={reloading} onClick={()=>void reloadLesson(true,true)} className="btn-secondary min-h-11 text-sm">{t('train.puzzles.receiptCheck',{defaultValue:'Check original server receipt (read only)'})}</button>}
+      {receiptCheck!=='idle'&&<p className="w-full text-xs" role="status">{receiptCheck==='missing'?t('train.puzzles.receiptNotFound',{defaultValue:'No committed receipt exists for that exact operation ID. Nothing was sent. You may deliberately retry the original request or continue without confirmation.'}):receiptCheck==='unavailable'?t('train.puzzles.receiptHashUnavailable',{defaultValue:'Secure receipt comparison is unavailable in this browser. The original retry is still available; no request was sent.'}):t('train.puzzles.receiptCheckFailed',{defaultValue:'Could not verify the committed receipt. Nothing was sent; the original retry is still preserved.'})}</p>}
     </div>
   ) : finished && saveStatus === 'saving' ? (
     <div role="status" className="mx-auto mb-3 w-full max-w-[980px] text-center text-xs text-chesscom-500">
@@ -410,7 +520,15 @@ export default function LessonPlayer({ refInfo, resume, bestStars, totalStars, n
     </div>
   ) : null;
 
-  const leaveDialog = blocker.state === 'blocked' && (
+  const recoveryFeedback=<>
+    {confirmed&&<p role="status" className="mx-auto mb-3 max-w-[980px] text-sm">{t('learn.recoveryConfirmed',{defaultValue:'Previous save confirmed. Current lesson progress loaded.'})}</p>}
+    {volatile&&saveStatus!=='idle'&&<p className="mx-auto mb-3 max-w-[980px] text-sm">{t('learn.recoveryVolatile',{defaultValue:'Browser storage is unavailable; this retry is retained only while the lesson remains open.'})}</p>}
+    {scope&&<LessonReceiptHistory key={JSON.stringify([scope.owner,scope.incarnation,scope.lesson,sessionEpoch])} scope={scope}/>}
+  </>;
+  // The router may publish its new location before React has committed its
+  // blocker transition. Once the exact save is acknowledged, there is no
+  // longer an unsaved-exit decision to present, even during that transition.
+  const leaveDialog = saveStatus !== 'idle' && blocker.state === 'blocked' && (
     <div role="presentation" className="fixed inset-0 z-[70] flex items-center justify-center bg-black/55 p-4" onClick={() => blocker.reset()}>
       <div role="alertdialog" aria-modal="true" aria-labelledby="lesson-leave-title" aria-describedby="lesson-leave-desc"
         className="card w-full max-w-md space-y-3 p-5 shadow-lift sm:p-6"
@@ -437,8 +555,8 @@ export default function LessonPlayer({ refInfo, resume, bestStars, totalStars, n
           <button type="button" autoFocus className="btn-primary min-h-11 flex-1 text-sm" onClick={() => blocker.reset()}>
             {t('learn.stayForSave', { defaultValue: 'Stay here' })}
           </button>
-          {saveStatus === 'error' && (
-            <button type="button" className="btn-secondary min-h-11 flex-1 text-sm" onClick={() => savesRef.current?.retry()}>
+          {saveStatus === 'error' && !conflict && (
+            <button type="button" className="btn-secondary min-h-11 flex-1 text-sm" onClick={retrySave}>
               {t('learn.retrySave', { defaultValue: 'Retry saving' })}
             </button>
           )}
@@ -453,12 +571,12 @@ export default function LessonPlayer({ refInfo, resume, bestStars, totalStars, n
   if (finished) {
     return (
       <>
-      {saveNotice}
+      {saveNotice}{recoveryFeedback}
       <LessonDone
         refInfo={refInfo}
         stars={finished.stars}
-        saved={saveStatus === 'idle'}
-        bestBefore={finished.bestBefore}
+        saved={saveStatus === 'idle'&&gained!==null}
+        acknowledgedGain={gained}
         totalBefore={finished.totalBefore}
         next={next}
         onNext={() => next && onOpenLesson(next.lesson.id)}
@@ -499,7 +617,7 @@ export default function LessonPlayer({ refInfo, resume, bestStars, totalStars, n
       {resumed && (
         <div className="mt-2 flex items-center justify-between gap-2 text-xs text-chesscom-500">
           <span>{t('learn.resumed', { n: index + 1 })}</span>
-          <button onClick={restart} className="font-medium text-board-dark hover:underline">{t('learn.fromStart')}</button>
+          <button disabled={saveStatus!=='idle'||reloading} onClick={restart} className="font-medium text-board-dark hover:underline">{t('learn.fromStart')}</button>
         </div>
       )}
       {lastInfo && (
@@ -522,6 +640,7 @@ export default function LessonPlayer({ refInfo, resume, bestStars, totalStars, n
       initial={{ opacity: 0, y: 6 }}
       animate={{ opacity: 1, y: 0 }}
       onClick={advance}
+      disabled={conflict||reloading||!!recovered}
       className="btn-primary w-full py-3 text-base"
       autoFocus
     >
@@ -533,7 +652,7 @@ export default function LessonPlayer({ refInfo, resume, bestStars, totalStars, n
 
   return (
     <>
-    {saveNotice}
+    {saveNotice}{recoveryFeedback}
     <FrameContext.Provider value={{ header, next: nextButton || null, speakText }}>
       <div key={`${run}-${index}`}>
         {step.type === 'info' && <InfoView step={step} {...common} />}
@@ -1185,11 +1304,11 @@ function QuizView({ step, lessonId, onSolved }: StepProps<QuizStep>) {
 
 // ---- The end of a lesson ------------------------------------------------------------
 
-function LessonDone({ refInfo, stars, saved, bestBefore, totalBefore, next, onNext, onAgain, onExit }: {
+function LessonDone({ refInfo, stars, saved, acknowledgedGain, totalBefore, next, onNext, onAgain, onExit }: {
   refInfo: LessonRef;
   stars: 1 | 2 | 3;
   saved: boolean;
-  bestBefore: number;
+  acknowledgedGain:number|null;
   totalBefore: number;
   next: LessonRef | null;
   onNext: () => void;
@@ -1203,7 +1322,7 @@ function LessonDone({ refInfo, stars, saved, bestBefore, totalBefore, next, onNe
   // The board can score a run locally, but an award is not earned until the
   // authoritative progress write is acknowledged. Failed/pending writes must
   // not show an invented level-up or add provisional stars to saved totals.
-  const gained = saved ? Math.max(0, stars - bestBefore) : 0;
+  const gained = saved ? acknowledgedGain??0 : 0;
   const totalAfter = totalBefore + gained;
   const before = levelOf(totalBefore);
   const after = levelOf(totalAfter);
@@ -1242,6 +1361,7 @@ function LessonDone({ refInfo, stars, saved, bestBefore, totalBefore, next, onNe
           </div>
           <div className="mt-3 text-sm text-white/80">{saved ? t(`learn.starsResult.${stars}`)
             : t('learn.provisionalScore', { defaultValue: 'Your score is provisional. Stars will count after saving.' })}</div>
+          {saved&&<p className="mt-1 text-xs text-white/70">{t('learn.selfReportedResult',{defaultValue:'Self-reported lesson progress, not verified mastery.'})}</p>}
           {stars < 3 && <div className="mt-1 text-xs text-white/60">{t('learn.starsRule')}</div>}
         </div>
 
@@ -1261,6 +1381,7 @@ function LessonDone({ refInfo, stars, saved, bestBefore, totalBefore, next, onNe
                 className="h-full rounded-full bg-gold-500"
               />
             </div>
+            <p className="mt-1 text-xs text-chesscom-500">{t('learn.starsSnapshot',{defaultValue:'Lesson-session star snapshot; open the course for current totals.'})}</p>
             {gained > 0 && (
               <div className="mt-1.5 text-xs font-medium text-gold-700 dark:text-gold-300">{t('learn.starsGained', { count: gained })}</div>
             )}
@@ -1290,7 +1411,7 @@ function LessonDone({ refInfo, stars, saved, bestBefore, totalBefore, next, onNe
               </Link>
             )}
             <div className="flex gap-2">
-              <button onClick={onAgain} className="btn-ghost flex-1 text-sm"><RotateCcw className="h-4 w-4" /> {t('learn.again')}</button>
+              <button disabled={!saved} onClick={onAgain} className="btn-ghost flex-1 text-sm"><RotateCcw className="h-4 w-4" /> {t('learn.again')}</button>
               <button onClick={onExit} className="btn-ghost flex-1 text-sm"><List className="h-4 w-4" /> {t('learn.toCourse')}</button>
             </div>
           </div>

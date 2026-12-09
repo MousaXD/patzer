@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
-import { existsSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { Chess } from 'chess.js';
 
 // Opt-in bounded binary test: PATZER_TEST_STOCKFISH=/absolute/path/to/stockfish
@@ -11,6 +14,7 @@ vi.mock('../src/config.js', () => ({
 import { StockfishEngine } from '../src/chess/stockfish.js';
 import { ChessApiEngine } from '../src/chess/engine.js';
 import { normalizeEval } from '../src/chess/classifier.js';
+import { localFingerprint, reusableLocalIdentity } from '../src/chess/localEngineIdentity.js';
 
 const enginePath = process.env.PATZER_TEST_STOCKFISH;
 const withBinary = enginePath && existsSync(enginePath) ? describe : describe.skip;
@@ -30,6 +34,46 @@ const cases = [
 ] as const;
 
 withBinary('real Stockfish 17+ (opt-in, depth 8, one thread)', () => {
+  it('corroborates both explicitly selected NNUE files in real search output', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'patzer-real-nnue-'));
+    const big = join(dir, 'big.nnue'), small = join(dir, 'small.nnue');
+    const options = { threads: 1, hash_mb: 16, skill_level: null };
+    const engine = new StockfishEngine(enginePath!);
+    try {
+      // Export the pinned binary's own networks locally; no download or
+      // dependency on the checkout's working directory.
+      execFileSync(enginePath!, [], {
+        cwd: dir, input: 'export_net big.nnue small.nnue\nquit\n',
+        timeout: 20_000, stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      vi.stubEnv('STOCKFISH_EVAL_FILE', big);
+      vi.stubEnv('STOCKFISH_EVAL_FILE_SMALL', small);
+      const fingerprint = localFingerprint(enginePath!);
+      expect(fingerprint).not.toBeNull();
+      await engine.start();
+      await engine.setOption('Threads', options.threads);
+      await engine.setOption('Hash', options.hash_mb);
+      const result = await engine.evaluateMulti(new Chess().fen(), 8, 2);
+      const identity = result.local_identity!;
+      expect(result.candidates).toHaveLength(2);
+      expect(identity.uci_observations).toMatchObject({
+        threads_reported: 1,
+        eval_file: { reported_name: 'big.nnue', explicit_file_sha256: fingerprint!.eval_file_sha256 },
+        eval_file_small: { reported_name: 'small.nnue', explicit_file_sha256: fingerprint!.eval_file_small_sha256 },
+      });
+      expect(reusableLocalIdentity(identity, fingerprint, options, 2)).toBe(true);
+      expect(JSON.stringify(identity)).not.toContain(dir);
+      // A switched network selection cannot reuse this observed result.
+      vi.stubEnv('STOCKFISH_EVAL_FILE', small);
+      vi.stubEnv('STOCKFISH_EVAL_FILE_SMALL', big);
+      expect(reusableLocalIdentity(identity, localFingerprint(enginePath!), options, 2)).toBe(false);
+    } finally {
+      await engine.quit();
+      vi.unstubAllEnvs();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
+
   it('keeps best moves, candidate ranks, PVs, mates and side-to-move perspective coherent', async () => {
     const engine = new StockfishEngine(enginePath!);
     await engine.start();

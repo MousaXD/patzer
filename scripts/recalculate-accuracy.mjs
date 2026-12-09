@@ -24,7 +24,9 @@ function options(argv) {
 
 async function run(argv) {
   const { path, apply } = options(argv);
-  if (SCORING_VERSION !== 10) throw new Error('This migration only supports scoring version 10');
+  // Historical v9 -> v10 accuracy-only migration. Never relabel a v9/v10
+  // classification as current v11 without fresh engine evidence.
+  if (SCORING_VERSION !== 10 && SCORING_VERSION !== 11) throw new Error('This migration only supports the v10 accuracy formula');
   const db = new Database(path, { fileMustExist: true, readonly: !apply });
   db.pragma('busy_timeout = 15000');
   try {

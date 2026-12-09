@@ -51,9 +51,9 @@ export default function PlayerProfile() {
   const { user } = useAuth();
 
   const { data, isLoading, isError } = useQuery({
-    queryKey: ['player', id],
+    queryKey: ['player', id, user?.id],
     queryFn: () => api.get<Profile>(`/api/players/${id}`),
-    enabled: !!id,
+    enabled: !!id && user?.id != null,
   });
 
   if (isLoading) {
@@ -175,13 +175,13 @@ export default function PlayerProfile() {
             ) : (
               <ul className="divide-y divide-chesscom-100 overflow-hidden rounded-xl border border-chesscom-200 bg-white shadow-soft dark:divide-chesscom-800 dark:border-chesscom-700 dark:bg-chesscom-800">
                 {recent_games.map((g) => {
-                  const oppName = g.user_color === 'white' ? g.black : g.white;
+                  const oppName = g.user_color === 'white' ? g.black : g.user_color === 'black' ? g.white : null;
                   const row = (
                     <div className="flex items-center gap-3 px-3 py-2.5 sm:px-4">
                       <ResultGlyph r={g.result} />
                       <div className="min-w-0 flex-1">
                         <div className="truncate text-sm font-medium text-chesscom-900 dark:text-chesscom-100">
-                          {t('players.vs', { defaultValue: 'vs' })} {oppName || t('players.unknownOpp', { defaultValue: '—' })}
+                          {g.user_color ? `${t('players.vs', { defaultValue: 'vs' })} ${oppName || t('players.unknownOpp', { defaultValue: '—' })}` : `${g.white} ${t('players.vs', { defaultValue: 'vs' })} ${g.black}`}
                         </div>
                         <div className="text-xs text-chesscom-500">
                           <span>{new Date(g.end_time).toLocaleDateString()}</span>

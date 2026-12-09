@@ -1,7 +1,7 @@
 # Multi-stage build for chess: Node web build → tiny runtime with Stockfish.
 
 # ---- Stage 1: build everything ----
-FROM node:20-bookworm-slim AS builder
+FROM node:22-bookworm-slim AS builder
 WORKDIR /app
 
 # Native deps for better-sqlite3 compile
@@ -33,6 +33,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY package.json package-lock.json ./
 COPY server/package.json ./server/
+COPY web/package.json ./web/
 RUN npm ci --omit=dev --workspace=server
 
 # ---- Stage 3: runtime ----
@@ -41,7 +42,7 @@ WORKDIR /app
 
 # Stockfish from Debian repos + tini as PID 1 to reap child Stockfish processes
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    stockfish ca-certificates tini \
+    stockfish ca-certificates tini util-linux \
  && rm -rf /var/lib/apt/lists/*
 
 COPY package.json ./
@@ -51,6 +52,8 @@ COPY --from=prod-deps /app/node_modules ./node_modules
 # Copy built artifacts from builder
 COPY --from=builder /app/server/dist ./server/dist
 COPY --from=builder /app/web/dist ./web/dist
+# Operator-invoked snapshots use the same native SQLite ABI as this image.
+COPY scripts/database-snapshot.mjs ./scripts/database-snapshot.mjs
 
 # CHANGELOG is read at runtime by /api/meta/changelog
 COPY CHANGELOG.md ./CHANGELOG.md
@@ -68,6 +71,6 @@ ENV NODE_ENV=production \
 USER node
 EXPOSE 8800
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-  CMD node -e "fetch('http://127.0.0.1:' + (process.env.PORT || 8800) + '/api/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+  CMD node -e "fetch('http://127.0.0.1:' + (process.env.PORT || 8800) + '/api/ready').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
 ENTRYPOINT ["/usr/bin/tini", "--"]
 CMD ["node", "server/dist/index.js"]

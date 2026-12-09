@@ -7,6 +7,10 @@ export interface GamePuzzle {
   /** The authoritative source and analysis version used to build this puzzle. */
   source_revision: number;
   analysis_generation: number;
+  analysis_epoch?: number;
+  evidence_digest?:string;
+  study_day?:string;
+  study_offer?:string;
   fen: string;
   side_to_move: 'white' | 'black';
   played_san: string;
@@ -17,6 +21,9 @@ export interface GamePuzzle {
   /** The solution: your move, their reply, your move … (UCI / SAN). */
   line: string[];
   line_san: string[];
+  /** Current evidence establishes a legal saved line, never a unique best move. */
+  exercise?: {kind:'mate_in_one'|'saved_continuation'|'best_move_review';terminal:'checkmate'|'draw'|null;
+    player_moves:number;line_plies:number;evidence:'current_analysis_legal_replay';uniqueness:'not_established'};
   classification: string;
   centipawn_loss: number;
   eval_before_cp: number | null;
@@ -38,20 +45,7 @@ export function playedMoveArrow(p: GamePuzzle, atStart: boolean): { orig: string
 /** The coach's "why the engine's move beats yours" — the same request Game
  *  Review makes for your own move, so the answer is in your language and
  *  pitched at your audience (Settings), checked against the engine. */
-export function coachRequest(p: GamePuzzle): { url: string; body: Record<string, unknown> } {
-  return {
-    url: '/api/coach/explain',
-    body: {
-      fen: p.fen,
-      player: p.side_to_move === 'white' ? 'White' : 'Black',
-      played_san: p.played_san,
-      best_san: p.best_san,
-      classification: p.classification,
-      cp_loss: p.centipawn_loss,
-      ...(p.eval_before_cp != null ? { eval_before_cp: p.eval_before_cp } : {}),
-      ...(p.eval_after_cp != null ? { eval_after_cp: p.eval_after_cp } : {}),
-      pv_san: p.best_pv,
-      user_perspective: true,
-    },
-  };
+export function coachRequest(p: GamePuzzle, ownerId: number): { url: string; body: Record<string, unknown> } {
+  return {url: '/api/coach/saved-explain',body:{game_id:p.game_id,ply:p.ply,owner_id:ownerId,
+    source_revision:p.source_revision,analysis_generation:p.analysis_generation,analysis_epoch:p.analysis_epoch}};
 }

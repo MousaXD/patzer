@@ -164,3 +164,44 @@ describe('publicBaseUrl proxy header gating', () => {
     }
   });
 });
+
+
+describe('configured TLS reverse-proxy and local cookie policies',()=>{
+  it('uses an explicit public origin with trusted forwarding, refuses other origins, and issues the configured secure cookie',async()=>{
+    const {config}=await import('../src/config.js');
+    const {hashPassword}=await import('../src/auth/passwords.js');
+    const auth=(await import('../src/routes/auth.js')).default;
+    const prior={secure:config.cookieSecure,trust:config.trustProxy,base:process.env.PUBLIC_BASE_URL,envTrust:process.env.TRUST_PROXY};
+    const password='fixture-local-cookie-password';
+    db.prepare("INSERT INTO users(id,username,password_hash,role) VALUES(41,'proxy-fixture',?,'user')").run(await hashPassword(password));
+    db.prepare("INSERT INTO profiles(user_id,display_name) VALUES(41,'Proxy fixture')").run();
+    try{
+      config.trustProxy=true;config.cookieSecure=true;
+      process.env.PUBLIC_BASE_URL='https://chess.fixture.example';
+      const app=new Hono();app.get('/u',c=>c.json({url:publicUrlMod.publicBaseUrl(c)}));
+      const r=await app.request('http://127.0.0.1:8800/u',{headers:{Host:'127.0.0.1:8800','X-Forwarded-Host':'untrusted.fixture.example','X-Forwarded-Proto':'https'}});
+      expect(await r.json()).toEqual({url:'https://chess.fixture.example'});
+      const origin=(value:string)=>({headers:{host:'127.0.0.1:8800',origin:value,'x-forwarded-host':'chess.fixture.example'}}) as unknown as IncomingMessage;
+      expect(wsCookies.isAllowedWsOrigin(origin('https://chess.fixture.example'))).toBe(true);
+      expect(wsCookies.isAllowedWsOrigin(origin('http://chess.fixture.example'))).toBe(false);
+      expect(wsCookies.isAllowedWsOrigin(origin('https://other.fixture.example'))).toBe(false);
+      const login=()=>auth.request('/login',{method:'POST',headers:{'Content-Type':'application/json','X-Requested-With':'patzer'},body:JSON.stringify({username:'proxy-fixture',password})});
+      const secure=await login();expect(secure.status).toBe(200);
+      expect(secure.headers.get('set-cookie')).toMatch(/; Secure(?:;|$)/i);
+      expect(secure.headers.get('set-cookie')).toMatch(/; HttpOnly(?:;|$)/i);
+      expect(secure.headers.get('set-cookie')).toMatch(/; SameSite=Lax(?:;|$)/i);
+      config.cookieSecure=false;config.trustProxy=false;delete process.env.PUBLIC_BASE_URL;delete process.env.TRUST_PROXY;
+      const local=await login();expect(local.status).toBe(200);
+      expect(local.headers.get('set-cookie')).not.toMatch(/; Secure(?:;|$)/i);
+      expect(local.headers.get('set-cookie')).toMatch(/; HttpOnly(?:;|$)/i);
+      expect(local.headers.get('set-cookie')).toMatch(/; SameSite=Lax(?:;|$)/i);
+      config.trustProxy=true;
+      const forwarded=await app.request('http://127.0.0.1:8800/u',{headers:{Host:'127.0.0.1:8800','X-Forwarded-Host':'chess.fixture.example','X-Forwarded-Proto':'https'}});
+      expect(await forwarded.json()).toEqual({url:'https://chess.fixture.example'});
+    }finally{
+      config.cookieSecure=prior.secure;config.trustProxy=prior.trust;
+      if(prior.base===undefined)delete process.env.PUBLIC_BASE_URL;else process.env.PUBLIC_BASE_URL=prior.base;
+      if(prior.envTrust===undefined)delete process.env.TRUST_PROXY;else process.env.TRUST_PROXY=prior.envTrust;
+    }
+  });
+});

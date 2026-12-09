@@ -16,9 +16,10 @@ function winShare(cp: number): number {
 }
 
 export function buildEvalGraphPoints(evals: readonly EvalSample[]): EvalPoint[] {
+  const initial=evals[0]?.ply===0;
   return evals.map((sample, index) => ({
     ...sample,
-    x: ((index + 1) / evals.length) * 100,
+    x: ((index + (initial?0:1)) / Math.max(1,evals.length-(initial?1:0))) * 100,
     y: sample.cp == null ? null : (1 - winShare(sample.cp)) * 100,
   }));
 }
@@ -41,6 +42,7 @@ export function scoredEvalSegments(points: readonly EvalPoint[]): EvalPoint[][] 
 export function evalPlyAtRatio(evals: readonly EvalSample[], ratio: number): number {
   if (!evals.length) return 0;
   const clamped = Math.max(0, Math.min(1, Number.isFinite(ratio) ? ratio : 0));
-  const index = Math.round(clamped * evals.length);
-  return index === 0 ? 0 : evals[index - 1]!.ply;
+  const initial=evals[0]?.ply===0;
+  const index = Math.round(clamped * (evals.length-(initial?1:0)));
+  return index === 0 ? 0 : evals[index - (initial?0:1)]!.ply;
 }

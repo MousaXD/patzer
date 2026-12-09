@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { AnalysisAdmission, AnalysisResultCache, stopEngineOnAbort } from '../src/chess/analysisAgentWork.js';
+import { OwnerAnalysisAdmission, AnalysisAdmission, AnalysisResultCache, BoundedAnalysisQueue, stopEngineOnAbort } from '../src/chess/analysisAgentWork.js';
 
 describe('analysis-agent engine admission', () => {
   it('never exceeds the global slot count and releases exactly once', () => {
@@ -89,5 +89,47 @@ describe('analysis-agent cancellation cleanup', () => {
     detach();
     controller.abort();
     expect(stopped).toBe(0);
+  });
+});
+
+describe('live queue authority cancellation',()=>{
+  it('sealing drains while cancellation aborts active ownership and rejects queued work',async()=>{
+    const queue=new BoundedAnalysisQueue();
+    let finish!:()=>void;
+    const first=queue.tryRun(()=>new Promise<void>(resolve=>{finish=resolve;}))!;
+    await Promise.resolve();
+    const second=queue.tryRun(async()=>42)!;
+    const cancelled=expect(second).rejects.toThrow('engine_terminated');
+    const sealed=queue.seal();
+    expect(queue.signal.aborted).toBe(false);
+    queue.cancel();
+    expect(queue.signal.aborted).toBe(true);
+    finish();
+    await first;await cancelled;await sealed;
+    expect(queue.inUse).toBe(0);
+    expect(queue.tryRun(async()=>1)).toBeNull();
+  });
+});
+
+describe('cross-surface owner admission',()=>{
+  it('reports only aggregate admission and actual settlement by lane',()=>{
+    const slots=new OwnerAnalysisAdmission(2);
+    const release=slots.tryAcquire(12345,'background')!;
+    expect(slots.tryAcquire(12345)).toBeNull();
+    const review=slots.tryAcquire(23456)!;
+    expect(slots.tryAcquire(34567)).toBeNull();
+    expect(slots.snapshot()).toEqual({limit:2,active:{interactive:1,background:1},interactive:{admitted:1,settled:0,rejected:2},background:{admitted:1,settled:0,rejected:0}});
+    release();release();review();
+    expect(slots.snapshot()).toMatchObject({active:{interactive:0,background:0},interactive:{settled:1},background:{settled:1}});
+    expect(JSON.stringify(slots.snapshot())).not.toContain('12345');
+  });
+  it('reserves interactive capacity, fences both game owners and never queues stale work',()=>{
+    const slots=new OwnerAnalysisAdmission(2);
+    const durable=slots.tryAcquire([1,2],'background')!;expect(durable).toBeTypeOf('function');
+    expect(slots.tryAcquire(2)).toBeNull();expect(slots.tryAcquire(3,'background')).toBeNull();
+    const review=slots.tryAcquire(3)!;expect(review).toBeTypeOf('function');expect(slots.tryAcquire(4)).toBeNull();
+    review();review();expect(slots.inUse).toBe(1);
+    const train=slots.tryAcquire(4)!;expect(train).toBeTypeOf('function');
+    durable();train();expect(slots.inUse).toBe(0);expect(slots.hasOwner(2)).toBe(false);
   });
 });

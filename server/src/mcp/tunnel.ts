@@ -36,11 +36,11 @@ function paths() {
 
 /** Permission checks matter: an accidentally world-readable runtime key is not configured. */
 function privateFile(path: string) {
-  try { const s = lstatSync(path); return s.isFile() && (s.mode & 0o077) === 0; }
+  try { const s = lstatSync(path); return s.isFile() && (s.mode & 0o077) === 0 && (process.getuid===undefined||s.uid===process.getuid()); }
   catch { return false; }
 }
 
-function atomicPrivateWrite(file: string, data: string) {
+function atomicPrivateWrite(file: string, data: string|Buffer) {
   const tmp = `${file}.${process.pid}.tmp`;
   try {
     writeFileSync(tmp, data, { mode: 0o600, flag: 'wx' });
@@ -59,7 +59,9 @@ export function validateRuntimeKey(value: string): boolean { return API_KEY_PATT
 
 function profileTunnelId(): string | null {
   try {
-    const raw = readFileSync(paths().profile, 'utf8');
+    const profile=savedFile(paths().profile,false);
+    if(!profile)return null;
+    const raw=profile.bytes.toString('utf8');
     return raw.match(/^\s*tunnel_id:\s*["']?(tunnel_[0-9a-f]{32})["']?\s*$/m)?.[1] ?? null;
   } catch { return null; }
 }
@@ -109,7 +111,28 @@ export interface TunnelStatus {
   checkedAt: string;
 }
 
-export async function getTunnelStatus(): Promise<TunnelStatus> {
+type TunnelOwner={id:number;username:string;created_at:string};
+function localBridgeEnv(p:ReturnType<typeof paths>,owner:TunnelOwner){
+  const host=config.host==='::1'||config.host==='[::1]'?'[::1]':config.host==='localhost'?'localhost':'127.0.0.1';
+  return [`PATZER_URL=http://${host}:${config.port}`,`PATZER_USERNAME=${owner.username}`,`PATZER_OWNER_ID=${owner.id}`,
+    `PATZER_OWNER_CREATED_AT=${JSON.stringify(owner.created_at)}`,`PATZER_PASSWORD_FILE=${JSON.stringify(p.patzerPassword)}`,''].join('\n');
+}
+function localCredentials(p:ReturnType<typeof paths>,owner?:TunnelOwner){
+  if(config.oidc.only||!privateFile(p.mcpEnv)||!privateFile(p.patzerPassword))return false;
+  if(!owner)return true;
+  try{return readFileSync(p.mcpEnv,'utf8')===localBridgeEnv(p,owner);}catch{return false;}
+}
+let changing=false;
+async function exclusive<T>(work:()=>Promise<T>):Promise<T>{
+  if(changing)throw Error('mcp_operation_in_progress');
+  changing=true;
+  try{return await work();}finally{changing=false;}
+}
+export async function getTunnelStatus(owner?:TunnelOwner): Promise<TunnelStatus> {
+  if(changing)throw Error('mcp_operation_in_progress');
+  return inspectTunnelStatus(owner);
+}
+async function inspectTunnelStatus(owner?:TunnelOwner):Promise<TunnelStatus>{
   const p = paths();
   const tunnelId = profileTunnelId();
   const runtimeKeySaved = privateFile(p.key);
@@ -123,7 +146,7 @@ export async function getTunnelStatus(): Promise<TunnelStatus> {
   return {
     available: config.host === '127.0.0.1' || config.host === 'localhost' || config.host === '::1' || config.host === '[::1]',
     tunnelClientInstalled: existsSync(p.client),
-    localMcpCredentialsSaved: privateFile(p.mcpEnv) && privateFile(p.patzerPassword),
+    localMcpCredentialsSaved: localCredentials(p,owner),
     tunnelId,
     runtimeKeySaved,
     configured: !!tunnelId && runtimeKeySaved,
@@ -136,70 +159,108 @@ export async function getTunnelStatus(): Promise<TunnelStatus> {
   };
 }
 
-export interface SetupOptions { tunnelId: string; runtimeKey?: string; autoStart: boolean; username: string; patzerPassword?: string }
-export async function saveTunnelSetup(options: SetupOptions) {
-  const p = paths();
-  if (!validateTunnelId(options.tunnelId)) throw Error('Invalid OpenAI tunnel ID.');
-  if (options.runtimeKey && !validateRuntimeKey(options.runtimeKey)) throw Error('The runtime API key contains unsupported characters.');
-  if (options.patzerPassword && !/^[A-Za-z0-9_-]{2,40}$/.test(options.username)) throw Error('Invalid local account username.');
-  if (!options.runtimeKey && !privateFile(p.key)) throw Error('Enter the OpenAI Platform runtime API key.');
-  if (!existsSync(p.client)) throw Error('Install the official OpenAI tunnel-client at ~/.local/bin/tunnel-client first.');
-  if (!existsSync(p.stdio)) throw Error('The Patzer MCP stdio bridge is missing.');
-  if (!privateFile(p.mcpEnv) && !options.patzerPassword) throw Error('Enter your Patzer password to connect the local MCP bridge.');
-
-  // No shell interpolation: all commands and paths are application-controlled.
-  mkdirSync(p.controlDir, { recursive: true, mode: 0o700 });
-  chmodSync(p.controlDir, 0o700);
-  await exec(p.client, [
-    'init', '--sample', 'sample_mcp_stdio_local', '--profile', 'patzer', '--force',
-    '--tunnel-id', options.tunnelId, '--health-listen-addr', '127.0.0.1:8895',
-    '--mcp-command', `${process.execPath} ${p.stdio}`,
-  ], { timeout: 15000, maxBuffer: 65536 });
-
-  if (options.runtimeKey) atomicPrivateWrite(p.key, `CONTROL_PLANE_API_KEY=${options.runtimeKey}\n`);
-  if (options.patzerPassword) {
-    atomicPrivateWrite(p.patzerPassword, options.patzerPassword);
-    atomicPrivateWrite(p.mcpEnv, [
-      'PATZER_URL=http://127.0.0.1:8800',
-      `PATZER_USERNAME=${options.username}`,
-      `PATZER_PASSWORD_FILE=${p.patzerPassword}`, '',
-    ].join('\n'));
+export interface SetupOptions { tunnelId: string; runtimeKey?: string; autoStart: boolean; owner:TunnelOwner; patzerPassword?: string; authorize?:()=>boolean }
+// Snapshot only these fixed application-owned paths, never arbitrary input
+// paths. Do not follow symlinks or accept files owned by another user.
+function savedFile(file:string,secret:boolean):{bytes:Buffer;mode:number}|null{
+  try{
+    const st=lstatSync(file);
+    if(!st.isFile()||(process.getuid!==undefined&&st.uid!==process.getuid())||(st.mode&0o022)!==0||(secret&&(st.mode&0o077)!==0)||st.size>262144)
+      throw Error('Unsafe local configuration file.');
+    return {bytes:readFileSync(file),mode:st.mode&0o777};
+  }catch(e){if((e as NodeJS.ErrnoException).code==='ENOENT')return null;throw e;}
+}
+function ownedDirectory(dir:string,privateMode=false){
+  mkdirSync(dir,{recursive:true,mode:0o700});
+  const st=lstatSync(dir);
+  if(!st.isDirectory()||(process.getuid!==undefined&&st.uid!==process.getuid())||(st.mode&0o022)!==0)
+    throw Error('Unsafe local configuration directory.');
+  if(privateMode&&(st.mode&0o077)!==0)throw Error('Unsafe private configuration directory.');
+}
+export function saveTunnelSetup(options:SetupOptions){return exclusive(()=>saveSetup(options));}
+async function saveSetup(options:SetupOptions){
+  const p=paths(),owner=options.owner;
+  if(!validateTunnelId(options.tunnelId))throw Error('Invalid OpenAI tunnel ID.');
+  if(options.runtimeKey&&!validateRuntimeKey(options.runtimeKey))throw Error('The runtime API key contains unsupported characters.');
+  if(config.oidc.only)throw Error('Password-based tunnel setup is unavailable on an OIDC-only installation. Use authorized local stdio.');
+  if(!/^[A-Za-z0-9_-]{2,40}$/.test(owner.username)||!Number.isSafeInteger(owner.id)||owner.id<=0||!/^[-0-9T:. Z+]{10,40}$/.test(owner.created_at))throw Error('Invalid local account identity.');
+  if(!Number.isSafeInteger(config.port)||config.port<1||config.port>65535)throw Error('Invalid local port.');
+  if(!options.runtimeKey&&!privateFile(p.key))throw Error('Enter the OpenAI Platform runtime API key.');
+  if(!existsSync(p.client))throw Error('Install the official OpenAI tunnel-client at ~/.local/bin/tunnel-client first.');
+  if(!existsSync(p.stdio))throw Error('The Patzer MCP stdio bridge is missing.');
+  if(!options.patzerPassword&&!localCredentials(p,owner))throw Error('Enter your Patzer password to connect the local MCP bridge.');
+  for(const dir of [dirname(p.controlDir),dirname(p.profile),dirname(dirname(p.unit)),dirname(p.unit),p.bridgeDir])ownedDirectory(dir);
+  ownedDirectory(p.controlDir,true);
+  const files=[[p.profile,false],[p.key,true],[p.patzerPassword,true],[p.mcpEnv,true],[p.unit,false]] as const;
+  const before=files.map(([file,secret])=>({file,saved:savedFile(file,secret)}));
+  const state=await unitProperty('ActiveState'),enabled=await unitProperty('UnitFileState');
+  if(before.find(entry=>entry.file===p.unit)?.saved&&(!state||!enabled))throw Error('Unable to determine prior service state.');
+  const priorActive=state==='active',priorEnabled=enabled==='enabled';
+  const authorized=()=>{if(options.authorize&&!options.authorize())throw Error('Local administrator authorization changed.');};
+  authorized();
+  try{
+    // The old process cannot observe a mixed configuration during setup.
+    if(priorActive)await systemctl('stop',SERVICE);
+    await exec(p.client,['init','--sample','sample_mcp_stdio_local','--profile','patzer','--force',
+      '--tunnel-id',options.tunnelId,'--health-listen-addr','127.0.0.1:8895','--mcp-command',`${process.execPath} ${p.stdio}`],{timeout:15000,maxBuffer:65536});
+    authorized();
+    if(!savedFile(p.profile,false)||profileTunnelId()!==options.tunnelId)throw Error('Invalid generated tunnel profile.');
+    if(options.runtimeKey)atomicPrivateWrite(p.key,`CONTROL_PLANE_API_KEY=${options.runtimeKey}\n`);
+    if(options.patzerPassword){atomicPrivateWrite(p.patzerPassword,options.patzerPassword);atomicPrivateWrite(p.mcpEnv,localBridgeEnv(p,owner));}
+    const unit=`[Unit]\nDescription=Patzer OpenAI Secure MCP Tunnel\nAfter=network-online.target patzer.service\nWants=network-online.target patzer.service\n\n[Service]\nType=simple\nEnvironmentFile=${p.key}\nExecStart=${p.client} run --profile patzer\nRestart=on-failure\nRestartSec=5\nUMask=0077\nNoNewPrivileges=true\n\n[Install]\nWantedBy=default.target\n`;
+    atomicPrivateWrite(p.unit,unit);
+    await systemctl('daemon-reload');
+    await systemctl(options.autoStart?'enable':'disable',SERVICE);
+    // Validate the exact configured account before bringing the tunnel up.
+    const check=await runLocalMcpCheck(owner);
+    if(!check.ok)throw Error('Local MCP authentication failed.');
+    authorized();
+    await systemctl('restart',SERVICE);
+    return inspectTunnelStatus(owner);
+  }catch{
+    let restored=true;
+    const attempt=async(work:()=>unknown|Promise<unknown>)=>{try{await work();}catch{restored=false;}};
+    await attempt(()=>systemctl('stop',SERVICE));
+    await attempt(()=>systemctl('disable',SERVICE));
+    for(const {file,saved} of before)await attempt(()=>{
+      if(saved){atomicPrivateWrite(file,saved.bytes);chmodSync(file,saved.mode);}
+      else {try{unlinkSync(file);}catch(e){if((e as NodeJS.ErrnoException).code!=='ENOENT')throw e;}}
+    });
+    await attempt(()=>systemctl('daemon-reload'));
+    if(priorEnabled)await attempt(()=>systemctl('enable',SERVICE));
+    if(priorActive)await attempt(()=>systemctl('start',SERVICE));
+    throw Error(restored?'MCP setup failed; the previous configuration was restored.':'MCP setup failed; local rollback requires operator attention.');
   }
-
-  const unit = `[Unit]\nDescription=Patzer OpenAI Secure MCP Tunnel\nAfter=network-online.target patzer.service\nWants=network-online.target patzer.service\n\n[Service]\nType=simple\nEnvironmentFile=${p.key}\nExecStart=${p.client} run --profile patzer\nRestart=on-failure\nRestartSec=5\nUMask=0077\nNoNewPrivileges=true\n\n[Install]\nWantedBy=default.target\n`;
-  mkdirSync(dirname(p.unit), { recursive: true });
-  writeFileSync(p.unit, unit, { mode: 0o644 });
-  await systemctl('daemon-reload');
-  if (options.autoStart) await systemctl('enable', SERVICE);
-  else await systemctl('disable', SERVICE);
-  await systemctl('restart', SERVICE);
-  return getTunnelStatus();
 }
-
-export async function startTunnel() {
-  if (!privateFile(paths().key) || !profileTunnelId()) throw Error('Complete the connection wizard first.');
-  await systemctl('start', SERVICE);
-  return getTunnelStatus();
-}
-export async function stopTunnel() {
-  await systemctl('stop', SERVICE);
-  return getTunnelStatus();
-}
+export function startTunnel(owner:TunnelOwner){return exclusive(async()=>{
+  if(!privateFile(paths().key)||!profileTunnelId()||!localCredentials(paths(),owner))throw Error('Complete the connection wizard first.');
+  if(!(await runLocalMcpCheck(owner)).ok)throw Error('Local MCP authentication failed.');
+  await systemctl('start',SERVICE);return inspectTunnelStatus(owner);
+});}
+export function stopTunnel(owner:TunnelOwner){return exclusive(async()=>{await systemctl('stop',SERVICE);return inspectTunnelStatus(owner);});}
+export function disconnectTunnel(owner:TunnelOwner){return exclusive(async()=>{
+  const p=paths();
+  // Explicitly remove this installation's saved tunnel configuration, not
+  // external platform credentials or unrelated manual stdio connections.
+  if(!localCredentials(p,owner))throw Error('Reconnect as the configured local account before removing its configuration.');
+  for(const [file,secret] of [[p.key,true],[p.mcpEnv,true],[p.patzerPassword,true],[p.profile,false],[p.unit,false]] as const)savedFile(file,secret);
+  await systemctl('stop',SERVICE);await systemctl('disable',SERVICE);
+  for(const file of [p.key,p.mcpEnv,p.patzerPassword,p.profile,p.unit]){
+    try{unlinkSync(file);}catch(e){if((e as NodeJS.ErrnoException).code!=='ENOENT')throw e;}
+  }
+  await systemctl('daemon-reload');return inspectTunnelStatus(owner);
+});}
 
 /** A real MCP tool call: verifies bridge credentials without returning any chess data. */
 // A burst of repeated admin clicks must not spawn a burst of MCP processes.
-let localMcpCheck: Promise<{ ok: boolean; message: string }> | null = null;
-export function testLocalMcp(): Promise<{ ok: boolean; message: string }> {
-  if (!localMcpCheck) {
-    localMcpCheck = runLocalMcpCheck().finally(() => { localMcpCheck = null; });
-  }
-  return localMcpCheck;
-}
-async function runLocalMcpCheck(): Promise<{ ok: boolean; message: string }> {
-  const p = paths();
-  if (!privateFile(p.mcpEnv)) return { ok: false, message: 'Patzer MCP credentials have not been configured.' };
+export function testLocalMcp(owner:TunnelOwner):Promise<{ok:boolean;message:string}>{return exclusive(()=>runLocalMcpCheck(owner));}
+async function runLocalMcpCheck(owner:TunnelOwner):Promise<{ok:boolean;message:string}>{
+  const p=paths();
+  if(!localCredentials(p,owner))return {ok:false,message:'Configure local MCP credentials for this account first.'};
+  const env={...process.env};
+  for(const key of Object.keys(env))if(key.startsWith('PATZER_'))delete env[key];
   return new Promise((resolveTest) => {
-    const child = spawn(process.execPath, [p.stdio], { cwd: config.projectRoot, stdio: ['pipe', 'pipe', 'pipe'] });
+    const child = spawn(process.execPath, [p.stdio], { cwd: config.projectRoot, stdio: ['pipe', 'pipe', 'pipe'], env:{...env,PATZER_URL:localBridgeEnv(p,owner).split('\n')[0]!.slice(11),PATZER_USERNAME:owner.username,PATZER_OWNER_ID:String(owner.id),PATZER_OWNER_CREATED_AT:owner.created_at,PATZER_PASSWORD_FILE:p.patzerPassword,PATZER_PASSWORD:'',PATZER_ALLOW_LEGACY_TOOLS:'false'} });
     let output = '';
     let settled = false;
     const timeout = setTimeout(() => done(false, 'The Patzer MCP check timed out.'), 14000);

@@ -14,6 +14,7 @@ import { useAuth } from '../state/auth';
 import { normalizeLanguage } from '../lib/languages';
 import { cn } from '../lib/utils';
 import BetaBadge from '../components/BetaBadge';
+import BackgroundAnalysisJobs from '../components/BackgroundAnalysisJobs';
 import LessonPlayer, { LEARN_QUERY_KEY } from '../components/learn/LessonPlayer';
 import LessonIcon, { LEVEL_COLORS, PieceIcon } from '../components/learn/LessonIcon';
 import { loadCurriculum, loadLearnTexts, type Curriculum, type LessonRef } from '../learn/content';
@@ -22,6 +23,7 @@ import type { CourseDef, LevelDef } from '../learn/types';
 
 export interface LessonProgress {
   lesson_id: string;
+  revision?: number;
   step: number;
   flawed: number;
   stars: number;
@@ -29,7 +31,7 @@ export interface LessonProgress {
   updated_at: string;
 }
 
-export const fetchLearnProgress = () => api.get<{ lessons: LessonProgress[] }>('/api/learn');
+export const fetchLearnProgress = (owner?:number,incarnation?:string) => api.get<{ lessons: LessonProgress[];totals?:{lessons:number;stars:number} }>('/api/learn'+(owner===undefined?'':'?'+new URLSearchParams({owner_id:String(owner),...(incarnation===undefined?{}:{account_created_at:incarnation})})));
 
 /** Curriculum + lesson texts in the current language, loaded on demand. */
 export function useLearnContent(): { cur: Curriculum | null; failed: boolean; retry: () => void } {
@@ -82,7 +84,7 @@ export function suggestedLesson(cur: Curriculum, progress: Map<string, LessonPro
 
 export default function Learn() {
   const { t } = useTranslation();
-  const { user } = useAuth();
+  const { user,sessionEpoch } = useAuth();
   const [params, setParams] = useSearchParams();
   const lessonId = params.get('lesson');
   const courseId = params.get('course');
@@ -91,34 +93,40 @@ export default function Learn() {
   // this browser must never inherit the previous player's earned stars or
   // lesson resume point while /api/learn is still loading.
   const { data, isLoading, isError, isFetching, refetch } = useQuery({
-    queryKey: [...LEARN_QUERY_KEY, user?.id],
+    queryKey: [...LEARN_QUERY_KEY, user?.id,user?.created_at,sessionEpoch],
     enabled: user?.id != null,
-    queryFn: fetchLearnProgress,
+    queryFn: () => fetchLearnProgress(user?.id,user?.created_at),
   });
 
   const progress = useMemo(() => new Map((data?.lessons ?? []).map((r) => [r.lesson_id, r])), [data]);
   // Only lessons that still exist count (a lesson could be renamed one day).
   const totalStars = useMemo(
-    () => (cur ? [...progress.values()].filter((p) => cur.byId.has(p.lesson_id)).reduce((s, p) => s + p.stars, 0) : 0),
+    () => (cur ? [...progress.values()].filter((p) => !!p.completed_at&&cur.byId.has(p.lesson_id)).reduce((s, p) => s + p.stars, 0) : 0),
     [cur, progress],
   );
 
   useEffect(() => { window.scrollTo({ top: 0 }); }, [lessonId, courseId]);
 
-  if (failed || isError) return (
-    <div role="alert" className="card mx-auto flex w-full max-w-lg flex-col items-center gap-3 p-8 text-center">
-      <p className="text-sm text-move-mistake">{t('learn.loadError')}</p>
-      <p className="text-xs text-chesscom-500">{t('learn.retryExplanation', { defaultValue: 'Check your connection and try again.' })}</p>
-      <button type="button" className="btn-primary min-h-11 text-sm" disabled={isFetching}
-        onClick={() => {
-          retryContent();
-          if (isError) void refetch();
-        }}>
-        {t('common.retry', { defaultValue: 'Retry' })}
-      </button>
+  if (failed || (isError&&!data)) return (
+    <div className="space-y-4">
+      {!lessonId&&<BackgroundAnalysisJobs />}
+      <div role="alert" className="card mx-auto flex w-full max-w-lg flex-col items-center gap-3 p-8 text-center">
+        <p className="text-sm text-move-mistake">{t('learn.loadError')}</p>
+        <p className="text-xs text-chesscom-500">{t('learn.retryExplanation', { defaultValue: 'Check your connection and try again.' })}</p>
+        <button type="button" className="btn-primary min-h-11 text-sm" disabled={isFetching}
+          onClick={() => {
+            retryContent();
+            if (isError) void refetch();
+          }}>
+          {t('common.retry', { defaultValue: 'Retry' })}
+        </button>
+      </div>
     </div>
   );
-  if (!cur || isLoading) return <div role="status" className="card p-10 text-center text-sm text-chesscom-500">{t('common.loading')}</div>;
+  if (!cur || isLoading) return <div className="space-y-4">
+    {!lessonId&&<BackgroundAnalysisJobs />}
+    <div role="status" className="card p-10 text-center text-sm text-chesscom-500">{t('common.loading')}</div>
+  </div>;
 
   const openLesson = (id: string) => setParams({ lesson: id });
   const openCourse = (id: string) => setParams({ course: id });
@@ -133,9 +141,10 @@ export default function Learn() {
       <LessonPlayer
         // A cached lesson on two accounts is still two distinct sessions.
         // Remount the stateful board when the signed-in player changes.
-        key={`${user?.id ?? 'none'}:${ref.lesson.id}`}
+        key={JSON.stringify([user?.id,user?.created_at,sessionEpoch,ref.lesson.id])}
         refInfo={ref}
         resume={resume}
+        revision={row?.revision??0}
         bestStars={row?.stars ?? 0}
         totalStars={totalStars}
         next={cur.lessons[ref.order + 1] ?? null}
@@ -148,18 +157,24 @@ export default function Learn() {
   const course = courseId ? cur.courseById.get(courseId) : undefined;
   if (course) {
     return (
-      <CourseView
-        course={course.course}
-        level={course.level}
-        cur={cur}
-        progress={progress}
-        onOpen={openLesson}
-        onBack={() => setParams({})}
-      />
+      <div className="space-y-4">
+        <BackgroundAnalysisJobs />
+        <CourseView
+          course={course.course}
+          level={course.level}
+          cur={cur}
+          progress={progress}
+          onOpen={openLesson}
+          onBack={() => setParams({})}
+        />
+      </div>
     );
   }
 
-  return <Overview cur={cur} progress={progress} totalStars={totalStars} onOpenLesson={openLesson} onOpenCourse={openCourse} />;
+  return <div className="space-y-4">
+    <BackgroundAnalysisJobs />
+    <Overview cur={cur} progress={progress} totalStars={totalStars} onOpenLesson={openLesson} onOpenCourse={openCourse} />
+  </div>;
 }
 
 // ---- Overview ------------------------------------------------------------------

@@ -1,0 +1,143 @@
+name: Marathon runtime compatibility
+on:
+  push:
+    branches: [marathon/audits-20261208]
+    paths:
+      - '.github/workflows/marathon-compatibility.yml'
+      - 'package*.json'
+      - 'server/**'
+      - 'web/**'
+      - 'integrations/mcp/**'
+      - 'scripts/test-review-migration.mjs'
+      - 'scripts/marathon-compiled-runtime.mjs'
+      - 'scripts/recalculate-accuracy.mjs'
+      - 'scripts/rehearse-review-migration.mjs'
+      - 'scripts/database-snapshot.mjs'
+      - 'scripts/database-snapshot.test.mjs'
+      - 'Dockerfile'
+      - '.dockerignore'
+      - 'docker-compose*.yml'
+      - 'scripts/check-compose-contract.mjs'
+      - 'scripts/check-docker-image.sh'
+      - 'scripts/docker-runtime-probe.mjs'
+      - 'scripts/check-docker-offline-learning.sh'
+      - 'scripts/docker-offline-learning-probe.mjs'
+      - 'scripts/check-release-contract.mjs'
+permissions:
+  contents: read
+concurrency:
+  group: marathon-compatibility-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  runtime:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        node: ['20', '22']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - name: Exact revision and runtime
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          node --version
+          npm --version
+          node -p 'JSON.stringify({abi:process.versions.modules,platform:process.platform,arch:process.arch})'
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run build
+      - name: Local MCP transport and scope tests
+        run: |
+          node integrations/mcp/test.mjs
+          node integrations/mcp/transport.test.mjs
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - name: Install production runtime dependencies
+        run: npm ci --omit=dev --workspace=server
+      - name: Load native SQLite and check backup integrity
+        run: |
+          node --input-type=module <<'JS'
+          import Database from 'better-sqlite3';
+          import assert from 'node:assert/strict';
+          import {mkdtempSync,rmSync} from 'node:fs';
+          import {tmpdir} from 'node:os';
+          import {join} from 'node:path';
+          const dir=mkdtempSync(join(tmpdir(),'marathon-abi-'));
+          try {
+            const db=new Database(join(dir,'source.db'));
+            db.pragma('journal_mode=WAL');
+            db.exec('CREATE TABLE fixture(id INTEGER PRIMARY KEY, value TEXT NOT NULL)');
+            db.prepare('INSERT INTO fixture VALUES(?,?)').run(1,'synthetic');
+            console.log(JSON.stringify({sqlite:db.prepare('SELECT sqlite_version() AS version').get().version,abi:process.versions.modules}));
+            await db.backup(join(dir,'backup.db'));
+            db.close();
+            const backup=new Database(join(dir,'backup.db'),{readonly:true});
+            assert.equal(backup.pragma('integrity_check',{simple:true}),'ok');
+            assert.deepEqual(backup.prepare('SELECT * FROM fixture').all(),[{id:1,value:'synthetic'}]);
+            backup.close();
+          } finally {rmSync(dir,{recursive:true,force:true});}
+          JS
+      - name: Synthetic migration and rollback
+        run: |
+          node scripts/test-review-migration.mjs
+          node --test scripts/database-snapshot.test.mjs
+      - name: Compiled server boot and application privacy
+        run: node scripts/marathon-compiled-runtime.mjs
+
+  # Non-publishing verification on native runners for both supported architectures.
+  # Each job loads one locally built image; neither registry nor deployment
+  # credentials are needed. This does not certify a separately rebuilt image.
+  image:
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-latest
+            machine: x86_64
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+            machine: aarch64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify exact checked-out revision
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Verify native runner and offline Compose contract
+        run: |
+          test "$(uname -m)" = "${{ matrix.machine }}"
+          node scripts/check-compose-contract.mjs
+      - uses: docker/setup-buildx-action@v3
+      - name: Build candidate without publication
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          push: false
+          load: true
+          tags: patzer:marathon-ci
+          labels: org.opencontainers.image.revision=${{ github.sha }}
+      - name: Verify candidate identity and platform
+        run: |
+          image="$(docker image inspect --format '{{.Id}}' patzer:marathon-ci)"
+          test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")" = "$GITHUB_SHA"
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")" = "${{ matrix.platform }}"
+          bash scripts/check-docker-image.sh "$image"
+          bash scripts/check-docker-offline-learning.sh "$image"

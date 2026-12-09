@@ -54,7 +54,7 @@ export default function EvalGraph({ evals, current, onClick, markers = [], heigh
   const currentX = current === 0 ? 0 : currentPoint?.x;
   const currentLabel = current === undefined
     ? t('review.variationTimelineHint')
-    : current === 0
+    : current === 0 && currentPoint?.cp==null
       ? t('review.startingPosition', { defaultValue: 'Starting position' })
       : currentPoint?.cp == null ? t('review.variationEvalUnavailable') : fmtCp(currentPoint.cp, currentPoint.mate);
 
@@ -77,16 +77,17 @@ export default function EvalGraph({ evals, current, onClick, markers = [], heigh
         aria-valuetext={onClick ? currentLabel : undefined}
         onKeyDown={(e) => {
           if (!onClick) return;
-          const index = evals.findIndex((v) => v.ply === current);
+          const playable = evals.filter(v=>v.ply!==0);
+          const index = playable.findIndex((v) => v.ply === current);
           const position = current === 0 || index < 0 ? 0 : index + 1;
           let next = position;
           if (e.key === 'ArrowLeft') next = Math.max(0, position - 1);
-          else if (e.key === 'ArrowRight') next = Math.min(evals.length, position + 1);
+          else if (e.key === 'ArrowRight') next = Math.min(playable.length, position + 1);
           else if (e.key === 'Home') next = 0;
-          else if (e.key === 'End') next = evals.length;
+          else if (e.key === 'End') next = playable.length;
           else return;
           e.preventDefault(); e.stopPropagation();
-          onClick(next === 0 ? 0 : evals[next - 1]!.ply, 'keyboard');
+          onClick(next === 0 ? 0 : playable[next - 1]!.ply, 'keyboard');
         }}
         onPointerMove={(e) => {
           const rect = e.currentTarget.getBoundingClientRect();
@@ -157,7 +158,7 @@ export default function EvalGraph({ evals, current, onClick, markers = [], heigh
             transform: (hoverPoint?.x ?? 0) > 80 ? 'translateX(-100%)' : undefined,
           }}
         >
-          {hoverPly === 0 ? t('review.startingPosition', { defaultValue: 'Starting position' }) : (hoverPoint?.cp == null ? '—' : fmtCp(hoverPoint.cp, hoverPoint.mate))}
+          {hoverPly === 0 && hoverPoint?.cp==null ? t('review.startingPosition', { defaultValue: 'Starting position' }) : (hoverPoint?.cp == null ? '—' : fmtCp(hoverPoint.cp, hoverPoint.mate))}
         </div>
       )}
       {currentPoint?.cp != null && (

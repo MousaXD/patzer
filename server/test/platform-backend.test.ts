@@ -1,3 +1,4 @@
+import { saveFixtureAnalysis } from './fixtures/admittedAnalysis.js';
 import { beforeAll, afterAll, describe, it, expect, vi } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -202,10 +203,11 @@ describe('platform API with 1,200 isolated synthetic games plus another user', (
 
   it('applies structured filters and current-version analysis coverage', async () => {
     const response = await get('/?source=chesscom&time_class=rapid&result=win&analyzed=1&limit=200');
-    const data = await response.json() as { total: number; games: { analyzed: number }[] };
+    const data = await response.json() as { total: number; analysis_filter_basis:string; games: { analyzed: number; analysis_candidate:number;accuracy_white:number|null }[] };
+    expect(data.analysis_filter_basis).toBe('stamped_candidates');
     expect(data.total).toBe(100);
     expect(data.games).toHaveLength(100);
-    expect(data.games.every((g) => g.analyzed === 1)).toBe(true);
+    expect(data.games.every((g) => g.analysis_candidate === 1 && g.analyzed === 0 && g.accuracy_white===null)).toBe(true);
     const without = await get('/?analyzed=0&bookmarked=1');
     expect((await without.json() as typeof data).total).toBe(60);
     const literal = await get('/?q=%25');
@@ -464,6 +466,54 @@ describe('platform API with 1,200 isolated synthetic games plus another user', (
     expect(row.notes).toBeNull();
   });
 
+  it('version-fences private notes from two sessions without invalidating chess evidence', async () => {
+    const {createSession,SESSION_COOKIE_NAME}=await import('../src/auth/sessions.js');
+    const session=()=>`${SESSION_COOKIE_NAME}=${encodeURIComponent(createSession(3))}`;
+    const a=session(), b=session();
+    const id=Number(db.prepare(`INSERT INTO games(user_id,source,pgn,result,user_color,notes) VALUES(3,'imported','1. e4 e5 1/2-1/2','draw','white','original')`).run().lastInsertRowid);
+    const read=()=>db.prepare('SELECT notes,notes_revision,source_revision,analysis_epoch FROM games WHERE id=?').get(id) as {notes:string;notes_revision:number;source_revision:number;analysis_epoch:number};
+    const save=(cookie:string,notes:string,expected_revision?:number,owner_id=3)=>gamesRoute.request(`/${id}/notes`,{method:'PATCH',headers:{Cookie:cookie,'Content-Type':'application/json'},body:JSON.stringify({notes,expected_revision,owner_id})});
+    try {
+      saveFixtureAnalysis(db,id);
+      const before=read(), analysis=db.prepare('SELECT * FROM analyses WHERE game_id=?').get(id);
+      const [ra,rb]=await Promise.all([save(a,'draft A',before.notes_revision),save(b,'draft B',before.notes_revision)]);
+      expect([ra.status,rb.status].sort()).toEqual([200,409]);
+      const winner=read(), losingResponse=ra.status===409?ra:rb;
+      expect(await losingResponse.json()).toEqual({error:'notes_conflict',notes:winner.notes,notes_revision:before.notes_revision+1});
+      const winningResponse=ra.status===200?ra:rb;
+      expect(await winningResponse.json()).toEqual({ok:true,notes_revision:before.notes_revision+1});
+      const retry=await save(a,winner.notes,before.notes_revision);
+      expect(retry.status).toBe(200); expect(await retry.json()).toEqual({ok:true,notes_revision:winner.notes_revision});
+      expect(read()).toEqual(winner);
+      expect((await save(a,'unversioned')).status).toBe(409);
+      expect((await save(a,'wrong owner',winner.notes_revision,1)).status).toBe(404);
+      const staleIncarnation=await gamesRoute.request(`/${id}/notes`,{method:'PATCH',headers:{Cookie:a,'Content-Type':'application/json'},body:JSON.stringify({notes:'wrong incarnation',expected_revision:winner.notes_revision,owner_id:3,account_created_at:'old-account'})});
+      expect(staleIncarnation.status).toBe(404);expect(await staleIncarnation.json()).toEqual({error:'not_found'});
+      const foreign=await save(cookie,'foreign',winner.notes_revision,1);
+      expect(foreign.status).toBe(404); expect(await foreign.json()).toEqual({error:'not_found'});
+      expect(read()).toEqual(winner);
+      const replaced=await save(b,'explicitly resolved',winner.notes_revision);
+      expect(replaced.status).toBe(200);
+      const after=read();
+      expect(after).toEqual({...before,notes:'explicitly resolved',notes_revision:before.notes_revision+2});
+      expect(db.prepare('SELECT * FROM analyses WHERE game_id=?').get(id)).toEqual(analysis);
+      const detail=await gamesRoute.request(`/${id}`,{headers:{Cookie:a}});
+      const data=await detail.json() as {game:{notes_revision:number};analysis:unknown};
+      expect(data.game.notes_revision).toBe(after.notes_revision);expect(data.analysis).not.toBeNull();
+      // An external edit and ABA both advance the independent note clock.
+      db.prepare('UPDATE games SET notes=? WHERE id=?').run('external',id);
+      db.prepare('UPDATE games SET notes=? WHERE id=?').run(after.notes,id);
+      expect(read().notes_revision).toBe(after.notes_revision+2);
+      expect((await save(a,'stale after ABA',after.notes_revision)).status).toBe(409);
+      const preDelete=read();
+      db.prepare('DELETE FROM games WHERE id=?').run(id);
+      db.prepare(`INSERT INTO games(id,user_id,source,pgn,notes) VALUES(?,3,'imported','1. d4 *','replacement')`).run(id);
+      expect(read().notes_revision).toBeGreaterThan(preDelete.notes_revision);
+      expect((await save(a,'stale after ID reuse',preDelete.notes_revision)).status).toBe(409);
+      expect(read().notes).toBe('replacement');
+    } finally {db.prepare('DELETE FROM games WHERE id=?').run(id);}
+  });
+
   it('uses numeric zeros and empty groups for accounts without games', async () => {
     const { createSession, SESSION_COOKIE_NAME } = await import('../src/auth/sessions.js');
     const emptyCookie = `${SESSION_COOKIE_NAME}=${encodeURIComponent(createSession(3))}`;
@@ -491,8 +541,8 @@ describe('platform API with 1,200 isolated synthetic games plus another user', (
       time_class_stats: Record<string, { games: number; analyzed_games: number; avg_accuracy: number | null }>;
       opening_repertoire: unknown[];
     };
-    expect(data).toMatchObject({ games_total: 1200, games_eligible: 1200, games_analyzed: 300 });
-    expect(data.time_class_stats.rapid).toMatchObject({ games: 600, analyzed_games: 300, avg_accuracy: 80 });
+    expect(data).toMatchObject({ games_total: 1200, games_eligible: 1200, games_analyzed: 0 });
+    expect(data.time_class_stats.rapid).toMatchObject({ games: 600, analyzed_games: 0, avg_accuracy: null });
     expect(data.time_class_stats.blitz).toMatchObject({ games: 600, analyzed_games: 0, avg_accuracy: null });
   });
 });
@@ -647,13 +697,7 @@ describe('platform backend edge-case protection', () => {
       result, end_time, user_color)
       VALUES (5, 'imported', '1. e4 e5 *', 'unknown_side', 'opponent', 'loss',
         '2026-01-01T00:00:00Z', NULL)`).run().lastInsertRowid);
-    db.prepare(`INSERT INTO analyses (game_id, depth, scoring_version, accuracy_white,
-      accuracy_black, moves_json, phase_split_json, source_hash, source_revision, analysis_generation)
-      VALUES (?, 16, ?, 42, 77, ?, ?, 'synthetic-unknown-side', 0, 1)`).run(
-      gameId, SCORING_VERSION,
-      JSON.stringify([{ ply: 1, san: 'e4', fen_after: '8/8/8/8/8/8/8/8', classification: 'blunder', centipawn_loss: 400 }]),
-      JSON.stringify({ opening: { from_ply: 1, to_ply: 14, accuracy_white: 42, accuracy_black: 77 } }),
-    );
+    saveFixtureAnalysis(db,gameId);
     const response = await insightsRoute.request('/', { headers: { Cookie: session } });
     expect(response.status).toBe(200);
     const data = await response.json() as {
@@ -664,6 +708,7 @@ describe('platform backend edge-case protection', () => {
     expect(data.move_quality.counts.blunder).toBe(0);
     expect(data.accuracy_trend).toEqual([]);
     expect(data.phase_accuracy.opening).toBe(0);
+    expect(data).toMatchObject({phase_measurements:{version:1,unit:"percent",phases:{opening:{samples:0,accuracy:null}}}});
   });
 });
 
@@ -695,10 +740,10 @@ describe('manual Chess.com import resilience', () => {
       return new Response(JSON.stringify(data), { status: 200, headers: { 'Content-Type': 'application/json' } });
     }));
   }
-  async function postImport(username = 'importer') {
+  async function postImport(username = 'importer', owner = 6) {
     const { createSession, SESSION_COOKIE_NAME } = await import('../src/auth/sessions.js');
     return gamesRoute.request('/import/chesscom', {
-      method: 'POST', headers: { Cookie: `${SESSION_COOKIE_NAME}=${encodeURIComponent(createSession(6))}`, 'Content-Type': 'application/json' },
+      method: 'POST', headers: { Cookie: `${SESSION_COOKIE_NAME}=${encodeURIComponent(createSession(owner))}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ username, limit: 20 }),
     });
   }
@@ -715,7 +760,27 @@ describe('manual Chess.com import resilience', () => {
       expect(response.status).toBe(responseStatus);
       expect(await response.json()).toEqual({ error: code });
       expect(fetchSpy).toHaveBeenCalledTimes(1);
-    } finally { vi.unstubAllGlobals(); }
+      if (upstream === 429) {
+        const row = db.prepare("SELECT cooldown_until FROM provider_import_dispatch WHERE provider='chesscom'").get() as {cooldown_until:number};
+        expect(row.cooldown_until).toBeGreaterThan(Date.now());
+        const repeat = await postImport();
+        expect(repeat.status).toBe(429);
+        expect(await repeat.json()).toEqual({error:'import_in_progress'});
+        db.prepare("UPDATE profiles SET chesscom_username='other-importer' WHERE user_id=2").run();
+        const other = await postImport('other-importer', 2);
+        expect(other.status).toBe(429);
+        expect(await other.json()).toEqual({error:'import_in_progress'});
+        expect(fetchSpy).toHaveBeenCalledTimes(1);
+      }
+    } finally {
+      // The 429 scenario deliberately persists provider-wide cooldown. Expire
+      // only that scratch fixture's cooldown before independent upstream cases.
+      if (upstream === 429) {
+        db.prepare("UPDATE provider_import_dispatch SET cooldown_until=? WHERE provider='chesscom'").run(Date.now()-1);
+        db.prepare("UPDATE profiles SET chesscom_username=NULL WHERE user_id=2").run();
+      }
+      vi.unstubAllGlobals();
+    }
   });
 
   it('does not mistake network failure or a malformed profile reply for an absent player', async () => {
@@ -1123,20 +1188,11 @@ describe('Black-first position analytics regression', () => {
     `).run(fen).lastInsertRowid);
     const chess = new Chess(fen);
     const sanMoves = ['e5', 'e4', 'Nf6', 'Nc3', 'Nc6', 'Nf3', 'd5', 'd3', 'Bc5', 'Be2'];
-    const moves = sanMoves.map((san, index) => {
-      const before = chess.fen();
-      const move = chess.move(san);
-      expect(move, san).not.toBeNull();
-      return {
-        ply: index + 1, san, fen_before: before, fen_after: chess.fen(),
-        classification: index % 2 === 0 ? 'blunder' : 'good',
-        centipawn_loss: index % 2 === 0 ? 250 : 0,
-      };
-    });
-    db.prepare(`INSERT INTO analyses
-      (game_id, depth, scoring_version, moves_json, source_hash, source_revision, analysis_generation)
-      VALUES (?, 16, ?, ?, 'synthetic-black-first', 0, 1)`)
-      .run(gameId, SCORING_VERSION, JSON.stringify(moves));
+    for (const san of sanMoves) chess.move(san);
+    db.prepare('UPDATE games SET pgn=? WHERE id=?').run(chess.pgn(),gameId);
+    // Each Black move worsens Black's White-perspective evaluation by 300cp,
+    // each White move restores equality. This is synthetic but continuous.
+    saveFixtureAnalysis(db,gameId,{scores:Array.from({length:11},(_,i)=>i%2?300:0)});
 
     const cookie7 = `${SESSION_COOKIE_NAME}=${encodeURIComponent(createSession(7))}`;
     const response = await legacyInsights.request('/', { headers: { Cookie: cookie7 } });

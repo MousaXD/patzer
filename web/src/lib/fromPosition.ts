@@ -1,22 +1,12 @@
-// "Play from here": Game Review hands a position to the Play page, which
-// starts a bot game there (server/src/chess/startFen.ts). Such a game always
-// starts with white to move — every ply-parity reading of a game (odd =
-// white) stays true — so a black move starts one move earlier, with the
-// opponent's move from the game replayed first.
-
+// Start a fresh study game at the exact selected position, independent of
+// its actor. Existing explicit-prefix URLs remain supported.
 import { Chess } from 'chess.js';
 
-/** Where "play from here" starts for the move at `ply`: the position before
- *  it if white is to move there, otherwise one move earlier with the
- *  opponent's move from the game replayed first. A game from a position
- *  always starts with white to move (server/src/chess/startFen.ts). */
 export function playFromPosition(positions: { fen: string; uci?: string }[], ply: number): { fen: string; moves: string[] } | undefined {
-  const before = positions[ply - 1];
-  if (!before) return undefined;
-  if (before.fen.split(' ')[1] === 'w') return { fen: before.fen, moves: [] };
-  const earlier = positions[ply - 2];
-  if (!earlier || !before.uci || earlier.fen.split(' ')[1] !== 'w') return undefined;
-  return { fen: earlier.fen, moves: [before.uci] };
+  const before=positions[ply-1];
+  if(!before) return undefined;
+  try {return {fen:new Chess(before.fen).fen(),moves:[]};}
+  catch {return undefined;}
 }
 
 /** The Play page link. Without `color` you play the side to move; with it
@@ -30,17 +20,18 @@ export function playFromUrl(p: { fen: string; moves: string[] }, color?: 'white'
 }
 
 /** Game Review's "play from here" (?fen=&moves=), checked the way the server
- *  checks it: a white-to-move position, then up to two moves already played,
+ *  checks it: either side to move, then up to two explicit legacy moves,
  *  and a game that isn't over. `at` is the position the game starts at;
  *  `color` is yours — the side to move there unless `color` says otherwise. */
 export function parseFromPosition(fen: string | null, moves: string | null, color: string | null = null): { fen: string; moves: string[]; at: string; color: 'white' | 'black' } | null {
-  if (!fen) return null;
+  if (!fen || fen.length>100) return null;
   try {
     const chess = new Chess(fen);
-    if (chess.turn() !== 'w') return null;
-    const list = moves ? moves.split(',').filter(Boolean) : [];
+    const list = moves ? moves.split(',') : [];
     if (list.length > 2) return null;
-    for (const uci of list) chess.move({ from: uci.slice(0, 2), to: uci.slice(2, 4), promotion: uci.slice(4) || undefined });
+    for (const uci of list) {
+      if(!/^[a-h][1-8][a-h][1-8][qrbn]?$/.test(uci)||chess.move(uci).lan!==uci)return null;
+    }
     if (chess.isGameOver()) return null;
     const toMove = chess.turn() === 'w' ? 'white' : 'black';
     return { fen, moves: list, at: chess.fen(), color: color === 'white' || color === 'black' ? color : toMove };

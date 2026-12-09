@@ -32,7 +32,7 @@ export function prepareImportedOpeningEnrichment(database: SqliteDatabase) {
           WHEN opening_name IS NULL AND (eco IS NULL OR eco = @eco)
           THEN @openingName ELSE opening_name END
     WHERE user_id = @userId AND source = @source AND external_id = @externalId
-      AND pgn = @pgn
+      AND typeof(pgn) = 'text' AND CAST(pgn AS BLOB) = CAST(@pgn AS BLOB)
       AND (
         (eco IS NULL AND @eco IS NOT NULL)
         OR (opening_name IS NULL AND @openingName IS NOT NULL

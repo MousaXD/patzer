@@ -64,6 +64,10 @@ This section compares the current fork with the original project's [`main` at `3
 
 **Two different limits:** the **200-game** choice is for a *quick recent import*, and the Library only renders a page of games at a time for performance. Neither limits the number of games the new full-history job can save. See [First-time game history import](#first-time-game-history-import).
 
+Opening exposure uses legally replayable standard-start games; measured accuracy additionally requires admitted analysis. New imports can retain a signed, source-revision-bound opening prefix. This is optional derived evidence, not a replacement for game history or analysis. Missing, stale, or unverifiable evidence falls back to replay. Read endpoints do not materialize it. The Insights cohort link carries the selected source, opponent, side, dates, and other filters into the repertoire and its suggested trainer lines; due reviews and built-in drills remain personal.
+
+For existing histories, an operator may explicitly materialize one bounded batch using the installation's normal environment (including its existing session secret), an absolute existing `DB_PATH`, and `node --import tsx scripts/materialize-opening-prefixes.mjs 0 50`. The arguments are the last processed game ID and batch size (1–100); use the returned `last_id` for the next batch while `has_more` is true. Back up the database first. This maintenance command initializes the normal database schema and writes derived prefixes; it is not a read-only command. No automatic backfill is performed on startup.
+
 ## Core features (including those inherited from upstream)
 
 The fork retains the original Patzer experience, in addition to the changes above:
@@ -149,7 +153,7 @@ npm run setup   # Install a supported Stockfish binary in ./bin/
 npm run dev
 ```
 
-Requirements: **Node.js 20.11+** for the app (Node 22+ for the optional standalone MCP bridge). Visit <http://localhost:5173> for the development UI; the API listens on <http://localhost:8800>. If you already use port 8800, see [Configuration](#configuration).
+Requirements for source builds, development and tests: **Node.js 22.12+** on the supported Node 22 line. The compiled production server continues to target Node 20.11+; the optional standalone MCP bridge requires Node 22+. Visit <http://localhost:5173> for the development UI; the API listens on <http://localhost:8800>. If you already use port 8800, see [Configuration](#configuration).
 
 **Option C — build your own fork Docker image**
 
@@ -301,7 +305,7 @@ The coach teaches from facts it is handed rather than inventing chess analysis: 
 
 ## Local development
 
-Requirements: **Node.js 20.11+** for Patzer; **Node.js 22+** only if using the optional MCP bridge. Follow [Get started with this fork](#get-started-with-this-fork) for Docker and Codespaces.
+Requirements for building from source: **Node.js 22.12+** on the supported Node 22 line. Compiled production server runtime: Node 20.11+; optional MCP bridge: Node 22+. Follow [Get started with this fork](#get-started-with-this-fork) for Docker and Codespaces.
 
 ```bash
 git clone https://github.com/MousaXD/patzer.git
@@ -381,14 +385,29 @@ All user-facing configuration is done **through the UI** and persisted in SQLite
 | `HOST` | `0.0.0.0` | Bind address |
 | `DB_PATH` | `./data/chess.db` | SQLite database file |
 | `STOCKFISH_PATH` | (auto) | Override Stockfish binary path |
+| `STOCKFISH_MAX_PROCESSES` | `6` | Per-server-process local engine ceiling (2–32), one slot reserved for live bot play; saturated requests fail fast |
+| `STOCKFISH_MAX_THREADS` | `8` | Total configured UCI search threads (2–512), one reserved for play |
+| `STOCKFISH_MAX_HASH_MB` | `768` | Total configured UCI Hash in MiB (48–131072), 32 MiB reserved for play; excludes NNUE and other engine/OS memory |
+| `STOCKFISH_MAX_ADDRESS_SPACE_MB` | unset | Optional Linux-only per-native-child virtual address-space ceiling (128–32768 MiB), set with system `prlimit` and verified via `/proc`; fails closed when unavailable or unverified |
+| `STOCKFISH_REQUIRED_CGROUP` / `STOCKFISH_MAX_CGROUP_MEMORY_MB` | unset | Require an already provisioned Linux cgroup v2 ancestor with finite `memory.max` at or below the configured MiB ceiling (128–131072). Both settings and a dedicated `STOCKFISH_SHARED_BUDGET_DB` are required. |
+| `STOCKFISH_SHARED_BUDGET_DB` | unset | Optional absolute canonical path to a dedicated private SQLite ledger for cooperating Linux processes sharing one PID namespace and identical caps |
 | `LICHESS_EXPLORER_URL` | `https://explorer.lichess.ovh` | Opening-explorer upstream for the *Master games* panel (a self-hosted `lila-openingexplorer` works) |
 | `UPDATE_CHECK` | `1` | Set to `0` to disable the six-hourly "a newer release exists" check for the whole deployment (there's also a toggle in *Admin → System*) |
 | `SESSION_SECRET` | (auto-generated) | Cookie signing secret. Persisted on first run. |
 | `COOKIE_SECURE`  | `false` | Set to `true` when terminating TLS at a reverse proxy so session cookies are flagged `Secure`. |
+| `TRUST_PROXY` | `false` | Honor forwarded public URL metadata only behind a trusted reverse proxy that overwrites incoming forwarded headers. Prefer an explicit public base URL. |
 | `ENGINE_BACKEND` | `local` | `chessapi` sends Game Review positions to the hosted chess-api.com engine instead of the bundled Stockfish (opt-in — for a Pi or a public demo instance) |
-| `CHESSCOM_SYNC_MINUTES` | `15` | How often linked Chess.com accounts are synced, analyzed and reviewed in the background; `0` turns the timer off |
+| `CHESSCOM_SYNC_MINUTES` | `15` | Recurring linked Chess.com fetch interval; `0` disables recurring fetches (boot catch-up remains). Durable stored-game analysis and explicit history recovery use separate bounded sweeps. |
 | `DEEPSEEK_API_KEY` | (none) | DeepSeek key for the coach; wins over the key saved in *Admin → System* (handy with Docker secrets) |
 | `PUBLIC_BASE_URL` | (request origin) | Public address of the app, e.g. `https://chess.example.com`. Used for links in emails and the SSO callback; set it behind a reverse proxy. *Admin → System → Public base URL* wins when set |
+
+The optional Linux address-space limit applies to each newly launched native engine, including local fallback and live bot engines. It includes virtual mappings, NNUE, stacks and other address space, not just Hash. Size it for the actual engine and options: a cap that is too small can prevent startup or search. Patzer does not fall back to an uncapped launch if the configured limit cannot be established. This does not enforce a combined RSS ceiling, contain arbitrary descendant processes, or replace deployment-level memory/CPU controls. Cooperating processes still need the same shared ledger and configured UCI budgets; each participant must explicitly enable its own address-space limit.
+
+The separate cgroup contract verifies a deployment's existing kernel `memory.max`, worker and child membership, and common ancestor identity. It is an aggregate **charged-memory** ceiling for the entire configured subtree (including the server and any other members), not a sum of process RSS or a CPU/swap ceiling. The shared ledger identity includes the observed cgroup and limit; use a new private ledger after stopping all previous participants, and configure every worker identically. Changing the boundary requires a deliberate restart and a fresh ledger. Patzer refuses admission if the required hierarchy, membership or finite limit cannot be verified, and rechecks before native control/search. Patzer does not create/move/kill cgroups or change systemd/Docker settings. A container with a different cgroup namespace or partially mounted hierarchy may be unsupported; do not disable the check and claim that containment was verified. The existing direct-child lifecycle remains distinct from process-tree termination; external service supervision must prevent descendants from escaping the envelope and provide bounded group teardown.
+
+Native admission revalidates ledger metadata under its write lock. The attached child identity, reservation, and configured envelope are checked before UCI commands and again before successful control/search results are returned. An observed drift invalidates the result and initiates direct-child teardown. This is boundary verification, not continuous monitoring or defense against a privileged administrator or malicious same-UID process. The disposable `scripts/marathon-native-authority.sh` probe changes only its own transient fixture's limit and scratch ledger metadata to verify fail-closed behavior and actual child exit.
+
+For a supported systemd deployment, the operator can provision a dedicated common service/slice with `MemoryMax`, a separately chosen `MemorySwapMax`, and group teardown (`KillMode=control-group`, bounded `TimeoutStopSec`). The provided disposable diagnostics `scripts/marathon-cgroup-envelope.sh` and `scripts/marathon-supervised-native-crash.sh` exercise actual user-manager containment and teardown on synthetic fixtures with an explicit local test binary. They do not install or modify a production unit. A crash can leave an attached lease recorded; do not remove reservations just because a service has stopped. The normal identity-based recovery rules still apply. If the cgroup is recreated, its identity is different, and a ledger bound to the old envelope must not be silently reused.
 
 **Optional standalone MCP bridge configuration** is separate from the main Patzer server's environment. The recommended setup script writes `integrations/mcp/.env` on your machine (excluded from Git). You only need `MCP_API_KEY` if running the **local HTTP** transport:
 
@@ -488,3 +507,13 @@ See [SECURITY.md](SECURITY.md). For vulnerabilities, **don't** disclose exploita
 ## License
 
 MIT — see [LICENSE](./LICENSE). Note the GPL-3.0 components (chessground, Stockfish) — see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+### Optional shared native engine budget
+
+Use a dedicated ledger in a private operator-owned local directory (not the application database, not NFS). All cooperating processes must use the same path, UID, boot/PID namespace and resource caps. Leave unset for the existing process-local policy. The ledger reserves processes, configured UCI threads and hash before spawn or growth, retaining live-play headroom. A killed parent does not release an attached live child. Unknown spawn/identity state retains its charge; inspect and repair/reset the ledger only after stopping all cooperating servers and engine children. Do not replace a ledger while running. Ledger v4 requires stopping all old participants and engines first; only an empty compatible v1/v2/v3 ledger is upgraded (the same configured containment identity is required). A nonempty or uncertain ledger fails closed; never delete it automatically. Opted-in browser/MCP, Training, coaching, live analysis and automatic analysis use the shared FIFO (two running jobs, sixteen waiting, five-second waiting deadline), with owner identity scoped to the application database and account. Across cooperating workers at most one background ticket (waiting or running) is admitted, preserving the other running slot for interactive demand. A release request retains its ticket while an associated native lease remains charged. A finished PvP pair takes both owners atomically under one ticket and one native search; the native lease retains both identities until child exit. Normal bot moves retain their play-priority reserve. Newly finalized local bot/PvP games enqueue source-bound durable receipts in the finalization transaction; the bounded retry worker resumes after restart and does not bulk-enqueue historical games. When either source changes or is deleted, the obsolete paired receipt cannot authorize further writes. This is not a distributed broker, universal owner-fair scheduler, cgroup/RSS limit, or protection against engines that bypass the ledger.
+
+The application database also coordinates automatic imported-game analysis and finished-game receipts: two renewable claims total, both PvP owners excluded atomically, oldest eligible game per owner, then least-recently-served compatible owners. Capacity contention defers rather than counts as an analysis failure. Interactive analysis, Training and coaching are not replayed after their request or original authorization ends. The separate provider-I/O lane serializes each provider and excludes overlapping account imports, independent of the native-engine ledger. Automatic Chess.com fetches keep durable retry receipts. When both automatic and explicit Chess.com history work are eligible, the dispatcher alternates their persisted service turns and selects least-recently-served compatible owners within each lane. History yields after at most two monthly archives; games, cumulative progress and month receipts commit atomically. Recovery skips committed months within the same job. Lichess streams remain non-preemptive and recovery can refetch earlier batches, deduplicating by game identity; Lichess counters describe the current attempt. A full-history job can recover only while the initiating browser session and exact linked-account incarnation are valid. Terminal jobs discard session reference/proof. These are local SQLite transaction guarantees, not exactly-once external I/O, cross-host coordination, or proof that an expired provider call has stopped. Manual recent requests and non-preemptive provider calls can still delay background work; no universal starvation bound is claimed.
+
+The history dispatcher uses independent bounded provider pumps so a stalled Lichess stream does not occupy the Chess.com lane for a different owner. Each claim still excludes the same owner across providers. Transient Chess.com history failures yield to persisted retry backoff; the standalone historical import helper retains its invocation-local counters and inline retry contract. On a new linked-account incarnation, prior history status is not presented as new-account progress. Durable analysis completion rechecks the lease before committing the analysis and receipt, rolling back both perspectives of a pair if the lease has expired during the transaction.
+
+Scoring version 11 retains raw root recommendations and child evaluations, but a rank-one match no longer overrides contradictory loss evidence. Version 10 and older analyses are stale under the existing freshness policy. The offline version 9 to 10 accuracy migration does not certify or relabel those records as version 11.

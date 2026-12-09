@@ -24,6 +24,105 @@ function flatten(tree: Tree, prefix = ''): Record<string, string> {
 
 const placeholders = (s: string) => (s.match(/{{\s*\w+\s*}}/g) ?? []).sort();
 
+describe.each([['de',de],['es',es],['ru',ru],['bg',bg]] as const)('%s requested background-analysis statuses',(lang,locale)=>{
+  it('translates every status, cancellation and progress label with matching interpolation',()=>{
+    const english=flatten(en.backgroundJobs),translated=flatten(locale.backgroundJobs);
+    expect(Object.keys(translated).sort(),lang).toEqual(Object.keys(english).sort());
+    for(const [key,value] of Object.entries(english)){
+      expect(translated[key]?.trim().length,lang+':'+key).toBeGreaterThan(0);
+      expect(translated[key],lang+':'+key).not.toEqual(value);
+      expect(placeholders(translated[key]),lang+':'+key).toEqual(placeholders(value));
+    }
+    expect(placeholders(locale.backgroundJobs.progress)).toEqual(['{{done}}','{{total}}']);
+    expect(placeholders(locale.backgroundJobs.counts)).toEqual(['{{cancel_requested}}','{{queued}}','{{retry}}','{{running}}']);
+  });
+});
+
+describe.each([['de',de],['es',es],['ru',ru],['bg',bg]] as const)('%s report admission recovery labels',(lang,locale)=>{
+  it('localizes busy and restart without exposing backend error details',()=>{
+    for(const key of ['reportBusy','serviceRestarting'] as const){
+      expect(locale.review[key].trim(),lang+':'+key).not.toEqual('');
+      expect(locale.review[key]).not.toEqual(en.review[key]);
+      expect(placeholders(locale.review[key])).toEqual(placeholders(en.review[key]));
+    }
+  });
+});
+
+describe.each([['de',de],['es',es],['ru',ru],['bg',bg]] as const)('%s opening receipt and phase opportunity labels',(lang,locale)=>{
+  it('localizes every opening receipt control and the phase denominator with matching placeholders',()=>{
+    const english=flatten(en.openings.trainer),translated=flatten(locale.openings.trainer);
+    for(const [key,value] of Object.entries(english).filter(([key])=>key.startsWith('receipt'))){
+      expect(translated[key]?.trim().length,lang+':'+key).toBeGreaterThan(0);
+      expect(translated[key],key).not.toEqual(value);
+      expect(placeholders(translated[key]),key).toEqual(placeholders(value));
+    }
+    expect(locale.insights.phaseOpportunityGames).not.toEqual(en.insights.phaseOpportunityGames);
+    expect(placeholders(locale.insights.phaseOpportunityGames)).toEqual(placeholders(en.insights.phaseOpportunityGames));
+  });
+});
+
+describe.each([['de',de],['es',es],['ru',ru],['bg',bg]] as const)('%s exact cohort labels',(lang,locale)=>{
+  it('localizes coverage, dates, selection and metric explanations with matching placeholders',()=>{
+    const english=flatten(en.insights.cohort),translated=flatten(locale.insights.cohort);
+    expect(Object.keys(translated).sort()).toEqual(Object.keys(english).sort());
+    for(const [key,value] of Object.entries(english)){
+      expect(translated[key]?.trim().length,lang+':'+key).toBeGreaterThan(0);
+      expect(placeholders(translated[key]),key).toEqual(placeholders(value));
+      expect(translated[key],key).not.toEqual(value);
+    }
+    expect(placeholders(locale.home.statMeasuredAccuracy)).toEqual(['{{count}}']);
+  });
+  it('localizes the reported first-failure reason summary with all four counts',()=>{
+    const value=locale.train.mine.firstFailureSummary;
+    expect(value.trim().length).toBeGreaterThan(0);
+    expect(value).not.toEqual(en.train.mine.firstFailureSummary);
+    expect(placeholders(value)).toEqual(['{{hint}}','{{move}}','{{reveal}}','{{unknown}}']);
+  });
+});
+
+describe.each([['de',de],['es',es],['ru',ru],['bg',bg]] as const)('%s study calendar recovery labels',(lang,locale)=>{
+  it('localizes all calendar settings controls and preserves transition placeholders',()=>{
+    for(const key of ["studyCalendar", "studyPolicy", "loadStudyCalendar", "pendingStudyZone", "studyZone", "recallOptIn", "retryStudySave", "saveStudyCalendar", "discardStudyRetry", "reloadStudyCalendar", "pendingStudyRetry", "studySaved", "studyNewer", "studyReloadRequired", "studyVolatile", "studySaveError"] as const){
+      expect(locale.settings[key]?.trim().length,lang+':'+key).toBeGreaterThan(0);
+      expect(locale.settings[key],key).not.toEqual(en.settings[key]);
+      expect(placeholders(locale.settings[key])).toEqual(placeholders(en.settings[key]));
+    }
+  });
+});
+
+describe.each([['de',de],['es',es],['ru',ru],['bg',bg]] as const)('%s lesson recovery labels',(lang,locale)=>{
+  it('localizes conflict recovery, star scope and self-reported evidence',()=>{
+    for(const key of ['progressConflict','reloadProgress','starsSnapshot','selfReportedResult','recoveredCommand','recoveryConfirmed','recoveryVolatile'] as const){
+      expect(locale.learn[key].trim().length,lang+':'+key).toBeGreaterThan(0);
+      expect(locale.learn[key]).not.toEqual(en.learn[key]);
+    }
+  });
+  it('localizes committed lesson history and preserves receipt placeholders',()=>{
+    for(const key of ['receiptHistoryCheck','receiptHistoryTitle','receiptHistoryEmpty','receiptHistoryRevision','receiptHistoryStars'] as const){
+      expect(locale.learn[key].trim().length,lang+':'+key).toBeGreaterThan(0);
+      expect(locale.learn[key]).not.toEqual(en.learn[key]);
+      expect(placeholders(locale.learn[key])).toEqual(placeholders(en.learn[key]));
+    }
+  });
+});
+describe.each([['de',de],['es',es],['ru',ru],['bg',bg]] as const)('%s tactic recovery labels',(lang,locale)=>{
+  it('localizes the recovered receipt journey and preserves its placeholders',()=>{
+    for(const key of ['restoreRegion','restorePending','restoreExact','restoreDailyDay','restoreRecallDay','restoreError','restoreStale','retryPrior','continuePrior','historyUnchanged','restoreNavTitle','restoreNavBody','previousConfirmed','restoreVolatile'] as const){
+      expect(locale.train.puzzles[key].trim().length,lang+':'+key).toBeGreaterThan(0);
+      expect(locale.train.puzzles[key]).not.toEqual(en.train.puzzles[key]);
+      expect(placeholders(locale.train.puzzles[key])).toEqual(placeholders(en.train.puzzles[key]));
+    }
+  });
+});
+describe.each([['de',de],['es',es],['ru',ru],['bg',bg]] as const)('%s personal practice recovery labels',(lang,locale)=>{
+  it('localizes the recovered personal receipt and preserves placeholders',()=>{
+    for(const key of ['recoveryRegion','recoveryPending','recoveryExact','recoveryTarget','recoveryDay','recoveryStale','recoveryError','recoveryRetry','recoveryDiscard','recoveryHistory','recoveryNavigation','recoveryNavigationDesc','recoveryConfirmed','recoveryVolatile'] as const){
+      expect(locale.train.mine[key].trim().length,lang+':'+key).toBeGreaterThan(0);
+      expect(locale.train.mine[key]).not.toEqual(en.train.mine[key]);
+      expect(placeholders(locale.train.mine[key])).toEqual(placeholders(en.train.mine[key]));
+    }
+  });
+});
 // Practice is a safety-sensitive, accessible journey: missing translations
 // otherwise silently display English controls in a non-English exercise.
 // Validate all five supported locales and the interpolated move metadata.
@@ -115,6 +214,11 @@ describe.each([['en', en], ['de', de], ['es', es], ['ru', ru], ['bg', bg]] as co
         '{{total}}','{{visible}}',
       ]);
       expect(locale.review.libraryUpdating?.trim().length,lang).toBeGreaterThan(0);
+      expect(placeholders(locale.review.libraryLoadedRange ?? ''),lang).toEqual(['{{from}}','{{to}}']);
+      for(const key of ['libraryLoadedNavigation','libraryLoadedNavigationEnd','libraryPreviousLoaded','libraryNextLoaded'] as const){
+        expect(locale.review[key]?.trim().length,`${lang}:${key}`).toBeGreaterThan(0);
+        if(lang!=='en')expect(locale.review[key]).not.toBe(en.review[key]);
+      }
       if (lang !== 'en') {
         expect(locale.review.libraryVisibleCount).not.toBe(en.review.libraryVisibleCount);
         expect(locale.review.libraryUpdating).not.toBe(en.review.libraryUpdating);
@@ -242,7 +346,7 @@ describe.each([['en', en], ['de', de], ['es', es], ['ru', ru], ['bg', bg]] as co
       }
     });
     it('localizes notes-save recovery and exploratory branch sharing', () => {
-      for (const key of ['notesSaveFailed', 'notesRetrySave', 'shareBranch', 'shareBranchTitle', 'clipboardUnavailable', 'bookmarkSaveFailed', 'bookmarkRetry'] as const) {
+      for (const key of ['notesSaveFailed', 'notesRetrySave', 'notesConflict', 'notesSavedVersion', 'notesEmptyVersion', 'notesUseSaved', 'notesKeepMine', 'shareBranch', 'shareBranchTitle', 'clipboardUnavailable', 'bookmarkSaveFailed', 'bookmarkRetry'] as const) {
         expect(locale.review[key]?.trim().length, `${lang}: ${key}`).toBeGreaterThan(0);
         if (lang !== 'en') expect(locale.review[key]).not.toEqual(en.review[key]);
       }
@@ -392,5 +496,19 @@ describe('goalText', () => {
   it('falls back to the stored text for an unknown kind', () => {
     const goal = { kind: 'something_new', title: 'Stored title', description: 'Stored description', target: 1, metadata: null };
     expect(goalText(t, goal)).toEqual({ title: 'Stored title', description: 'Stored description' });
+  });
+});
+
+// Both restored-operation controls and the history views must use real locale entries.
+describe.each([['de',de],['es',es],['ru',ru],['bg',bg]] as const)('%s receipt and library recovery',(lang,locale)=>{
+  it('localizes every new receipt/history and paging recovery string',()=>{
+    const base=flatten(en),other=flatten(locale);
+    const keys=Object.keys(base).filter(key=>/^train\.(mine|puzzles)\.receipt[A-Z]/.test(key)||/^review\.library(RestoreFailed|RestartPaging)$/.test(key));
+    expect(keys.length).toBe(34);
+    for(const key of keys){
+      expect(other[key]?.trim(),lang+':'+key).toBeTruthy();
+      expect(other[key],key).not.toEqual(base[key]);
+      expect(placeholders(other[key]!),key).toEqual(placeholders(base[key]!));
+    }
   });
 });

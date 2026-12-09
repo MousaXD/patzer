@@ -2,15 +2,18 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createMemoryRouter, Link, RouterProvider } from 'react-router-dom';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { useAuth, type Profile } from '../state/auth';
 
 const mocks = vi.hoisted(() => ({
   patch: vi.fn(),
+  get: vi.fn(),
+  post: vi.fn(),
   changeLanguage: vi.fn(),
 }));
 
 vi.mock('../api', () => ({
-  api: { patch: mocks.patch },
+  api: { patch: mocks.patch, get: mocks.get, post: mocks.post },
 }));
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
@@ -76,11 +79,16 @@ function mountSettings(initialEntries = ['/settings']) {
     { path: '/settings', element: <><Link to="/review">Review destination</Link><Settings /></> },
     { path: '/review', element: <div>Review destination page</div> },
   ], { initialEntries });
-  return { router, ...render(<RouterProvider router={router} />) };
+  const getBlocker = vi.spyOn(router, 'getBlocker');
+  const qc=new QueryClient({defaultOptions:{queries:{retry:false}}});
+  return { router, getBlocker, qc, ...render(<QueryClientProvider client={qc}><RouterProvider router={router} /></QueryClientProvider>) };
 }
 
 beforeEach(() => {
+  sessionStorage.clear();
   mocks.patch.mockReset();
+  mocks.get.mockReset();
+  mocks.post.mockReset();
   mocks.changeLanguage.mockReset();
   mocks.changeLanguage.mockResolvedValue(undefined);
   useAuth.setState({
@@ -98,6 +106,179 @@ beforeEach(() => {
 afterEach(() => { cleanup(); });
 
 describe('Settings persistence', () => {
+  it('exposes each coach mode as one accessible pressed choice and saves the explicit selection',async()=>{
+    mocks.patch.mockImplementation(async(_url,body:Profile)=>({profile:{...initialProfile,...body}}));
+    mountSettings();
+    const group=screen.getByRole('group',{name:'settings.coachBehavior'});
+    const buttons=Array.from(group.querySelectorAll('button'));
+    expect(buttons).toHaveLength(3);
+    expect(buttons.map(b=>b.getAttribute('aria-pressed'))).toEqual(['false','true','false']);
+    expect(buttons.every(b=>b.className.includes('min-h-11')&&b.className.includes('focus-visible:ring-2'))).toBe(true);
+    expect(group.textContent).toContain('settings.behaviorDesc.on_demand');
+    fireEvent.click(buttons[2]!);
+    expect(buttons.map(b=>b.getAttribute('aria-pressed'))).toEqual(['false','false','true']);
+    expect(screen.getByText('Unsaved changes')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button',{name:'Save'}));
+    await waitFor(()=>expect(useAuth.getState().user?.profile.coach_behavior).toBe('always_on_pedagogical'));
+    expect(mocks.patch.mock.calls[0]![1]).toMatchObject({coach_behavior:'always_on_pedagogical'});
+    expect(buttons.map(b=>b.getAttribute('aria-pressed'))).toEqual(['false','false','true']);
+  });
+
+  it('discards a replaced account incarnation draft and ignores the former same-ID save reply',async()=>{
+    let acknowledge!:(result:{profile:Profile})=>void;
+    mocks.patch.mockImplementationOnce(()=>new Promise(resolve=>{acknowledge=resolve;}))
+      .mockImplementationOnce(async(_url,body:Profile)=>({profile:{...initialProfile,...body,display_name:'New incarnation'}}));
+    mountSettings();
+    const coach=screen.getByRole('group',{name:'settings.coachBehavior'});
+    fireEvent.click(coach.querySelectorAll('button')[0]!); // old incarnation wants silent
+    fireEvent.click(screen.getByRole('button',{name:'Save'}));
+    expect(mocks.patch).toHaveBeenCalledTimes(1);
+    const original=useAuth.getState().user!;
+    act(()=>useAuth.setState({user:{...original,created_at:'2026-12-09T00:00:00.000Z',
+      profile:{...initialProfile,display_name:'New incarnation'}}}));
+    expect(nameInput().value).toBe('New incarnation');
+    expect(screen.getByRole('group',{name:'settings.coachBehavior'}).querySelectorAll('button')[1]?.getAttribute('aria-pressed')).toBe('true');
+    expect(screen.queryByText('Unsaved changes')).toBeNull();
+    fireEvent.click(screen.getByRole('group',{name:'settings.coachBehavior'}).querySelectorAll('button')[2]!);
+    fireEvent.click(screen.getByRole('button',{name:'Save'}));
+    await waitFor(()=>expect(useAuth.getState().user?.profile.coach_behavior).toBe('always_on_pedagogical'));
+    await act(async()=>acknowledge({profile:{...initialProfile,coach_behavior:'silent'}}));
+    expect(useAuth.getState().user?.created_at).toBe('2026-12-09T00:00:00.000Z');
+    expect(useAuth.getState().user?.profile.coach_behavior).toBe('always_on_pedagogical');
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(mocks.patch).toHaveBeenCalledTimes(2);
+  });
+  it('refreshes owner learning summaries only after the matching calendar receipt',async()=>{
+    const calendar={timezone:'UTC',day:'2026-12-09',revision:1,recall_enabled:false,pending:null};
+    mocks.get.mockResolvedValue({calendar});
+    mocks.post.mockImplementationOnce(async()=>({calendar:{...calendar,revision:2,recall_enabled:true},operation_id:'wrong'}));
+    const {qc}=mountSettings();
+    for(const owner of [7,8])for(const key of ['insights-v2','train-stats','plan-home','train-next','tactics-daily-play'])qc.setQueryData([key,owner],{owner});
+    fireEvent.click(screen.getByRole('button',{name:'Edit study calendar'}));
+    fireEvent.click(await screen.findByRole('checkbox',{name:/Enable spaced recall/}));
+    fireEvent.click(screen.getByRole('button',{name:'Save study settings'}));
+    await screen.findByRole('button',{name:'Retry study settings save'});
+    expect(qc.getQueryState(['insights-v2',7])?.isInvalidated).toBe(false);
+    mocks.post.mockImplementationOnce(async(_url,body)=>{const saved={...calendar,revision:2,recall_enabled:true};mocks.get.mockResolvedValue({calendar:saved});return {calendar:saved,operation_id:body.operation_id};});
+    fireEvent.click(screen.getByRole('button',{name:'Retry study settings save'}));
+    await screen.findByText('Study settings saved.');
+    expect(mocks.post.mock.calls[1]).toEqual(mocks.post.mock.calls[0]);
+    for(const key of ['insights-v2','train-stats','plan-home'])expect(qc.getQueryState([key,7])?.isInvalidated).toBe(true);
+    for(const key of ['train-next','tactics-daily-play'])expect(qc.getQueryState([key,7])?.isInvalidated).toBe(false);
+    expect(qc.getQueryState(['insights-v2',8])?.isInvalidated).toBe(false);
+  });
+  it('retains the exact unacknowledged study settings command through remount and refreshes current state after replay',async()=>{
+    const calendar={timezone:'UTC',day:'2026-12-09',revision:1,recall_enabled:false,pending:null};
+    const oldReceipt={...calendar,revision:2,recall_enabled:true};
+    const latest={...calendar,revision:3,recall_enabled:false};
+    mocks.get.mockResolvedValue({calendar});
+    mocks.post.mockRejectedValueOnce(new Error('lost acknowledgement'));
+    const first=mountSettings();
+    fireEvent.click(screen.getByRole('button',{name:'Edit study calendar'}));
+    fireEvent.click(await screen.findByRole('checkbox',{name:/Enable spaced recall/}));
+    fireEvent.click(screen.getByRole('button',{name:'Save study settings'}));
+    await screen.findByRole('alert');
+    const command=mocks.post.mock.calls[0]![1];
+    first.unmount();
+    mocks.get.mockResolvedValue({calendar:latest});
+    const second=mountSettings();
+    fireEvent.click(screen.getByRole('button',{name:'Edit study calendar'}));
+    const retry=await screen.findByRole('button',{name:'Retry study settings save'});
+    expect(screen.getByRole('checkbox',{name:/Enable spaced recall/})).toHaveProperty('checked',true);
+    expect(screen.getByRole('checkbox',{name:/Enable spaced recall/})).toHaveProperty('disabled',true);
+    mocks.post.mockImplementationOnce(async()=>({calendar:oldReceipt,operation_id:command.operation_id}));
+    fireEvent.click(retry);
+    await screen.findByText('Study settings saved.');
+    expect(mocks.post.mock.calls[1]![1]).toEqual(command);
+    const current=await screen.findByRole('checkbox',{name:/Enable spaced recall/});
+    expect(current).toHaveProperty('checked',false);
+    expect(current).toHaveProperty('disabled',false);
+    expect(await screen.findByText('The earlier save was acknowledged; these are the newer current settings.')).toBeTruthy();
+    expect(mocks.get.mock.calls.filter(([url])=>url==='/api/tactics/calendar?owner_id=7')).toHaveLength(3);
+    second.unmount();
+    mountSettings();
+    fireEvent.click(screen.getByRole('button',{name:'Edit study calendar'}));
+    await screen.findByRole('button',{name:'Save study settings'});
+    expect(mocks.post).toHaveBeenCalledTimes(2);
+  });
+  it('never presents a replayed or lower revision as current, even when the refresh endpoint is stale',async()=>{
+    const calendar={timezone:'UTC',day:'2026-12-09',revision:1,recall_enabled:false,pending:null};
+    const oldReceipt={...calendar,revision:2,recall_enabled:true};
+    const latest={...calendar,revision:3,recall_enabled:false};
+    mocks.get.mockResolvedValue({calendar});
+    mocks.post.mockRejectedValueOnce(new Error('lost acknowledgement'));
+    const first=mountSettings();
+    fireEvent.click(screen.getByRole('button',{name:'Edit study calendar'}));
+    fireEvent.click(await screen.findByRole('checkbox',{name:/Enable spaced recall/}));
+    fireEvent.click(screen.getByRole('button',{name:'Save study settings'}));
+    await screen.findByText('Study settings could not be confirmed. Retry the same save or reload the current account settings.');
+    const command=mocks.post.mock.calls[0]![1];first.unmount();
+    mocks.get.mockResolvedValue({calendar:latest});
+    mountSettings();
+    fireEvent.click(screen.getByRole('button',{name:'Edit study calendar'}));
+    const retry=await screen.findByRole('button',{name:'Retry study settings save'});
+    mocks.post.mockImplementationOnce(async()=>{mocks.get.mockResolvedValue({calendar:oldReceipt});return {calendar:oldReceipt,operation_id:command.operation_id};});
+    fireEvent.click(retry);
+    await screen.findByText('The save was acknowledged, but current settings could not be confirmed. Reload before editing again.');
+    expect(screen.queryByRole('checkbox',{name:/Enable spaced recall/})).toBeNull();
+    fireEvent.click(screen.getByRole('button',{name:'Edit study calendar'}));
+    await waitFor(()=>expect(mocks.get.mock.calls.filter(([url])=>url==='/api/tactics/calendar?owner_id=7')).toHaveLength(4));
+    expect(screen.queryByRole('button',{name:'Save study settings'})).toBeNull();
+    mocks.get.mockResolvedValue({calendar:latest});
+    fireEvent.click(screen.getByRole('button',{name:'Edit study calendar'}));
+    expect(await screen.findByRole('checkbox',{name:/Enable spaced recall/})).toHaveProperty('checked',false);
+    expect(mocks.post).toHaveBeenCalledTimes(2);
+  });
+  it('does not expose or auto-submit a retained calendar command under another owner or incarnation',async()=>{
+    const calendar={timezone:'UTC',day:'2026-12-09',revision:1,recall_enabled:false,pending:null};
+    mocks.get.mockResolvedValue({calendar});
+    mocks.post.mockRejectedValueOnce(new Error('lost acknowledgement'));
+    const original=useAuth.getState().user!;
+    mountSettings();
+    fireEvent.click(screen.getByRole('button',{name:'Edit study calendar'}));
+    fireEvent.click(await screen.findByRole('checkbox',{name:/Enable spaced recall/}));
+    fireEvent.click(screen.getByRole('button',{name:'Save study settings'}));
+    await screen.findByRole('button',{name:'Retry study settings save'});
+    const command=mocks.post.mock.calls[0]![1];
+    for(const user of [{...original,id:8,profile:{...original.profile,user_id:8}},{...original,created_at:'2026-02-01T00:00:00.000Z'}]){
+      await act(async()=>{useAuth.setState({user});});
+      fireEvent.click(await screen.findByRole('button',{name:'Edit study calendar'}));
+      await screen.findByRole('button',{name:'Save study settings'});
+      expect(screen.queryByRole('button',{name:'Retry study settings save'})).toBeNull();
+      expect(screen.getByRole('checkbox',{name:/Enable spaced recall/})).toHaveProperty('checked',false);
+      expect(mocks.post).toHaveBeenCalledTimes(1);
+    }
+    await act(async()=>{useAuth.setState({user:original});});
+    fireEvent.click(await screen.findByRole('button',{name:'Edit study calendar'}));
+    await screen.findByRole('button',{name:'Retry study settings save'});
+    expect(screen.getByRole('checkbox',{name:/Enable spaced recall/})).toHaveProperty('checked',true);
+    expect(mocks.post).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(sessionStorage.getItem('patzer.study-calendar.pending.v1:7')!).command).toEqual(command);
+  });
+  it('discards a pending calendar command only after explicit reload succeeds',async()=>{
+    const calendar={timezone:'UTC',day:'2026-12-09',revision:1,recall_enabled:false,pending:null};
+    mocks.get.mockResolvedValue({calendar});
+    mocks.post.mockRejectedValueOnce(new Error('lost acknowledgement'));
+    const first=mountSettings();
+    fireEvent.click(screen.getByRole('button',{name:'Edit study calendar'}));
+    fireEvent.click(await screen.findByRole('checkbox',{name:/Enable spaced recall/}));
+    fireEvent.click(screen.getByRole('button',{name:'Save study settings'}));
+    await screen.findByRole('button',{name:'Retry study settings save'});
+    const retained=sessionStorage.getItem('patzer.study-calendar.pending.v1:7');
+    expect(retained).not.toBeNull();
+    mocks.get.mockRejectedValueOnce(new Error('unavailable'));
+    fireEvent.click(screen.getByRole('button',{name:'Discard retry and reload current settings'}));
+    await waitFor(()=>expect(screen.getByRole('button',{name:'Discard retry and reload current settings'})).toHaveProperty('disabled',false));
+    expect(sessionStorage.getItem('patzer.study-calendar.pending.v1:7')).toBe(retained);
+    mocks.get.mockResolvedValue({calendar:{...calendar,revision:2}});
+    fireEvent.click(screen.getByRole('button',{name:'Discard retry and reload current settings'}));
+    await screen.findByRole('button',{name:'Save study settings'});
+    expect(sessionStorage.getItem('patzer.study-calendar.pending.v1:7')).toBeNull();
+    first.unmount();mountSettings();
+    fireEvent.click(screen.getByRole('button',{name:'Edit study calendar'}));
+    await screen.findByRole('button',{name:'Save study settings'});
+    expect(mocks.post).toHaveBeenCalledTimes(1);
+  });
   it('keeps new edits and Save available when an older PATCH finishes', async () => {
     let finish!: (value: { profile: Profile }) => void;
     mocks.patch.mockReturnValueOnce(new Promise<{ profile: Profile }>((resolve) => { finish = resolve; }))
@@ -261,6 +442,28 @@ describe('Settings persistence', () => {
     expect(screen.queryByRole('alertdialog')).toBeNull();
     expect(nameInput().value).toBe('Unsubmitted draft');
     expect(router.state.location.pathname).toBe('/settings');
+  });
+
+  it('updates the already-registered navigation guard at the save acknowledgement boundary', async () => {
+    mocks.patch.mockResolvedValueOnce({ profile: { ...initialProfile, display_name: 'Saved player' } });
+    const { router, getBlocker } = mountSettings();
+    fireEvent.change(nameInput(), { target: { value: 'Saved player' } });
+    const guard = getBlocker.mock.calls.at(-1)?.[1];
+    expect(guard).toBeDefined();
+    const navigation = {
+      currentLocation: router.state.location,
+      nextLocation: { ...router.state.location, pathname: '/review' },
+      historyAction: router.state.historyAction,
+    };
+    expect(guard!(navigation)).toBe(true);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await screen.findByText('Saved');
+    // The router may still hold the prior predicate before effects execute.
+    expect(guard!(navigation)).toBe(false);
+
+    fireEvent.change(nameInput(), { target: { value: 'New draft' } });
+    expect(guard!(navigation)).toBe(true);
   });
 
   it('navigates immediately after a successful save without a discard prompt', async () => {

@@ -31,10 +31,12 @@ async function check(os,stored,wantDark) {
     dark:document.documentElement.classList.contains('dark'),
     theme:document.documentElement.dataset.theme,
     scheme:getComputedStyle(document.documentElement).colorScheme,
+    meta:document.querySelector('meta[name="theme-color"]').content,
   }));
   assert.equal(initial.dark,wantDark,'OS '+os+' stored '+stored);
   assert.equal(initial.theme,wantDark?'dark':'light');
   assert.equal(initial.scheme,wantDark?'dark':'light');
+  assert.equal(initial.meta,wantDark?'#171a1c':'#ffffff');
   await page.evaluate(()=>{
     const target=document.createElement('main');
     target.innerHTML=[
@@ -105,7 +107,10 @@ async function check(os,stored,wantDark) {
   await ctx.close();
 }
 try {
-  for(const os of ['light','dark']) await check(os,null,false);
+  await check('light',null,false);
+  await check('dark',null,true);
+  await check('light','invalid',false);
+  await check('dark','invalid',true);
   await check('light','dark',true);
   await check('dark','light',false);
   await check('dark','auto',true);
@@ -114,7 +119,7 @@ try {
   const page=await ctx.newPage();
   await page.route(/\/assets\/[^/]+\.js(?:\?|$)/,route=>route.abort());
   await page.goto(url,{waitUntil:'domcontentloaded'});
-  assert.equal(await page.evaluate(()=>getComputedStyle(document.documentElement)
-    .getPropertyValue('--ui-duration').trim()),'0ms');
+  assert.match(await page.evaluate(()=>getComputedStyle(document.documentElement)
+    .getPropertyValue('--ui-duration').trim()),/^0(?:ms|s)$/);
   await ctx.close();
 } finally { await browser.close(); }

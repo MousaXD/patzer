@@ -237,6 +237,52 @@ for (let i = 0; i < ROUNDS; i++) {
 }
 ok(reachable === ROUNDS, `every finished game offers its review, never "Saving game…" forever (${reachable}/${ROUNDS})`);
 
+// --- 6. a Black-first study starts at the exact chosen position ----------
+console.log('\nscenario 6: Black-first study, save and resume');
+const selected = new Chess();
+selected.move('e4');
+const exactFen=selected.fen();
+await page.goto(BASE+'/play?'+new URLSearchParams({fen:exactFen}));
+await page.getByRole('button',{name:/start|play/i}).last().click();
+await page.locator('cg-container').first().waitFor({state:'visible',timeout:10000});
+const {db}=await import('../../src/db.js');
+const {loadLiveBotGame}=await import('../../src/chess/liveBotGames.js');
+const {id:owner}=db.prepare("SELECT id FROM users WHERE username='alice'").get() as {id:number};
+const replayLive=()=>{
+  const live=loadLiveBotGame(owner);
+  const board=new Chess();
+  if(live)board.loadPgn(live.pgn,{strict:false});
+  return {live,board};
+};
+// Wait on actual durable state, not an arbitrary board animation delay.
+for(let i=0;i<80&&!loadLiveBotGame(owner);i++)await sleep(100);
+const start=replayLive();
+ok(start.live?.user_color==='black'&&start.board.fen()===exactFen&&start.board.history().length===0,
+  'Black-first study saves exact start, actor and zero manufactured plies');
+await move(page,'e7','e5','black');
+for(let i=0;i<80&&replayLive().board.history().length<2;i++)await sleep(100);
+const played=replayLive();
+const first=played.board.history({verbose:true})[0];
+ok(first?.color==='b'&&first.lan==='e7e5'&&first.before===exactFen,
+  'first durable move belongs to Black at the chosen FEN');
+await page.goto(BASE+'/play');
+await page.getByRole('button',{name:/^resume$/i}).first().click();
+await page.locator('cg-container').first().waitFor({state:'visible',timeout:10000});
+for(let i=0;i<80&&(await moveCount(page))<2;i++)await sleep(100);
+ok((await moveCount(page))>=2&&replayLive().board.history({verbose:true})[0]?.color==='b',
+  'resumed study retains the real Black-first trajectory');
+await page.getByRole('button',{name:/^resign$/i}).first().click();
+const studyResign=page.getByRole('alertdialog',{name:/resign this game/i});
+await studyResign.getByRole('button',{name:/confirm resignation/i}).click();
+await page.getByRole('button',{name:/review this game/i}).first().waitFor({state:'visible',timeout:6000});
+const receipt=db.prepare("SELECT start_fen,user_color,pgn FROM games WHERE user_id=? AND source='played' ORDER BY id DESC LIMIT 1").get(owner) as {start_fen:string;user_color:string;pgn:string};
+const recorded=new Chess();recorded.loadPgn(receipt.pgn,{strict:false});
+ok(receipt.start_fen===exactFen&&receipt.user_color==='black'&&recorded.history({verbose:true})[0]?.color==='b',
+  'finished receipt retains exact initial FEN and Black actor');
+await page.getByRole('button',{name:/review this game/i}).first().click();
+await page.waitForURL(/\/review\/\d+/, {timeout:6000});
+ok(/\/review\/\d+/.test(page.url()),'finished Black-first study opens its review');
+
 await browser.close();
 console.log(fails === 0 ? '\nAll resume-UI checks passed.' : `\n${fails} check(s) FAILED.`);
 process.exit(fails === 0 ? 0 : 1);

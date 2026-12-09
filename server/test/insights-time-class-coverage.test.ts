@@ -1,3 +1,4 @@
+import { saveFixtureAnalysis } from './fixtures/admittedAnalysis.js';
 import { beforeAll, afterAll, describe, expect, it } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -20,7 +21,7 @@ beforeAll(async () => {
   cookie = `${SESSION_COOKIE_NAME}=${encodeURIComponent(createSession(1))}`;
   const game = db.prepare(`INSERT INTO games
     (id, user_id, source, pgn, white, black, result, end_time, user_color, time_class)
-    VALUES (?, ?, 'chesscom', 'PGN', 'Me', 'Opponent', ?, ?, ?, ?)`);
+    VALUES (?, ?, 'chesscom', '1. e4 e5 *', 'Me', 'Opponent', ?, ?, ?, ?)`);
   game.run(1, 1, 'win', '2026-11-01T12:00:00Z', 'white', 'rapid');
   game.run(2, 1, 'loss', '2026-11-02T12:00:00Z', 'black', 'rapid');
   game.run(3, 1, 'unknown', '2026-11-03T12:00:00Z', null, 'rapid');
@@ -29,15 +30,14 @@ beforeAll(async () => {
   // NULL and the literal 'other' are one displayed group, not two groups that
   // may overwrite each other when converted into response-object keys.
   game.run(6, 1, 'win', '2026-11-06T12:00:00Z', 'white', 'other');
+  game.run(7, 1, null, '2026-11-07T12:00:00Z', 'white', 'rapid');
 
-  const analysis = db.prepare(`INSERT INTO analyses
-    (game_id, depth, moves_json, scoring_version, accuracy_white, accuracy_black,
-     source_hash, source_revision, analysis_generation)
-    VALUES (?, 16, '[]', ?, ?, ?, 'fixture-source-hash', 0, 1)`);
-  analysis.run(1, SCORING_VERSION, 74.5, null); // measured personal accuracy
-  analysis.run(2, SCORING_VERSION, null, null); // analyzed, but not measured
-  analysis.run(3, SCORING_VERSION, 92, null);   // unknown player side: not personal accuracy
-  analysis.run(5, SCORING_VERSION, 99, null);   // another account: never included
+  saveFixtureAnalysis(db,1); // measured personal accuracy
+  saveFixtureAnalysis(db,2,{book:[1,2]}); // valid, no eligible decisions
+  saveFixtureAnalysis(db,3); // unknown actor
+  saveFixtureAnalysis(db,5); // other account
+  saveFixtureAnalysis(db,7); // measured even without a known result
+
 });
 
 afterAll(() => {
@@ -56,13 +56,13 @@ describe('Insights time-class accuracy coverage', () => {
         analyzed_games: number; accuracy_games: number; avg_accuracy: number | null;
       }>;
     };
-    expect(result.games_total).toBe(5);
+    expect(result.games_total).toBe(6);
     expect(result.time_class_stats.rapid).toEqual({
-      games: 3, wins: 1, draws: 0, losses: 1,
-      analyzed_games: 3, accuracy_games: 1, avg_accuracy: 74.5,
+      games: 4, wins: 1, draws: 0, losses: 1, results_known:2,other_results:2,
+      analyzed_games: 4, accuracy_games: 2, avg_accuracy: 100,
     });
     expect(result.time_class_stats.other).toEqual({
-      games: 2, wins: 1, draws: 1, losses: 0,
+      games: 2, wins: 1, draws: 1, losses: 0,results_known:2,other_results:0,
       analyzed_games: 0, accuracy_games: 0, avg_accuracy: null,
     });
   });

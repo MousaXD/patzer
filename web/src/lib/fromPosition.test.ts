@@ -20,10 +20,9 @@ describe('play from here', () => {
     expect(playFromPosition(positions, 3)).toEqual({ fen: positions[2]!.fen, moves: [] });
   });
 
-  it('starts a black move one move earlier, replaying the opponent first', () => {
-    // So the saved game begins with white, like every other game.
-    expect(playFromPosition(positions, 4)).toEqual({ fen: positions[2]!.fen, moves: ['g1f3'] });
-    expect(playFromPosition(positions, 2)).toEqual({ fen: positions[0]!.fen, moves: ['e2e4'] });
+  it('starts a black move at the exact board without inserting an old move', () => {
+    expect(playFromPosition(positions, 4)).toEqual({ fen: positions[3]!.fen, moves: [] });
+    expect(playFromPosition(positions, 2)).toEqual({ fen: positions[1]!.fen, moves: [] });
   });
 
   it('round-trips through the URL and lands where you take over', () => {
@@ -45,8 +44,13 @@ describe('play from here', () => {
     expect(parseFromPosition(q.get('fen'), q.get('moves'), 'purple')!.color).toBe('black');
   });
 
+  it('preserves old explicit prefix URLs and supports the first ply of a Black-first game',()=>{
+    expect(parseFromPosition(positions[0]!.fen,'e2e4')).toMatchObject({at:positions[1]!.fen,color:'black'});
+    expect(playFromPosition([{fen:positions[1]!.fen}],1)).toEqual({fen:positions[1]!.fen,moves:[]});
+    expect(parseFromPosition(positions[0]!.fen,'e2e4,')).toBeNull();
+  });
   it('refuses what the server would refuse', () => {
-    expect(parseFromPosition(positions[1]!.fen, null)).toBeNull();           // black to move
+    expect(parseFromPosition(positions[1]!.fen, null)).toMatchObject({at:positions[1]!.fen,color:'black',moves:[]});
     expect(parseFromPosition('not a fen', null)).toBeNull();
     expect(parseFromPosition(positions[0]!.fen, 'e2e5')).toBeNull();         // illegal move
     expect(parseFromPosition(positions[0]!.fen, 'e2e4,e7e5,g1f3')).toBeNull(); // too many

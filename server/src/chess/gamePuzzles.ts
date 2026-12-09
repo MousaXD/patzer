@@ -15,6 +15,7 @@
 
 import { Chess } from 'chess.js';
 import type { AnalyzedMove } from '../types.js';
+import { moveActor } from './moveActor.js';
 
 /** At most this many of your own moves in one puzzle. */
 export const MAX_OWN_MOVES = 3;
@@ -22,7 +23,7 @@ export const MAX_OWN_MOVES = 3;
 /** Is this move of the user's a puzzle? Their blunders, misses and mistakes
  *  with a different best move to find. */
 export function isPuzzleMove(m: AnalyzedMove, userColor: 'white' | 'black'): boolean {
-  const side = m.ply % 2 === 1 ? 'white' : 'black';
+  const side = moveActor(m.fen_before);
   if (side !== userColor) return false;
   if (m.classification !== 'blunder' && m.classification !== 'miss' && m.classification !== 'mistake') return false;
   return !!m.best_move_uci && !!m.best_move_san && m.best_move_uci !== m.uci;
@@ -75,6 +76,22 @@ export function puzzleLine(fen: string, bestUci: string, pvSan: string[]): { uci
   return { uci, san };
 }
 
+/** Describes only what the current, legally replayed analysis establishes.
+ * A PV is one engine line: neither the reply nor the root is proven unique. */
+export function puzzleEvidence(fen:string,line:readonly string[]) {
+  const board=new Chess(fen);
+  for(const uci of line) {
+    if(board.isGameOver()||!playUci(board,uci))return null;
+  }
+  if(line.length===0||line.length%2===0)return null;
+  // History-dependent repetition and claimable fifty-move draws are not
+  // established by the saved FEN alone.
+  const terminal=board.isCheckmate()?'checkmate':board.isStalemate()||board.isInsufficientMaterial()?'draw':null;
+  const kind=line.length===1&&terminal==='checkmate'?'mate_in_one':line.length>1?'saved_continuation':'best_move_review';
+  return {kind,terminal,player_moves:(line.length+1)/2,line_plies:line.length,
+    evidence:'current_analysis_legal_replay' as const,uniqueness:'not_established' as const};
+}
+
 /** The board after the first `n` moves of a line. */
 export function positionAfter(fen: string, line: string[], n: number): string | null {
   const chess = new Chess(fen);
@@ -97,7 +114,7 @@ export interface QueueState {
  *  for a puzzle never tried. `counts` is false for a second go the same day
  *  (or at a puzzle that's already done) — that's practice, nothing changes. */
 export function afterTry(before: QueueState | null, solved: boolean, today: string): QueueState & { counts: boolean } {
-  if (before && (before.solved === 1 || before.last_day === today)) return { ...before, counts: false };
+  if (before && (before.solved === 1 || (before.last_day !== null && before.last_day >= today))) return { ...before, counts: false };
   return solved
     ? { solved: 1, due_on: null, last_day: today, counts: true }
     : { solved: 0, due_on: nextDay(today), last_day: today, counts: true };
@@ -108,4 +125,26 @@ export function isDue(state: QueueState, today: string): boolean {
   if (state.solved === 1) return false;
   if (state.last_day !== null && state.last_day >= today) return false;
   return state.due_on === null || state.due_on <= today;
+}
+
+
+// Opt-in recall is a separate projection, not a retroactive mastery claim.
+// A verified position advances on widening intervals; a miss or an
+// unverified success is due tomorrow. A late review never incurs decay.
+export const RECALL_INTERVALS=[1,3,7,14,30] as const;
+export type RecallState=QueueState & {recall_stage?:number|null};
+export function recallDue(state:RecallState,today:string,enabled:boolean):boolean {
+  if(!enabled||state.recall_stage==null)return isDue(state,today);
+  return state.last_day!==null&&state.last_day<today&&state.due_on!==null&&state.due_on<=today;
+}
+export function afterRecallTry(before:RecallState|null,solved:boolean,verified:boolean,today:string,enabled:boolean):RecallState&{counts:boolean}{
+  if(!enabled){const next=afterTry(before,solved,today);return {...next,recall_stage:next.counts?null:before?.recall_stage??null};}
+  if(before?.last_day&&before.last_day>=today)return {...before,counts:false};
+  if(before?.recall_stage!=null&&!recallDue(before,today,true))return {...before,counts:false};
+  // A deliberately selected legacy learned position can enter recall only
+  // through a new verified attempt, not via fabricated historical events.
+  if(before?.solved===1&&before.recall_stage==null&&!verified)return {...before,counts:false};
+  const stage=solved&&verified?Math.min(RECALL_INTERVALS.length,Math.max(0,before?.recall_stage??0)+1):0;
+  const interval=RECALL_INTERVALS[Math.max(0,stage-1)]!;
+  return {solved:solved?1:0,recall_stage:stage,last_day:today,due_on:new Date(Date.parse(today+'T00:00:00Z')+interval*86400000).toISOString().slice(0,10),counts:true};
 }

@@ -169,9 +169,10 @@ try {
   const { loadAnalysisGameSource } = await mod('server/src/chess/analysisSource.ts');
   const { buildGameReview } = await mod('server/src/coach/review.ts');
   const { saveReviewIfFresh } = await mod('server/src/coach/reviewCache.ts');
-  const sameGame = db.prepare(`SELECT pgn,user_color,user_id,result,start_fen,
-    opponent_rating_before,user_rd_before,source_revision AS current_source_revision
-    FROM games WHERE id=2`).get();
+  const readSameGame = () => db.prepare(`SELECT pgn,user_color,user_id,result,start_fen,
+    opponent_rating_before,user_rd_before,source_revision AS current_source_revision,
+    analysis_epoch AS current_analysis_epoch FROM games WHERE id=2`).get();
+  const sameGame=readSameGame();
   const sameSource = loadAnalysisGameSource(db, 2);
   const sameAnalysis = await analyzePgn(Q, 8);
   const oldProse = await buildGameReview({ pgn: Q, analysis: sameAnalysis,
@@ -179,15 +180,20 @@ try {
   // Establish that this complete snapshot is admitted before the race. Without
   // this control a missing game field could make every CAS return false.
   const admitted = db.prepare('SELECT * FROM analyses WHERE game_id=2').get();
+  const {current_analysis_epoch:missingEpoch,...incompleteGame}=sameGame;
+  assert.equal(saveReviewIfFresh(db,2,admitted,incompleteGame,oldProse,'en','beginner',true),false);
   assert.equal(saveReviewIfFresh(db, 2, admitted, sameGame, oldProse, 'en', 'beginner', true), true);
   assert((await report(2)).json?.review, 'Positive CAS control must be readable');
   assert.equal(saveAnalysis(2, sameAnalysis, sameSource), true);
+  assert.equal(saveAnalysis(2, sameAnalysis, sameSource), false, 'Reusing an obsolete analysis snapshot must fail');
   let beforeGeneration;
+  let beforeGame;
   let afterGeneration;
   let equalTimestamp = false;
   for (let attempt = 0; attempt < 3 && !equalTimestamp; attempt++) {
     beforeGeneration = db.prepare('SELECT * FROM analyses WHERE game_id=2').get();
-    assert.equal(saveAnalysis(2, sameAnalysis, sameSource), true);
+    beforeGame=readSameGame();
+    assert.equal(saveAnalysis(2, sameAnalysis, loadAnalysisGameSource(db,2)), true);
     afterGeneration = db.prepare('SELECT * FROM analyses WHERE game_id=2').get();
     equalTimestamp = beforeGeneration.created_at === afterGeneration.created_at;
   }
@@ -195,7 +201,7 @@ try {
   assert.equal(afterGeneration.analysis_generation, beforeGeneration.analysis_generation + 1);
   assert.equal(afterGeneration.source_revision, beforeGeneration.source_revision);
   assert.equal(afterGeneration.moves_json, beforeGeneration.moves_json);
-  const oldGenerationAccepted = saveReviewIfFresh(db, 2, beforeGeneration, sameGame,
+  const oldGenerationAccepted = saveReviewIfFresh(db, 2, beforeGeneration, beforeGame,
     oldProse, 'en', 'beginner', true);
   const generationRead = await report(2);
   check('old-generation report CAS and GET fail closed after same-source reanalysis',

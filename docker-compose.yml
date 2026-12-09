@@ -24,9 +24,21 @@ services:
       # the hosted chess-api.com engine — the knob for a public try-it instance
       # (DEMO_MODE, #27).
       - ENGINE_BACKEND=${ENGINE_BACKEND:-local}
+      # Optional Linux per-engine address-space ceiling, not total RSS.
+      - STOCKFISH_MAX_ADDRESS_SPACE_MB=${STOCKFISH_MAX_ADDRESS_SPACE_MB:-}
+      - STOCKFISH_REQUIRED_CGROUP=${STOCKFISH_REQUIRED_CGROUP:-}
+      - STOCKFISH_MAX_CGROUP_MEMORY_MB=${STOCKFISH_MAX_CGROUP_MEMORY_MB:-}
+      # These opt-in settings must remain absent when unset. An injected
+      # empty string is invalid, not a request for the server defaults.
+      - STOCKFISH_SHARED_BUDGET_DB
+      - STOCKFISH_MAX_PROCESSES
+      - STOCKFISH_MAX_THREADS
+      - STOCKFISH_MAX_HASH_MB
       # Behind a reverse proxy: the public address, and Secure cookies for HTTPS.
       - PUBLIC_BASE_URL=${PUBLIC_BASE_URL:-}
       - COOKIE_SECURE=${COOKIE_SECURE:-false}
+      # Enable only behind a trusted proxy which overwrites forwarded headers.
+      - TRUST_PROXY=${TRUST_PROXY:-false}
       # Single sign-on through Authentik, Keycloak or any OpenID Connect
       # provider; off until OIDC_ISSUER and OIDC_CLIENT_ID are set (e.g. in a
       # .env file next to this one). Every variable is explained in docs/OIDC.md.
@@ -45,7 +57,7 @@ services:
       # automatically. The named volume below keeps the SQLite DB across that.
       - "com.centurylinklabs.watchtower.enable=true"
     healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://localhost:8800/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      test: ["CMD", "node", "-e", "fetch('http://localhost:8800/api/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 30s
       timeout: 5s
       retries: 3

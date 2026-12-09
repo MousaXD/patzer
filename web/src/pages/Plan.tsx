@@ -2,7 +2,8 @@
 // The backend curates 3-5 goals each week (puzzles to solve, openings to
 // rep, etc.). The user can regenerate to refresh the active set.
 
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
+import { operationId } from '../lib/operationId';
 import { Link } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { goalText } from '../lib/goalText';
@@ -32,16 +33,21 @@ interface PlanGoal {
 
 import { api } from '../api';
 import { useAuth } from '../state/auth';
+import BackgroundAnalysisJobs from '../components/BackgroundAnalysisJobs';
 
 const CTA_HREF: Record<GoalKind, { href: string; label: string }> = {
   puzzles_solve: { href: '/train', label: 'Train' },
   opening_play:  { href: '/play',  label: 'Play' },
   review_games:  { href: '/review', label: 'Review' },
-  accuracy:      { href: '/play',  label: 'Play' },
+  accuracy:      { href: '/review', label: 'Review' },
   win_streak:    { href: '/play',  label: 'Play' },
 };
 
 export default function Plan() {
+  const {user,sessionEpoch}=useAuth();
+  return <PlanSession key={JSON.stringify([user?.id,user?.created_at,sessionEpoch])} />;
+}
+function PlanSession() {
   const { t } = useTranslation();
   const { user } = useAuth();
   const qc = useQueryClient();
@@ -50,13 +56,34 @@ export default function Plan() {
   const { data, isLoading, isError, refetch } = useQuery({
     queryKey: ['plan', user?.id],
     enabled: user?.id != null,
-    queryFn: () => api.get<{ goals: PlanGoal[] }>('/api/plan'),
+    queryFn: () => api.get<{ goals: PlanGoal[] }>(`/api/plan?owner_id=${user?.id}`),
   });
 
-  const regen = useMutation({
-    mutationFn: () => api.post<{ goals: PlanGoal[] }>('/api/plan/regenerate'),
-    onSuccess: () => { void qc.invalidateQueries({ queryKey: ['plan', user?.id] }); },
+  type Command={owner_id:number;operation_id:string};
+  const pendingCommand=useRef<Command|null>(null);
+  const inFlight=useRef(false);
+  const regen=useMutation({
+    mutationFn: async (command:Command) => {
+      if (useAuth.getState().user?.id!==command.owner_id) throw new Error('account_changed');
+      const response=await api.post<{goals:PlanGoal[];regeneration?:{operation_id:string;goal_ids:number[]}}>('/api/plan/regenerate',command);
+      if (response.regeneration?.operation_id!==command.operation_id || !Array.isArray(response.regeneration.goal_ids)) {
+        throw new Error('missing_acknowledgement');
+      }
+      return response;
+    },
+    onSuccess: (_response,command) => {
+      if (pendingCommand.current?.operation_id===command.operation_id) pendingCommand.current=null;
+      if (useAuth.getState().user?.id===command.owner_id) void qc.invalidateQueries({queryKey:['plan',command.owner_id]});
+    },
+    onSettled:()=>{inFlight.current=false;},
   });
+  function regenerate() {
+    const owner=user?.id;
+    if (owner===undefined || useAuth.getState().user?.id!==owner || inFlight.current) return;
+    pendingCommand.current ??= {owner_id:owner,operation_id:operationId()};
+    inFlight.current=true;
+    regen.mutate(pendingCommand.current);
+  }
 
   const groups = useMemo(() => {
     const goals = data?.goals ?? [];
@@ -68,13 +95,19 @@ export default function Plan() {
     return { active, completed, expired };
   }, [data]);
 
-  if (isLoading || user?.id == null) return <Skeleton />;
+  if (isLoading || user?.id == null) return <div className="mx-auto max-w-5xl space-y-5">
+    <Skeleton />
+    <BackgroundAnalysisJobs />
+  </div>;
 
   if (isError || !data) return (
-    <div role="alert" className="card mx-auto flex max-w-xl flex-col items-center gap-3 p-8 text-center">
-      <h1 className="text-base font-semibold">{t('plan.loadFailed', { defaultValue: 'Your improvement plan is unavailable' })}</h1>
-      <p className="text-sm text-chesscom-500">{t('plan.loadFailedDesc', { defaultValue: 'This does not mean your goals are gone. Please retry loading them.' })}</p>
-      <button type="button" onClick={() => void refetch()} className="btn-primary text-sm">{t('common.retry', { defaultValue: 'Retry' })}</button>
+    <div className="mx-auto max-w-5xl space-y-5">
+      <div role="alert" className="card mx-auto flex max-w-xl flex-col items-center gap-3 p-8 text-center">
+        <h1 className="text-base font-semibold">{t('plan.loadFailed', { defaultValue: 'Your improvement plan is unavailable' })}</h1>
+        <p className="text-sm text-chesscom-500">{t('plan.loadFailedDesc', { defaultValue: 'This does not mean your goals are gone. Please retry loading them.' })}</p>
+        <button type="button" onClick={() => void refetch()} className="btn-primary text-sm">{t('common.retry', { defaultValue: 'Retry' })}</button>
+      </div>
+      <BackgroundAnalysisJobs />
     </div>
   );
 
@@ -93,7 +126,7 @@ export default function Plan() {
           </p>
         </div>
         <button
-          onClick={() => regen.mutate()}
+          onClick={regenerate}
           disabled={regen.isPending}
           className="btn-secondary text-sm"
         >
@@ -104,12 +137,16 @@ export default function Plan() {
         </button>
       </header>
 
+      <BackgroundAnalysisJobs />
+
       {regen.isError && (
         <div role="alert" className="card flex flex-wrap items-center justify-between gap-3 p-3 text-sm">
-          <span>{t('plan.regenerateFailed', { defaultValue: 'The plan could not be regenerated. Your existing goals are unchanged.' })}</span>
-          <button type="button" onClick={() => regen.reset()} className="btn-secondary text-xs">{t('common.dismiss', { defaultValue: 'Dismiss' })}</button>
+          <span>{t('plan.regenerateUnconfirmed', { defaultValue: 'The change was not confirmed. Retry the same request without creating another plan.' })}</span>
+          <button type="button" onClick={regenerate} className="btn-secondary text-xs">{t('common.retry', { defaultValue: 'Retry' })}</button>
         </div>
       )}
+
+      <FocusSelection onAccepted={()=>void refetch()} disabled={groups.active.concat(groups.completed).some(g=>g.metadata?.focus_version===1&&new Date(g.completes_at).getTime()>Date.now())}/>
 
       {total === 0 ? (
         <div className="card flex flex-col items-center gap-3 p-10 text-center">
@@ -120,7 +157,7 @@ export default function Plan() {
           <p className="max-w-md text-sm text-chesscom-500">
             {t('plan.emptyDesc', { defaultValue: 'Your plan refreshes weekly with focused targets drawn from what you actually need to improve.' })}
           </p>
-          <button onClick={() => regen.mutate()} disabled={regen.isPending} className="btn-primary mt-2 text-sm">
+          <button onClick={regenerate} disabled={regen.isPending} className="btn-primary mt-2 text-sm">
             <Sparkles className="h-4 w-4" />
             {t('plan.generate', { defaultValue: 'Generate plan' })}
           </button>
@@ -178,6 +215,45 @@ export default function Plan() {
   );
 }
 
+type FocusPosition=Record<'game_id'|'ply'|'source_revision'|'analysis_generation'|'analysis_epoch',number>;
+type FocusOffer={offer_hash:string;objective:{pattern:string;affected_games:number;eligible_games:number;positions:FocusPosition[]}};
+function focusPositions(raw:unknown):FocusPosition[]{
+  if(!Array.isArray(raw))return [];
+  const keys=['game_id','ply','source_revision','analysis_generation','analysis_epoch'] as const;
+  return raw.slice(0,3).flatMap(p=>p&&keys.every(k=>Number.isSafeInteger(p[k])&&p[k]>=0)?[Object.fromEntries(keys.map(k=>[k,p[k]])) as FocusPosition]:[]);
+}
+function patternLabel(t:ReturnType<typeof useTranslation>['t'],pattern:string){
+  const keys:Record<string,string>={hung_pieces:'hung',one_move_blunders:'oneMove',back_rank:'backRankSignature',missed_mate:'missedOpportunity',opening_pitfalls:'openingTrap',endgame_drift:'endgameDrift',promising_to_losing:'promisingLosing'};
+  return keys[pattern]?t('insights.tax.'+keys[pattern]):t('plan.focus.goalTitle');
+}
+function FocusSelection({onAccepted,disabled}:{onAccepted:()=>void;disabled:boolean}){
+  const {t}=useTranslation(),{user}=useAuth();
+  const [offer,setOffer]=useState<FocusOffer|null>(null),[state,setState]=useState<'idle'|'loading'|'empty'|'ready'|'saving'|'error'>('idle');
+  const pending=useRef<{owner_id:number;operation_id:string;offer_hash:string}|null>(null),busy=useRef(false);
+  const header={'X-Patzer-Account-Created-At':user?.created_at??''};
+  async function preview(){
+    if(busy.current||!user||pending.current)return;
+    busy.current=true;setState('loading');setOffer(null);
+    try{const result=await api.get<{offer:FocusOffer|null}>('/api/plan/focus',{headers:header});setOffer(result.offer);setState(result.offer?'ready':'empty');}catch{setState('error');}finally{busy.current=false;}
+  }
+  async function accept(){
+    if(busy.current||!user||!offer)return;
+    busy.current=true;setState('saving');
+    const command=pending.current??={owner_id:user.id,operation_id:operationId(),offer_hash:offer.offer_hash};
+    try{const r=await api.post<{operation_id:string;goal_id:number}>('/api/plan/focus',command,{headers:header});if(r.operation_id!==command.operation_id||!Number.isSafeInteger(r.goal_id))throw Error('unconfirmed');pending.current=null;setOffer(null);setState('idle');onAccepted();}
+    catch(e){if((e as {status?:number}).status===409){pending.current=null;setOffer(null);}setState('error');}finally{busy.current=false;}
+  }
+  if(disabled)return null;
+  return <section className="card p-4 space-y-3" aria-label={t('plan.focus.goalTitle')}>
+    <h2 className="font-semibold">{t('plan.focus.goalTitle')}</h2>
+    <p className="text-sm">{t('plan.focus.intro')}</p>
+    {offer&&<p className="text-sm">{t('plan.focus.reason',{affected:offer.objective.affected_games,eligible:offer.objective.eligible_games,pattern:patternLabel(t,offer.objective.pattern)})}</p>}
+    {state==='empty'&&<p role="status">{t('plan.focus.empty')}</p>}
+    {state==='error'&&<p role="alert">{t('plan.focus.error')}</p>}
+    {offer?<button type="button" className="btn-primary min-h-11" disabled={state==='saving'} onClick={()=>void accept()}>{t('plan.focus.accept')}</button>:<button type="button" className="btn-secondary min-h-11" disabled={state==='loading'} onClick={()=>void preview()}>{t('plan.focus.preview')}</button>}
+  </section>;
+}
+
 function SectionHeader({ label, count, tone = 'chesscom-500' }: { label: string; count: number; tone?: string }) {
   return (
     <div className="flex items-baseline gap-2">
@@ -210,6 +286,17 @@ function GoalCard({ goal }: { goal: PlanGoal }) {
 
   const days = daysRemaining(goal.completes_at);
   const cta = CTA_HREF[goal.kind];
+  const eco=goal.metadata?.eco,color=goal.metadata?.color;
+  const openingScope=goal.kind==='opening_play'&&typeof eco==='string'&&/^[A-E][0-9]{2}$/.test(eco)&&(color==='white'||color==='black')
+    ? '/openings?'+new URLSearchParams({eco,color}).toString():null;
+  const focus=goal.metadata?.focus_version===1;
+  const measurement=focus?t('plan.focus.measurement'):goal.kind==='accuracy'||goal.kind==='review_games'
+    ? t('plan.analysisMeasurement',{defaultValue:'Progress counts analyses made during this plan week while their current, verified game analysis remains available. Older saved games can qualify.'})
+    : goal.kind==='opening_play'
+      ? t('plan.openingMeasurement',{defaultValue:'Progress counts recorded games with this stored ECO and player color, based on game end time. An ECO tag does not prove an exact variation.'})
+      : goal.kind==='win_streak'
+        ? t('plan.streakMeasurement',{defaultValue:'Progress counts recorded wins in game end-time order; unrated and imported results may qualify.'})
+        : t('plan.puzzleMeasurement',{defaultValue:'Progress counts distinct recorded solved puzzle positions during this plan week. A completed attempt is historical practice, not proof of mastery.'});
 
   return (
     <div className={`card relative overflow-hidden p-4 ${borderTone}`}>
@@ -220,11 +307,12 @@ function GoalCard({ goal }: { goal: PlanGoal }) {
         <div className="min-w-0 flex-1">
           <div className="flex items-start justify-between gap-2">
             <h3 className="break-words text-sm font-semibold leading-snug text-chesscom-900 dark:text-chesscom-100">
-              {text.title}
+              {focus?t('plan.focus.goalTitle'):text.title}
             </h3>
             {completed && <Check className="h-4 w-4 shrink-0 text-gold-600" />}
           </div>
-          <p className="mt-0.5 text-xs text-chesscom-600 dark:text-chesscom-300">{text.description}</p>
+          <p className="mt-0.5 text-xs text-chesscom-600 dark:text-chesscom-300">{focus?t('plan.focus.reason',{affected:goal.metadata?.affected_games,eligible:goal.metadata?.eligible_games,pattern:patternLabel(t,String(goal.metadata?.pattern))}):text.description}</p>
+          <p className="mt-2 text-[11px] leading-relaxed text-chesscom-500">{measurement}</p>
         </div>
       </div>
 
@@ -259,7 +347,9 @@ function GoalCard({ goal }: { goal: PlanGoal }) {
         </div>
       </div>
 
-      {!completed && !expired && (
+      {!completed&&!expired&&openingScope&&<Link to={openingScope} className="btn-secondary mt-3 w-full text-sm">{t('plan.reviewOpening',{defaultValue:'Study this opening repertoire'})}<ArrowRight className="h-4 w-4" aria-hidden="true" /></Link>}
+      {!completed&&!expired&&focus&&focusPositions(goal.metadata?.positions).map((pos,i)=><Link key={pos.game_id+':'+pos.ply} to={'/train?'+new URLSearchParams(Object.entries(pos).map(([k,v])=>[k,String(v)])).toString()} className="btn-secondary mt-3 w-full min-h-11 text-sm">{t('plan.focus.position',{number:i+1})}<ArrowRight className="h-4 w-4" aria-hidden="true"/></Link>)}
+      {!completed && !expired && !focus && (
         <Link to={cta.href} className="btn-secondary mt-3 w-full text-sm">
           {t(`plan.cta.${goal.kind}`, { defaultValue: cta.label })}
           <ArrowRight className="h-4 w-4" />

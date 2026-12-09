@@ -1,13 +1,12 @@
 import { db } from "../db.js";
-import { SCORING_VERSION } from "../chess/classifier.js";
-import { phaseFor } from "../chess/phases.js";
+import { createHash } from "node:crypto";
+import { admitUserAnalysis, hasMeasuredAccuracy, scoredChoice, USER_ANALYSIS_COLUMNS, CURRENT_USER_EVIDENCE_SQL, type UserAnalysisRow } from "../chess/currentUserAnalysis.js";
 import { fenToEpd } from "../chess/openings.js";
-import type { AnalyzedMove, Color, GamePhase, PhaseSplit } from "../types.js";
+import type { AnalyzedMove, GamePhase } from "../types.js";
 import { moveMotifs } from "./tactics.js";
 
 // The coach's memory of a player: what keeps going wrong, what goes right,
-// and where. Built from the same analysed games the Insights page reads, so
-// the coach and Insights never disagree about someone's weaknesses.
+// and where. Personal claims come from saved, validated chess evidence.
 //
 // Mistakes are bucketed by *why* they were mistakes, using the same
 // deterministic tactics the coach uses on the current move — so the coach
@@ -28,7 +27,7 @@ export interface PlayerMemory {
 
 export const MEMORY_GAMES = 30;
 const CACHE_MS = 5 * 60_000;
-const cache = new Map<number, { at: number; memory: PlayerMemory }>();
+const cache = new Map<number, { at: number; digest: string; memory: PlayerMemory }>();
 
 /** Why a user's mistake was a mistake, from the position — or null when
  *  nothing concrete stands out (a slow positional slip). */
@@ -44,44 +43,54 @@ export function mistakeKind(m: Pick<AnalyzedMove, "fen_before" | "san" | "best_m
   return null;
 }
 
-interface Row { user_color: Color | null; moves_json: string; phase_split_json: string | null }
-
 export function playerMemory(userId: number): PlayerMemory {
-  const hit = cache.get(userId);
-  if (hit && Date.now() - hit.at < CACHE_MS) return hit.memory;
-
+  // One joined SQLite snapshot, scoped to the owner. The cheap predicates
+  // avoid fetching obvious stale rows; the strict gate below is authoritative.
   const rows = db.prepare(`
-    SELECT g.user_color, a.moves_json, a.phase_split_json
+    SELECT ${USER_ANALYSIS_COLUMNS}
     FROM analyses a JOIN games g ON g.id = a.game_id
-    WHERE g.user_id = ? AND a.scoring_version >= ?
+    WHERE g.user_id = ? AND (${CURRENT_USER_EVIDENCE_SQL})
+      AND g.user_color IN ('white', 'black')
     ORDER BY g.end_time DESC, g.id DESC
     LIMIT ?
-  `).all(userId, SCORING_VERSION, MEMORY_GAMES) as Row[];
+  `).all(userId, MEMORY_GAMES) as UserAnalysisRow[];
+
+  // A time limit alone can retain a false "you always..." claim after a
+  // reanalysis, source edit, deletion or payload corruption. Bind the cache
+  // to the complete selected evidence, not just its generation counters.
+  const digest = createHash('sha256').update(JSON.stringify(rows, (_key, value: unknown) =>
+    typeof value === 'number' && !Number.isFinite(value) ? { nonFinite: String(value) } : value
+  )).digest('hex');
+  const hit = cache.get(userId);
+  if (hit && hit.digest === digest && Date.now() - hit.at < CACHE_MS) return hit.memory;
 
   const mistakeGames: Record<MistakeKind, number> = { allowed_mate: 0, hung_piece: 0, missed_mate: 0, missed_win: 0, missed_tactic: 0 };
   const phase: Record<GamePhase, { sum: number; n: number }> = {
     opening: { sum: 0, n: 0 }, middlegame: { sum: 0, n: 0 }, endgame: { sum: 0, n: 0 },
   };
   let greatFinds = 0;
+  let gamesReviewed = 0;
 
   for (const r of rows) {
-    const color: Color = r.user_color ?? "white";
-    let moves: AnalyzedMove[];
-    try {
-      moves = JSON.parse(r.moves_json) as AnalyzedMove[];
-    } catch {
-      continue;
-    }
-    const split = r.phase_split_json ? (JSON.parse(r.phase_split_json) as PhaseSplit) : null;
+    const color = r.user_color;
+    if (color !== 'white' && color !== 'black') continue;
+    const admitted = admitUserAnalysis(r);
+    if (admitted.status !== 'valid') continue;
+    const { moves, phase_split: split } = admitted.analysis;
+    const ownChoices = moves.filter(m => scoredChoice(m, color));
+    if (!ownChoices.length) continue;
+    gamesReviewed++;
+    const measured = hasMeasuredAccuracy(moves, color);
     for (const p of ["opening", "middlegame", "endgame"] as const) {
       const s = split?.[p];
       if (!s) continue;
+      if (!measured ||
+        !ownChoices.some(m => m.ply >= s.from_ply && m.ply <= s.to_ply)) continue;
       phase[p].sum += color === "white" ? s.accuracy_white : s.accuracy_black;
       phase[p].n++;
     }
     const seen = new Set<MistakeKind>();
-    for (const m of moves) {
-      if ((m.ply % 2 === 1 ? "white" : "black") !== color) continue;
+    for (const m of ownChoices) {
       if (m.classification === "great" || m.classification === "brilliant") greatFinds++;
       const kind = mistakeKind(m);
       if (kind) seen.add(kind);
@@ -93,8 +102,8 @@ export function playerMemory(userId: number): PlayerMemory {
   for (const p of ["opening", "middlegame", "endgame"] as const) {
     if (phase[p].n > 0) phaseAccuracy[p] = Math.round(phase[p].sum / phase[p].n);
   }
-  const memory = { gamesReviewed: rows.length, mistakeGames, phaseAccuracy, greatFinds };
-  cache.set(userId, { at: Date.now(), memory });
+  const memory = { gamesReviewed, mistakeGames, phaseAccuracy, greatFinds };
+  cache.set(userId, { at: Date.now(), digest, memory });
   return memory;
 }
 

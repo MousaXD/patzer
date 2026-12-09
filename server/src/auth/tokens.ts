@@ -22,10 +22,19 @@ export function issueToken(userId: number, kind: TokenKind): string {
   const expires = new Date(Date.now() + TTL_MS[kind]).toISOString();
   // Invalidate any outstanding token of the same kind for this user — a fresh
   // "forgot password" should supersede a prior one rather than leave two live.
-  db.prepare(`DELETE FROM auth_tokens WHERE user_id = ? AND kind = ? AND used_at IS NULL`).run(userId, kind);
-  db.prepare(`INSERT INTO auth_tokens (user_id, kind, token_hash, expires_at) VALUES (?, ?, ?, ?)`)
-    .run(userId, kind, hash(raw), expires);
+  db.transaction(() => {
+    db.prepare(`DELETE FROM auth_tokens WHERE user_id = ? AND kind = ? AND used_at IS NULL`).run(userId, kind);
+    db.prepare(`INSERT INTO auth_tokens (user_id, kind, token_hash, expires_at) VALUES (?, ?, ?, ?)`)
+      .run(userId, kind, hash(raw), expires);
+  }).immediate();
   return raw;
+}
+
+// Cheap read-only preflight before expensive password hashing. The spend
+// must still recheck the token inside the credential write transaction.
+export function tokenIsUsable(raw: string, kind: TokenKind): boolean {
+  return !!db.prepare(`SELECT 1 FROM auth_tokens WHERE token_hash=? AND kind=?
+    AND used_at IS NULL AND datetime(expires_at)>datetime('now')`).get(hash(raw), kind);
 }
 
 // Atomically spend a token. Returns the user_id on success, or null if the
@@ -42,5 +51,5 @@ export function consumeToken(raw: string, kind: TokenKind): number | null {
     if (upd.changes !== 1) return null; // lost the race to a concurrent consume
     return row.user_id;
   });
-  return tx();
+  return tx.immediate();
 }

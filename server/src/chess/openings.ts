@@ -15,7 +15,7 @@
 import { Chess } from 'chess.js';
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { config } from '../config.js';
+const PROJECT_ROOT = resolve(import.meta.dirname, '..', '..', '..');
 
 export interface OpeningEntry { eco: string; name: string }
 
@@ -171,7 +171,7 @@ function buildMap(): Map<string, OpeningRecord> {
  *  changes. */
 function loadExtraOpenings(map: Map<string, OpeningRecord>): void {
   try {
-    const path = resolve(config.projectRoot, 'server', 'data', 'openings', 'extra.json');
+    const path = resolve(PROJECT_ROOT, 'server', 'data', 'openings', 'extra.json');
     if (!existsSync(path)) return;
     const data = JSON.parse(readFileSync(path, 'utf8')) as { line: string; eco: string; name: string }[];
     for (const e of data) {
@@ -203,11 +203,15 @@ export function lookupOpeningFromPgn(pgn: string): { eco: string; name: string; 
   // chess.js drops SetUp/FEN when the FEN is the normal start position (the
   // Lab's untouched board), and the game would pass for a regular one.
   if (/^\[SetUp\s+"1"\]/m.test(pgn)) return null;
-  const map = ensureMap();
   const chess = new Chess();
   try { chess.loadPgn(pgn, { strict: false }); } catch { return null; }
   const history = chess.history({ verbose: true });
   const replay = new Chess();
+  // A permissively loaded legacy bare FEN is normalized by chess.js even
+  // when SetUp was missing. Never replay its Black-first/custom moves from
+  // the ordinary starting board or infer opening membership from parity.
+  if((history[0]?.before??chess.fen())!==replay.fen())return null;
+  const map = ensureMap();
   // Try the empty-line first (covers "starting position"), then walk forward.
   let last: { eco: string; name: string; plies: number } | null = null;
   const startEpd = fenToEpd(replay.fen());

@@ -5,7 +5,7 @@ import { z } from 'zod';
 import { db, getSetting, userCount } from '../db.js';
 import { config } from '../config.js';
 import { hashPassword, verifyPassword } from '../auth/passwords.js';
-import { issueToken, consumeToken } from '../auth/tokens.js';
+import { issueToken, consumeToken, tokenIsUsable } from '../auth/tokens.js';
 import {
   signupMode,
   findInvite,
@@ -30,7 +30,7 @@ import {
   SESSION_COOKIE_NAME,
   SESSION_MAX_AGE_SECONDS,
 } from '../auth/sessions.js';
-import { beginOidcLogin, finishOidcLogin, resolveOidcUser, oidcLogoutUrl, OidcError, logSafe } from '../auth/oidc.js';
+import { beginOidcLogin, finishOidcLogin, resolveOidcUser, oidcLogoutUrl, OidcError } from '../auth/oidc.js';
 import type { Profile, Role } from '../types.js';
 
 const router = new Hono();
@@ -133,7 +133,7 @@ router.post('/login', async (c) => {
   const ip = clientIp(c);
   const limit = rateLimit(ip, username);
   if (!limit.allowed) {
-    console.warn(`[auth] rate_limited ip=${ip} user=${username}`);
+    console.warn(`[auth] rate_limited`);
     c.header('Retry-After', String(limit.retryAfter));
     return c.json({ error: 'rate_limited', retry_after: limit.retryAfter }, 429);
   }
@@ -145,40 +145,38 @@ router.post('/login', async (c) => {
     | undefined;
 
   if (!row) {
-    console.warn(`[auth] login_failed ip=${ip} user=${username} reason=unknown_user`);
+    console.warn(`[auth] login_failed reason=invalid_credentials`);
     return c.json({ error: 'invalid_credentials' }, 401);
   }
   const ok = await verifyPassword(password, row.password_hash);
   if (!ok) {
-    console.warn(`[auth] login_failed ip=${ip} user=${username} reason=bad_password`);
+    console.warn(`[auth] login_failed reason=invalid_credentials`);
     return c.json({ error: 'invalid_credentials' }, 401);
   }
 
-  // Gate unverified accounts only when an admin has turned verification on AND
-  // a working mailer exists — otherwise enforcing it would strand users with no
-  // way to ever verify. Accounts with no email have nothing to verify and pass.
-  if (
-    getSetting('require_email_verification') === '1' &&
-    isMailerConfigured() &&
-    row.email &&
-    !row.email_verified
-  ) {
-    console.warn(`[auth] login_blocked ip=${ip} user=${username} reason=email_unverified`);
-    return c.json({ error: 'email_unverified' }, 403);
-  }
-
-  // Rotate: any cookie they were carrying gets replaced; the old token (if it
-  // was a valid session) is destroyed so a stolen pre-login cookie can't ride
-  // the freshly-authenticated identity.
+  // Password verification yielded to the event loop. Re-read the exact
+  // credential and current authority under the same lock as session issuance.
   const existing = getCookie(c, SESSION_COOKIE_NAME);
-  if (existing) destroySession(existing);
-
-  const cookie = createSession(row.id);
-  setCookie(c, SESSION_COOKIE_NAME, cookie, sessionCookieOpts());
-
-  console.log(`[auth] login_ok ip=${ip} user=${username} role=${row.role}`);
-  const profile = db.prepare('SELECT * FROM profiles WHERE user_id = ?').get(row.id) as Profile;
-  return c.json({ user: { id: row.id, username: row.username, role: row.role, profile } });
+  const outcome = db.transaction(() => {
+    const current = db.prepare('SELECT id,username,password_hash,role,email,email_verified FROM users WHERE id=?')
+      .get(row.id) as typeof row | undefined;
+    if (!current || current.username !== row.username || current.password_hash !== row.password_hash) {
+      return { error: 'invalid_credentials', status: 401 } as const;
+    }
+    if (getSetting('require_email_verification') === '1' && isMailerConfigured()
+      && current.email && !current.email_verified) {
+      return { error: 'email_unverified', status: 403 } as const;
+    }
+    const profile = db.prepare('SELECT * FROM profiles WHERE user_id=?').get(current.id) as Profile | undefined;
+    if (!profile) return { error: 'invalid_credentials', status: 401 } as const;
+    if (existing) destroySession(existing);
+    const cookie = createSession(current.id);
+    return { cookie, user: { id: current.id, username: current.username, role: current.role, profile } };
+  }).immediate();
+  if ('error' in outcome) return c.json({ error: outcome.error }, outcome.status);
+  setCookie(c, SESSION_COOKIE_NAME, outcome.cookie, sessionCookieOpts());
+  console.log(`[auth] login_ok user_id=${outcome.user.id} role=${outcome.user.role}`);
+  return c.json({ user: outcome.user });
 });
 
 router.post('/logout', async (c) => {
@@ -204,7 +202,7 @@ router.get('/oidc/start', async (c) => {
     return c.redirect(await beginOidcLogin(c));
   } catch (err) {
     const code = err instanceof OidcError ? err.code : 'failed';
-    console.error(`[auth] sso_start_failed reason=${code}: ${logSafe((err as Error).message)}`);
+    console.error(`[auth] sso_start_failed reason=${code}`);
     return c.redirect(`/login?sso_error=${code}`);
   }
 });
@@ -219,7 +217,7 @@ router.get('/oidc/callback', async (c) => {
   if (userCount() === 0 && !config.oidc.only) return c.redirect('/');
   const ip = clientIp(c);
   if (ssoRateLimited(ip)) {
-    console.warn(`[auth] sso_rate_limited ip=${logSafe(ip)}`);
+    console.warn(`[auth] sso_rate_limited`);
     return c.redirect('/login?sso_error=rate_limited');
   }
 
@@ -228,7 +226,7 @@ router.get('/oidc/callback', async (c) => {
     login = await finishOidcLogin(c);
   } catch (err) {
     const code = err instanceof OidcError ? err.code : 'failed';
-    console.warn(`[auth] sso_failed ip=${logSafe(ip)} reason=${code}: ${logSafe((err as Error).message)}`);
+    console.warn(`[auth] sso_failed reason=${code}`);
     return c.redirect(`/login?sso_error=${code}`);
   }
 
@@ -243,7 +241,7 @@ router.get('/oidc/callback', async (c) => {
     ssoOnly: config.oidc.only,
   });
   if ('error' in result) {
-    console.warn(`[auth] sso_rejected ip=${logSafe(ip)} sub=${logSafe(identity.subject)} user=${logSafe(identity.username ?? '-')} reason=${result.error}`);
+    console.warn(`[auth] sso_rejected reason=${result.error}`);
     return c.redirect(`/login?sso_error=${result.error}`);
   }
 
@@ -252,7 +250,7 @@ router.get('/oidc/callback', async (c) => {
   if (existing) destroySession(existing);
   setCookie(c, SESSION_COOKIE_NAME, createSession(result.userId, { oidcIdToken: login.idToken }), sessionCookieOpts());
   const notes = [result.roleChanged && 'role_changed', result.emailAdded && 'email_added'].filter(Boolean).join(' ');
-  console.log(`[auth] sso_login_ok ip=${logSafe(ip)} user_id=${result.userId} sub=${logSafe(identity.subject)} account=${result.outcome} role=${result.role}${notes ? ` ${notes}` : ''}`);
+  console.log(`[auth] sso_login_ok user_id=${result.userId} account=${result.outcome} role=${result.role}${notes ? ` ${notes}` : ''}`);
   return c.redirect('/');
 });
 
@@ -402,14 +400,14 @@ router.post('/register', async (c) => {
   if (requireVerification) {
     // Don't hand out a session until they prove the email; the front-end shows
     // a "check your inbox" screen.
-    console.log(`[auth] register_pending_verification user=${username}`);
+    console.log(`[auth] register_pending_verification user_id=${userId}`);
     return c.json({ ok: true, verification_required: true });
   }
 
   // Otherwise log them straight in, same as a normal login.
   const cookie = createSession(userId);
   setCookie(c, SESSION_COOKIE_NAME, cookie, sessionCookieOpts());
-  console.log(`[auth] register_ok ip=${ip} user=${username} email=${email ? 'yes' : 'no'} invite=${invite ? invite.id : 'none'}`);
+  console.log(`[auth] register_ok user_id=${userId}`);
   const profile = db.prepare('SELECT * FROM profiles WHERE user_id = ?').get(userId) as Profile;
   return c.json({ user: { id: userId, username, role: 'user' as Role, profile }, verification_required: false });
 });
@@ -459,19 +457,17 @@ router.post('/reset', async (c) => {
   const parsed = resetSchema.safeParse(body);
   if (!parsed.success) return c.json({ error: 'invalid_input', details: parsed.error.flatten() }, 400);
 
-  const userId = consumeToken(parsed.data.token, 'reset');
-  if (userId === null) return c.json({ error: 'invalid_or_expired' }, 400);
-
+  if (!tokenIsUsable(parsed.data.token, 'reset')) return c.json({ error: 'invalid_or_expired' }, 400);
   const hash = await hashPassword(parsed.data.password);
-  db.transaction(() => {
-    db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(hash, userId);
-    // Reaching a reset link proves control of the inbox — clear the unverified
-    // flag too so a "forgot password" also completes verification.
-    db.prepare('UPDATE users SET email_verified = 1 WHERE id = ?').run(userId);
-    // Nuke every existing session: if the reset was triggered because the
-    // account was compromised, this is what actually evicts the attacker.
-    db.prepare('DELETE FROM sessions WHERE user_id = ?').run(userId);
-  })();
+  const userId = db.transaction(() => {
+    const id = consumeToken(parsed.data.token, 'reset');
+    if (id === null) return null;
+    const updated = db.prepare('UPDATE users SET password_hash=?, email_verified=1 WHERE id=?').run(hash, id);
+    if (updated.changes !== 1) throw new Error('reset_user_missing');
+    db.prepare('DELETE FROM sessions WHERE user_id=?').run(id);
+    return id;
+  }).immediate();
+  if (userId === null) return c.json({ error: 'invalid_or_expired' }, 400);
   console.log(`[auth] reset_completed user_id=${userId}`);
   return c.json({ ok: true });
 });
@@ -482,9 +478,15 @@ router.post('/verify', async (c) => {
     ? (body as { token: string }).token
     : '';
   if (!token) return c.json({ error: 'invalid_or_expired' }, 400);
-  const userId = consumeToken(token, 'verify');
+  const userId = db.transaction(() => {
+    const id = consumeToken(token, 'verify');
+    if (id === null) return null;
+    if (db.prepare('UPDATE users SET email_verified=1 WHERE id=?').run(id).changes !== 1) {
+      throw new Error('verify_user_missing');
+    }
+    return id;
+  }).immediate();
   if (userId === null) return c.json({ error: 'invalid_or_expired' }, 400);
-  db.prepare('UPDATE users SET email_verified = 1 WHERE id = ?').run(userId);
   console.log(`[auth] email_verified user_id=${userId}`);
   return c.json({ ok: true });
 });

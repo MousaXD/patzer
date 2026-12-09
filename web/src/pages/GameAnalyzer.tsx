@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useParams, Link, useSearchParams, useNavigate, useLocation, useBlocker } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
@@ -6,17 +6,19 @@ import { ChevronDown, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, Ar
 import ChessBoard from '../components/ChessBoard';
 import EvalBar from '../components/EvalBar';
 import EvalGraph from '../components/EvalGraph';
-import { visibleEngineLines, bestMoveForDisplayedBoard, reviewVariationScoringRequest, reviewVariationScoringKey, verifiedPositionEngineLines, verifiedBestAlternative, verifiedSavedBestMove, verifiedSavedBestContinuation, reviewTerminalPosition } from '../components/review/reviewPosition';
+import { visibleEngineLines, bestMoveForDisplayedBoard, reviewVariationScoringRequest, reviewVariationScoringKey, verifiedPositionEngineLines, verifiedBestAlternative, verifiedSavedBestMove, reviewTerminalPosition } from '../components/review/reviewPosition';
 import { postReviewAnalysis } from '../components/review/reviewAnalysisRequest';
-import { moveSideForPly } from '../components/review/moveHistoryModel';
+import { moveActorFromFen, moveSideForPly } from '../components/review/moveHistoryModel';
 import { decodeStoredReviewJson, needsFreshReviewAnalysis } from '../components/review/storedReview';
 import { parseReviewGamePositions } from '../components/review/reviewGamePositions';
-import { buildSavedReviewTimeline } from '../components/review/reviewTimeline';
+import { buildSavedReviewTimeline, savedPositionScore } from '../components/review/reviewTimeline';
 import { practiceCandidates } from '../components/review/practiceCandidates';
-import { reconcileReviewNotesDraft } from '../components/review/reviewNotes';
+import { reconcileNoteSnapshot, readNoteConflict, recoverReviewNoteDraft, writeReviewNoteDraft, type NoteSnapshot } from '../components/review/reviewNotes';
 import { reviewAnalysisErrorKind } from '../components/review/reviewAnalysisErrors';
 import { isCompleteReviewPayload } from '../components/review/reviewStream';
+import { reviewAccuracyCoverage } from '../components/review/accuracyCoverage';
 import { reviewSourceKey } from '../components/review/reviewSource';
+import { useSelectionEpoch } from '../components/review/useSelectionEpoch';
 import MoveList from '../components/MoveList';
 import ReviewClassificationGuide from '../components/review/ReviewClassificationGuide';
 import { displayableMate, formatReviewMate } from '../components/review/reviewMateScore';
@@ -26,6 +28,7 @@ import GameReportCard, { type MovePick } from '../components/GameReportCard';
 import MoveExplanation from '../components/MoveExplanation';
 import ReviewUnavailable, { reviewUnavailableReason } from '../components/review/ReviewUnavailable';
 import ReviewDisclosureHeader from '../components/ReviewDisclosureHeader';
+import BackgroundAnalysis from '../components/review/BackgroundAnalysis';
 import MistakePractice from '../components/review/MistakePractice';
 import GameReportPanel, { type GameReviewProse } from '../components/GameReportPanel';
 import KeyMomentsList from '../components/KeyMomentsList';
@@ -44,7 +47,7 @@ import { parseFromPosition, playFromPosition, playFromUrl } from '../lib/fromPos
 import type { AnalysisResult, AnalyzedMove } from '../types';
 
 interface GameDetail {
-  game: { id: number; pgn: string; white: string; black: string; result: string; user_color: 'white' | 'black' | null; eco?: string | null; opening_name?: string | null; bookmarked?: number | null; notes?: string | null; start_fen?: string | null; source_revision: number };
+  game: { id: number; source?:string; pgn: string; white: string; black: string; result: string; user_color: 'white' | 'black' | null; eco?: string | null; opening_name?: string | null; bookmarked?: number | null; notes?: string | null; notes_revision?: number; start_fen?: string | null; source_revision: number; analysis_epoch?: number };
   analysis: {
     scoring_version: number; source_hash: string | null;
     source_revision: number | null; analysis_generation: number;
@@ -84,7 +87,8 @@ type Tab = 'moves' | 'report' | 'moments';
  */
 export default function GameAnalyzer() {
   const { id } = useParams<{ id: string }>();
-  return <GameAnalyzerView key={id} />;
+  const { user } = useAuth();
+  return <GameAnalyzerView key={JSON.stringify([user?.id, user?.created_at, id])} />;
 }
 
 /** A failed background refetch can replace the practice board without an
@@ -115,24 +119,15 @@ function GameAnalyzerView() {
   const gameId = Number(id);
 
   const { data, refetch, isLoading, isFetching, isError, error: loadError } = useQuery({
-    queryKey: ['game', gameId],
-    queryFn: () => api.get<GameDetail>(`/api/games/${gameId}`),
-    enabled: Number.isSafeInteger(gameId) && gameId > 0,
+    queryKey: ['game', gameId, user?.id, user?.created_at],
+    queryFn: ({ signal }) => api.get<GameDetail>(`/api/games/${gameId}`, { signal }),
+    enabled: user?.id != null && Number.isSafeInteger(gameId) && gameId > 0,
   });
 
   const [analyzing, setAnalyzing] = useState(false);
   const analysisRequestRef = useRef<AbortController | null>(null);
   useEffect(() => () => analysisRequestRef.current?.abort(), []);
   const [analysisError, setAnalysisError] = useState('');
-  // Bind the cached/local analysis to its game ID. Otherwise moving rapidly
-  // between game routes can briefly display the previous opponent's analysis.
-  const [analysisSnapshot, setAnalysisSnapshot] = useState<{ gameId: number; value: AnalysisResult | null }>({
-    gameId, value: null,
-  });
-  const analysis = analysisSnapshot.gameId === gameId ? analysisSnapshot.value : null;
-  const setAnalysis = useCallback((value: AnalysisResult | null) => {
-    setAnalysisSnapshot({ gameId, value });
-  }, [gameId]);
   const runAnalysisButtonRef = useRef<HTMLButtonElement>(null);
   const missingMoveRetryRef = useRef<HTMLButtonElement>(null);
   useEffect(() => {
@@ -143,8 +138,9 @@ function GameAnalyzerView() {
     if (!analyzing && analysisError && document.activeElement === document.body) {
       (missingMoveRetryRef.current ?? runAnalysisButtonRef.current)?.focus({ preventScroll: true });
     }
-  }, [analyzing, analysisError, analysis]);
+  }, [analyzing, analysisError]);
   const [coachConfigured, setCoachConfigured] = useState(false);
+  const [modelConfigured, setModelConfigured] = useState(false);
   const [requestedDepth, setRequestedDepth] = useState(16);
   const [showDepthControl, setShowDepthControl] = useState(false);
   const [storedProse, setStoredProse] = useState<{ source: string; prose: GameReviewProse } | null>(null);
@@ -158,6 +154,8 @@ function GameAnalyzerView() {
   const [pick, setPick] = useState<MovePick | null>(null);
   const tabsRef = useRef<HTMLDivElement | null>(null);
   const boardFocusRef = useRef<HTMLDivElement | null>(null);
+  const boardRowRef = useRef<HTMLDivElement | null>(null);
+  const [reviewBoardSize, setReviewBoardSize] = useState<number | null>(null);
   const moveSummaryRef = useRef<HTMLDivElement | null>(null);
   const variationTrailRef = useRef<HTMLElement | null>(null);
   // Local UI state for new features.
@@ -176,6 +174,50 @@ function GameAnalyzerView() {
     ? Number(routeAttempt) : null;
   const practicePly = routePracticePly !== null && Number.isSafeInteger(routePracticePly)
     ? routePracticePly : null;
+  useLayoutEffect(() => {
+    // Chessground intentionally rounds cg-container down to whole 8-pixel
+    // squares in device pixels. If its responsive frame stays unsnapped, the
+    // rendered board can be up to almost one square-pixel unit smaller than
+    // its classification overlays/focus target, leaving a visible blank edge.
+    // Size the frame itself to Chessground's grid, accounting for the 18px
+    // evaluation bar and the flex gap. Observe the stable row (not the frame
+    // we're resizing), so changing viewport height/width never feeds back.
+    if (!data || practicePicker || practiceTargetRequested) return;
+    const row = boardRowRef.current;
+    const evalBar = row?.firstElementChild;
+    if (!row || !(evalBar instanceof HTMLElement)) return;
+    const fitBoard = () => {
+      const gap = Number.parseFloat(getComputedStyle(row).columnGap) || 0;
+      const available = row.getBoundingClientRect().width - evalBar.getBoundingClientRect().width - gap;
+      const dpr = window.devicePixelRatio || 1;
+      // Layout widths are quantized to 1/64 CSS pixel. At fractional DPR a
+      // nominal 339.2px becomes 339.1875px and Chessground would floor again
+      // to 332.8px. The 1/8px allowance keeps the intended device-pixel grid
+      // representable after layout quantization, including exact track edges.
+      if (available > 150) setReviewBoardSize(Math.floor(available * dpr / 8) * 8 / dpr + 0.125);
+    };
+    const observer = new ResizeObserver(fitBoard);
+    observer.observe(row);
+    window.addEventListener('resize', fitBoard);
+    fitBoard();
+    return () => {
+      observer.disconnect();
+      window.removeEventListener('resize', fitBoard);
+    };
+  }, [data?.game.id, practicePicker, practiceTargetRequested]);
+  const focusReviewAfterBlindRef = useRef<'full-game-review-heading' | 'learn-from-mistake' | null>(null);
+  // Focus only after React has committed the full Review. A frame callback
+  // scheduled directly after setSearchParams can still run while either the
+  // picker or a stale-analysis PracticeUnavailable screen is mounted, leaving
+  // keyboard focus on BODY when those screens disappear.
+  useEffect(() => {
+    if (practicePicker || practiceTargetRequested || !focusReviewAfterBlindRef.current) return;
+    const target = document.getElementById(focusReviewAfterBlindRef.current);
+    if (target) {
+      focusReviewAfterBlindRef.current = null;
+      target.focus({ preventScroll: true });
+    }
+  }, [practicePicker, practiceTargetRequested, data]);
   // Blind practice must not compete with a previously started full-game
   // reanalysis, whether entered through the library or from normal Review.
   useEffect(() => {
@@ -233,26 +275,47 @@ function GameAnalyzerView() {
     });
     return () => cancelAnimationFrame(frame);
   }, [practicePicker, practicePly, positions.length]);
-  const timeline = useMemo(
-    () => buildSavedReviewTimeline(positions, analysis?.moves),
-    [positions, analysis?.moves],
-  );
-
   // Decode at most once per fetched analysis record, and use the same verdict
   // for both rendering and deciding whether a retry may safely use cache.
   const decodedStoredReview = useMemo(
     () => data?.analysis ? decodeStoredReviewJson(data.analysis, positions) : null,
     [data?.analysis, positions],
   );
-  const cachedAnalysisInvalid = needsFreshReviewAnalysis(data?.analysis, decodedStoredReview);
-  // A report must cover this entire saved game. A valid prefix-only legacy
-  // analysis is useful for the Moves tab, but not evidence for an AI summary.
-  const fullEngineEvidence = !!decodedStoredReview
-    && decodedStoredReview.moves.length === positions.length - 1
-    && decodedStoredReview.moves.every((move, index) =>
-      move.fen_before === positions[index]?.fen && move.fen_after === positions[index + 1]?.fen);
-  const sourceKey = !cachedAnalysisInvalid && fullEngineEvidence && data
-    ? reviewSourceKey(gameId, data.game.pgn, data.analysis, data.analysis_stale, data.game.source_revision) : null;
+  // Render only the analysis carried by the current stamped detail response.
+  // Never install an independent POST result or an effect-delayed snapshot.
+  const displaySource = useMemo(() => data && !data.analysis_unverified
+    ? reviewSourceKey(gameId, data.game.pgn, data.analysis, data.analysis_stale, data.game.source_revision, data.game.analysis_epoch)
+    : null, [gameId, data?.game.pgn, data?.analysis, data?.analysis_stale, data?.analysis_unverified, data?.game.source_revision, data?.game.analysis_epoch]);
+  const cachedAnalysisInvalid = needsFreshReviewAnalysis(data?.analysis, decodedStoredReview)
+    || (!!data?.analysis && !displaySource);
+  const analysis = useMemo<AnalysisResult | null>(() => {
+    const a = data?.analysis;
+    if (!a || !displaySource || !decodedStoredReview) return null;
+    return {
+      depth: a.depth,
+      accuracy_white: a.accuracy_white,
+      accuracy_black: a.accuracy_black,
+      estimated_elo_white: a.estimated_elo_white,
+      estimated_elo_black: a.estimated_elo_black,
+      performance_white: a.performance_white ?? null,
+      performance_black: a.performance_black ?? null,
+      opening_eco: a.opening_eco,
+      opening_name: a.opening_name,
+      ...decodedStoredReview,
+    };
+  }, [data?.analysis, displaySource, decodedStoredReview]);
+  const measuredWhite=useMemo(()=>reviewAccuracyCoverage(analysis?.moves??[],'white').available,[analysis]);
+  const measuredBlack=useMemo(()=>reviewAccuracyCoverage(analysis?.moves??[],'black').available,[analysis]);
+  const timeline = useMemo(
+    () => buildSavedReviewTimeline(positions, analysis?.moves),
+    [positions, analysis?.moves],
+  );
+  // A valid prefix can be navigated, but cannot support a whole-game report.
+  const fullEngineEvidence = !!analysis && analysis.moves.length === positions.length - 1;
+  const sourceKey = fullEngineEvidence ? displaySource : null;
+  const gameSource = useMemo(() => JSON.stringify([gameId, data?.game.source_revision, data?.game.pgn]),
+    [gameId, data?.game.source_revision, data?.game.pgn]);
+  const requestSource = useSelectionEpoch(useMemo(() => JSON.stringify([gameSource, displaySource]), [gameSource, displaySource]));
   // This ref is updated DURING render, not in an effect: a late promise from
   // the prior commit must never win the race before effect cleanup runs.
   const currentSourceRef = useRef(sourceKey);
@@ -272,36 +335,13 @@ function GameAnalyzerView() {
   }, [sourceKey, sourceChanged]);
 
   useEffect(() => {
-    if (!data) return;
-    if (data.analysis) {
-      const a = data.analysis;
-      const stored = decodedStoredReview;
-      if (stored) {
-        setAnalysis({
-          depth: a.depth,
-          accuracy_white: a.accuracy_white,
-          accuracy_black: a.accuracy_black,
-          estimated_elo_white: a.estimated_elo_white,
-          estimated_elo_black: a.estimated_elo_black,
-          performance_white: a.performance_white ?? null,
-          performance_black: a.performance_black ?? null,
-          opening_eco: a.opening_eco,
-          opening_name: a.opening_name,
-          ...stored,
-        });
-        setAnalysisError('');
-        setRequestedDepth(Math.max(16, a.depth));
-      } else {
-        // A failed cached JSON decode must not crash the whole Game Review.
-        // Keep the saved PGN and let the user explicitly rerun analysis.
-        setAnalysis(null);
-        setAnalysisError('review.storedAnalysisUnreadable');
-      }
-    } else {
-      setAnalysis(null);
+    if (analysis) {
       setAnalysisError('');
+      setRequestedDepth(Math.max(16, analysis.depth));
+    } else if (cachedAnalysisInvalid) {
+      setAnalysisError('review.storedAnalysisUnreadable');
     }
-  }, [data, decodedStoredReview, setAnalysis]);
+  }, [analysis, cachedAnalysisInvalid]);
 
   // Stale data can arrive while a player is trying a mistake (for example,
   // a bookmark update invalidates the game-detail query). Never start a
@@ -339,11 +379,11 @@ function GameAnalyzerView() {
   }, [gameId, practicePicker, practiceTargetRequested, sourceKey]);
 
   useEffect(() => {
-    if (practicePicker || practiceTargetRequested) { setCoachConfigured(false); return; }
+    if (practicePicker || practiceTargetRequested) { setCoachConfigured(false); setModelConfigured(false); return; }
     let active = true;
-    api.get<{ configured: boolean }>('/api/coach/status')
-      .then((s) => { if (active) setCoachConfigured(s.configured); })
-      .catch(() => { if (active) setCoachConfigured(false); });
+    api.get<{ configured: boolean; deterministic_saved?: boolean }>('/api/coach/status')
+      .then((s) => { if (active) { setCoachConfigured(s.deterministic_saved === true); setModelConfigured(s.configured); } })
+      .catch(() => { if (active) { setCoachConfigured(false); setModelConfigured(false); } });
     return () => { active = false; };
   }, [practicePicker, practiceTargetRequested]);
 
@@ -355,7 +395,7 @@ function GameAnalyzerView() {
   })();
   // One source of truth for saved-game replay and local exploratory branches.
   // Branches are ephemeral: no game/PGN writes and no broken mainline state.
-  const variations = useAnalysisVariations({ positions, initialPly, gameKey: `${gameId}:${data?.game.pgn ?? ''}` });
+  const variations = useAnalysisVariations({ positions, initialPly, gameKey: gameSource });
   const ply = variations.originalPly;
   const selectOriginalPly = variations.selectOriginalPly;
   const setPly = useCallback((value: number | ((previous: number) => number)) => {
@@ -392,10 +432,8 @@ function GameAnalyzerView() {
       if (restoreSelectedMove && practicePly !== null) setPly(practicePly);
       const next = new URLSearchParams(searchParams);
       next.delete('practicePly');
+      focusReviewAfterBlindRef.current = restoreSelectedMove ? 'learn-from-mistake' : 'full-game-review-heading';
       setSearchParams(next, { replace: true });
-      requestAnimationFrame(() => document.getElementById(
-        restoreSelectedMove ? 'learn-from-mistake' : 'full-game-review-heading',
-      )?.focus());
     }
   };
   const isVariation = variations.activeVariationId !== null;
@@ -420,7 +458,7 @@ function GameAnalyzerView() {
     }
   }, [activeBranch?.id, variations.variationCursor, activeTrail.length]);
   const branchMove = isVariation ? variations.playedVariationMoves.at(-1) : undefined;
-  const qualityKey = branchMove ? reviewVariationScoringKey(gameId, branchMove) : null;
+  const qualityKey = branchMove ? JSON.stringify([requestSource.epoch, reviewVariationScoringKey(gameId, branchMove)]) : null;
   const [qualityCache, setQualityCache] = useState<Record<string, VariationMoveQuality>>({});
   // A failed branch must not contaminate another branch whose source-matched
   // score is already cached. The effect below is skipped on cache hits, so a
@@ -430,6 +468,7 @@ function GameAnalyzerView() {
   } | null>(null);
   const qualityError = qualityKey && qualityFailure?.key === qualityKey ? qualityFailure.reason : '';
   const [qualityRetry, setQualityRetry] = useState(0);
+  const qualityEpoch = useSelectionEpoch(JSON.stringify([qualityKey, qualityRetry, practicePicker, practiceTargetRequested]));
   const retryVariationScoring = () => {
     setQualityFailure(null);
     setQualityRetry((previous) => previous + 1);
@@ -501,7 +540,7 @@ function GameAnalyzerView() {
         const result = await postReviewAnalysis<{quality: VariationMoveQuality}>(
           '/api/analyze/variation-move', reviewVariationScoringRequest(branchMove), controller.signal,
         );
-        if (!cancelled) {
+        if (!cancelled && qualityEpoch.isCurrent()) {
           if (qualityMatchesVariationMove(result.quality, branchMove)) {
             setQualityCache((previous) => ({ ...previous, [qualityKey]: result.quality }));
           } else {
@@ -509,7 +548,7 @@ function GameAnalyzerView() {
           }
         }
       } catch (e) {
-        if (cancelled || controller.signal.aborted) return;
+        if (cancelled || controller.signal.aborted || !qualityEpoch.isCurrent()) return;
         const status = (e as Error & {status?: number}).status;
         if (status === 429 && attempt === 0) {
           retry = window.setTimeout(() => void evaluate(1), 1100);
@@ -606,14 +645,13 @@ function GameAnalyzerView() {
     setAnalyzing(true);
     setAnalysisError('');
     try {
-      const r = await postReviewAnalysis<{ analysis: AnalysisResult; cached: boolean }>(
+      await postReviewAnalysis<{ analysis: AnalysisResult; cached: boolean }>(
         '/api/analyze', { game_id: gameId, depth, force }, controller.signal,
       );
-      if (controller.signal.aborted) return;
-      setAnalysis(r.analysis);
+      if (controller.signal.aborted || !requestSource.isCurrent()) return;
       await refetch();
     } catch (error) {
-      if (!controller.signal.aborted) setAnalysisError(`review.analysisError.${reviewAnalysisErrorKind(error)}`);
+      if (!controller.signal.aborted && requestSource.isCurrent()) setAnalysisError(`review.analysisError.${reviewAnalysisErrorKind(error)}`);
     } finally {
       if (analysisRequestRef.current === controller) analysisRequestRef.current = null;
       if (!controller.signal.aborted) setAnalyzing(false);
@@ -626,43 +664,46 @@ function GameAnalyzerView() {
   const [linesEnabled, setLinesEnabled] = useState(false);
   const [lines, setLines] = useState<EngineLine[]>([]);
   const [linesFen, setLinesFen] = useState('');
+  const [linesEpoch, setLinesEpoch] = useState(-1);
   const [linesRetry, setLinesRetry] = useState(0);
-  const [linesLoading, setLinesLoading] = useState(false);
   const [linesError, setLinesError] = useState<'busy' | 'unavailable' | null>(null);
-  const [linesHover, setLinesHover] = useState<{ fen: string; uci: string } | null>(null);
-  const [explorerHover, setExplorerHover] = useState<string | null>(null);
+  const [linesHover, setLinesHover] = useState<{ epoch: number; uci: string } | null>(null);
+  const [explorerHover, setExplorerHover] = useState<{ epoch: number; uci: string } | null>(null);
   const pos = data ? (positions[ply] ?? positions[0]) : undefined;
   const currentFen = variations.currentFen || pos?.fen || '';
-  const freshLines = visibleEngineLines(lines, linesFen, currentFen);
+  const positionSelection = useSelectionEpoch(JSON.stringify([requestSource.epoch, currentFen]));
+  const canRequestLines = !!analysis && linesEnabled && !!currentFen && !practiceTargetRequested && !practicePicker;
+  const lineSelection = useSelectionEpoch(JSON.stringify([positionSelection.epoch, canRequestLines, linesRetry]));
+  const linesCurrent = linesEpoch === lineSelection.epoch;
+  const freshLines = linesCurrent ? visibleEngineLines(lines, linesFen, currentFen) : [];
+  const linesLoading = canRequestLines && !linesCurrent;
+  const currentLinesError = linesCurrent ? linesError : null;
   useEffect(() => {
-    if (practiceTargetRequested || practicePicker || !linesEnabled || !currentFen) return;
+    if (!canRequestLines) return;
     const controller = new AbortController();
     let cancelled = false;
-    setLinesError(null);
-    setLinesLoading(true);
     const handle = window.setTimeout(() => {
       postReviewAnalysis<{ fen: string; depth: number; lines: EngineLine[] }>(
         '/api/analyze/position', { fen: currentFen, depth: 18, lines: 3 }, controller.signal,
       )
         .then((r) => {
-          if (cancelled) return;
+          if (cancelled || !lineSelection.isCurrent()) return;
           const checked = verifiedPositionEngineLines<EngineLine>(r, currentFen);
           setLines(checked ?? []);
           setLinesFen(currentFen);
+          setLinesEpoch(lineSelection.epoch);
           setLinesError(checked === null ? 'unavailable' : null);
-          setLinesLoading(false);
         })
         .catch((err: unknown) => {
-          if (cancelled || controller.signal.aborted) return;
+          if (cancelled || controller.signal.aborted || !lineSelection.isCurrent()) return;
           setLinesError((err as { status?: number } | null)?.status === 429 ? 'busy' : 'unavailable');
           setLines([]);
           setLinesFen(currentFen);
-          setLinesLoading(false);
+          setLinesEpoch(lineSelection.epoch);
         });
     }, 400);
     return () => { cancelled = true; controller.abort(); window.clearTimeout(handle); };
-  }, [linesEnabled, currentFen, linesRetry, practiceTargetRequested, practicePicker]);
-  useEffect(() => { setLinesHover(null); setExplorerHover(null); }, [currentFen]);
+  }, [canRequestLines, currentFen, lineSelection.epoch]);
 
   if (isLoading) return <AnalyzerSkeleton />;
   if (!Number.isSafeInteger(gameId) || gameId <= 0 || isError || !data || positions.length === 0) {
@@ -678,7 +719,9 @@ function GameAnalyzerView() {
   // The PGN may contain more moves than a partial/legacy engine result.
   // Never confuse an unscored played move with the starting position.
   const evaluatedMove = analysis?.moves[ply - 1];
-  const move: AnalyzedMove | undefined = !isVariation && evaluatedMove?.uci === pos?.uci
+  const move: AnalyzedMove | undefined = !isVariation && evaluatedMove
+    && evaluatedMove.ply === ply && evaluatedMove.uci === pos?.uci
+    && evaluatedMove.fen_before === positions[ply - 1]?.fen && evaluatedMove.fen_after === pos?.fen
     ? evaluatedMove : undefined;
   const currentSavedBest = move ? verifiedSavedBestMove(move, positions[ply - 1]?.fen) : null;
   const startFen = positions[0]?.fen;
@@ -686,8 +729,8 @@ function GameAnalyzerView() {
   const eligiblePractice = !data.analysis_stale && !cachedAnalysisInvalid
     && data.game.result && data.game.result !== '*' && data.game.result !== 'ongoing'
     ? practiceCandidates(positions, analysis?.moves) : [];
-  const reviewedMoveSide = moveSideForPly(ply, startFen);
-  const userColor = data.game.user_color ?? 'white';
+  const reviewedMoveSide = moveActorFromFen(positions[ply - 1]?.fen);
+  const userColor = data.game.user_color;
   // "Play from here" (in the move card): the position on the board, at any
   // move — you keep your colour and Patzer takes the other side. To redo a
   // slip, you pick the move before it. Not once the game is over.
@@ -695,15 +738,19 @@ function GameAnalyzerView() {
   const playOnColor = data.game.user_color ?? undefined;
   const playOn = playOnFrom && parseFromPosition(playOnFrom.fen, playOnFrom.moves.join(','), playOnColor ?? null)
     ? playFromUrl(playOnFrom, playOnColor) : null;
+  // White is a board-display default only, not an inferred player identity.
+  const baseOrientation = userColor ?? 'white';
   const orientation: 'white' | 'black' = flipped
-    ? (userColor === 'white' ? 'black' : 'white')
-    : userColor;
+    ? (baseOrientation === 'white' ? 'black' : 'white')
+    : baseOrientation;
   // Never claim a drawn (0.00) position when a variation has not been scored.
-  const currentEvalCp = isVariation ? (variationQuality?.eval_after_cp ?? null) : (move?.eval_after_cp ?? null);
+  const origin = (!isVariation || !branchMove) && positions[ply]?.fen === currentFen
+    ? savedPositionScore(positions, analysis?.moves ?? [], ply) : null;
+  const currentEvalCp = isVariation && branchMove ? (variationQuality?.eval_after_cp ?? null) : (origin?.cp ?? null);
   // Saved and source-matched exploratory reports use White-perspective mate
   // signs. Zero is ambiguous after checkmate, so leave that to the signed cp
   // fallback rather than mistakenly showing a Black mate.
-  const currentMate = displayableMate(isVariation ? variationQuality?.mate_after : move?.mate_after, currentEvalCp);
+  const currentMate = displayableMate(isVariation && branchMove ? variationQuality?.mate_after : origin?.mate, currentEvalCp);
   const variationScorePending = isVariation && !!branchMove && !qualityError && !variationQuality;
   const currentScoreLabel = formatReviewMate(currentMate) ?? (currentEvalCp === null ? null : fmtCp(currentEvalCp));
   const evalStatusText = currentScoreLabel ?? (variationScorePending ? t('review.variationAnalyzing') : '—');
@@ -716,30 +763,11 @@ function GameAnalyzerView() {
       ? (variationScorePending ? t('review.variationAnalyzing') : t('review.variationEvalUnavailable'))
       : t('review.evalBarScoreWhite', { score: currentScoreLabel });
 
-  const historySoFar = analysis?.moves.slice(0, ply - 1).map((m) => m.san) ?? [];
-  const coachReq = move ? () => ({
-    url: '/api/coach/explain',
-    body: {
-      fen: move.fen_before,
-      player: reviewedMoveSide === 'white' ? 'White' : 'Black',
-      played_san: move.san,
-      // The displayed coaching card and the model's FACTS must agree: an
-      // unsupported cached best SAN/PV cannot be smuggled into LLM context
-      // after the visible advice was suppressed by source verification.
-      best_san: currentSavedBest?.san ?? null,
-      classification: move.classification,
-      cp_loss: move.centipawn_loss,
-      // Sending eval before/after lets the server build win-probability and
-      // a natural-language eval state into FACTS — strong grounding so a
-      // small local model stops inventing winning attacks from training data.
-      eval_before_cp: move.eval_before_cp,
-      eval_after_cp: move.eval_after_cp,
-      pv_san: verifiedSavedBestContinuation(move, positions[ply - 1]?.fen),
-      history: historySoFar,
-      // Your own moves get "you" and your history (past mistakes of the same
-      // kind, weakest phase, the opening trainer); the opponent's get neither.
-      user_perspective: !!data.game.user_color && reviewedMoveSide === data.game.user_color,
-    },
+  const coachReq = move && reviewedMoveSide && user?.id != null && data.analysis && Number.isSafeInteger(data.game.analysis_epoch) ? () => ({
+    url: '/api/coach/saved-explain',
+    body: { game_id: gameId, ply: move.ply, owner_id: user.id,
+      source_revision: data.game.source_revision, analysis_generation: data.analysis!.analysis_generation,
+      analysis_epoch: data.game.analysis_epoch },
   }) : null;
 
   // Scores refer to the position before a move. Only the NEXT move's
@@ -750,7 +778,7 @@ function GameAnalyzerView() {
     isVariation,
     mainline: analysis?.moves,
     liveLines: freshLines,
-    liveReady: linesEnabled && !linesLoading && !linesError,
+    liveReady: canRequestLines && !linesLoading && !currentLinesError,
   });
   const baseArrow = bestUci ? [{
     orig: bestUci.slice(0, 2) as never,
@@ -761,11 +789,11 @@ function GameAnalyzerView() {
   // line was verified. Moving to another saved ply or exploratory branch may
   // unmount the old button without a mouseleave event; never draw its arrow
   // on an unrelated position, even if the same UCI happens to be legal.
-  const activeLinesHoverUci = linesEnabled && !linesLoading && !linesError
-    && linesHover?.fen === currentFen
+  const activeLinesHoverUci = canRequestLines && !linesLoading && !currentLinesError
+    && linesHover?.epoch === lineSelection.epoch
     && freshLines.some((candidate) => candidate.uci === linesHover.uci)
     ? linesHover.uci : null;
-  const hoverUci = activeLinesHoverUci ?? explorerHover;
+  const hoverUci = activeLinesHoverUci ?? (analysis && explorerHover?.epoch === positionSelection.epoch ? explorerHover.uci : null);
   const hoverArrow = hoverUci ? [{
     orig: hoverUci.slice(0, 2) as never,
     dest: hoverUci.slice(2, 4) as never,
@@ -773,9 +801,14 @@ function GameAnalyzerView() {
   }] : [];
   const arrow = [...baseArrow, ...hoverArrow];
 
+  const matchesPick = (m: AnalyzedMove, selection: MovePick) => {
+    if (m.classification !== selection.classification) return false;
+    const actor = moveActorFromFen(m.fen_before);
+    return actor !== null && (selection.side === 'both' || actor === selection.side);
+  };
   const pickedPlies = pick && analysis
     ? analysis.moves
-      .filter((m) => m.classification === pick.classification && (pick.side === 'both' || moveSideForPly(m.ply, startFen) === pick.side))
+      .filter((m) => matchesPick(m, pick))
       .map((m) => m.ply)
     : [];
   const pickedSet = pick ? new Set(pickedPlies) : null;
@@ -792,7 +825,7 @@ function GameAnalyzerView() {
     if (pick && pick.classification === p.classification && pick.side === p.side) { setPick(null); return; }
     setPick(p);
     setTab('moves');
-    const first = analysis?.moves.find((m) => m.classification === p.classification && (p.side === 'both' || moveSideForPly(m.ply, startFen) === p.side));
+    const first = analysis?.moves.find((m) => matchesPick(m, p));
     if (first) setPly(first.ply);
     // Bring the move list into view inside the right rail.
     requestAnimationFrame(() => {
@@ -895,8 +928,8 @@ function GameAnalyzerView() {
       const next = new URLSearchParams(searchParams);
       next.delete('practice');
       next.delete('practicePly');
+      focusReviewAfterBlindRef.current = 'full-game-review-heading';
       setSearchParams(next, { replace: true });
-      requestAnimationFrame(() => document.getElementById('full-game-review-heading')?.focus());
     };
     return <main data-practice-picker="true" className="mx-auto w-full max-w-2xl space-y-4 rounded-xl bg-white p-4 shadow-soft dark:bg-chesscom-800 sm:p-6">
       <Link to="/review" className="btn-ghost text-sm"><ChevronLeft className="h-4 w-4" />Back to saved games</Link>
@@ -955,14 +988,14 @@ function GameAnalyzerView() {
         <div className="review-board-column">
           <PlayerHeader
             name={orientation === 'white' ? data.game.black : data.game.white}
-            accuracy={orientation === 'white' ? analysis?.accuracy_black : analysis?.accuracy_white}
-            elo={orientation === 'white' ? analysis?.estimated_elo_black : analysis?.estimated_elo_white}
+            accuracy={orientation === 'white' ? (measuredBlack?analysis?.accuracy_black:undefined) : (measuredWhite?analysis?.accuracy_white:undefined)}
+            elo={orientation === 'white' ? (measuredBlack?analysis?.estimated_elo_black:null) : (measuredWhite?analysis?.estimated_elo_white:null)}
             side={orientation === 'white' ? 'black' : 'white'}
             fen={currentFen}
           />
           {/* The board fills its responsive grid track. Page-level scrolling
               replaces a short viewport's clipped workspace. */}
-          <div className="relative my-2 flex items-stretch justify-center gap-2">
+          <div ref={boardRowRef} className="relative my-2 flex items-stretch justify-center gap-2">
             <EvalBar cp={currentEvalCp} mate={currentMate} orientation={orientation} ariaLabel={evalBarAriaLabel} />
             <div
               ref={boardFocusRef}
@@ -970,7 +1003,8 @@ function GameAnalyzerView() {
               tabIndex={-1}
               aria-label={t('review.boardLabel', { defaultValue: 'Chessboard' })}
               data-review-live-preview-uci={activeLinesHoverUci ?? undefined}
-              className={`review-board-square relative aspect-square w-full min-w-0 scroll-mt-16 board-theme-${user?.profile.board_theme ?? 'green'}`}
+              style={reviewBoardSize === null ? undefined : { width: reviewBoardSize }}
+              className={`review-board-square relative aspect-square w-full min-w-0 shrink-0 scroll-mt-16 board-theme-${user?.profile.board_theme ?? 'green'}`}
             >
               <ChessBoard
                 fen={currentFen || 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1'}
@@ -995,11 +1029,11 @@ function GameAnalyzerView() {
           )}
           <PlayerHeader
             name={orientation === 'white' ? data.game.white : data.game.black}
-            accuracy={orientation === 'white' ? analysis?.accuracy_white : analysis?.accuracy_black}
-            elo={orientation === 'white' ? analysis?.estimated_elo_white : analysis?.estimated_elo_black}
+            accuracy={orientation === 'white' ? (measuredWhite?analysis?.accuracy_white:undefined) : (measuredBlack?analysis?.accuracy_black:undefined)}
+            elo={orientation === 'white' ? (measuredWhite?analysis?.estimated_elo_white:null) : (measuredBlack?analysis?.estimated_elo_black:null)}
             side={orientation}
             fen={currentFen}
-            highlighted
+            highlighted={userColor === orientation}
           />
 
           <div ref={moveSummaryRef} data-review-move-summary tabIndex={-1}
@@ -1011,7 +1045,7 @@ function GameAnalyzerView() {
                 </>
               ) : ply > 0 && pos?.san ? (
                 <>
-                  <span className="font-medium text-chesscom-900 dark:text-chesscom-100">{reviewedMoveSide === 'white' ? t('review.sideShort.white') : t('review.sideShort.black')}: {pos.san}</span>
+                  <span className="font-medium text-chesscom-900 dark:text-chesscom-100">{reviewedMoveSide && `${t(`review.sideShort.${reviewedMoveSide}`)}: `}{pos.san}</span>
                   {currentSavedBest && currentSavedBest.san !== pos.san && (
                     <span className="ml-2 text-xs text-chesscom-400">{t('review.best', { san: currentSavedBest.san })}</span>
                   )}
@@ -1174,6 +1208,9 @@ function GameAnalyzerView() {
             </button>
           )}
 
+          {!analysis&&!data.analysis_stale&&!data.analysis_unverified&&positions.length>1&&
+            (data.game.source==='imported'||data.game.source==='lichess')&&Number.isSafeInteger(data.game.analysis_epoch)&&
+            <BackgroundAnalysis gameId={gameId} revision={data.game.source_revision} epoch={data.game.analysis_epoch!} onUpdated={()=>void refetch()}/>}
           {/* Engine scores are optional; a legal saved PGN is still a usable
               replay. Never hide its actual move history behind Stockfish
               availability, and never imply that unscored moves are equal. */}
@@ -1232,7 +1269,7 @@ function GameAnalyzerView() {
                   requestAnimationFrame(() => document.getElementById(`review-tab-${next}`)?.focus());
                 }} className="flex items-center gap-0.5 border-b border-chesscom-100 bg-chesscom-50/40 px-1 dark:border-chesscom-700 dark:bg-chesscom-900/40 sm:gap-1 sm:px-2">
                   <TabBtn id="review-tab-moves" active={tab === 'moves'} onClick={() => setTab('moves')} icon={ListOrdered} label={t('review.moves', { defaultValue: 'Moves' })} />
-                  <TabBtn id="review-tab-report" active={tab === 'report'} onClick={() => setTab('report')} icon={FileText} label={t('review.gameReport', { defaultValue: 'AI report' })} />
+                  <TabBtn id="review-tab-report" active={tab === 'report'} onClick={() => setTab('report')} icon={FileText} label={t('review.gameReport', { defaultValue: 'Game report' })} />
                   <TabBtn id="review-tab-moments" active={tab === 'moments'} onClick={() => setTab('moments')} icon={Sparkles} label={t('review.keyMoments', { defaultValue: 'Key moments' })} />
                   <button onClick={() => setShowDepthControl((s) => !s)} aria-label={t('review.depth', { defaultValue: 'Engine depth settings' })} aria-expanded={showDepthControl} className="btn-ghost ml-auto flex min-h-11 min-w-9 shrink-0 items-center justify-center p-1.5 focus-visible:outline focus-visible:outline-2 focus-visible:outline-gold-500" title={t('review.depth')}>
                     <SettingsIcon className="h-3.5 w-3.5" />
@@ -1262,6 +1299,7 @@ function GameAnalyzerView() {
                       <p className="mb-2 text-sm text-chesscom-600 dark:text-chesscom-300">{t('practice.retryDescription')}</p>
                       <button type="button" className="btn-primary min-h-11 w-full"
                         id="learn-from-mistake" onClick={() => enterPracticePly(ply)}>{t('practice.retryAction')}</button>
+                      {data.analysis&&Number.isSafeInteger(data.game.analysis_epoch)&&<Link className="btn-secondary min-h-11 mt-2 w-full" to={`/train?game_id=${gameId}&ply=${ply}&source_revision=${data.game.source_revision}&analysis_generation=${data.analysis.analysis_generation}&analysis_epoch=${data.game.analysis_epoch}`}>{t('practice.saveTrainingTarget',{defaultValue:'Practice this position in Training'})}</Link>}
                     </div>
                   )}
                   {tab === 'moves' && move && (
@@ -1276,9 +1314,8 @@ function GameAnalyzerView() {
                         move.classification, move.eval_before_cp, move.eval_after_cp,
                         move.best_move_uci, move.best_move_san, move.best_pv], move.ply])}
                       move={move}
-                      startFen={startFen}
                       userColor={data.game.user_color}
-                      coachConfigured={coachConfigured}
+                      coachConfigured={coachConfigured && !!coachReq}
                       coachRequest={coachReq}
                       playFrom={playOn ?? undefined}
                       onShowBestMove={!isVariation && verifiedBestAlternative(move, positions[ply - 1]?.fen)
@@ -1323,6 +1360,7 @@ function GameAnalyzerView() {
                       key={sourceKey ?? `unavailable:${gameId}`}
                       gameId={gameId}
                       initial={reviewProse}
+                      modelConfigured={modelConfigured}
                       sourceReady={!!sourceKey && !data.analysis_stale && !cachedAnalysisInvalid}
                       sourceChanged={sourceNotice}
                       onMomentJump={selectMoment}
@@ -1399,12 +1437,12 @@ function GameAnalyzerView() {
                 terminalPosition={reviewTerminalPosition(currentFen)}
                 scoreTurn={currentFen.split(' ')[1] === 'b' ? 'b' : 'w'}
                 loading={linesLoading}
-                error={linesError}
+                error={currentLinesError}
                 onRetry={() => setLinesRetry((n) => n + 1)}
                 playedUci={!isVariation ? positions[ply + 1]?.uci ?? null : null}
                 onAdvance={() => { forward(); focusBoardAfterEngineLine(); }}
                 onTryMove={(uci) => { onAnalysisMove(uci); focusBoardAfterEngineLine(); }}
-                onHover={(line) => setLinesHover(line ? { fen: currentFen, uci: line.uci } : null)}
+                onHover={(line) => setLinesHover(line ? { epoch: lineSelection.epoch, uci: line.uci } : null)}
               />
 
               <GameReportCard
@@ -1419,14 +1457,13 @@ function GameAnalyzerView() {
                 moves={analysis.moves}
                 phaseSplit={analysis.phase_split}
                 userColor={userColor}
-                startFen={startFen}
                 onPick={onPick}
                 picked={pick}
               />
 
               <ThreatPanel fen={currentFen} currentCpWhite={currentEvalCp} />
 
-              <ExplorerPanel fen={currentFen} onPreview={setExplorerHover} />
+              <ExplorerPanel fen={currentFen} onPreview={(uci) => setExplorerHover(uci ? { epoch: positionSelection.epoch, uci } : null)} />
             </>
           )}
           {/* Notes are private game data, not an engine-analysis feature.
@@ -1434,10 +1471,13 @@ function GameAnalyzerView() {
               the analysis; unmounting it would discard an unsaved draft and
               bypass the existing Notes navigation/recovery protections. */}
           <GameMetaToolbar
-            key={gameId}
+            key={`${user?.id ?? 'no-account'}:${gameId}`}
             gameId={gameId}
+            accountId={user?.id}
+            accountIncarnation={user?.created_at}
             bookmarked={!!data.game.bookmarked}
             notes={data.game.notes ?? ''}
+            notesRevision={data.game.notes_revision}
             flipped={flipped}
             onFlip={() => setFlipped((f) => !f)}
             linkCopied={linkCopied}
@@ -1461,13 +1501,16 @@ function GameAnalyzerView() {
   );
 }
 
-function GameMetaToolbar({ gameId, bookmarked, notes, flipped, onFlip, onShare, shareUrl, linkCopied, shareCopyFailed, shareCopyAttempt, sharingVariation }: { gameId: number; bookmarked: boolean; notes: string; flipped: boolean; onFlip: () => void; onShare: () => Promise<void>; shareUrl: string; linkCopied: boolean; shareCopyFailed: boolean; shareCopyAttempt: number; sharingVariation: boolean }) {
+function GameMetaToolbar({ gameId, accountId, accountIncarnation, bookmarked, notes, notesRevision, flipped, onFlip, onShare, shareUrl, linkCopied, shareCopyFailed, shareCopyAttempt, sharingVariation }: { gameId: number; accountId: number | undefined; accountIncarnation: string | undefined; bookmarked: boolean; notes: string; notesRevision: number | undefined; flipped: boolean; onFlip: () => void; onShare: () => Promise<void>; shareUrl: string; linkCopied: boolean; shareCopyFailed: boolean; shareCopyAttempt: number; sharingVariation: boolean }) {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
-  const [saveError, setSaveError] = useState('');
-  const [showNotes, setShowNotes] = useState(false);
-  const [draft, setDraft] = useState(notes);
+  const noteOwner=accountId!=null&&accountIncarnation?{id:accountId,created_at:accountIncarnation}:undefined;
+  const [restoredNotes] = useState(() => recoverReviewNoteDraft(noteOwner, gameId, { notes, revision: notesRevision ?? -1 }));
+  const [saveError, setSaveError] = useState(restoredNotes.conflict ? 'review.notesConflict' : restoredNotes.recovered ? 'review.notesRecovered' : '');
+  const [showNotes, setShowNotes] = useState(restoredNotes.recovered);
+  const [draft, setDraft] = useState(restoredNotes.draft);
   const [acknowledgedDraft, setAcknowledgedDraft] = useState(notes);
+  const [noteConflict, setNoteConflict] = useState<NoteSnapshot | null>(restoredNotes.conflict);
   const [savedAt, setSavedAt] = useState<number | null>(null);
   const [bookmarkRetryTarget, setBookmarkRetryTarget] = useState<boolean | null>(null);
   const bookmarkButtonRef = useRef<HTMLButtonElement>(null);
@@ -1481,15 +1524,27 @@ function GameMetaToolbar({ gameId, bookmarked, notes, flipped, onFlip, onShare, 
   // ref also prevents repeated Enter/Space from queuing duplicate toggles
   // before the pending React render has committed.
   const bookmarkInFlightRef = useRef(false);
-  const confirmedNotesRef = useRef(notes);
-  useEffect(() => {
-    setDraft((current) => reconcileReviewNotesDraft(current, confirmedNotesRef.current, notes));
-    confirmedNotesRef.current = notes;
-    setAcknowledgedDraft(notes);
-  }, [notes]);
+  const confirmedNotesRef = useRef<NoteSnapshot>({ notes, revision: notesRevision ?? -1 });
+  const noteConflictRef = useRef<NoteSnapshot | null>(restoredNotes.conflict);
+  // A restored conflict must survive another reload until the player chooses
+  // which version to keep. Preserve its *original* base revision in storage.
+  const unresolvedBaseRef = useRef<NoteSnapshot | null>(restoredNotes.conflict ? restoredNotes.base : null);
+  const recordConflict = (snapshot: NoteSnapshot) => {
+    if (snapshot.revision < confirmedNotesRef.current.revision ||
+        (noteConflictRef.current && snapshot.revision < noteConflictRef.current.revision)) return false;
+    noteConflictRef.current = snapshot;
+    if (!unresolvedBaseRef.current) unresolvedBaseRef.current = confirmedNotesRef.current;
+    setNoteConflict(snapshot);
+    setSaveError('review.notesConflict');
+    setShowNotes(true);
+    return true;
+  };
 
   const star = useMutation({
-    mutationFn: (next: boolean) => api.patch(`/api/games/${gameId}/bookmark`, { bookmarked: next }),
+    mutationFn: (next: boolean) => {
+      if (accountId == null || useAuth.getState().user?.id !== accountId || useAuth.getState().user?.created_at !== accountIncarnation) throw new Error('account_changed');
+      return api.patch(`/api/games/${gameId}/bookmark`, { bookmarked: next });
+    },
     onMutate: (next: boolean) => { setBookmarkRetryTarget(null); setStarred(next); },
     onError: (_error, attempted) => {
       setStarred(bookmarked);
@@ -1500,7 +1555,7 @@ function GameMetaToolbar({ gameId, bookmarked, notes, flipped, onFlip, onShare, 
     onSettled: () => {
       bookmarkInFlightRef.current = false;
       void queryClient.invalidateQueries({ queryKey: ['games'] });
-      void queryClient.invalidateQueries({ queryKey: ['game', gameId] });
+      void queryClient.invalidateQueries({ queryKey: ['game', gameId, accountId] });
     },
   });
   const submitBookmark = (next: boolean) => {
@@ -1514,17 +1569,34 @@ function GameMetaToolbar({ gameId, bookmarked, notes, flipped, onFlip, onShare, 
   const saveNotes = useMutation({
     // Rapid blur/save events may overlap. Serialize them so an older PATCH
     // cannot overwrite a newer note on the server.
-    scope: { id: `review-notes:${gameId}` },
-    mutationFn: (text: string) => api.patch(`/api/games/${gameId}/notes`, { notes: text }),
-    onMutate: () => setSaveError(''),
-    onSuccess: (_response, text) => {
-      setAcknowledgedDraft(text);
-      setSaveError('');
+    scope: { id: `review-notes:${JSON.stringify([accountId,accountIncarnation,gameId])}` },
+    mutationFn: async (text: string) => {
+      if (accountId == null || useAuth.getState().user?.id !== accountId || useAuth.getState().user?.created_at !== accountIncarnation) throw new Error('account_changed');
+      // Each queued request takes the last *acknowledged* revision at actual
+      // execution, never one silently adopted from a dirty background refetch.
+      if (noteConflictRef.current) throw new Error('notes_conflict_pending');
+      const revision = confirmedNotesRef.current.revision;
+      if (!Number.isSafeInteger(revision) || revision < 0) throw new Error('missing_notes_revision');
+      const response = await api.patch<{ ok: boolean; notes_revision: number }>(`/api/games/${gameId}/notes`, {
+        notes: text, expected_revision: revision, owner_id: accountId, account_created_at: accountIncarnation,
+      });
+      if (!response?.ok || !Number.isSafeInteger(response.notes_revision) || response.notes_revision < revision) throw new Error('invalid_notes_acknowledgement');
+      return { notes: text, revision: response.notes_revision };
+    },
+    onMutate: () => { if (!noteConflictRef.current) setSaveError(''); },
+    onSuccess: (snapshot) => {
+      confirmedNotesRef.current = snapshot;
+      setAcknowledgedDraft(snapshot.notes);
+      if (!noteConflictRef.current) setSaveError('');
       setSavedAt(Date.now()); setTimeout(() => setSavedAt(null), 1400);
       void queryClient.invalidateQueries({ queryKey: ['games'] });
-      void queryClient.invalidateQueries({ queryKey: ['game', gameId] });
+      void queryClient.invalidateQueries({ queryKey: ['game', gameId, accountId] });
     },
-    onError: () => setSaveError('review.notesSaveFailed'),
+    onError: (error) => {
+      const conflict = readNoteConflict(error);
+      if (conflict && recordConflict(conflict)) return;
+      if (!noteConflictRef.current) setSaveError('review.notesSaveFailed');
+    },
     onSettled: (_response, _error, text) => { queuedNoteTextsRef.current.delete(text); },
   });
 
@@ -1532,9 +1604,48 @@ function GameMetaToolbar({ gameId, bookmarked, notes, flipped, onFlip, onShare, 
     // Blur and an attempted navigation can happen in the same event turn.
     // Keep exactly one outstanding PATCH per draft; different drafts still
     // use the existing ordered mutation scope.
-    if (queuedNoteTextsRef.current.has(text)) return;
+    if (noteConflictRef.current || queuedNoteTextsRef.current.has(text)) return;
     queuedNoteTextsRef.current.add(text);
     saveNotes.mutate(text);
+  };
+  useEffect(() => {
+    // Retain a recoverable copy through failed PATCH requests and unplanned
+    // reloads. Never persist clean acknowledged notes for longer than needed.
+    if (draft !== acknowledgedDraft) {
+      writeReviewNoteDraft(noteOwner, gameId, {
+        base: unresolvedBaseRef.current ?? confirmedNotesRef.current, draft,
+      });
+    } else if (!saveNotes.isPending && !saveError) {
+      writeReviewNoteDraft(noteOwner, gameId, null);
+    }
+  }, [accountId, accountIncarnation, gameId, draft, acknowledgedDraft, saveNotes.isPending, saveError]);
+  useEffect(() => {
+    // A refetch during a queued save can contain our own just-written text.
+    // Reconcile only when all ordered saves have settled.
+    if (saveNotes.isPending || queuedNoteTextsRef.current.size) return;
+    if (typeof notesRevision !== 'number' || !Number.isSafeInteger(notesRevision) || notesRevision < 0) return;
+    const incoming = { notes, revision: notesRevision };
+    const action = reconcileNoteSnapshot(confirmedNotesRef.current, draft, incoming);
+    if (action === 'ignore') return;
+    if (noteConflictRef.current || action === 'conflict') { recordConflict(incoming); return; }
+    confirmedNotesRef.current = incoming;
+    setAcknowledgedDraft(incoming.notes);
+    setDraft(incoming.notes);
+    setSaveError('');
+  }, [notes, notesRevision, draft, saveNotes.isPending]);
+  const resolveNoteConflict = (keepLocal: boolean) => {
+    const snapshot = noteConflictRef.current;
+    if (!snapshot || saveNotes.isPending || queuedNoteTextsRef.current.size) return;
+    confirmedNotesRef.current = snapshot;
+    setAcknowledgedDraft(snapshot.notes);
+    noteConflictRef.current = null;
+    unresolvedBaseRef.current = null;
+    setNoteConflict(null);
+    setSaveError('');
+    if (keepLocal) {
+      if (draft !== snapshot.notes) submitNotes(draft);
+    } else setDraft(snapshot.notes);
+    notesEditorRef.current?.focus({ preventScroll: true });
   };
   const notesNotSafelyStored = draft !== acknowledgedDraft || saveNotes.isPending || !!saveError;
   const notesBlocker = useBlocker(({ currentLocation, nextLocation }) => {
@@ -1601,10 +1712,16 @@ function GameMetaToolbar({ gameId, bookmarked, notes, flipped, onFlip, onShare, 
               <button ref={notesStayRef} type="button" className="btn-secondary min-h-11" onClick={stayWithDraft}>
                 {t('settings.keepEditing')}
               </button>
-              {saveError && <button type="button" className="btn-primary min-h-11" onClick={() => submitNotes(draft)}>
+              {saveError && !noteConflict && <button type="button" className="btn-primary min-h-11" onClick={() => submitNotes(draft)}>
                 {t('review.notesRetrySave')}
               </button>}
-              {saveError && <button type="button" className="btn-secondary min-h-11" onClick={() => notesBlocker.proceed()}>
+              {saveError && <button type="button" className="btn-secondary min-h-11" onClick={() => {
+                // Discard means discard the reload-recovery copy too. Otherwise
+                // the user explicitly leaves a failed draft, then sees that
+                // discarded private note reappear on a later same-tab reload.
+                writeReviewNoteDraft(noteOwner, gameId, null);
+                notesBlocker.proceed();
+              }}>
                 {t('settings.discardChanges')}
               </button>}
             </div>
@@ -1669,7 +1786,15 @@ function GameMetaToolbar({ gameId, bookmarked, notes, flipped, onFlip, onShare, 
           <textarea
             ref={notesEditorRef}
             value={draft}
-            onChange={(e) => setDraft(e.target.value)}
+            onChange={(e) => {
+              const next = e.target.value;
+              setDraft(next);
+              // Save synchronously with the input event so reload immediately
+              // after typing also has a recoverable draft in this tab.
+              writeReviewNoteDraft(noteOwner, gameId, next === acknowledgedDraft ? null : {
+                base: unresolvedBaseRef.current ?? confirmedNotesRef.current, draft: next,
+              });
+            }}
             onBlur={() => { if (draft !== acknowledgedDraft) submitNotes(draft); }}
             maxLength={4000}
             placeholder={t('review.notesPlaceholder', { defaultValue: 'Your private notes on this game…' })}
@@ -1687,7 +1812,14 @@ function GameMetaToolbar({ gameId, bookmarked, notes, flipped, onFlip, onShare, 
       {saveError && <div data-review-notes-save-error data-review-notes-collapsed-error={!showNotes ? 'true' : undefined}
         role="alert" className="flex flex-wrap items-center justify-between gap-2 border-t border-red-500/30 px-3 py-2 text-xs text-red-700 dark:text-red-200">
         <span className="min-w-0 flex-1">{t(saveError)}</span>
-        <button type="button" className="btn-secondary min-h-11 px-3 py-2 text-xs" disabled={saveNotes.isPending}
+        {noteConflict ? <div className="w-full space-y-2">
+          <div className="font-semibold">{t('review.notesSavedVersion')}</div>
+          <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-words rounded border border-ink-200 p-2 font-sans dark:border-ink-600">{noteConflict.notes || t('review.notesEmptyVersion')}</pre>
+          <div className="flex flex-wrap gap-2">
+            <button type="button" className="btn-secondary min-h-11 px-3 py-2 text-xs" disabled={saveNotes.isPending} onClick={() => resolveNoteConflict(false)}>{t('review.notesUseSaved')}</button>
+            <button type="button" className="btn-primary min-h-11 px-3 py-2 text-xs" disabled={saveNotes.isPending} onClick={() => resolveNoteConflict(true)}>{t('review.notesKeepMine')}</button>
+          </div>
+        </div> : <button type="button" className="btn-secondary min-h-11 px-3 py-2 text-xs" disabled={saveNotes.isPending}
           onClick={(event) => {
             // The alert disappears after a successful retry. Restore keyboard
             // focus to the open draft editor or, when closed, its durable
@@ -1696,7 +1828,7 @@ function GameMetaToolbar({ gameId, bookmarked, notes, flipped, onFlip, onShare, 
               (showNotes ? notesEditorRef : notesToggleRef).current?.focus({ preventScroll: true });
             }
             submitNotes(draft);
-          }}>{t('review.notesRetrySave')}</button>
+          }}>{t('review.notesRetrySave')}</button>}
       </div>}
     </div>
   );
@@ -1805,8 +1937,17 @@ function ExportRow({ pgn, fen, fileBase }: { pgn: string; fen: string; fileBase:
     const blob = new Blob([pgn], { type: 'application/x-chess-pgn' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
-    a.href = url; a.download = `${fileBase}.pgn`; a.click();
-    URL.revokeObjectURL(url);
+    a.href = url; a.download = `${fileBase}.pgn`;
+    // Some browsers defer navigation until after the click handler finishes.
+    // Keep the object URL live long enough for them to consume the download,
+    // and attach the anchor for browsers requiring a DOM-connected target.
+    a.hidden = true;
+    document.body.append(a);
+    try { a.click(); }
+    finally {
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
   }
 
   return (

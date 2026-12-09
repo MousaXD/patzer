@@ -113,10 +113,24 @@ Setup, with Authentik step by step: [docs/OIDC.md](OIDC.md).
 
 ## How do I back up my games?
 
-Everything lives in one SQLite file: the volume you mounted at `/app/data`
-(default `chess.db`). Copy that file while the container is stopped, or use
-`sqlite3 chess.db .dump` for a portable SQL dump while it's running. Restore
-by putting the file back in the same volume.
+The SQLite database lives in the mounted `/app/data` volume (default
+`chess.db`). From a matching checkout with the production dependencies installed,
+or from the running container (working directory `/app`), use the included
+SQLite online backup command rather than copying a live WAL database:
+
+```sh
+node scripts/database-snapshot.mjs backup --source=/absolute/data/chess.db --destination=/absolute/backups/new.db
+node scripts/database-snapshot.mjs restore --source=/absolute/backups/new.db --destination=/absolute/recovery/restored.db
+```
+
+Both commands require a previously unused destination and validate integrity and
+foreign keys before publishing a standalone database. Protect backups as private
+account and game data. Restore stages a separate file, revokes sessions, MCP grants,
+reset tokens and invitations, and leaves the original untouched. Stop application
+writers before switching the configured database to the restored path; retain the
+original and any newer writes. Review deployment configuration and secret storage
+separately (they are not copied by this command). Test the recovery in isolation
+before switching production; the commands do not deploy or overwrite a database.
 
 ## I forgot my admin password.
 

@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import {coherentLibraryWindow, nextLibraryRequest} from '../lib/libraryPagination';
 
 const mocks = vi.hoisted(() => ({
   get: vi.fn(),
@@ -54,11 +55,13 @@ function makeGame(id: number) {
   };
 }
 
-function mount(initial = '/review') {
-  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+function mount(initial: string | {pathname:string;state:unknown} = '/review', existingClient?: QueryClient) {
+  const queryClient = existingClient ?? new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  // Keep the DOM harness deterministic under Router 7. The built-app browser
+  // probe separately exercises the production router with transitions enabled.
   const view = () => (
     <QueryClientProvider client={queryClient}>
-      <MemoryRouter initialEntries={[initial]}>
+      <MemoryRouter initialEntries={[initial]} useTransitions={false}>
         <Routes>
           <Route path="/review" element={<Review />} />
           <Route path="/review/:id" element={<div>Game detail</div>} />
@@ -68,6 +71,10 @@ function mount(initial = '/review') {
   );
   const result = render(view());
   return { ...result, queryClient, rerenderReview: () => result.rerender(view()) };
+}
+
+function defaultLibraryScope() {
+  return JSON.stringify([7,undefined,false,'',JSON.stringify(['','','','','newest','','','',''])]);
 }
 
 function openDateRange() {
@@ -542,14 +549,59 @@ describe('Review library with large histories', () => {
       fireEvent.click(screen.getByRole('button', { name: 'Load more games' }));
       await screen.findByText(new RegExp(`${count} of 1,000 games`));
     }
-    expect(document.querySelectorAll('a[href^="/review/"]')).toHaveLength(240);
+    await screen.findByText('Showing loaded games 201–240');
+    expect(document.querySelectorAll('a[href^="/review/"]')).toHaveLength(40);
     expect(document.querySelectorAll('a[href="/review/240"]')).toHaveLength(1);
+    expect(document.activeElement?.getAttribute('href')).toBe('/review/201');
+    fireEvent.click(screen.getAllByRole('button',{name:'Previous loaded games'})[0]!);
+    await screen.findByText('Showing loaded games 1–200');
+    expect([...document.querySelectorAll('a[href^="/review/"]')].map(a=>a.getAttribute('href'))).toEqual(Array.from({length:200},(_,i)=>`/review/${i+1}`));
+    expect(document.activeElement?.getAttribute('href')).toBe('/review/1');
+    fireEvent.click(screen.getAllByRole('button',{name:'Next loaded games'})[0]!);
+    await screen.findByText('Showing loaded games 201–240');
+    expect([...document.querySelectorAll('a[href^="/review/"]')].map(a=>a.getAttribute('href'))).toEqual(Array.from({length:40},(_,i)=>`/review/${i+201}`));
     expect(screen.queryByText(/Search by player, opening, or notes to find older games/)).toBeNull();
     const requests = mocks.get.mock.calls.filter(([url]) => String(url).startsWith('/api/games?'))
       .map(([url]) => new URLSearchParams(String(url).split('?')[1] ?? ''));
     expect(requests.map((params) => Number(params.get('offset') ?? 0))).toEqual([0, 40, 80, 120, 160, 200]);
     expect(requests.every((params) => Number(params.get('limit')) === 40)).toBe(true);
   });
+
+  it('preserves a pending bookmark and retry feedback across loaded game groups', async () => {
+    let failSave!: (error: Error)=>void;
+    mocks.get.mockImplementation(async (url:string)=>{
+      if(url==='/api/games/openings')return {total:240,classified:0,unclassified:240,openings:[]};
+      const p=new URLSearchParams(url.split('?')[1]??'');
+      const offset=Number(p.get('offset')??0);
+      return {games:Array.from({length:Math.min(40,240-offset)},(_,i)=>makeGame(offset+i+1)),total:240,offset,has_more:offset+40<240};
+    });
+    mocks.patch.mockImplementationOnce(()=>new Promise((_resolve,reject)=>{failSave=reject;}));
+    mount();
+    await screen.findByText('40 of 240 games');
+    for (const count of [80,120,160,200,240]) {
+      const more=screen.getByRole('button',{name:'Load more games'});more.focus();fireEvent.click(more);
+      await screen.findByText(`${count} of 240 games`);
+    }
+    await screen.findByText('Showing loaded games 201–240');
+    const card=()=>document.querySelector('a[href="/review/201"]')?.parentElement?.querySelector('button');
+    fireEvent.click(card()!);
+    await waitFor(()=>expect(mocks.patch).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getAllByRole('button',{name:'Previous loaded games'})[0]!);
+    await screen.findByText('Showing loaded games 1–200');
+    fireEvent.click(screen.getAllByRole('button',{name:'Next loaded games'})[0]!);
+    await screen.findByText('Showing loaded games 201–240');
+    expect(card()?.disabled).toBe(true);
+    await act(async()=>failSave(new Error('offline')));
+    await waitFor(()=>expect(card()?.disabled).toBe(false));
+    expect(screen.getByRole('alert').textContent).toContain('Bookmark could not be saved');
+    fireEvent.click(screen.getAllByRole('button',{name:'Previous loaded games'})[0]!);
+    await screen.findByText('Showing loaded games 1–200');
+    expect(screen.getByRole('link',{name:'Open game to retry'}).getAttribute('href')).toBe('/review/201');
+    fireEvent.click(screen.getAllByRole('button',{name:'Next loaded games'})[0]!);
+    await screen.findByText('Showing loaded games 201–240');
+    expect(screen.getByRole('alert').textContent).toContain('Bookmark could not be saved');
+    expect(card()?.getAttribute('aria-pressed')).toBe('false');
+  }, 15_000); // Six page loads and repeated 200-card DOM renders; not a latency assertion.
 
   it('uses a stable continuation cursor rather than offset after concurrent library inserts', async () => {
     const original = Array.from({length:90},(_,i)=>makeGame(90-i));
@@ -577,6 +629,225 @@ describe('Review library with large histories', () => {
     expect(requests.map(p=>p.get('cursor'))).toEqual([null,'stable-page-40','stable-page-80']);
     expect(requests.every(p=>!p.has('offset'))).toBe(true);
     expect(screen.queryByRole('button',{name:'Load more games'})).toBeNull();
+  });
+
+  it('requires a coherent cursor chain and rejects repeated IDs or changed continuation checkpoints', () => {
+    const first={games:Array.from({length:40},(_,i)=>makeGame(i+1)),total:120,
+      offset:0,has_more:true,next_cursor:'stable-40'};
+    const second={games:Array.from({length:40},(_,i)=>makeGame(i+41)),total:120,
+      offset:0,has_more:true,next_cursor:'stable-80'};
+    const firstRequest={offset:0,limit:40};
+    const secondRequest=nextLibraryRequest(first,firstRequest)!;
+    expect(coherentLibraryWindow([first,second],[firstRequest,secondRequest])).toBe(true);
+    // A concurrent insertion that rewrites a boundary cannot be treated as
+    // the old cursor's 41–80 window, even if all rows look individually valid.
+    expect(coherentLibraryWindow([first,second],[firstRequest,{...secondRequest,cursor:'new-boundary'}])).toBe(false);
+    expect(coherentLibraryWindow([first,{...second,games:[makeGame(40),...second.games.slice(1)]}],
+      [firstRequest,secondRequest])).toBe(false);
+    expect(coherentLibraryWindow([first,{...second,next_cursor:null}],
+      [firstRequest,secondRequest])).toBe(false);
+    // Legacy cumulative-limit responses remain supported.
+    expect(coherentLibraryWindow([{games:[makeGame(1)],total:1}],[firstRequest])).toBe(true);
+  });
+
+  it('fails closed and restarts from the first page after inactive window and checkpoint eviction', async () => {
+    const requests:string[]=[];
+    mocks.get.mockImplementation(async (url:string) => {
+      if(!url.startsWith('/api/games?'))return {total:800,classified:0,unclassified:800,openings:[]};
+      const p=new URLSearchParams(url.split('?')[1]);
+      requests.push(p.get('cursor')??'start');
+      const offset=p.get('cursor')?Number(p.get('cursor')!.slice(5)):0;
+      return {games:Array.from({length:40},(_,i)=>makeGame(offset+i+1)),total:800,
+        offset:0,has_more:true,next_cursor:`page-${offset+40}`};
+    });
+    const first=mount();
+    await screen.findByText('40 of 800 games');
+    const queryClient=first.queryClient;
+    first.unmount();
+    // Represents the 60-second inactive GC of both cached game rows and
+    // compact cursor checkpoints. Router location state outlives query GC.
+    queryClient.removeQueries({queryKey:['games','library',7]});
+    queryClient.removeQueries({queryKey:['library-window-checkpoints']});
+    mount({pathname:'/review',state:{libraryWindow:{start:400,scope:defaultLibraryScope()}}},queryClient);
+    expect(await screen.findByRole('alert')).toHaveProperty('textContent',
+      expect.stringContaining('Could not restore this group'));
+    expect(document.querySelectorAll('a[href^="/review/"]')).toHaveLength(0);
+    expect(screen.queryByRole('button',{name:'Next loaded games'})).toBeNull();
+    expect(screen.queryByRole('button',{name:'Retry'})).toBeNull();
+    const restart=screen.getByRole('button',{name:'Restart library paging'});
+    expect(document.activeElement).toBe(restart);
+    await act(async()=>fireEvent.click(restart));
+    await screen.findByText('40 of 800 games');
+    await waitFor(()=>expect(document.querySelector('a[href="/review/1"]')).toBeTruthy());
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(document.activeElement?.getAttribute('href')).toBe('/review/1');
+    expect(requests.every(cursor=>cursor==='start')).toBe(true);
+    expect(screen.getByRole('button',{name:'Load more games'})).toBeTruthy();
+  });
+
+  it('rejects a live cursor overlap and recovers on explicit restart without a false group', async () => {
+    let boundaryChanged=false;
+    const requests:string[]=[];
+    mocks.get.mockImplementation(async(url:string)=>{
+      if(!url.startsWith('/api/games?'))return {total:120,classified:0,unclassified:120,openings:[]};
+      const params=new URLSearchParams(url.split('?')[1]);
+      const cursor=params.get('cursor');requests.push(cursor??'start');
+      const offset=cursor==='stable-40'?40:0;
+      const games=Array.from({length:40},(_,i)=>makeGame(offset+i+1));
+      if(cursor==='stable-40'&&boundaryChanged)games[0]=makeGame(40);
+      return {games,total:120,offset:0,has_more:true,next_cursor:offset===0?'stable-40':'stable-80'};
+    });
+    mount();
+    await screen.findByText('40 of 120 games');
+    boundaryChanged=true;
+    fireEvent.click(screen.getByRole('button',{name:'Load more games'}));
+    const failure=await screen.findByRole('alert');
+    expect(failure.textContent).toContain('Could not restore this group');
+    expect(document.querySelectorAll('a[href^="/review/"]')).toHaveLength(0);
+    expect(screen.queryByRole('button',{name:'Load more games'})).toBeNull();
+    const restart=screen.getByRole('button',{name:'Restart library paging'});
+    await act(async()=>fireEvent.click(restart));
+    await screen.findByText('40 of 120 games');
+    await waitFor(()=>expect(document.querySelectorAll('a[href^="/review/"]')).toHaveLength(40));
+    expect(document.activeElement?.getAttribute('href')).toBe('/review/1');
+    expect(requests).toEqual(['start','stable-40','start']);
+  });
+
+  it('withdraws a mounted deep group when a concurrent cache mutation breaks its cursor chain', async () => {
+    const requests:string[]=[];
+    mocks.get.mockImplementation(async(url:string)=>{
+      if(!url.startsWith('/api/games?'))return {total:280,classified:0,unclassified:280,openings:[]};
+      const params=new URLSearchParams(url.split('?')[1]);
+      const cursor=params.get('cursor');requests.push(cursor??'start');
+      const offset=cursor?Number(cursor.slice(5)):0;
+      return {games:Array.from({length:40},(_,i)=>makeGame(offset+i+1)),total:280,
+        offset:0,has_more:true,next_cursor:`page-${offset+40}`};
+    });
+    const {queryClient}=mount();
+    await screen.findByText('40 of 280 games');
+    for(const count of [80,120,160,200,240]){
+      fireEvent.click(screen.getByRole('button',{name:'Load more games'}));
+      await screen.findByText(`${count} of 280 games`);
+    }
+    await screen.findByText('Showing loaded games 201–240');
+    expect(document.querySelector('a[href="/review/201"]')).toBeTruthy();
+    const library=queryClient.getQueryCache().findAll({queryKey:['games','library',7]})[0]!;
+    const original=library.state.data as {pages:{games:ReturnType<typeof makeGame>[];total:number}[];pageParams:unknown[]};
+    const mutated={...original,pages:original.pages.map((page,index)=>index===1
+      ? {...page,games:[{...page.games[0]!,id:original.pages[0]!.games.at(-1)!.id},...page.games.slice(1)]}
+      : page)};
+    // Simulate an overlapping invalidation/refetch committing a different
+    // page boundary while the deep group is mounted. Do not display the
+    // misleading 201–240 group or quietly clamp it to another window.
+    await act(async()=>queryClient.setQueryData(library.queryKey,mutated));
+    const warning=await screen.findByRole('alert');
+    expect(warning.textContent).toContain('Could not restore this group');
+    expect(document.querySelector('a[href="/review/201"]')).toBeNull();
+    expect(document.querySelectorAll('a[href^="/review/"]')).toHaveLength(0);
+    const restart=screen.getByRole('button',{name:'Restart library paging'});
+    await waitFor(()=>expect(document.activeElement).toBe(restart));
+    await act(async()=>fireEvent.click(restart));
+    await waitFor(()=>expect(document.querySelector('a[href="/review/1"]')).toBeTruthy());
+    expect(document.activeElement?.getAttribute('href')).toBe('/review/1');
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(requests.at(-1)).toBe('start');
+  });
+
+  it('bounds retained rows and restores evicted groups by their original continuation cursors', async () => {
+    const requests:string[]=[];
+    mocks.get.mockImplementation(async(url:string)=>{
+      if(!url.startsWith('/api/games?'))return {total:800,classified:0,unclassified:800,openings:[]};
+      const p=new URLSearchParams(url.split('?')[1]);
+      const cursor=p.get('cursor');requests.push(cursor??'start');
+      const offset=cursor?Number(cursor.slice(5)):0;
+      expect(p.has('offset')).toBe(false);
+      const games=Array.from({length:Math.min(40,800-offset)},(_,i)=>makeGame(offset+i+1));
+      return {games,total:800,offset:0,has_more:offset+games.length<800,next_cursor:offset+games.length<800?`page-${offset+games.length}`:null};
+    });
+    const {queryClient}=mount();
+    await screen.findByText('40 of 800 games');
+    const retained=()=>{
+      const q=queryClient.getQueryCache().findAll({queryKey:['games','library',7]})[0];
+      return (q?.state.data as {pages?:{games:unknown[]}[]}|undefined)?.pages?.reduce((n,p)=>n+p.games.length,0)??0;
+    };
+    const ids=()=>[...document.querySelectorAll('a[href^="/review/"]')].map(a=>a.getAttribute('href'));
+    for(let n=80;n<=800;n+=40){
+      const more=screen.getByRole('button',{name:'Load more games'});more.focus();fireEvent.click(more);
+      await screen.findByText(`${n} of 800 games`);
+      await waitFor(()=>expect(ids().at(-1)).toBe(`/review/${n}`));
+      expect(retained()).toBeLessThanOrEqual(600);
+    }
+    expect(retained()).toBe(600);
+    const group=async(start:number,back:boolean)=>{
+      fireEvent.click(screen.getAllByRole('button',{name:back?'Previous loaded games':'Next loaded games'})[0]!);
+      await screen.findByText(`Showing loaded games ${start+1}–${start+200}`);
+      await waitFor(()=>expect(ids()).toEqual(Array.from({length:200},(_,i)=>`/review/${start+i+1}`)));
+      expect(retained()).toBeLessThanOrEqual(600);
+    };
+    await group(400,true);await group(200,true);await group(0,true);
+    expect(requests.slice(20)).toEqual(['page-160','page-120','page-80','page-40','start']);
+    expect(document.activeElement?.getAttribute('href')).toBe('/review/1');
+    await group(200,false);await group(400,false);await group(600,false);
+    expect(requests.slice(-5)).toEqual(['page-600','page-640','page-680','page-720','page-760']);
+    expect(document.activeElement?.getAttribute('href')).toBe('/review/601');
+  },60_000);
+
+  it('keeps focus on a newly selected control while an evicted cursor group restores', async () => {
+    let holdRestore=false;
+    let releaseRestore:()=>void=()=>{};
+    let beganRestore:()=>void=()=>{};
+    const release=new Promise<void>(resolve=>{releaseRestore=resolve;});
+    const began=new Promise<void>(resolve=>{beganRestore=resolve;});
+    mocks.get.mockImplementation(async(url:string)=>{
+      if(!url.startsWith('/api/games?'))return {total:800,classified:0,unclassified:800,openings:[]};
+      const params=new URLSearchParams(url.split('?')[1]);
+      const cursor=params.get('cursor');
+      if(cursor==='page-160'&&holdRestore){beganRestore();await release;}
+      const offset=cursor?Number(cursor.slice(5)):0;
+      return {games:Array.from({length:40},(_,i)=>makeGame(offset+i+1)),total:800,
+        offset:0,has_more:offset+40<800,next_cursor:offset+40<800?`page-${offset+40}`:null};
+    });
+    mount();
+    await screen.findByText('40 of 800 games');
+    for(let n=80;n<=800;n+=40){
+      const more=screen.getByRole('button',{name:'Load more games'});
+      more.focus();fireEvent.click(more);
+      await screen.findByText(`${n} of 800 games`);
+      await waitFor(()=>expect(document.querySelector(`a[href="/review/${n}"]`),`last card for ${n}`).toBeTruthy());
+    }
+    for(const start of [400,200]){
+      fireEvent.click(screen.getAllByRole('button',{name:'Previous loaded games'})[0]!);
+      await screen.findByText(`Showing loaded games ${start+1}–${start+200}`);
+    }
+    holdRestore=true;
+    const previous=screen.getAllByRole('button',{name:'Previous loaded games'})[0]!;
+    previous.focus();
+    fireEvent.click(previous);
+    await began;
+    const search=screen.getByRole('searchbox');
+    search.focus();
+    expect(document.activeElement).toBe(search);
+    await act(async()=>releaseRestore());
+    await screen.findByText('Showing loaded games 1–200');
+    await waitFor(()=>expect(document.querySelector('a[href="/review/1"]')).toBeTruthy());
+    expect(document.activeElement).toBe(search);
+    expect(document.querySelectorAll('a[href^="/review/"]')).toHaveLength(200);
+    expect(screen.queryByRole('alert')).toBeNull();
+  },60_000);
+
+  it('restores keyboard focus when a live cursor returns an empty final page', async () => {
+    mocks.get.mockImplementation(async (url: string) => {
+      const params = new URLSearchParams(url.split('?')[1] ?? '');
+      if (params.has('cursor')) return {games: [], total: 40, has_more: false, next_cursor: null};
+      return {games: Array.from({length: 40}, (_, i) => makeGame(i + 1)), total: 41, has_more: true, next_cursor: 'last-page'};
+    });
+    mount();
+    const more = await screen.findByRole('button', {name: 'Load more games'});
+    more.focus();
+    await act(async () => { fireEvent.click(more, {detail: 0}); });
+    await waitFor(() => expect(screen.queryByRole('button', {name: 'Load more games'})).toBeNull());
+    expect(document.activeElement?.getAttribute('href')).toBe('/review/1');
+    expect(document.querySelectorAll('a[href^="/review/"]')).toHaveLength(40);
   });
 
   it('preserves loaded games when a later page fails and retries only that page', async () => {
@@ -608,6 +879,31 @@ describe('Review library with large histories', () => {
     await waitFor(() => {
       expect(mocks.get.mock.calls.some(([url]) => String(url).includes('q=Alekhine'))).toBe(true);
     }, { timeout: 3000 });
+  });
+
+  it('cancels obsolete filter requests and expires inactive library pages', async () => {
+    let oldSignal: AbortSignal | undefined;
+    let settleOld!: (value: unknown) => void;
+    mocks.get.mockImplementation((url: string, options?: RequestInit) => {
+      if (!url.startsWith('/api/games?')) return Promise.resolve({total:0,classified:0,unclassified:0,openings:[]});
+      const params = new URLSearchParams(url.split('?')[1]);
+      if (!params.has('source')) {
+        oldSignal = options?.signal ?? undefined;
+        return new Promise(resolve => { settleOld = resolve; });
+      }
+      return Promise.resolve({games:[makeGame(2)],total:1,has_more:false});
+    });
+    const {queryClient} = mount();
+    await waitFor(() => expect(oldSignal).toBeDefined());
+    const oldQuery = queryClient.getQueryCache().findAll({queryKey:['games','library',7]})[0]!;
+    expect(oldQuery.gcTime).toBe(60_000);
+    fireEvent.change(screen.getByRole('combobox',{name:'Game source'}),{target:{value:'lichess'}});
+    await waitFor(() => expect(document.querySelector('a[href="/review/2"]')).toBeTruthy());
+    expect(oldSignal?.aborted).toBe(true);
+    await act(async () => settleOld({games:[makeGame(1)],total:1,has_more:false}));
+    expect(document.querySelector('a[href="/review/1"]')).toBeNull();
+    expect(oldQuery.state.data).toBeUndefined();
+    expect(document.querySelector('a[href="/review/2"]')).toBeTruthy();
   });
 
   it('shows real opening coverage and opens an exact, shareable list without stale filters', async () => {

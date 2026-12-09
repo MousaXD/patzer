@@ -57,6 +57,15 @@ describe('hosted engine chess legality', () => {
     }
   });
 
+  it('does not coerce booleans, empty strings, arrays or objects into scores or depths', () => {
+    for(const value of [true,false,'','  ',[],[0],{},'0x0']){
+      expect(()=>parseChessApiResponse({move:'e2e4',centipawns:value},start)).toThrow('no score');
+      expect(()=>parseChessApiResponse({move:'e2e4',mate:value},start)).toThrow('no score');
+      expect(()=>parseChessApiResponse({move:'e2e4',centipawns:0,depth:value},start)).toThrow('invalid depth');
+    }
+    expect(parseChessApiResponse({move:'e2e4',centipawns:'0',depth:'12'},start)).toMatchObject({cp:0,depth:12});
+  });
+
   it('rejects malformed declared depths instead of reporting impossible search budgets', () => {
     for (const depth of [-1, 2.5, 'NaN', 'Infinity', 1e308]) {
       expect(() => parseChessApiResponse({ move: 'e2e4', centipawns: 30, depth }, start), String(depth))
@@ -88,6 +97,19 @@ describe('hosted engine chess legality', () => {
     expect(hostedCalls).toBe(0);
     expect(result).toMatchObject({ cp: 0, mate: null, bestMoveUci: null, depth: 0 });
     await engine.quit();
+  });
+
+  it('does not send automatic 75-move draws over the wire; preserves checkmate and earlier claims',async()=>{
+    let calls=0;
+    const engine=new ChessApiEngine(async()=>{calls++;return {ok:true,status:200,json:async()=>({move:'a1a2',centipawns:30,depth:8})};});
+    try{
+      const fen='4k2r/8/8/8/8/8/8/R3K3 w - - 150 80';
+      expect(await engine.evaluateMulti(fen,8,1)).toMatchObject({cp:0,mate:null,depth:0,bestMoveUci:null});
+      expect(await engine.evaluateMulti('rnb1kbnr/pppp1ppp/8/4p3/6Pq/5P2/PPPPP2P/RNBQKBNR w KQkq - 150 80',8,1)).toMatchObject({cp:null,mate:0,depth:0});
+      expect(calls).toBe(0);
+      expect(await engine.evaluateMulti(fen.replace('150','149'),8,1)).toMatchObject({cp:30,depth:8,bestMoveUci:'a1a2'});
+      expect(calls).toBe(1);
+    }finally{await engine.quit();}
   });
 
   it('recognizes an available en-passant capture for either side, not merely a target field', () => {

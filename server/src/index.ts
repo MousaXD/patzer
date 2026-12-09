@@ -1,15 +1,22 @@
+import {sharedBudgetIdleForDrain} from './chess/sharedEngineBudget.js';
 import { Hono } from 'hono';
 import { serve } from '@hono/node-server';
-import { logger } from 'hono/logger';
+import { requestAudit, requestError } from './requestAudit.js';
 import { cors } from 'hono/cors';
 import { config } from './config.js';
-import './db.js';
+import { db,schemaRevision } from './db.js';
+import { operationalReadiness } from './operationalReadiness.js';
+import { configuredLocalEngineAvailable } from './chess/stockfish.js';
 
 import setupRoutes from './routes/setup.js';
 import authRoutes from './routes/auth.js';
 import settingsRoutes from './routes/settings.js';
 import adminRoutes from './routes/admin.js';
 import mcpRoutes from './routes/mcp.js';
+import mcpGrantRoutes from './routes/mcpGrants.js';
+import mcpReadRoutes from './routes/mcpReads.js';
+import { grantRouteBoundary } from './auth/middleware.js';
+import { legacyMcpBoundary } from './mcp/legacyPolicy.js';
 import localUpdatesRoutes from './routes/localUpdates.js';
 import gamesRoutes from './routes/games.js';
 import analyzeRoutes from './routes/analyze.js';
@@ -28,14 +35,27 @@ import tacticsRoutes from './routes/tactics.js';
 import openingsRoutes from './routes/openings.js';
 import planRoutes from './routes/plan.js';
 import achievementsRoutes from './routes/achievements.js';
+import { startHistoryImportWorker } from './chess/historyImportJobs.js';
+import { startFinishedAnalysisWorker } from './finishedAnalysisWorker.js';
 import { startChessComSync } from './autoImport.js';
 import learnRoutes from './routes/learn.js';
 import { attachPlayWebSocket } from './ws/play.js';
 import { attachLobbyWebSocket } from './ws/lobby.js';
 import { prepareSsoOnlyFirstRun, warnIfNoPublicBaseUrl } from './auth/oidc.js';
+import {applicationDrain,observeApplicationDrain} from './applicationDrain.js';
+import {ownerAnalysisAdmission} from './chess/analysisAgentWork.js';
+import {engineProcessBudgetSnapshot} from './chess/engineProcessBudget.js';
 
 const app = new Hono();
-app.use('*', logger());
+app.onError(requestError);
+app.use('*', requestAudit());
+app.use('*',async(c,next)=>{
+  const release=applicationDrain.enter();
+  if(!release)return c.json({error:'application_draining'},503,{'Cache-Control':'no-store','Connection':'close'});
+  try{await next();}finally{release();}
+});
+app.use('*', grantRouteBoundary);
+app.use('*', legacyMcpBoundary);
 
 // Defense-in-depth headers. The 3.0.0 release fixed the link-scheme XSS in the
 // coach renderer; if a future regression brings dangerouslySetInnerHTML back
@@ -88,7 +108,13 @@ app.use('/api/*', async (c, next) => {
   return c.json({ error: 'csrf_required' }, 403);
 });
 
-app.get('/api/health', (c) => c.json({ ok: true, time: new Date().toISOString() }));
+app.get('/api/health', (c) => c.json({ ok: true, schema_revision: schemaRevision, time: new Date().toISOString() }));
+
+app.get('/api/ready',c=>{
+  c.header('Cache-Control','no-store');
+  const result=operationalReadiness(db,schemaRevision,configuredLocalEngineAvailable);
+  return c.json(result,result.ok?200:503);
+});
 
 app.route('/api/meta', metaRoutes);
 app.route('/api/setup', setupRoutes);
@@ -96,6 +122,8 @@ app.route('/api/auth', authRoutes);
 app.route('/api/settings', settingsRoutes);
 app.route('/api/admin', adminRoutes);
 app.route('/api/admin/mcp', mcpRoutes);
+app.route('/api/mcp-grants', mcpGrantRoutes);
+app.route('/api/mcp-read', mcpReadRoutes);
 app.route('/api/admin/local-updates', localUpdatesRoutes);
 app.route('/api/games', gamesRoutes);
 // Game Review (AI prose) lives under /api/games/:id/review — mount the review
@@ -121,6 +149,7 @@ app.route('/api/learn', learnRoutes);
 import { existsSync, statSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { resolve, extname, join, sep } from 'node:path';
+import { loadImmutableBuildAssets,staticCacheControl } from './staticAssetPolicy.js';
 const WEB_DIST = resolve(config.projectRoot, 'web', 'dist');
 const MIME: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -138,6 +167,7 @@ const MIME: Record<string, string> = {
 };
 
 if (existsSync(WEB_DIST)) {
+  const immutableAssets=loadImmutableBuildAssets(WEB_DIST);
   const webDistPrefix = WEB_DIST.endsWith(sep) ? WEB_DIST : `${WEB_DIST}${sep}`;
   app.get('*', async (c) => {
     const url = new URL(c.req.url);
@@ -151,7 +181,7 @@ if (existsSync(WEB_DIST)) {
     const ext = extname(path);
     const mime = MIME[ext] ?? 'application/octet-stream';
     const body = await readFile(abs);
-    return c.body(body, 200, { 'Content-Type': mime });
+    return c.body(body, 200, { 'Content-Type': mime,'Cache-Control':staticCacheControl(path,immutableAssets) });
   });
 }
 
@@ -165,9 +195,32 @@ const server = serve({ fetch: app.fetch, port: config.port, hostname: config.hos
   console.log(`[chess] listening on http://${info.address}:${info.port}`);
 });
 
-attachPlayWebSocket(server as unknown as Server);
-attachLobbyWebSocket(server as unknown as Server);
+const closePlay=attachPlayWebSocket(server as unknown as Server);
+const closeLobby=attachLobbyWebSocket(server as unknown as Server);
 
 // Background Chess.com auto-import (and the analysis/review of the imported
 // games). Idempotent — safe to run alongside the manual Import button.
 startChessComSync();
+startFinishedAnalysisWorker();
+startHistoryImportWorker();
+
+// Only this application instance is drained. Do not release another
+// process's claims, alter host containment, or report exit based on a signal.
+async function shutdown(){
+  if(applicationDrain.draining)return;
+  applicationDrain.begin();
+  const httpClosed=new Promise<void>((resolve,reject)=>
+    (server as unknown as Server).close(error=>error?reject(error):resolve()));
+  const result=await observeApplicationDrain(applicationDrain,
+    [httpClosed,closePlay(),closeLobby()],
+    ()=>ownerAnalysisAdmission.inUse===0&&engineProcessBudgetSnapshot().active.processes===0&&sharedBudgetIdleForDrain());
+  console.log('[shutdown] application_drain_'+result);
+  if(result!=='drained')process.exitCode=1;
+  // Natural process exit only. If a dependency or peer does not settle
+  // before the deadline, its operator must not infer a successful drain.
+}
+const onShutdown=()=>{void shutdown().catch(()=>{
+  console.error('[shutdown] application_drain_failed');process.exitCode=1;
+});};
+process.on('SIGTERM',onShutdown);
+process.on('SIGINT',onShutdown);

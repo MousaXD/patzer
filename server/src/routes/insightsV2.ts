@@ -15,298 +15,266 @@
 // All templated (no LLM); fast page render.
 
 import { Hono } from 'hono';
+import { learningRetention } from '../chess/learningRetention.js';
 import { db } from '../db.js';
 import { requireAuth } from '../auth/middleware.js';
-import { readAnalysisMoves, readPhaseSplit } from './analysisData.js';
-import { SCORING_VERSION } from '../chess/classifier.js';
-import { isPuzzleMove, puzzleLine } from '../chess/gamePuzzles.js';
+import { USER_ANALYSIS_COLUMNS, CURRENT_USER_EVIDENCE_SQL } from '../chess/currentUserAnalysis.js';
+import { personalAnalysisSummary, PHASES, emptyQuality, emptyTaxonomy, type PatternKey,type PatternExample } from '../chess/personalAnalysisSummary.js';
+import { phaseMeasurements } from '../chess/phaseMeasurements.js';
+import { cohortPopulation,cohortCoverage,cohortInsights,cohortRates,parseCohort } from '../chess/insightsCohort.js';
+import { OpeningPopulationAccumulator,OPENING_METADATA_COLUMNS,OPENING_SOURCE_SQL,type OpeningAnalysisRow } from '../chess/openingExposure.js';
 import type { Classification, GamePhase, Color } from '../types.js';
-import { phaseFor, hasBackRankSignature } from '../chess/phases.js';
 
 const router = new Hono();
 router.use('*', requireAuth);
 
-interface AnalysisRow {
-  game_id: number;
-  user_color: Color | null;
+interface AnalysisRow extends OpeningAnalysisRow {
   end_time: string | null;
-  result: string | null;
   time_class: string | null;
   eco: string | null;
   opening_name: string | null;
-  moves_json: string;
-  phase_split_json: string | null;
-  accuracy_user: number | null;
   white: string;
   black: string;
 }
 
-const CLASSIFICATIONS: Classification[] = [
-  'brilliant', 'great', 'best', 'excellent', 'good', 'book', 'forced', 'inaccuracy', 'mistake', 'miss', 'blunder',
-];
 /** How many of your brilliant moves the page lists. */
 const BRILLIANT_LIST = 10;
 
-// SQL-side provenance gate for aggregate read paths: a source edit or legacy
-// unversioned analysis must never count toward the user's accuracy, mistakes
-// or learning trends. Detailed per-game reads independently replay the PGN.
-const usableAnalysisSql = `a.scoring_version >= ? AND a.source_hash IS NOT NULL
-  AND a.source_revision = g.source_revision AND a.analysis_generation > 0`;
+export function lifetimeInsights(userId:number) {
+  return db.transaction(() => {
 
-router.get('/', (c) => {
-  const me = c.get('user');
+    const population=cohortPopulation(userId);
 
-  const gamesTotal = db.prepare(`
-    SELECT COUNT(*) AS total,
-           COALESCE(SUM(CASE WHEN start_fen IS NULL THEN 1 ELSE 0 END), 0) AS eligible
-    FROM games WHERE user_id = ?
-  `).get(me.id) as { total: number; eligible: number };
+    // Activity heatmap — last 365 days. Aggregated server-side so the wire
+    // payload is at most ~365 rows even on heavy users.
+    interface DayRow { day: string; games: number; wins: number }
+    const heatmap = db.prepare(`
+      SELECT substr(end_time, 1, 10) AS day,
+             COUNT(*) AS games,
+             SUM(CASE WHEN result='win' THEN 1 ELSE 0 END) AS wins
+      FROM games
+      WHERE user_id = ? AND end_time IS NOT NULL AND start_fen IS NULL
+        AND substr(end_time, 1, 10) BETWEEN date('now','-364 days') AND date('now')
+      GROUP BY day
+      ORDER BY day ASC
+    `).all(userId) as DayRow[];
 
-  // Activity heatmap — last 365 days. Aggregated server-side so the wire
-  // payload is at most ~365 rows even on heavy users.
-  interface DayRow { day: string; games: number; wins: number }
-  const heatmap = db.prepare(`
-    SELECT substr(end_time, 1, 10) AS day,
-           COUNT(*) AS games,
-           SUM(CASE WHEN result='win' THEN 1 ELSE 0 END) AS wins
-    FROM games
-    WHERE user_id = ? AND end_time IS NOT NULL AND start_fen IS NULL
-      AND substr(end_time, 1, 10) BETWEEN date('now','-364 days') AND date('now')
-    GROUP BY day
-    ORDER BY day ASC
-  `).all(me.id) as DayRow[];
+    // Bound the wire and Node heap, without dropping the real first/last
+    // rating, global extrema or lifetime count. Each consecutive index
+    // bucket retains its actual low/high rows. SQLite scans full owner history
+    // within this snapshot; this is not a constant-time lifetime query.
+    const trajectory: Record<string, { t: string; r: number }[]> = { bullet: [], blitz: [], rapid: [], daily: [] };
+    const rating_trajectory_counts: Record<string,number> = { bullet:0,blitz:0,rapid:0,daily:0 };
+    const rowsForRating = db.prepare(`
+      WITH ordered AS (
+        SELECT id,time_class,created_at,rating_after,
+          ROW_NUMBER() OVER (PARTITION BY time_class ORDER BY julianday(created_at),id) AS rn,
+          COUNT(*) OVER (PARTITION BY time_class) AS n
+        FROM rating_history WHERE user_id=? AND time_class IN ('bullet','blitz','rapid','daily')
+          AND julianday(created_at) IS NOT NULL
+      ), buckets AS (
+        SELECT *, CASE WHEN n<=320 THEN rn
+          WHEN rn=1 THEN 0 WHEN rn=n THEN 160
+          ELSE 1+((rn-2)*159)/(n-2) END AS bucket
+        FROM ordered
+      ), ranked AS (
+        SELECT *,
+          ROW_NUMBER() OVER (PARTITION BY time_class,bucket ORDER BY rating_after ASC,rn ASC) AS lo,
+          ROW_NUMBER() OVER (PARTITION BY time_class,bucket ORDER BY rating_after DESC,rn ASC) AS hi
+        FROM buckets
+      )
+      SELECT time_class,strftime('%Y-%m-%dT%H:%M:%fZ',created_at) AS created_at,rating_after,n FROM ranked
+      WHERE lo=1 OR hi=1 ORDER BY time_class,rn
+    `).iterate(userId) as IterableIterator<{time_class:string;created_at:string;rating_after:number;n:number}>;
+    for (const r of rowsForRating) {
+      trajectory[r.time_class]!.push({t:r.created_at,r:Math.round(r.rating_after)});
+      rating_trajectory_counts[r.time_class]=r.n;
+    }
 
-  // Rating trajectory — per time_class series of (date, rating_after).
-  interface TrajRow { time_class: string; created_at: string; rating_after: number }
-  const trajRows = db.prepare(`
-    SELECT time_class, created_at, rating_after
-    FROM rating_history
-    WHERE user_id = ?
-    ORDER BY created_at ASC
-  `).all(me.id) as TrajRow[];
-  const trajectory: Record<string, { t: string; r: number }[]> = { bullet: [], blitz: [], rapid: [], daily: [] };
-  for (const r of trajRows) {
-    const arr = trajectory[r.time_class];
-    if (arr) arr.push({ t: r.created_at, r: Math.round(r.rating_after) });
-  }
+    // Per-time-class W/D/L + average accuracy from analyses (player's side).
+    interface TcRow {
+      time_class: string | null;
+      wins: number; draws: number; losses: number; total: number;
+    }
+    const tcRows = db.prepare(`
+      SELECT COALESCE(NULLIF(g.time_class, ''), 'other') AS time_class,
+             SUM(CASE WHEN g.result='win' THEN 1 ELSE 0 END) AS wins,
+             SUM(CASE WHEN g.result='draw' THEN 1 ELSE 0 END) AS draws,
+             SUM(CASE WHEN g.result='loss' THEN 1 ELSE 0 END) AS losses,
+             COUNT(*) AS total
+      FROM games g
+      WHERE g.user_id = ? AND g.start_fen IS NULL
+      GROUP BY COALESCE(NULLIF(g.time_class, ''), 'other')
+    `).all(userId) as TcRow[];
+    const time_class_stats: Record<string, { games: number; results_known:number; other_results:number; analyzed_games: number; accuracy_games: number; wins: number; draws: number; losses: number; avg_accuracy: number | null }> = Object.create(null);
+    const timeAccuracySums = new Map<string,number>();
+    for (const r of tcRows) {
+      const k = r.time_class ?? 'other';
+      time_class_stats[k] = {
+        games: r.total,
+        results_known:r.wins+r.draws+r.losses,
+        other_results:r.total-r.wins-r.draws-r.losses,
+        analyzed_games: 0,
+        accuracy_games: 0,
+        wins: r.wins,
+        draws: r.draws,
+        losses: r.losses,
+        avg_accuracy: null,
+      };
+    }
 
-  // Per-time-class W/D/L + average accuracy from analyses (player's side).
-  interface TcRow {
-    time_class: string | null;
-    wins: number; draws: number; losses: number; total: number; analyzed_games: number; accuracy_games: number;
-    avg_acc: number | null;
-  }
-  const tcRows = db.prepare(`
-    SELECT COALESCE(NULLIF(g.time_class, ''), 'other') AS time_class,
-           SUM(CASE WHEN g.result='win' THEN 1 ELSE 0 END) AS wins,
-           SUM(CASE WHEN g.result='draw' THEN 1 ELSE 0 END) AS draws,
-           SUM(CASE WHEN g.result='loss' THEN 1 ELSE 0 END) AS losses,
-           COUNT(*) AS total,
-           SUM(CASE WHEN (${usableAnalysisSql}) THEN 1 ELSE 0 END) AS analyzed_games,
-           COUNT(CASE WHEN g.user_color='white' AND (${usableAnalysisSql}) AND a.accuracy_white IS NOT NULL THEN 1
-                      WHEN g.user_color='black' AND (${usableAnalysisSql}) AND a.accuracy_black IS NOT NULL THEN 1
-                      ELSE NULL END) AS accuracy_games,
-           AVG(CASE WHEN g.user_color='white' AND (${usableAnalysisSql}) THEN a.accuracy_white
-                    WHEN g.user_color='black' AND (${usableAnalysisSql}) THEN a.accuracy_black
-                    ELSE NULL END) AS avg_acc
-    FROM games g LEFT JOIN analyses a ON a.game_id = g.id
-    WHERE g.user_id = ? AND g.result IS NOT NULL AND g.start_fen IS NULL
-    GROUP BY COALESCE(NULLIF(g.time_class, ''), 'other')
-  `).all(SCORING_VERSION, SCORING_VERSION, SCORING_VERSION, SCORING_VERSION, SCORING_VERSION, me.id) as TcRow[];
-  const time_class_stats: Record<string, { games: number; analyzed_games: number; accuracy_games: number; wins: number; draws: number; losses: number; avg_accuracy: number | null }> = {};
-  for (const r of tcRows) {
-    const k = r.time_class ?? 'other';
-    time_class_stats[k] = {
-      games: r.total,
-      analyzed_games: r.analyzed_games,
-      // Denominator of AVG above; an analyzed game without a trustworthy
-      // user-side accuracy cannot be counted as a measured accuracy sample.
-      accuracy_games: r.accuracy_games,
-      wins: r.wins,
-      draws: r.draws,
-      losses: r.losses,
-      avg_accuracy: r.avg_acc != null ? Math.round(r.avg_acc * 10) / 10 : null,
+    // One streaming snapshot covers all bounded standard-start candidates
+    // and current-version analysis. Unadmitted rows can supply legal opening
+    // exposure only, never measured accuracy, personal patterns or puzzles.
+    const rows = db.prepare(`
+      SELECT ${USER_ANALYSIS_COLUMNS}, g.end_time, g.time_class,
+             ${OPENING_METADATA_COLUMNS}, g.white, g.black
+      FROM games g LEFT JOIN analyses a ON g.id = a.game_id AND (${CURRENT_USER_EVIDENCE_SQL})
+      WHERE g.user_id = ? AND ${OPENING_SOURCE_SQL}
+      ORDER BY g.end_time DESC, g.id DESC
+    `).iterate(userId) as IterableIterator<AnalysisRow>;
+    let analyzedCount = 0;
+    let measuredAccuracyCount=0,evaluatedActorMoves=0,accuracySum=0;
+    // An analyzed game does not imply a playable *personal* puzzle. A next-step
+    // link to personal practice needs an attributable mistake with an actual
+    // legal first solution, not merely a nonzero count of engine reports.
+    let personalPuzzlePositions = false;
+
+    // Taxonomy buckets — every bucket counts user-side moves only.
+    const tax = emptyTaxonomy();
+    let mateLineMoves=0,mateLineGames=0,otherMissMoves=0,otherMissGames=0;
+    type Example=PatternExample&{game_id:number;source_revision:number;analysis_generation:number;analysis_epoch:number};
+    const patterns=Object.fromEntries(Object.keys(tax).map(key=>{
+      const phaseSpecific=key==='opening_pitfalls'||key==='endgame_drift';
+      return [key,{affected_games:0,eligible_games:0,tagged_moves:0,eligible_user_moves:0,opportunity_moves:phaseSpecific?0:null,opportunity_games:phaseSpecific?0:null,examples:[] as Example[],practice_example:null as Example|null}];
+    })) as Record<PatternKey,{affected_games:number;eligible_games:number;tagged_moves:number;eligible_user_moves:number;opportunity_moves:number|null;opportunity_games:number|null;examples:Example[];practice_example:Example|null}>;
+
+    // Opening exposure uses the same exact standard-start replay as the
+    // tree/trainer. Stored ECO groups are metadata, not verified variations.
+    // Only measured accuracy requires an admitted current analysis.
+    const openingExposure=new OpeningPopulationAccumulator(db);
+
+
+    // Phase accuracy avg over the user's side
+    const phaseAcc: Record<GamePhase, { sum: number; n: number }> = {
+      opening: { sum: 0, n: 0 }, middlegame: { sum: 0, n: 0 }, endgame: { sum: 0, n: 0 },
     };
-  }
 
-  // Every current-version analysis contributes to overall mistake taxonomy,
-  // phase accuracy and move quality. Stream rows to bound Node memory: the
-  // previous LIMIT 200/500 silently excluded older analyzed games.
-  const rows = db.prepare(`
-    SELECT a.game_id, g.user_color, g.end_time, g.result, g.time_class,
-           g.eco, g.opening_name, a.moves_json, a.phase_split_json, g.white, g.black,
-           CASE WHEN g.user_color='white' THEN a.accuracy_white
-                WHEN g.user_color='black' THEN a.accuracy_black ELSE NULL END AS accuracy_user
-    FROM analyses a JOIN games g ON g.id = a.game_id
-    WHERE g.user_id = ? AND (${usableAnalysisSql}) AND g.start_fen IS NULL
-    ORDER BY g.end_time DESC, g.id DESC
-  `).iterate(me.id, SCORING_VERSION) as IterableIterator<AnalysisRow>;
-  let analyzedCount = 0;
-  // An analyzed game does not imply a playable *personal* puzzle. A next-step
-  // link to personal practice needs an attributable mistake with an actual
-  // legal first solution, not merely a nonzero count of engine reports.
-  let personalPuzzlePositions = false;
+    // Move quality — your moves only, per classification; the brilliant ones
+    // (newest game first) also as a list to jump back to.
+    const quality = emptyQuality();
+    const brilliant: { game_id: number; ply: number; san: string; move_number:number; side:Color; end_time: string | null; opponent: string }[] = [];
 
-  // Taxonomy buckets — every bucket counts user-side moves only.
-  const tax = {
-    hung_pieces: 0,
-    back_rank: 0,
-    missed_mate: 0,
-    opening_pitfalls: 0,
-    endgame_drift: 0,
-    one_move_blunders: 0,
-    promising_to_losing: 0,
-  };
+    // Accuracy trend — most recent N games (ascending for the chart)
+    const accTrend: { t: string; acc: number; result: string | null }[] = [];
 
-  // Opening repertoire counts ALL games with an ECO, including imported
-  // Chess.com games that have not been individually analyzed by Stockfish.
-  // Only the accuracy average requires a current-version analysis.
-  const openingRows = db.prepare(`
-    SELECT g.eco, COALESCE(MIN(NULLIF(g.opening_name, '')), g.eco) AS name,
-           g.user_color AS color, COUNT(*) AS played,
-           SUM(CASE WHEN g.result='win' THEN 1 ELSE 0 END) AS wins,
-           SUM(CASE WHEN g.result='draw' THEN 1 ELSE 0 END) AS draws,
-           SUM(CASE WHEN g.result='loss' THEN 1 ELSE 0 END) AS losses,
-           SUM(CASE WHEN (${usableAnalysisSql}) THEN 1 ELSE 0 END) AS analyzed_games,
-           AVG(CASE WHEN (${usableAnalysisSql}) AND g.user_color='white' THEN a.accuracy_white
-                    WHEN (${usableAnalysisSql}) AND g.user_color='black' THEN a.accuracy_black
-                    ELSE NULL END) AS avg_accuracy
-    FROM games g LEFT JOIN analyses a ON a.game_id = g.id
-    WHERE g.user_id = ? AND g.start_fen IS NULL
-      AND g.eco IS NOT NULL AND g.user_color IN ('white', 'black')
-    GROUP BY g.eco, g.user_color
-    ORDER BY played DESC, g.eco ASC
-    LIMIT 10
-  `).all(SCORING_VERSION, SCORING_VERSION, SCORING_VERSION, me.id) as {
-    eco: string; name: string; color: Color; played: number;
-    wins: number; draws: number; losses: number; analyzed_games: number; avg_accuracy: number | null;
-  }[];
-
-  // Phase accuracy avg over the user's side
-  const phaseAcc: Record<GamePhase, { sum: number; n: number }> = {
-    opening: { sum: 0, n: 0 }, middlegame: { sum: 0, n: 0 }, endgame: { sum: 0, n: 0 },
-  };
-
-  // Move quality — your moves only, per classification; the brilliant ones
-  // (newest game first) also as a list to jump back to.
-  const quality = Object.fromEntries(CLASSIFICATIONS.map((k) => [k, 0])) as Record<Classification, number>;
-  const brilliant: { game_id: number; ply: number; san: string; end_time: string | null; opponent: string }[] = [];
-
-  // Accuracy trend — most recent N games (ascending for the chart)
-  const accTrend: { t: string; acc: number; result: string | null }[] = [];
-
-  for (const r of rows) {
-    analyzedCount++;
-    // The row may predate reliable player-color attribution. Count the
-    // analysis for coverage, but never invent white-side personal metrics.
-    if (r.user_color !== 'white' && r.user_color !== 'black') continue;
-    const userColor: Color = r.user_color;
-    const moves = readAnalysisMoves(r.moves_json);
-    const split = readPhaseSplit(r.phase_split_json);
-
-    if (split?.opening) {
-      const acc = userColor === 'white' ? split.opening.accuracy_white : split.opening.accuracy_black;
-      phaseAcc.opening.sum += acc; phaseAcc.opening.n++;
-    }
-    if (split?.middlegame) {
-      const acc = userColor === 'white' ? split.middlegame.accuracy_white : split.middlegame.accuracy_black;
-      phaseAcc.middlegame.sum += acc; phaseAcc.middlegame.n++;
-    }
-    if (split?.endgame) {
-      const acc = userColor === 'white' ? split.endgame.accuracy_white : split.endgame.accuracy_black;
-      phaseAcc.endgame.sum += acc; phaseAcc.endgame.n++;
-    }
-
-    if (r.accuracy_user != null && r.end_time && accTrend.length < 50) {
-      accTrend.push({ t: r.end_time, acc: r.accuracy_user, result: r.result });
-    }
-
-    // Per-move taxonomy
-    let userBlundersThisGame = 0;
-    for (const m of moves) {
-      const side: Color = m.ply % 2 === 1 ? 'white' : 'black';
-      if (side !== userColor) continue;
-      if (!personalPuzzlePositions && isPuzzleMove(m, userColor) && typeof m.fen_before === 'string') {
-        try {
-          // Validate only until one position is playable. Chess.js may throw
-          // for an old corrupt FEN; that must never break the Insights page.
-          personalPuzzlePositions = puzzleLine(
-            m.fen_before, m.best_move_uci!, Array.isArray(m.best_pv) ? m.best_pv : [],
-          ).uci.length > 0;
-        } catch { /* malformed legacy position is not a playable puzzle */ }
+    for (const r of rows) {
+      const summary=r.analysis_generation===null?null:personalAnalysisSummary(r,db);
+      openingExposure.observe(r,summary);
+      if (!summary) continue;
+      analyzedCount++;
+      const {accuracy}=summary;
+      if(accuracy!==null){measuredAccuracyCount++;accuracySum+=accuracy;}
+      const timeKey=r.time_class || 'other';
+      const tc=time_class_stats[timeKey];
+      if (tc) {
+        tc.analyzed_games++;
+        if (accuracy!==null) {
+          tc.accuracy_games++;
+          timeAccuracySums.set(timeKey,(timeAccuracySums.get(timeKey)??0)+accuracy);
+        }
       }
-      if (m.classification in quality) quality[m.classification]++;
-      if (m.classification === 'brilliant' && brilliant.length < BRILLIANT_LIST) {
-        brilliant.push({ game_id: r.game_id, ply: m.ply, san: m.san, end_time: r.end_time, opponent: userColor === 'white' ? r.black : r.white });
+      if (r.user_color !== 'white' && r.user_color !== 'black') continue;
+      for (const phase of PHASES) {
+        const acc=summary.phaseAccuracy[phase];
+        if (acc!==undefined) {phaseAcc[phase].sum+=acc;phaseAcc[phase].n++;}
       }
-      const phase = phaseFor(m.ply, split);
-      if (m.classification === 'blunder' || m.classification === 'mistake') {
-        // Legacy response key `hung_pieces` is a >=200cp engine-evaluation
-        // loss, NOT a verified hanging piece or loss of physical material.
-        // Keep the API key stable; the UI labels the measured event precisely.
-        if (m.centipawn_loss >= 200) tax.hung_pieces++;
-        if (m.classification === 'blunder' && hasBackRankSignature(m.fen_after, userColor)) tax.back_rank++;
-        // Legacy `opening_pitfalls` covers all mistakes in the opening phase,
-        // not only opening traps or a fixed "before move 15" range. `phaseFor`
-        // respects stored phase boundaries and falls back when unavailable.
-        if (phase === 'opening') tax.opening_pitfalls++;
-        if (phase === 'endgame') tax.endgame_drift++;
-        if (m.classification === 'blunder') {
-          userBlundersThisGame++;
-          // "One-move blunder": cp_loss ≥ 300 and prior eval was at most slightly worse.
-          if (m.centipawn_loss >= 300 && (m.eval_before_cp != null) && Math.abs(m.eval_before_cp) < 200) {
-            tax.one_move_blunders++;
+      if (accuracy!==null && r.end_time && accTrend.length<50)
+        accTrend.push({t:r.end_time,acc:accuracy,result:r.result});
+      personalPuzzlePositions ||= summary.hasPuzzle;
+      for(const key of Object.keys(quality) as Classification[]) quality[key]+=summary.quality[key];
+      const measuredMoves=Object.values(summary.quality).reduce((a,b)=>a+b,0);
+      evaluatedActorMoves+=measuredMoves;
+      mateLineMoves+=summary.missedMateLine;
+      if(summary.missedMateLine>0)mateLineGames++;
+      const otherMisses=summary.taxonomy.missed_mate-summary.missedMateLine;
+      otherMissMoves+=otherMisses;if(otherMisses>0)otherMissGames++;
+      for(const key of Object.keys(tax) as PatternKey[]){
+        const n=summary.taxonomy[key],pattern=patterns[key];tax[key]+=n;
+        if(measuredMoves>0)pattern.eligible_games++;
+        pattern.eligible_user_moves+=measuredMoves;
+        if(pattern.opportunity_moves!==null&&pattern.opportunity_games!==null){
+          const phase=key==='opening_pitfalls'?'opening':'endgame';
+          const opportunities=Object.values(summary.phaseQuality[phase]).reduce((a,b)=>a+b,0);
+          pattern.opportunity_moves+=opportunities;
+          if(opportunities>0)pattern.opportunity_games++;
+        }
+        pattern.tagged_moves+=n;
+        if(n>0){
+          pattern.affected_games++;
+          const example=summary.patternExamples[key];
+          if(example){
+            const stamped={...example,game_id:r.game_id,source_revision:r.current_source_revision,analysis_generation:r.analysis_generation!,analysis_epoch:r.current_analysis_epoch};
+            if(pattern.examples.length<10)pattern.examples.push(stamped);
+            if(!pattern.practice_example&&example.practice_available)pattern.practice_example=stamped;
           }
         }
       }
-      if (m.classification === 'miss') {
-        // chess.com defines Miss as "you had a winning shot and didn't take it";
-        // surface separately as missed-mate-or-win.
-        tax.missed_mate++;
-      }
-      // Promising → losing flip: prior eval ≥ +150 (from user POV), now ≤ +50.
-      if (m.eval_before_cp != null && m.eval_after_cp != null) {
-        const sign = userColor === 'white' ? 1 : -1;
-        const before = m.eval_before_cp * sign;
-        const after = m.eval_after_cp * sign;
-        if (before >= 150 && after <= 50) tax.promising_to_losing++;
+      for(const move of summary.brilliant.slice(0,BRILLIANT_LIST-brilliant.length)) {
+        brilliant.push({game_id:r.game_id,...move,end_time:r.end_time,opponent:r.user_color==='white'?r.black:r.white});
       }
     }
-    void userBlundersThisGame;
-  }
 
-  const opening_repertoire = openingRows.map((e) => ({
-    eco: e.eco, name: e.name, color: e.color, played: e.played,
-    wins: e.wins, draws: e.draws, losses: e.losses,
-    analyzed_games: e.analyzed_games,
-    avg_accuracy: e.avg_accuracy != null ? Math.round(e.avg_accuracy * 10) / 10 : null,
-  }));
+    for (const [key,tc] of Object.entries(time_class_stats)) {
+      if (tc.accuracy_games) tc.avg_accuracy=Math.round((timeAccuracySums.get(key)!/tc.accuracy_games)*10)/10;
+    }
+    const {coverage:opening_population,top:opening_repertoire,eco_evidence:opening_eco_evidence}=openingExposure.finish(population.no_recorded_custom_start);
 
-  return c.json({
-    games_total: gamesTotal.total,
-    games_eligible: gamesTotal.eligible,
-    games_analyzed: analyzedCount,
-    personal_puzzle_positions: personalPuzzlePositions,
-    activity_heatmap: heatmap,
-    rating_trajectory: trajectory,
-    time_class_stats,
-    opening_repertoire,
-    mistake_taxonomy: tax,
-    phase_accuracy: {
-      opening: phaseAcc.opening.n ? Math.round((phaseAcc.opening.sum / phaseAcc.opening.n) * 10) / 10 : 0,
-      middlegame: phaseAcc.middlegame.n ? Math.round((phaseAcc.middlegame.sum / phaseAcc.middlegame.n) * 10) / 10 : 0,
-      endgame: phaseAcc.endgame.n ? Math.round((phaseAcc.endgame.sum / phaseAcc.endgame.n) * 10) / 10 : 0,
-    },
-    // An absent phase must not be presented as a genuine 0% accuracy.
-    // Each count is analyzed games with a measured player-side phase.
-    phase_samples: {
-      opening: phaseAcc.opening.n,
-      middlegame: phaseAcc.middlegame.n,
-      endgame: phaseAcc.endgame.n,
-    },
-    accuracy_trend: accTrend.slice(0, 50).reverse(),
-    move_quality: { counts: quality, brilliant },
-  });
+    return {
+      games_total: population.saved_total,
+      games_eligible: population.no_recorded_custom_start,
+      games_analyzed: analyzedCount,
+      coverage:cohortCoverage(population,analyzedCount,measuredAccuracyCount,evaluatedActorMoves),
+      ...cohortRates(population,measuredAccuracyCount,accuracySum),
+      personal_puzzle_positions: personalPuzzlePositions,
+      activity_heatmap: heatmap,
+      rating_trajectory: trajectory,
+      rating_trajectory_counts,
+      retention:learningRetention(userId),
+      time_class_stats,
+      opening_repertoire,
+      opening_population,
+      opening_eco_evidence,
+      mistake_taxonomy: tax,
+      pattern_evidence:{version:1,denominator:"admitted_no_recorded_custom_start_measured_actor_moves",semantics:{
+        hung_pieces:"high_centipawn_cost_not_material_proof",back_rank:"board_signature_not_proven_tactical_weakness",
+        missed_mate:"classifier_miss_not_proven_forced_mate",opening_pitfalls:"mistake_or_blunder_in_opening_phase",
+        endgame_drift:"mistake_or_blunder_in_endgame_phase",one_move_blunders:"high_cost_blunder_from_near_equal_score",
+        promising_to_losing:"player_perspective_score_drop_from_advantage_to_at_most_small_advantage"
+      },categories:patterns,missed_opportunities:{mate_line:{tagged_moves:mateLineMoves,affected_games:mateLineGames},other:{tagged_moves:otherMissMoves,affected_games:otherMissGames},semantics:"legal_saved_line_ends_in_mate_not_forced_mate_proof"}},
+      rating_origin:"local_rating_history",
+      phase_measurements:phaseMeasurements(phaseAcc),
+      phase_accuracy: {
+        opening: phaseAcc.opening.n ? Math.round((phaseAcc.opening.sum / phaseAcc.opening.n) * 10) / 10 : 0,
+        middlegame: phaseAcc.middlegame.n ? Math.round((phaseAcc.middlegame.sum / phaseAcc.middlegame.n) * 10) / 10 : 0,
+        endgame: phaseAcc.endgame.n ? Math.round((phaseAcc.endgame.sum / phaseAcc.endgame.n) * 10) / 10 : 0,
+      },
+      // An absent phase must not be presented as a genuine 0% accuracy.
+      // Each count is analyzed games with a measured player-side phase.
+      phase_samples: {
+        opening: phaseAcc.opening.n,
+        middlegame: phaseAcc.middlegame.n,
+        endgame: phaseAcc.endgame.n,
+      },
+      accuracy_trend: accTrend.slice(0, 50).reverse(),
+      move_quality: { counts: quality, brilliant },
+    };
+  })();
+}
+router.get('/',c=>c.json(lifetimeInsights(c.get('user').id)));
+router.get('/cohort',c=>{
+  const filter=parseCohort(new URL(c.req.url).searchParams);
+  return filter===null?c.json({error:'invalid_input'},400):c.json(cohortInsights(c.get('user').id,filter));
 });
 
 export default router;

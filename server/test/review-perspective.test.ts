@@ -137,6 +137,18 @@ describe('Game Review: whose move', () => {
     expect(player.moment.win_pct_after).toBeLessThan(player.moment.win_pct_before!);
   });
 
+  it('uses absolute FEN move numbers and leaves malformed actors unknown', async () => {
+    const board = new Chess('rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR b KQkq - 0 42');
+    const before=board.fen(); board.move('e5');
+    const m={...buildMoves()[1]!,ply:1,fen_before:before,fen_after:board.fen(),classification:'blunder' as const,eval_before_cp:0,eval_after_cp:500};
+    const summary=review.summaryFacts(analysisOf([m]),'*','black','en','beginner');
+    expect(summary.facts.turning_point).toMatchObject({move_number:42,by:'you'});
+    const moment={...momentOf(m),side:'black' as const};
+    expect((await review.keyMomentFacts(moment,[m],'black','en','beginner')).moment).toMatchObject({move_number:42,who_moved:'you'});
+    const invalid={...m,fen_before:'invalid'};
+    expect(review.summaryFacts(analysisOf([invalid]),'*','black','en','beginner').facts.turning_point).toBeNull();
+  });
+
   it('generates a usable review with no LLM configured and without model calls', async () => {
     const moves = buildMoves();
     const progress: string[] = [];
@@ -155,6 +167,16 @@ describe('Game Review: whose move', () => {
     expect(progress).toEqual(['opening', 'phase:opening', 'moment', 'summary']);
   });
 
+  it('does not present all-book or absent-side accuracy as measured',async()=>{
+    const moves=buildMoves().slice(0,2).map(m=>({...m,classification:'book' as const}));
+    const a={...analysisOf(moves),phase_split:{opening:{from_ply:1,to_ply:2,accuracy_white:100,accuracy_black:100,acpl_white:0,acpl_black:0},middlegame:null,endgame:null}};
+    const facts=review.summaryFacts(a,'*','white','en','beginner').facts;
+    expect(facts).toMatchObject({your_accuracy:null,opponent_accuracy:null,estimated_elo:null,weakest_phase:null});
+    const report=await review.buildGameReview({pgn:'*',analysis:a,userColor:'white',language:'en',audience:'beginner',llmEnabled:false});
+    expect(report.summary).toBe('No measured accuracy is available for this game.');
+    expect(report.phases.opening).toBeNull();
+    expect(review.summaryFacts(analysisOf([buildMoves()[5]!]),'*','white','en','beginner').facts).toMatchObject({your_accuracy:null,opponent_accuracy:40.2});
+  });
   it('stops immediately when a streamed review is canceled, before summary/cache data exists', async () => {
     const controller = new AbortController();
     const observed: string[] = [];

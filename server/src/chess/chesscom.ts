@@ -1,3 +1,4 @@
+import { boundedPublicBody, type ImportPermit } from './importPermit.js';
 // Chess.com public API client. The API is unauthenticated but requires a User-Agent.
 
 const UA = 'patzer/3.1 (+https://github.com/SikamikanikoBG/patzer)';
@@ -40,23 +41,27 @@ export interface ChessComGame {
 
 interface MonthlyArchive { games: ChessComGame[] }
 
-async function get(url: string): Promise<unknown> {
+async function get(url: string, permit?:ImportPermit): Promise<unknown> {
   // 15s ceiling: stops a slow chess.com response from pinning a request handler.
+  permit?.assert();
+  const signal=permit?AbortSignal.any([permit.signal,AbortSignal.timeout(15_000)]):AbortSignal.timeout(15_000);
   const res = await fetch(url, {
     headers: { 'User-Agent': UA, Accept: 'application/json' },
-    signal: AbortSignal.timeout(15_000),
+    signal,
+    ...(permit?{redirect:'error' as const}:{}),
   });
-  if (res.status === 404) throw new Error('not_found');
-  if (!res.ok) throw new Error(`chesscom_${res.status}`);
-  try { return await res.json(); }
-  catch { throw new Error('chesscom_invalid_response'); }
+  if (res.status === 404) {await res.body?.cancel();throw new Error('not_found');}
+  if (res.status === 429) {permit?.onRateLimit?.();await res.body?.cancel();throw Error('chesscom_429');}
+  if (!res.ok) {await res.body?.cancel();throw new Error(`chesscom_${res.status}`);}
+  try { return permit ? JSON.parse(await boundedPublicBody(res,permit,undefined,signal)) : await res.json(); }
+  catch (error) { permit?.assert();signal.throwIfAborted();throw new Error('chesscom_invalid_response'); }
 }
 
-export async function getPlayer(username: string): Promise<{ username: string; avatar?: string; country?: string } | null> {
+export async function getPlayer(username: string,permit?:ImportPermit): Promise<{ username: string; avatar?: string; country?: string } | null> {
   assertValidUsername(username);
   let data: Record<string, unknown>;
   try {
-    data = (await get(`https://api.chess.com/pub/player/${encodeURIComponent(username)}`)) as Record<string, unknown>;
+    data = (await get(`https://api.chess.com/pub/player/${encodeURIComponent(username)}`,permit)) as Record<string, unknown>;
   } catch (error) {
     // Only an explicit HTTP 404 proves the user doesn't exist. Rate limits,
     // timeouts and network errors must not be reported as a missing profile.
@@ -74,9 +79,9 @@ export async function getPlayer(username: string): Promise<{ username: string; a
   };
 }
 
-export async function listArchives(username: string): Promise<string[]> {
+export async function listArchives(username: string,permit?:ImportPermit): Promise<string[]> {
   assertValidUsername(username);
-  const data = (await get(`https://api.chess.com/pub/player/${encodeURIComponent(username)}/games/archives`)) as ArchivesResponse | null;
+  const data = (await get(`https://api.chess.com/pub/player/${encodeURIComponent(username)}/games/archives`,permit)) as ArchivesResponse | null;
   if (!data || !Array.isArray(data.archives)) throw new Error('chesscom_invalid_response');
   for (const archive of data.archives) assertChessComUrl(archive, username);
   // Guarantee chronological order for newest-first traversal even if upstream
@@ -84,9 +89,9 @@ export async function listArchives(username: string): Promise<string[]> {
   return [...new Set(data.archives)].sort();
 }
 
-export async function getMonth(archiveUrl: string): Promise<ChessComGame[]> {
+export async function getMonth(archiveUrl: string,permit?:ImportPermit): Promise<ChessComGame[]> {
   assertChessComUrl(archiveUrl);
-  const data = (await get(archiveUrl)) as MonthlyArchive | null;
+  const data = (await get(archiveUrl,permit)) as MonthlyArchive | null;
   if (!data || !Array.isArray(data.games) ||
       !data.games.every((game) => !!game && typeof game === 'object' && !Array.isArray(game))) {
     throw new Error('chesscom_invalid_response');
@@ -95,14 +100,15 @@ export async function getMonth(archiveUrl: string): Promise<ChessComGame[]> {
 }
 
 // Fetch the most recent N games for a user, walking archives backwards in time.
-export async function fetchRecentGames(username: string, limit: number): Promise<ChessComGame[]> {
+export async function fetchRecentGames(username: string, limit: number, permit?:ImportPermit): Promise<ChessComGame[]> {
   assertValidUsername(username);
-  const archives = await listArchives(username);
+  const archives = await listArchives(username,permit);
   const out: ChessComGame[] = [];
   for (let i = archives.length - 1; i >= 0 && out.length < limit; i--) {
     const url = archives[i];
     if (!url) continue;
-    const games = await getMonth(url);
+    if(permit && archives.length-1-i>=24) throw new Error(permit.completedOnly===false?'chesscom_archive_budget':'mcp_import_archive_budget');
+    const games = await getMonth(url,permit);
     // Skip variants — we only analyze standard chess; importing king-of-the-hill
     // games and feeding them to a standard-chess classifier produces nonsense.
     const standard = games.filter((g) => g.rules === 'chess');

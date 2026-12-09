@@ -4,13 +4,21 @@ import { decodeGameListCursor, encodeGameListCursor } from './gameListCursor.js'
 import { z } from 'zod';
 import { db } from '../db.js';
 import { requireAuth } from '../auth/middleware.js';
+import { sessionBelongsTo } from '../auth/sessions.js';
+import { browserWorkGuard } from '../auth/browserWorkGuard.js';
+import { captureImportLink,enqueueRecentImport,claimRecentImport,cancelRecentImport,providerImportPermit,sameImportLink,type ImportLink,type ProviderWaiterAuthority } from '../chess/providerImportJobs.js';
+import type { Context } from 'hono';
+import { readGrantUser } from '../mcp/grants.js';
+import { mcpImportPermit } from '../mcp/importPolicy.js';
 import { getPlayer } from '../chess/chesscom.js';
 import { importChessComGames } from '../chess/chesscomImport.js';
 import { importRecentLichessGames } from '../chess/lichessImport.js';
 import { importPgnArchive, MAX_PGN_ARCHIVE_BYTES, PgnImportError } from '../chess/pgnImport.js';
-import { getHistoryStatus, startHistoryImport } from '../chess/historyImportJobs.js';
+import { getHistoryStatus, startHistoryImport, kickHistoryImports, alternateBackgroundReady } from '../chess/historyImportJobs.js';
 import { SCORING_VERSION } from '../chess/classifier.js';
-import { analysisMatchesGame, type AnalysisGameSource } from '../chess/analysisSource.js';
+import { admitStoredAnalysis, loadAnalysisSnapshot } from '../chess/analysisSource.js';
+import { USER_ANALYSIS_COLUMNS, CURRENT_USER_EVIDENCE_SQL, type UserAnalysisRow } from '../chess/currentUserAnalysis.js';
+import { personalAnalysisSummary } from '../chess/personalAnalysisSummary.js';
 import { Chess } from 'chess.js';
 import { clearLiveBotGame, loadLiveBotGame, resumableSummary } from '../chess/liveBotGames.js';
 
@@ -25,19 +33,20 @@ const searchFold = (value: string) => value.normalize('NFC').toLowerCase();
 db.function('patzer_unicode_search_fold', {deterministic:true},
   (value: unknown) => searchFold(String(value ?? '')));
 
-router.get('/', (c) => {
+router.get('/', (c) => db.transaction(() => {
   const user = c.get('user');
   const query = parseGameListQuery(new URL(c.req.url).searchParams);
   if (!query) return c.json({ error: 'invalid_input' }, 400);
   const anchor = query.cursor ? decodeGameListCursor(user.id,query) : null;
   if (query.cursor && !anchor) return c.json({error:'invalid_cursor'},400);
 
-  // Both queries enforce user ownership. Stale analyses are not "analyzed".
+  // Both queries enforce user ownership. The analysis filter is a cheap
+  // stamped-candidate filter; only exact admitted page rows expose scores.
   const filters: string[] = ['g.user_id = ?'];
   const params: (string | number)[] = [user.id];
-  // Lightweight revision/provenance gate for paginated summaries. A PGN edit
-  // invalidates the displayed score immediately, even after a v9->v10
-  // aggregation migration. Full source/PGN replay remains in GET /:id.
+  // Candidate-only filter/count avoids scanning and replaying an entire
+  // library on every page. Numeric projection below independently admits
+  // each bounded visible row in this same SQLite read snapshot.
   const usableAnalysisSql = `a.game_id IS NOT NULL AND a.scoring_version >= ?
     AND a.source_hash IS NOT NULL AND a.source_revision = g.source_revision
     AND a.analysis_generation > 0`;
@@ -127,18 +136,33 @@ router.get('/', (c) => {
     ORDER BY ${order}
     LIMIT ? OFFSET ?
   `).all(SCORING_VERSION, SCORING_VERSION, SCORING_VERSION, SCORING_VERSION, SCORING_VERSION,
-    ...pageParams, query.limit + 1, anchor ? 0 : query.offset) as {id:number;end_time:string|null}[];
-  const visible = rows.slice(0, query.limit);
+    ...pageParams, query.limit + 1, anchor ? 0 : query.offset) as {id:number;end_time:string|null;analyzed:number;accuracy_white:number|null;accuracy_black:number|null;performance_white:number|null;performance_black:number|null}[];
+  const evidenceRow = db.prepare(`SELECT ${USER_ANALYSIS_COLUMNS}
+    FROM games g JOIN analyses a ON a.game_id=g.id
+    WHERE g.id=? AND g.user_id=? AND (${CURRENT_USER_EVIDENCE_SQL})`);
+  const visible = rows.slice(0, query.limit).map(row=>{
+    const candidate=row.analyzed;
+    const evidence=candidate ? evidenceRow.get(row.id,user.id) as UserAnalysisRow|undefined : undefined;
+    // This compact projection comes from the exact admitted joined row.
+    // Its signed digest covers both players' metrics and all raw evidence.
+    // An unsigned, changed or invalid signature falls back to full admission.
+    const summary=evidence ? personalAnalysisSummary(evidence,db) : null;
+    const complete=summary?.completeScores===true;
+    return {...row,analysis_candidate:candidate,analyzed:complete?1:0,
+      analysis_status:summary ? (complete?'valid':'partial') : candidate?'invalid_or_stale':'unavailable',
+      accuracy_white:summary?.library.accuracy_white??null, accuracy_black:summary?.library.accuracy_black??null,
+      performance_white:summary?.library.performance_white??null, performance_black:summary?.library.performance_black??null};
+  });
   const hasMore = rows.length > query.limit;
   const last = visible.at(-1);
   return c.json({
-    games: visible, total: total.n,
+    games: visible, total: total.n, analysis_filter_basis: 'stamped_candidates',
     limit: query.limit, offset: query.offset,
     has_more: hasMore,
     next_cursor: hasMore && last ? encodeGameListCursor(user.id,query,
       {endTime:last.end_time,id:last.id,maxId}) : null,
   });
-});
+})());
 
 // Compact, account-scoped opening discovery for the Game Library. Query only
 // stored classifications, never infer an opening or a result from a PGN here.
@@ -230,7 +254,7 @@ router.get('/live', (c) => {
   const MAX_RESULTS = 20;
   const MAX_SCANNED = 100;
   const pvp: { game_id: number; opponent: string; user_color: 'white' | 'black';
-    time_control: string; ply: number; updated_at: string }[] = [];
+    time_control: string; ply: number; updated_at: string; finalization_pending?: boolean }[] = [];
   let scanned = 0;
   while (pvp.length < MAX_RESULTS && scanned < MAX_SCANNED) {
     const batchSize = Math.min(MAX_RESULTS, MAX_SCANNED - scanned);
@@ -239,11 +263,12 @@ router.get('/live', (c) => {
     scanned += batch.length;
     for (const row of batch) {
       let ply = 0;
+      let finalizationPending = false;
       try {
         const probe = new Chess();
         if (row.pgn && row.pgn.trim()) probe.loadPgn(row.pgn, { strict: false });
-        // A finished position without end_time cannot be resumed.
-        if (probe.isGameOver()) continue;
+        // A terminal position without a receipt is recoverable by reconnecting.
+        finalizationPending = probe.isGameOver();
         ply = probe.history().length;
       } catch {
         continue;
@@ -255,6 +280,7 @@ router.get('/live', (c) => {
         time_control: row.time_control,
         ply,
         updated_at: row.last_move_at ?? row.created_at,
+        ...(finalizationPending ? {finalization_pending:true} : {}),
       });
       if (pvp.length >= MAX_RESULTS) break;
     }
@@ -271,7 +297,12 @@ router.delete('/live/bot', (c) => {
   return c.json({ ok: true });
 });
 
-const notesSchema = z.object({ notes: z.string().max(4000) });
+const notesSchema = z.object({
+  notes: z.string().max(4000),
+  expected_revision: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
+  owner_id: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional(),
+  account_created_at: z.string().min(1).max(128).optional(),
+});
 router.patch('/:id/notes', async (c) => {
   const user = c.get('user');
   const id = parseGameId(c.req.param('id'));
@@ -279,9 +310,29 @@ router.patch('/:id/notes', async (c) => {
   const body = await c.req.json().catch(() => ({}));
   const parsed = notesSchema.safeParse(body);
   if (!parsed.success) return c.json({ error: 'invalid_input' }, 400);
-  const r = db.prepare('UPDATE games SET notes = ? WHERE id = ? AND user_id = ?').run(parsed.data.notes, id, user.id);
-  if (r.changes === 0) return c.json({ error: 'not_found' }, 404);
-  return c.json({ ok: true });
+  return db.transaction(() => {
+    const original = c.get('authenticatedCookie');
+    if (!original || !sessionBelongsTo(original, user.id)) return c.json({ error: 'unauthorized' }, 401);
+    if ((parsed.data.owner_id !== undefined && parsed.data.owner_id !== user.id) ||
+        (parsed.data.account_created_at !== undefined && parsed.data.account_created_at !== user.created_at)) return c.json({ error: 'not_found' }, 404);
+    const current = db.prepare('SELECT notes,notes_revision FROM games WHERE id=? AND user_id=?').get(id,user.id) as
+      { notes: string | null; notes_revision: number } | undefined;
+    if (!current) return c.json({ error: 'not_found' }, 404);
+    const revision = parsed.data.expected_revision;
+    const conflict = () => c.json({ error: 'notes_conflict', notes: current.notes ?? '', notes_revision: current.notes_revision }, 409);
+    // Legacy clients may still read notes but must reload/update before writing.
+    if (revision === undefined || !Number.isSafeInteger(current.notes_revision) || current.notes_revision < 0) return conflict();
+    // A lost acknowledgement can be retried without a second write. Even a
+    // stale revision can only converge to the already-stored desired text.
+    if (revision <= current.notes_revision && parsed.data.notes === (current.notes ?? '')) {
+      return c.json({ ok: true, notes_revision: current.notes_revision });
+    }
+    if (revision !== current.notes_revision || revision >= Number.MAX_SAFE_INTEGER) return conflict();
+    const changed = db.prepare('UPDATE games SET notes=? WHERE id=? AND user_id=? AND notes_revision=?')
+      .run(parsed.data.notes,id,user.id,revision);
+    if (changed.changes !== 1) return conflict();
+    return c.json({ ok: true, notes_revision: revision + 1 });
+  }).immediate();
 });
 
 const bookmarkSchema = z.object({ bookmarked: z.boolean() });
@@ -301,23 +352,25 @@ router.get('/:id', (c) => {
   const user = c.get('user');
   const id = parseGameId(c.req.param('id'));
   if (id === null) return c.json({ error: 'invalid_input' }, 400);
-  const game = db.prepare('SELECT * FROM games WHERE id = ? AND user_id = ?').get(id, user.id) as AnalysisGameSource | undefined;
-  if (!game) return c.json({ error: 'not_found' }, 404);
-  const analysis = db.prepare('SELECT * FROM analyses WHERE game_id = ?').get(id) as
-    | { scoring_version: number; source_hash: string | null; source_revision: number | null; analysis_generation: number; moves_json: string }
-    | undefined;
-  // Legacy cached prose is retained until the user explicitly reanalyzes.
-  // Opening a migrated game must not silently replace its historical cache.
-  const unverified = !!analysis && (!analysis.source_hash || analysis.source_revision === null
-    || analysis.analysis_generation < 1);
-  const stale = !!(analysis && (analysis.scoring_version < SCORING_VERSION ||
-    analysis.analysis_generation < 1 ||
-    !analysisMatchesGame(game, analysis)));
+  const snapshot = loadAnalysisSnapshot(db, id, user.id);
+  if (!snapshot) return c.json({ error: 'not_found' }, 404);
+  const { game, analysis } = snapshot;
+  const admitted = admitStoredAnalysis(game, analysis);
+  const stale = admitted.status !== 'valid' && admitted.status !== 'missing';
   return c.json({
     game,
-    analysis: stale ? null : analysis,
+    analysis: admitted.status === 'valid' && analysis ? {
+      ...analysis,
+      // The one known historical actor bug is corrected in the projection
+      // only; do not mutate stored evidence or its report-cache digest.
+      key_moments_json: admitted.legacyActorCorrected ? JSON.stringify(admitted.analysis.key_moments) : analysis.key_moments_json,
+      legacy_key_moment_actor_corrected: admitted.legacyActorCorrected,
+      score_perspective: 'white', engine_provenance: admitted.analysis.engine_provenance ?? null,
+    } : null,
     analysis_stale: stale,
-    analysis_unverified: unverified,
+    analysis_unverified: admitted.status === 'unverified',
+    analysis_status: admitted.status,
+    analysis_reason: 'reason' in admitted ? admitted.reason : null,
   });
 });
 
@@ -325,8 +378,13 @@ router.delete('/:id', (c) => {
   const user = c.get('user');
   const id = parseGameId(c.req.param('id'));
   if (id === null) return c.json({ error: 'invalid_input' }, 400);
-  const r = db.prepare('DELETE FROM games WHERE id = ? AND user_id = ?').run(id, user.id);
-  if (r.changes === 0) return c.json({ error: 'not_found' }, 404);
+  const r = db.prepare(`DELETE FROM games WHERE id=? AND user_id=?
+    AND NOT (source='pvp' AND (result IS NULL OR result='unknown'))`).run(id,user.id);
+  if (r.changes === 0) {
+    const live = db.prepare(`SELECT 1 FROM games WHERE id=? AND user_id=? AND source='pvp'
+      AND (result IS NULL OR result='unknown')`).get(id,user.id);
+    return live ? c.json({error:'live_pvp_game'},409) : c.json({error:'not_found'},404);
+  }
   return c.json({ ok: true });
 });
 
@@ -339,13 +397,58 @@ const importSchema = z.object({
 // Automatic background sync keeps its existing independent schedule.
 const chesscomImportsRunning = new Set<number>();
 
+async function requestImportPermit(c:Context,link:ImportLink,username:string){
+  if(link.username!==username.trim().toLowerCase()||!sameImportLink(db,link))throw Error('linked_account_changed');
+  const scoped=mcpImportPermit(c,link.owner,link.provider,username);
+  const guard=scoped?undefined:browserWorkGuard(c,link.owner);
+  const authority=()=>{scoped?.assert();guard?.assert();};
+  let ticket:string|undefined;
+  try{
+    authority();
+    guard?.start();
+    let binding:ProviderWaiterAuthority;
+    if(c.get('grantScope')==='local_public_imports'){
+      const grant=readGrantUser(c);
+      if(!grant||grant.scope!=='local_public_imports'||grant.user.id!==link.owner||grant.provider!==link.provider||!grant.import_grant_id)
+        throw Error('mcp_import_revoked');
+      binding={kind:'grant',grant_id:grant.import_grant_id};
+    }else{
+      const cookie=c.get('authenticatedCookie');
+      if(!cookie||!sessionBelongsTo(cookie,link.owner))throw Error('analysis_session_revoked');
+      binding={kind:'session',session_token:cookie.split('.')[0]!};
+    }
+    const waiter=enqueueRecentImport(db,link,undefined,binding);
+    if(!waiter)throw Error(scoped?'mcp_import_busy':'import_in_progress');
+    ticket=waiter.token;
+    const end=performance.now()+1500;
+    while(performance.now()<end&&Date.now()<waiter.deadline){
+      authority();
+      let yielded=false;
+      const claim=claimRecentImport(db,link,ticket,authority,undefined,(candidate,now)=>{
+        yielded=alternateBackgroundReady(candidate,now);return yielded;
+      },binding);
+      if(claim){
+        ticket=undefined;
+        const permit=providerImportPermit(db,claim,authority,scoped?.signal??guard?.signal,!!scoped);
+        return {...permit,close(){try{permit.close();}finally{guard?.close();scoped?.close();void kickHistoryImports();}}};
+      }
+      if(yielded)void kickHistoryImports();
+      await new Promise(resolve=>setTimeout(resolve,50));
+    }
+    throw Error(scoped?'mcp_import_busy':'import_in_progress');
+  }catch(e){guard?.close();scoped?.close();throw e;}
+  finally{if(ticket)try{cancelRecentImport(db,ticket);}catch{console.warn('[provider-import] waiter_cleanup_deferred');}}
+}
+
 router.post('/import/chesscom', async (c) => {
   const user = c.get('user');
-  const body = await c.req.json().catch(() => ({}));
+  const link=captureImportLink(db,user.id,'chesscom');
+  const body = c.get('validatedMcpImport') ?? await c.req.json().catch(() => ({}));
   const parsed = importSchema.safeParse(body);
+  if(link&&!sameImportLink(db,link))return c.json({error:'linked_account_changed'},409);
   if (!parsed.success) return c.json({ error: 'invalid_input' }, 400);
   const linkedUsername = user.profile.chesscom_username?.trim();
-  if (!linkedUsername) return c.json({ error: 'no_chesscom_username' }, 400);
+  if (!linkedUsername||!link) return c.json({ error: 'no_chesscom_username' }, 400);
   const username = parsed.data.username ?? linkedUsername;
   if (username.toLowerCase() !== linkedUsername.toLowerCase()) return c.json({ error: 'linked_account_mismatch' }, 403);
 
@@ -354,12 +457,24 @@ router.post('/import/chesscom', async (c) => {
     return c.json({ error: 'import_in_progress' }, 429);
   }
   chesscomImportsRunning.add(user.id);
+  let permit: Awaited<ReturnType<typeof requestImportPermit>>|undefined;
   try {
-    const player = await getPlayer(username);
+    permit=await requestImportPermit(c,link,username);
+    const player = await getPlayer(username,permit);
+    permit?.assert();
     if (!player) return c.json({ error: 'player_not_found' }, 404);
-    return c.json(await importChessComGames(user.id, username, parsed.data.limit));
+    const counts=await importChessComGames(user.id, username, parsed.data.limit,permit);
+    permit?.assert();
+    return c.json(counts);
   } catch (error) {
+    try {permit?.assert();} catch(issue) {error=issue;}
     const message = error instanceof Error ? error.message : String(error);
+    if(message==='import_in_progress'||message==='import_lease_lost') return c.json({error:'import_in_progress'},429);
+    if(message==='analysis_session_revoked') return c.json({error:message},403);
+    if(message==='mcp_import_busy') return c.json({error:message},429);
+    if(message==='mcp_import_revoked') return c.json({error:message},403);
+    if(message==='mcp_import_timeout') return c.json({error:message},504);
+    if(message.startsWith('mcp_import_')) return c.json({error:'mcp_import_unavailable'},502);
     if (message === 'linked_account_changed') return c.json({ error: 'linked_account_changed' }, 409);
     if (message === 'chesscom_429') return c.json({ error: 'chesscom_rate_limited' }, 429);
     if (message === 'invalid_username') return c.json({ error: 'invalid_input' }, 400);
@@ -370,6 +485,7 @@ router.post('/import/chesscom', async (c) => {
     }
     throw error;
   } finally {
+    permit?.close();
     chesscomImportsRunning.delete(user.id);
   }
 });
@@ -388,11 +504,13 @@ const lichessImportsRunning = new Set<number>();
 
 router.post('/import/lichess', async (c) => {
   const user = c.get('user');
-  const body = await c.req.json().catch(() => ({}));
+  const link=captureImportLink(db,user.id,'lichess');
+  const body = c.get('validatedMcpImport') ?? await c.req.json().catch(() => ({}));
   const parsed = lichessImportSchema.safeParse(body);
+  if(link&&!sameImportLink(db,link))return c.json({error:'linked_account_changed'},409);
   if (!parsed.success) return c.json({ error: 'invalid_input' }, 400);
   const linkedUsername = user.profile.lichess_username?.trim();
-  if (!linkedUsername) return c.json({ error: 'no_lichess_username' }, 400);
+  if (!linkedUsername||!link) return c.json({ error: 'no_lichess_username' }, 400);
   const username = parsed.data.username ?? linkedUsername;
   if (username.toLowerCase() !== linkedUsername.toLowerCase()) return c.json({ error: 'linked_account_mismatch' }, 403);
   if (lichessImportsRunning.has(user.id) ||
@@ -401,10 +519,21 @@ router.post('/import/lichess', async (c) => {
   }
 
   lichessImportsRunning.add(user.id);
+  let permit: Awaited<ReturnType<typeof requestImportPermit>>|undefined;
   try {
-    return c.json(await importRecentLichessGames(user.id, username, parsed.data.limit, parsed.data.since));
+    permit=await requestImportPermit(c,link,username);
+    const counts=await importRecentLichessGames(user.id, username, parsed.data.limit, parsed.data.since,permit);
+    permit?.assert();
+    return c.json(counts);
   } catch (e) {
+    try {permit?.assert();} catch(issue) {e=issue;}
     const code = (e as Error).message;
+    if(code==='import_in_progress'||code==='import_lease_lost') return c.json({error:'import_in_progress'},429);
+    if(code==='analysis_session_revoked') return c.json({error:code},403);
+    if(code==='mcp_import_busy') return c.json({error:code},429);
+    if(code==='mcp_import_revoked') return c.json({error:code},403);
+    if(code==='mcp_import_timeout') return c.json({error:code},504);
+    if(code.startsWith('mcp_import_')) return c.json({error:'mcp_import_unavailable'},502);
     if (code === 'linked_account_changed') return c.json({ error: code }, 409);
     if (code === 'not_found') return c.json({ error: 'player_not_found' }, 404);
     if (code === 'rate_limited') return c.json({ error: 'lichess_rate_limited' }, 429);
@@ -418,6 +547,7 @@ router.post('/import/lichess', async (c) => {
     }
     throw e;
   } finally {
+    permit?.close();
     lichessImportsRunning.delete(user.id);
   }
 });
@@ -434,7 +564,8 @@ router.post('/import/history/:source', async (c) => {
       source === 'lichess' && lichessImportsRunning.has(user.id)) {
     return c.json({ error: 'import_in_progress' }, 429);
   }
-  return c.json(startHistoryImport(user.id, source, username), 202);
+  try {return c.json(startHistoryImport(user.id,source,username,c.get('authenticatedCookie')??''),202);}
+  catch(e){const code=e instanceof Error?e.message:'';if(code==='analysis_session_revoked')return c.json({error:code},403);if(code==='linked_account_changed')return c.json({error:code},409);throw e;}
 });
 
 router.get('/import/history/:source', (c) => {

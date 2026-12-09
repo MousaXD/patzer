@@ -1,6 +1,10 @@
 import { Chess } from "chess.js";
 import { cpToWinPct } from "../chess/classifier.js";
-import { createAnalysisEngine } from "../chess/engine.js";
+import { validRawScore } from "../chess/engineScore.js";
+import { db } from "../db.js";
+import { runOwnerAnalysis } from "../chess/engineProcessBudget.js";
+import { stopEngineOnAbort } from "../chess/analysisAgentWork.js";
+import { createAnalysisEngine, type AnalysisEngine } from "../chess/engine.js";
 import { hasBackRankSignature } from "../chess/phases.js";
 import type { Audience, Classification, Language } from "../types.js";
 import { pieceNames, ruPlural, verdictPhrase } from "./locales.js";
@@ -27,21 +31,34 @@ import { moveMotifs, positionFeatures, type MoveMotifs, type PieceRef } from "./
 
 export interface EngineLine { cp: number | null; mate: number | null; pv: string[] }
 /** Top `n` lines for the side to move (cp/mate from White's point of view). */
-export type CoachEngine = (fen: string, n: number) => Promise<EngineLine[] | null>;
+export type CoachEngine = (fen: string, n: number, signal?:AbortSignal) => Promise<EngineLine[] | null>;
 
 const COACH_DEPTH = 12;
 const COACH_ENGINE_TIMEOUT_MS = 6000;
 
-const stockfishLines: CoachEngine = async (fen, n) => {
-  const engine = createAnalysisEngine();
+const stockfishLines: CoachEngine = async (fen, n, signal) => {
+  let engine:AnalysisEngine|undefined;
+  let stop:(()=>void)|undefined;
   let timer: NodeJS.Timeout | undefined;
   try {
+    signal?.throwIfAborted();
+    const current=engine=createAnalysisEngine();
+    if(signal)stop=stopEngineOnAbort(signal,current);
+    signal?.throwIfAborted();
     const run = (async () => {
-      await engine.start();
-      await engine.setOption("Threads", "1");
-      await engine.setOption("Hash", "16");
-      const r = await engine.evaluateMulti(fen, COACH_DEPTH, n);
-      return r.candidates.map((c) => ({ cp: c.cp, mate: c.mate, pv: c.pv }));
+      await current.start();
+      await current.setOption("Threads", "1");
+      await current.setOption("Hash", "16");
+      const r = await current.evaluateMulti(fen, COACH_DEPTH, n);
+      signal?.throwIfAborted();
+      // AnalysisEngine scores are side-to-move; CoachEngine promises White POV.
+      if(!r.candidates.every(c=>validRawScore(c)))return null;
+      const sign = new Chess(fen).turn() === "w" ? 1 : -1;
+      return r.candidates.map((c) => ({
+        cp: c.cp == null ? null : c.cp === 0 ? 0 : sign * c.cp,
+        mate: c.mate == null ? null : c.mate === 0 ? 0 : sign * c.mate,
+        pv: c.pv,
+      }));
     })();
     const timeout = new Promise<null>((res) => { timer = setTimeout(() => res(null), COACH_ENGINE_TIMEOUT_MS); });
     return await Promise.race([run, timeout]);
@@ -51,7 +68,8 @@ const stockfishLines: CoachEngine = async (fen, n) => {
     return null;
   } finally {
     clearTimeout(timer);
-    engine.quit().catch(() => {});
+    stop?.();
+    await engine?.quit();
   }
 };
 
@@ -394,6 +412,7 @@ export interface ExplainCoachingInput {
   userId: number;
   /** Whether the move is the user's own (memory only applies to them). */
   ownMove: boolean;
+  signal?:AbortSignal;
 }
 
 export interface ExplainCoaching {
@@ -418,10 +437,18 @@ export async function explainCoaching(input: ExplainCoachingInput, lang: Languag
     fenAfter = c.fen();
   } catch { /* leave null */ }
 
-  const [before, after] = await Promise.all([
-    coachEngine(input.fen, 3),
-    fenAfter && !new Chess(fenAfter).isGameOver() ? coachEngine(fenAfter, 1) : Promise.resolve(null),
-  ]);
+  const searchPair=async():Promise<[EngineLine[]|null,EngineLine[]|null]>=>{
+    // One native child at a time under one owner ticket, including teardown.
+    const before=await coachEngine(input.fen,3,input.signal);
+    input.signal?.throwIfAborted();
+    const after=fenAfter&&!new Chess(fenAfter).isGameOver()?await coachEngine(fenAfter,1,input.signal):null;
+    return [before,after];
+  };
+  let before:EngineLine[]|null=null,after:EngineLine[]|null=null;
+  try{
+    if(input.userId>0)[before,after]=await runOwnerAnalysis(db.name,input.userId,searchPair,input.signal);
+  }catch{/* No admitted engine evidence; use deterministic board facts. */}
+  input.signal?.throwIfAborted();
 
   // WHY — concrete consequences of the move on the board.
   const why: string[] = [];
@@ -517,7 +544,8 @@ export async function explainCoaching(input: ExplainCoachingInput, lang: Languag
 function whiteCp(line: EngineLine): number | null {
   // An engine line may carry neither a finite cp score nor a valid mate
   // score. Unknown evidence must not become an invented 0cp/50% position.
-  if (line.mate != null && Number.isFinite(line.mate)) {
+  if(!validRawScore(line))return null;
+  if (line.mate != null) {
     return line.mate > 0 ? 10000 : line.mate < 0 ? -10000 : null;
   }
   return line.cp != null && Number.isFinite(line.cp) ? line.cp : null;
@@ -525,7 +553,7 @@ function whiteCp(line: EngineLine): number | null {
 
 // ─── Hint ───────────────────────────────────────────────────────────────────
 
-export async function hintCoaching(fen: string, userId: number, lang: Language, aud: Audience): Promise<{ facts: Record<string, unknown>; actions: CoachAction[] }> {
+export async function hintCoaching(fen: string, userId: number, lang: Language, aud: Audience,signal?:AbortSignal): Promise<{ facts: Record<string, unknown>; actions: CoachAction[] }> {
   const P = phrases(lang);
   const f = positionFeatures(fen);
   if (!f) return { facts: {}, actions: [] };
@@ -539,7 +567,12 @@ export async function hintCoaching(fen: string, userId: number, lang: Language, 
   if (f.castling === "available" && f.phase !== "endgame" && Number(fen.split(" ")[5] ?? 1) >= 5) look.push(P.hint.notCastled);
 
   // What the best move achieves — never the move itself.
-  const lines = await coachEngine(fen, 1);
+  let lines:EngineLine[]|null=null;
+  try{
+    if(userId>0)
+      lines=await runOwnerAnalysis(db.name,userId,()=>coachEngine(fen,1,signal),signal);
+  }catch{/* Missing engine evidence remains unknown. */}
+  signal?.throwIfAborted();
   let idea: string | null = null;
   let state: string | null = null;
   if (lines?.[0]) {

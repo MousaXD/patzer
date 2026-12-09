@@ -2,6 +2,8 @@ import { afterAll, describe, expect, it, vi } from 'vitest';
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 
 // Importing StockfishEngine must never initialize a real SQLite connection.
 vi.mock('../src/db.js', () => ({ getSetting: () => null }));
@@ -10,6 +12,7 @@ vi.mock('../src/config.js', () => ({
   config: { stockfishPathHint: undefined, projectRoot: '/unused-test-root' },
 }));
 import { StockfishEngine } from '../src/chess/stockfish.js';
+import { localFingerprint, reusableLocalIdentity, digestFile } from '../src/chess/localEngineIdentity.js';
 
 const dir = mkdtempSync(join(tmpdir(), 'patzer-fake-uci-'));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
@@ -144,6 +147,126 @@ describeUnix('analysis-agent Stockfish subprocess lifecycle', () => {
       await engine.quit();
     }
     expect(engine.isReady()).toBe(false);
+  });
+
+  it('observes actual handshake identity, executable digest and commands from each new session', async () => {
+    const path = fakeUci('normal');
+    const first = new StockfishEngine(path);
+    await first.start();
+    try {
+      await first.setOption('Threads', 1);
+      await first.setOption('Hash', 16);
+      await first.setOption('Skill Level', 20);
+      await first.newGame();
+      const result = await first.evaluateMulti(START_FEN, 16, 2);
+      expect(result.local_identity).toMatchObject({
+        uci_name: 'FakeFish', binary_sha256: createHash('sha256').update(readFileSync(path)).digest('hex'),
+        options_sent: { threads: 1, hash_mb: 16, skill_level: 20 },
+      });
+      expect(await first.name()).toBe('FakeFish');
+      const originalDigest = result.local_identity!.binary_sha256;
+      writeFileSync(path, readFileSync(path, 'utf8').replace('FakeFish', 'FakeFish 2'));
+      const next = new StockfishEngine(path);
+      await next.start();
+      try {
+        const result = await next.evaluateMulti(START_FEN, 16, 2);
+        expect(result.local_identity?.uci_name).toBe('FakeFish 2');
+        expect(result.local_identity?.binary_sha256).not.toBe(originalDigest);
+        expect(result.local_identity?.options_sent).toEqual({ threads: null, hash_mb: null, skill_level: null });
+      } finally { await next.quit(); }
+    } finally { await first.quit(); }
+  });
+
+  it('only fingerprints explicitly selected, reported and stable NNUE files', async () => {
+    const path = fakeUci('normal');
+    const big = join(dir, 'big.nnue'), small = join(dir, 'small.nnue');
+    writeFileSync(big, 'synthetic big network');
+    writeFileSync(small, 'synthetic small network');
+    const original = readFileSync(path, 'utf8');
+    const advertised = [
+      'option name Threads type spin default 1 min 1 max 8',
+      'option name Hash type spin default 16 min 1 max 128',
+      'option name Skill Level type spin default 20 min 0 max 20',
+      'option name MultiPV type spin default 1 min 1 max 8',
+      'option name UCI_LimitStrength type check default false',
+      'option name EvalFile type string default default-big.nnue',
+      'option name EvalFileSmall type string default default-small.nnue',
+    ].join('\n') + '\n';
+    writeFileSync(path, original
+      .replace("let multipv = 1;", "let multipv = 1; let threads = 1; let big = 'default-big.nnue'; let small = 'default-small.nnue';")
+      .replace("process.stdout.write('id name FakeFish\\nuciok\\n');",
+        "process.stdout.write('id name FakeFish\\n' + " + JSON.stringify(advertised) + " + 'uciok\\n');")
+      .replace("} else if (line.startsWith('go ')) {",
+        "} else if (line.startsWith('setoption name Threads value ')) { threads = Number(line.split(' ').at(-1));"
+        + "} else if (line.startsWith('setoption name EvalFile value ')) { big = line.slice('setoption name EvalFile value '.length);"
+        + "} else if (line.startsWith('setoption name EvalFileSmall value ')) { small = line.slice('setoption name EvalFileSmall value '.length);"
+        + "} else if (line.startsWith('go ')) { process.stdout.write('info string Using ' + threads + ' threads\\ninfo string NNUE evaluation using ' + big + ' (fake)\\ninfo string NNUE evaluation using ' + small + ' (fake)\\n');"));
+    vi.stubEnv('STOCKFISH_EVAL_FILE', big);
+    vi.stubEnv('STOCKFISH_EVAL_FILE_SMALL', small);
+    const engine = new StockfishEngine(path);
+    try {
+      await engine.start();
+      await engine.setOption('Threads', 2);
+      await engine.setOption('Hash', 64);
+      const result = await engine.evaluateMulti(START_FEN, 16, 2);
+      const identity = result.local_identity!;
+      const fingerprint = localFingerprint(path)!;
+      expect(identity.uci_observations).toMatchObject({
+        threads_reported: 2, limit_strength_default: false,
+        eval_file: { advertised_name: 'default-big.nnue', reported_name: 'big.nnue', explicit_file_sha256: fingerprint.eval_file_sha256 },
+        eval_file_small: { advertised_name: 'default-small.nnue', reported_name: 'small.nnue', explicit_file_sha256: fingerprint.eval_file_small_sha256 },
+      });
+      expect(JSON.stringify(identity)).not.toContain(dir);
+      const options = { threads: 2, hash_mb: 64, skill_level: null };
+      expect(reusableLocalIdentity(identity, fingerprint, options, 2)).toBe(true);
+      expect(reusableLocalIdentity(identity, fingerprint, { ...options, threads: 1 }, 2)).toBe(false);
+      const { uci_observations: _legacyMissing, ...legacy } = identity;
+      expect(reusableLocalIdentity(legacy, fingerprint, options, 2)).toBe(false);
+      vi.stubEnv('STOCKFISH_EVAL_FILE_SMALL', big);
+      expect(localFingerprint(path)).toBeNull();
+      const aliased = new StockfishEngine(path);
+      try {
+        await aliased.start();
+        await aliased.setOption('Threads', 2);
+        await aliased.setOption('Hash', 64);
+        const observations = (await aliased.evaluateMulti(START_FEN, 16, 2)).local_identity?.uci_observations;
+        expect(observations?.eval_file.explicit_file_sha256).toBeNull();
+        expect(observations?.eval_file_small.explicit_file_sha256).toBeNull();
+      } finally { await aliased.quit(); }
+      vi.stubEnv('STOCKFISH_EVAL_FILE_SMALL', small);
+      const script = readFileSync(path, 'utf8');
+      for (const [mode, extra, field] of [
+        ['conflicting-threads', 'info string Using 1 thread\n', 'threads'],
+        ['unexpected-network', 'info string NNUE evaluation using unexpected.nnue (fake)\n', 'network'],
+      ] as const) {
+        const contradictory = join(dir, mode + '.cjs');
+        // Emit a contradictory observation BEFORE the expected ones; later
+        // valid messages must not restore the trust lost in this search.
+        writeFileSync(contradictory, script.replace(
+          "process.stdout.write('info string Using '",
+          'process.stdout.write(' + JSON.stringify(extra) + "); process.stdout.write('info string Using '",
+        ), { mode: 0o700 });
+        const session = new StockfishEngine(contradictory);
+        try {
+          await session.start();
+          await session.setOption('Threads', 2);
+          await session.setOption('Hash', 64);
+          const conflicting = (await session.evaluateMulti(START_FEN, 16, 2)).local_identity!;
+          if (field === 'threads') expect(conflicting.uci_observations?.threads_reported).toBeNull();
+          else {
+            expect(conflicting.uci_observations?.eval_file.explicit_file_sha256).toBeNull();
+            expect(conflicting.uci_observations?.eval_file_small.explicit_file_sha256).toBeNull();
+          }
+          expect(reusableLocalIdentity(conflicting, localFingerprint(contradictory), options, 2)).toBe(false);
+        } finally { await session.quit(); }
+      }
+      writeFileSync(big, 'changed network');
+      expect(reusableLocalIdentity(identity, localFingerprint(path), options, 2)).toBe(false);
+      const changed = await engine.evaluateMulti(START_FEN, 16, 2);
+      expect(changed.local_identity?.uci_observations?.eval_file.explicit_file_sha256).toBeNull();
+      expect(reusableLocalIdentity(changed.local_identity!, localFingerprint(path), options, 2)).toBe(false);
+      expect(digestFile(dir)).toBeNull();
+    } finally { await engine.quit(); vi.unstubAllEnvs(); }
   });
 
   it('does not compare candidate scores from different completed depths', async () => {
@@ -320,6 +443,31 @@ describeUnix('analysis-agent Stockfish subprocess lifecycle', () => {
       await expect(engine.name()).resolves.toBe('FakeFish');
     } finally {
       await engine.quit();
+    }
+  });
+
+  it('shares a subprocess cap, reserves a play slot and recovers after failure', async () => {
+    const previous=process.env.STOCKFISH_MAX_PROCESSES;
+    process.env.STOCKFISH_MAX_PROCESSES='2';
+    const analysis=new StockfishEngine(fakeUci('normal'));
+    const another=new StockfishEngine(fakeUci('normal'));
+    const play=new StockfishEngine(fakeUci('normal'),'play');
+    const overflow=new StockfishEngine(fakeUci('normal'),'play');
+    try {
+      await analysis.start();
+      await expect(another.start()).rejects.toThrow('engine_busy');
+      await play.start();
+      await expect(overflow.start()).rejects.toThrow('engine_busy');
+      await analysis.quit();
+      await play.quit();
+      const broken=new StockfishEngine(fakeUci('crash-on-start'));
+      await expect(broken.start()).rejects.toThrow();
+      await broken.quit();
+      await another.start();
+      expect(another.isReady()).toBe(true);
+    } finally {
+      await Promise.all([analysis,another,play,overflow].map(e=>e.quit()));
+      if(previous===undefined)delete process.env.STOCKFISH_MAX_PROCESSES;else process.env.STOCKFISH_MAX_PROCESSES=previous;
     }
   });
 

@@ -15,6 +15,7 @@ import intermediate from './content/intermediate.json';
 import advanced from './content/advanced.json';
 import en from '../locales/learn/en.json';
 import { buildCurriculum, LEVEL_IDS } from './content';
+import { CURRENT_LESSON_IDS } from '../../../server/src/lessonCatalog';
 import {
   board, demoMove, isRightMove, legalDests, legalMoves, moveStepDone, moveStepStart, play, piecesOf, sideToMove,
   solveStars, starsStart, uciOf, withTurn,
@@ -43,6 +44,9 @@ const ofType = <T extends StepDef['type']>(type: T) =>
 const label = (s: { lesson: string; step: StepDef }) => `${s.lesson}.${s.step.id}`;
 
 describe('curriculum', () => {
+  it('keeps the server credit catalogue identical to the shipped curriculum',()=>{
+    expect([...CURRENT_LESSON_IDS].sort()).toEqual(cur.lessons.map(r=>r.lesson.id).sort());
+  });
   it('has the four levels in order', () => {
     expect(levels.map((l) => l.id)).toEqual([...LEVEL_IDS]);
   });

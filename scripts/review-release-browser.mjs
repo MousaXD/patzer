@@ -43,8 +43,11 @@ try {
   const review = await buildGameReview({ pgn: A, analysis: analysisA,
     language: 'en', audience: 'beginner', userColor: 'white', llmEnabled: false });
   review.summary = 'INDEPENDENT_OLD_BLACK_MATE_REPORT';
-  const game = db.prepare(`SELECT *,source_revision AS current_source_revision FROM games WHERE id=1`).get();
+  const game = db.prepare(`SELECT *,source_revision AS current_source_revision, analysis_epoch AS current_analysis_epoch FROM games WHERE id=1`).get();
   const row = db.prepare('SELECT * FROM analyses WHERE game_id=1').get();
+  const { current_analysis_epoch: omittedEpoch, ...incompleteGame } = game;
+  assert.equal(saveReviewIfFresh(db, 1, row, incompleteGame, review, 'en', 'beginner', true), false,
+    'An incomplete source snapshot must not write a report');
   assert.equal(saveReviewIfFresh(db, 1, row, game, review, 'en', 'beginner', true), true);
   const legacy = JSON.stringify({ ...review, summary: 'LEGACY_HISTORY_MUST_BE_PRESERVED' });
   db.prepare(`UPDATE analyses SET source_hash=NULL,source_revision=NULL,analysis_generation=0,
@@ -72,7 +75,7 @@ try {
   assert.equal(await page.getByText('LEGACY_HISTORY_MUST_BE_PRESERVED', { exact: true }).count(), 0);
   console.log('PASS independent Chromium: legacy analysis requires explicit action and retains historical prose');
   await page.goto(`${base}/review/1`);
-  await page.getByRole('tab', { name: 'AI report' }).click();
+  await page.getByRole('tab', { name: 'Game report' }).click();
   await page.getByText(review.summary, { exact: true }).waitFor();
   const digest = (await get(1)).review.source_integrity;
   await page.getByRole('button', { name: 'Star', exact: true }).click();
@@ -86,11 +89,11 @@ try {
   await page.getByText('The game changed. Reanalyze it to generate an updated report.').waitFor();
   assert.equal(await page.getByText(review.summary, { exact: true }).count(), 0);
   assert.equal((await get(1)).review, null);
-  await page.getByRole('button', { name: 'Write AI report' }).click();
+  await page.getByRole('button', { name: 'Write local report' }).click();
   await until(async () => !!(await get(1)).review, 'Fresh report did not persist');
   assert.notEqual((await get(1)).review.source_integrity, digest);
   await page.reload();
-  await page.getByRole('tab', { name: 'AI report' }).click();
+  await page.getByRole('tab', { name: 'Game report' }).click();
   await page.getByText((await get(1)).review.summary, { exact: true }).waitFor();
   assert.equal(await page.getByText(review.summary, { exact: true }).count(), 0);
   console.log('PASS independent Chromium: same-game fresh engine refetch removes old prose and cold reload reads new report');
@@ -103,8 +106,8 @@ try {
   setSetting('llm_provider', 'vllm'); setSetting('vllm_model', 'qa-held-model');
   setSetting('vllm_url', `http://127.0.0.1:${model.address().port}`);
   await page.goto(`${base}/review/2`);
-  await page.getByRole('tab', { name: 'AI report' }).click();
-  await page.getByRole('button', { name: 'Write AI report' }).click();
+  await page.getByRole('tab', { name: 'Game report' }).click();
+  await page.getByRole('button', { name: 'Request model-assisted report' }).click();
   await until(() => held.length > 0, 'No real model request was held');
   await page.getByRole('button', { name: 'Star', exact: true }).click();
   await page.getByRole('button', { name: 'Starred', exact: true }).waitFor();

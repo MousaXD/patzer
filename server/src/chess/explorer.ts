@@ -39,9 +39,15 @@ const MAX_ENTRIES = 2000;
 const NEGATIVE_TTL_MS = 60_000;
 const TIMEOUT_MS = 6000;
 const MAX_MOVES = 6;
+const MAX_FLIGHTS=4;
+const MAX_WAITERS=32;
+const MAX_BODY_BYTES=256*1024;
 
 type Entry = { stats: ExplorerStats } | { failedAt: number };
 const cache = new Map<string, Entry>();
+type Flight={controller:AbortController;promise:Promise<ExplorerResult>;waiters:number;abandoned:boolean};
+const flights=new Map<string,Flight>();
+const unavailable=():ExplorerResult=>({ok:false,reason:'unavailable',cached:false});
 
 function baseUrl(): string {
   return (process.env.LICHESS_EXPLORER_URL || DEFAULT_BASE).replace(/\/+$/, '');
@@ -83,9 +89,9 @@ export function parseLichess(body: unknown): ExplorerStats | null {
   if (!body || typeof body !== 'object') return null;
   const r = body as LichessResponse;
   const white = Number(r.white ?? 0), draws = Number(r.draws ?? 0), black = Number(r.black ?? 0);
-  if (![white, draws, black].every(Number.isFinite)) return null;
+  if (![white,draws,black,white+draws+black].every(v=>Number.isSafeInteger(v)&&v>=0)) return null;
   const moves: ExplorerMove[] = (Array.isArray(r.moves) ? r.moves : [])
-    .filter((m) => typeof m?.uci === 'string' && typeof m?.san === 'string')
+    .filter((m) => typeof m?.uci === 'string' && m.uci.length<=5 && typeof m?.san === 'string' && m.san.length<=32)
     .slice(0, MAX_MOVES)
     .map((m) => ({
       uci: m.uci!,
@@ -95,42 +101,107 @@ export function parseLichess(body: unknown): ExplorerStats | null {
       black: Number(m.black ?? 0),
       averageRating: typeof m.averageRating === 'number' ? m.averageRating : null,
     }));
-  const opening = r.opening && typeof r.opening.eco === 'string' && typeof r.opening.name === 'string'
+  if(moves.some(m=>![m.white,m.draws,m.black].every(v=>Number.isSafeInteger(v)&&v>=0)||m.averageRating!==null&&(!Number.isFinite(m.averageRating)||m.averageRating<0)))return null;
+  const opening = r.opening && typeof r.opening.eco === 'string' && typeof r.opening.name === 'string' && r.opening.name.length<=256 && r.opening.eco.length<=3
     ? { eco: r.opening.eco, name: r.opening.name }
     : null;
   return { white, draws, black, total: white + draws + black, moves, opening };
 }
 
-/** Injectable for tests. */
-export type FetchLike = (url: string, init: RequestInit) => Promise<{ ok: boolean; status: number; json(): Promise<unknown> }>;
-
-export async function masterStats(fen: string, fetchImpl: FetchLike = fetch): Promise<ExplorerResult> {
-  const key = positionKey(fen);
-  if (!key) return { ok: false, reason: 'invalid_fen', cached: false };
-
-  const hit = touch(key);
-  if (hit) {
-    if ('stats' in hit) return { ok: true, stats: hit.stats, cached: true };
-    if (Date.now() - hit.failedAt < NEGATIVE_TTL_MS) return { ok: false, reason: 'unavailable', cached: true };
-    cache.delete(key);
-  }
-
-  const url = `${baseUrl()}/masters?fen=${encodeURIComponent(key + ' 0 1')}&moves=${MAX_MOVES}&topGames=0`;
-  try {
-    const res = await fetchImpl(url, {
-      headers: { Accept: 'application/json', 'User-Agent': 'patzer (+https://github.com/SikamikanikoBG/patzer)' },
-      signal: AbortSignal.timeout(TIMEOUT_MS),
-    });
-    if (!res.ok) throw new Error(`upstream ${res.status}`);
-    const stats = parseLichess(await res.json());
-    if (!stats) throw new Error('unparseable');
-    remember(key, { stats });
-    return { ok: true, stats, cached: false };
-  } catch {
-    remember(key, { failedAt: Date.now() });
-    return { ok: false, reason: 'unavailable', cached: false };
+// Real Fetch responses expose a byte stream. The JSON fallback is retained
+// only for the small injected test adapter contract.
+type ExplorerResponse={ok:boolean;status:number;json():Promise<unknown>;body?:ReadableStream<Uint8Array>|null};
+export type FetchLike=(url:string,init:RequestInit)=>Promise<ExplorerResponse>;
+async function readBody(response:ExplorerResponse,signal:AbortSignal):Promise<unknown>{
+  if(response.body===undefined)return response.json();
+  if(!response.body)throw Error('missing_body');
+  const reader=response.body.getReader(),decoder=new TextDecoder('utf-8',{fatal:true});
+  let bytes=0,text='';
+  try{
+    for(;;){
+      signal.throwIfAborted();
+      const {done,value}=await reader.read();
+      if(done)break;
+      bytes+=value.byteLength;
+      if(bytes>MAX_BODY_BYTES)throw Error('body_limit');
+      text+=decoder.decode(value,{stream:true});
+    }
+    return JSON.parse(text+decoder.decode());
+  }finally{
+    // Never await a potentially stalled upstream cancellation to release
+    // the reader lock. The fetch signal also terminates real network I/O.
+    void reader.cancel().catch(()=>{});
+    reader.releaseLock();
   }
 }
+function subscribe(flight:Flight,signal?:AbortSignal):Promise<ExplorerResult>{
+  if(signal?.aborted||flight.controller.signal.aborted||flight.waiters>=MAX_WAITERS)return Promise.resolve(unavailable());
+  flight.waiters++;
+  return new Promise(resolve=>{
+    let done=false;
+    const finish=(result:ExplorerResult)=>{
+      if(done)return;
+      done=true;signal?.removeEventListener('abort',cancel);flight.controller.signal.removeEventListener('abort',timeout);
+      flight.waiters--;resolve(result);
+    };
+    const cancel=()=>{
+      finish(unavailable());
+      if(!flight.waiters&&!flight.controller.signal.aborted){
+        flight.abandoned=true;flight.controller.abort();
+      }
+    };
+    const timeout=()=>finish(unavailable());
+    signal?.addEventListener('abort',cancel,{once:true});
+    flight.controller.signal.addEventListener('abort',timeout,{once:true});
+    void flight.promise.then(finish,()=>finish(unavailable()));
+  });
+}
 
-/** Test hook. */
-export function clearExplorerCache() { cache.clear(); }
+export async function masterStats(fen:string,fetchImpl:FetchLike=fetch,signal?:AbortSignal):Promise<ExplorerResult>{
+  const position=positionKey(fen);
+  if(!position)return {ok:false,reason:'invalid_fen',cached:false};
+  if(signal?.aborted)return unavailable();
+  const base=baseUrl(),key=JSON.stringify([base,position]);
+  const hit=touch(key);
+  if(hit){
+    if('stats' in hit)return {ok:true,stats:hit.stats,cached:true};
+    if(Date.now()-hit.failedAt<NEGATIVE_TTL_MS)return {ok:false,reason:'unavailable',cached:true};
+    cache.delete(key);
+  }
+  const active=flights.get(key);
+  if(active)return subscribe(active,signal);
+  if(flights.size>=MAX_FLIGHTS)return unavailable();
+  const controller=new AbortController();
+  const flight:Flight={controller,promise:Promise.resolve(unavailable()),waiters:0,abandoned:false};
+  flights.set(key,flight);
+  const timer=setTimeout(()=>controller.abort(),TIMEOUT_MS);
+  // Charge the slot until the actual upstream promise settles, even if an
+  // injected adapter ignores abort. No replacement work behind a dead slot.
+  flight.promise=(async():Promise<ExplorerResult>=>{
+    try{
+      const res=await fetchImpl(`${base}/masters?fen=${encodeURIComponent(position+' 0 1')}&moves=${MAX_MOVES}&topGames=0`,{
+        headers:{Accept:'application/json','User-Agent':'patzer (+https://github.com/SikamikanikoBG/patzer)'},
+        signal:controller.signal,
+      });
+      if(!res.ok)throw Error('upstream_status');
+      const stats=parseLichess(await readBody(res,controller.signal));
+      controller.signal.throwIfAborted();
+      if(!stats)throw Error('unparseable');
+      remember(key,{stats});
+      return {ok:true,stats,cached:false};
+    }catch{
+      if(!flight.abandoned)remember(key,{failedAt:Date.now()});
+      return unavailable();
+    }finally{
+      clearTimeout(timer);
+      if(flights.get(key)===flight)flights.delete(key);
+    }
+  })();
+  return subscribe(flight,signal);
+}
+
+/** Test hook: abort old work without silently freeing its charge. */
+export function clearExplorerCache(){
+  cache.clear();
+  for(const flight of flights.values()){flight.abandoned=true;flight.controller.abort();}
+}

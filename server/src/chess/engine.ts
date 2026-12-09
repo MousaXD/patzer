@@ -1,3 +1,5 @@
+import {applicationDrain} from '../applicationDrain.js';
+import {setTimeout as sleep} from 'node:timers/promises';
 // Which engine Game Review runs on.
 //
 // Two backends, one contract:
@@ -41,7 +43,7 @@ export interface AnalysisEngine {
   start(): Promise<void>;
   setOption(name: string, value: string | number): Promise<void>;
   newGame(): Promise<void>;
-  evaluateMulti(fen: string, depth: number, n: number): Promise<EngineMultiEval>;
+  evaluateMulti(fen: string, depth: number, n: number, history?: import('./searchHistory.js').SearchHistory): Promise<EngineMultiEval>;
   quit(): Promise<void>;
 }
 
@@ -60,7 +62,8 @@ export function createAnalysisEngine(backend: EngineBackend = engineBackend()): 
 
 // ---- chess-api.com ----
 
-export type FetchLike = (url: string, init: RequestInit) => Promise<{ ok: boolean; status: number; json(): Promise<unknown> }>;
+type HostedResponse={ok:boolean;status:number;json():Promise<unknown>;body?:ReadableStream<Uint8Array>|null;bodyUsed?:boolean};
+export type FetchLike = (url: string, init: RequestInit) => Promise<HostedResponse>;
 
 const UCI_RE = /^[a-h][1-8][a-h][1-8][qrbn]?$/;
 
@@ -90,13 +93,16 @@ export function parseChessApiResponse(body: unknown, fen: string): EngineMultiEv
   }
 
   const sign = fen.split(' ')[1] === 'b' ? -1 : 1;
-  const rawMate = j.mate == null ? null : Number(j.mate);
+  const numeric=(value:unknown):number=>typeof value==='number'?value:
+    typeof value==='string'&&/^[+-]?\d+$/.test(value.trim())?Number(value):NaN;
+  const rawMate = j.mate == null ? null : numeric(j.mate);
   // A zero-distance mate can only be a terminal checkmate, already handled by
   // terminalEval (which returns no best move). Fractional mate lengths are
   // likewise invalid; neither can be promoted into a winning score.
-  const mate = rawMate !== null && Number.isSafeInteger(rawMate) && rawMate !== 0 ? rawMate * sign : null;
-  const rawCp = j.centipawns == null ? null : Number(j.centipawns);
-  const cp = mate === null && rawCp !== null && Number.isFinite(rawCp) ? rawCp * sign : null;
+  const mate = rawMate !== null && Number.isSafeInteger(rawMate) && rawMate !== 0 && Math.abs(rawMate) <= 999 ? rawMate * sign : null;
+  if(rawMate!==null&&mate===null)throw new Error('chessapi: no score (invalid mate)');
+  const rawCp = j.centipawns == null ? null : numeric(j.centipawns);
+  const cp = mate === null && rawCp !== null && Number.isSafeInteger(rawCp) && Math.abs(rawCp)<=100_000 ? rawCp * sign : null;
   if (cp === null && mate === null) throw new Error('chessapi: no score');
 
   const pv = [move];
@@ -112,7 +118,7 @@ export function parseChessApiResponse(body: unknown, fen: string): EngineMultiEv
       pv.push(u);
     }
   }
-  const depth = j.depth == null ? 0 : Number(j.depth);
+  const depth = j.depth == null ? 0 : numeric(j.depth);
   if (!Number.isSafeInteger(depth) || depth < 0) throw new Error('chessapi: invalid depth');
   return { cp, mate, bestMoveUci: move, pv, depth, candidates: [{ cp, mate, pv, multipv: 1 }] };
 }
@@ -128,7 +134,7 @@ function terminalEval(fen: string): EngineMultiEval | null {
   // A dead material draw (e.g. K vs K or K+B vs K) still has legal moves.
   // It cannot turn into a win, so never replace that known result with a
   // non-zero or otherwise inconsistent score from the hosted provider.
-  if (pos.isInsufficientMaterial()) {
+  if (!pos.isCheckmate() && (pos.isInsufficientMaterial() || Number(pos.fen().split(' ')[4])>=150)) {
     return { cp: 0, mate: null, bestMoveUci: null, pv: [], depth: 0,
       candidates: [{ cp: 0, mate: null, pv: [], multipv: 1 }] };
   }
@@ -159,11 +165,15 @@ export class ChessApiEngine implements AnalysisEngine {
   // provider outage (or a legal en-passant that the API cannot represent)
   // must fail the review rather than silently switch halfway through.
   private fallback: StockfishEngine | null = null;
+  private startingFallback: StockfishEngine | null = null;
+  private closing: Promise<void> | null = null;
   private options: [string, string | number][] = [];
   private remoteUsed = false;
   private searchActive = false;
   private closed = false;
   private readonly requests = new Set<AbortController>();
+  private readonly lifetime=new AbortController();
+  private evaluationSettled:Promise<void>|null=null;
 
   constructor(private readonly fetchImpl: FetchLike = fetch) {}
 
@@ -185,8 +195,8 @@ export class ChessApiEngine implements AnalysisEngine {
     if (this.searchActive) throw new Error('engine_busy');
     if (this.closed) throw new Error('engine_not_ready');
     // Remembered for the fallback engine; meaningless to the API.
-    this.options.push([name, value]);
     if (this.fallback) await this.fallback.setOption(name, value);
+    this.options.push([name, value]);
   }
 
   async newGame(): Promise<void> {
@@ -199,7 +209,13 @@ export class ChessApiEngine implements AnalysisEngine {
   async evaluateMulti(fen: string, depth: number, n: number): Promise<EngineMultiEval> {
     if (this.searchActive) throw new Error('engine_busy');
     if (this.closed) throw new Error('engine_not_ready');
+    const release=applicationDrain.enter();
+    if(!release)throw Error('application_draining');
     this.searchActive = true;
+    let settle!:()=>void;
+    this.evaluationSettled=new Promise<void>(resolve=>{settle=resolve;});
+    const onDrain=()=>{void this.quit().catch(()=>undefined);};
+    applicationDrain.signal.addEventListener('abort',onDrain,{once:true});
     try {
       const terminal = terminalEval(fen);
       if (terminal) return terminal;
@@ -217,7 +233,8 @@ export class ChessApiEngine implements AnalysisEngine {
         } catch (err) {
           if (this.closed) throw new Error('engine_terminated');
           // One retry covers a dropped connection or a momentary 429/5xx.
-          await new Promise((r) => setTimeout(r, 1000));
+          try{await sleep(1000,undefined,{signal:this.lifetime.signal});}
+          catch{throw Error('engine_terminated');}
           if (this.closed) throw new Error('engine_terminated');
           try {
             const result = await this.query(fen, depth, n);
@@ -236,24 +253,39 @@ export class ChessApiEngine implements AnalysisEngine {
       return await this.fallback!.evaluateMulti(fen, depth, n);
     } finally {
       this.searchActive = false;
+      applicationDrain.signal.removeEventListener('abort',onDrain);
+      this.evaluationSettled=null;settle();release();
     }
   }
 
   async quit(): Promise<void> {
+    if (this.closing) return this.closing;
     this.closed = true;
+    this.lifetime.abort();
     for (const controller of this.requests) controller.abort();
-    this.requests.clear();
-    const f = this.fallback;
-    this.fallback = null;
-    if (f) await f.quit();
+    // A fallback can be blocked in the initial UCI handshake before it is
+    // ready to publish. Cancel and reap that child too, not just the published
+    // engine. Do not release the closing promise on a signal alone.
+    const f = this.fallback ?? this.startingFallback;
+    // A provider may ignore AbortSignal until its own I/O settles. Do not
+    // acknowledge quit while that evaluation is still in flight.
+    this.closing = (async()=>{
+      const results=await Promise.allSettled([f?.quit(),this.evaluationSettled]);
+      const failure=results.find(r=>r.status==='rejected');
+      if(failure?.status==='rejected')throw failure.reason;
+    })();
+    return this.closing;
   }
 
   private async query(fen: string, depth: number, n = 1): Promise<EngineMultiEval> {
     if (this.closed) throw new Error('engine_terminated');
+    const release=applicationDrain.enter();
+    if(!release)throw Error('application_draining');
     const controller = new AbortController();
     this.requests.add(controller);
+    let res:HostedResponse|undefined;
     try {
-      const res = await this.fetchImpl(CHESS_API_URL, {
+      res = await this.fetchImpl(CHESS_API_URL, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'User-Agent': 'patzer (+https://github.com/SikamikanikoBG/patzer)' },
         body: JSON.stringify({
@@ -262,22 +294,27 @@ export class ChessApiEngine implements AnalysisEngine {
           variants: Math.max(1, Math.min(5, n)),
           maxThinkingTime: CHESS_API_MAX_THINK_MS,
         }),
-        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(CHESS_API_TIMEOUT_MS)]),
+        signal: AbortSignal.any([controller.signal,applicationDrain.signal,AbortSignal.timeout(CHESS_API_TIMEOUT_MS)]),
       });
+      applicationDrain.signal.throwIfAborted();
       if (this.closed) throw new Error('engine_terminated');
       if (!res.ok) throw new Error(`chessapi_${res.status}`);
       const response = await res.json();
+      applicationDrain.signal.throwIfAborted();
       if (this.closed) throw new Error('engine_terminated');
       return parseChessApiResponse(response, fen);
     } finally {
-      this.requests.delete(controller);
+      try{if(res?.body&&!res.bodyUsed)await res.body.cancel();}
+      finally{this.requests.delete(controller);release();}
     }
   }
 
   private async startFallback(): Promise<void> {
     // Throws "Stockfish binary not found" when there is no local engine at
     // all — the analysis then fails loudly instead of silently half-finishing.
+    if (this.closed) throw new Error('engine_terminated');
     const e = new StockfishEngine();
+    this.startingFallback = e;
     try {
       await e.start();
       for (const [k, v] of this.options) await e.setOption(k, v);
@@ -287,6 +324,8 @@ export class ChessApiEngine implements AnalysisEngine {
     } catch (error) {
       await e.quit();
       throw error;
+    } finally {
+      if (this.startingFallback === e) this.startingFallback = null;
     }
   }
 }

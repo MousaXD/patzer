@@ -52,6 +52,7 @@ type PlanGoal = {
 
 interface Stats {
   total: number; wins: number; losses: number; draws: number;
+  saved_total?:number;results_known?:number;other_results?:number;accuracy_games?:number;
   avg_accuracy: number | null;
   streak: { kind: 'win' | 'loss' | 'draw'; count: number } | null;
 }
@@ -131,8 +132,10 @@ function Hero({ displayName, avatar, stats, tagline, loading, error, retry }: {
       : greetingKey === 'afternoon' ? 'Good afternoon' : 'Good evening',
   });
 
-  const hasGames = stats && stats.total > 0;
-  const winPct = stats && stats.total ? Math.round((stats.wins / stats.total) * 100) : 0;
+  const savedGames=stats?.saved_total??stats?.total??0;
+  const knownResults=stats?.results_known??((stats?.wins??0)+(stats?.losses??0)+(stats?.draws??0));
+  const hasGames = stats && savedGames > 0;
+  const winPct = stats && knownResults ? Math.round((stats.wins / knownResults) * 100) : null;
 
   return (
     <motion.section
@@ -179,10 +182,10 @@ function Hero({ displayName, avatar, stats, tagline, loading, error, retry }: {
             </div>
           ) : hasGames ? (
             <div className="mt-5 flex flex-wrap items-baseline gap-x-5 gap-y-1 text-sm text-white/75">
-              <StatInline value={stats!.total.toLocaleString()} label={t('home.statGames', { defaultValue: 'games' })} />
-              <StatInline value={`${winPct}%`} label={t('home.statWinRate', { defaultValue: 'win rate' })} />
+              <StatInline value={savedGames.toLocaleString()} label={t('home.statSavedGames', { defaultValue: 'saved games' })} />
+              <StatInline value={winPct===null?'—':`${winPct}%`} label={t('home.statKnownWinRate', { defaultValue: 'win rate (known results, all starts)' })} />
               {stats!.avg_accuracy != null && (
-                <StatInline value={`${stats!.avg_accuracy}%`} label={t('home.statAccuracy', { defaultValue: 'accuracy' })} />
+                <StatInline value={`${stats!.avg_accuracy}%`} label={stats!.accuracy_games===undefined?t('home.statAccuracy',{defaultValue:'accuracy'}):t('home.statMeasuredAccuracy',{defaultValue:'accuracy ({{count}} measured games, all starts)',count:stats!.accuracy_games})} />
               )}
               {stats!.streak && (
                 <StatInline
@@ -274,20 +277,20 @@ function ContinueRow({ goals, achievements, planLoading, planError, retryPlan, a
 function LearnTile() {
   const { t } = useTranslation();
   const { t: tl } = useTranslation('learn');
-  const { user } = useAuth();
+  const { user,sessionEpoch } = useAuth();
   const { cur } = useLearnContent();
   // The shared learning invalidation prefix still refreshes this query, but
   // cached progress from a previous account is never displayed on Home.
   const { data, isPending, isError, refetch } = useQuery({
-    queryKey: [...LEARN_QUERY_KEY, user?.id],
-    queryFn: fetchLearnProgress,
+    queryKey: [...LEARN_QUERY_KEY, user?.id,user?.created_at,sessionEpoch],
+    queryFn: () => fetchLearnProgress(user?.id,user?.created_at),
     enabled: user?.id != null,
   });
   if ((isPending || isError) && !data) {
     return <ActivityStatusTile label={t('learn.nav')} loading={isPending} retry={() => void refetch()} Icon={GraduationCap} />;
   }
   const progress = new Map((data?.lessons ?? []).map((r) => [r.lesson_id, r]));
-  const stars = [...progress.values()].reduce((s, r) => s + r.stars, 0);
+  const stars = data?.totals?.stars??(cur?[...progress.values()].filter(r=>!!r.completed_at&&cur.byId.has(r.lesson_id)).reduce((s,r)=>s+r.stars,0):null);
   const next = cur ? suggestedLesson(cur, progress) : null;
   const started = next ? canResumeLesson(next, progress.get(next.lesson.id)) : false;
   return (
@@ -296,9 +299,9 @@ function LearnTile() {
       <div className="min-w-0 flex-1">
         <div className="flex min-w-0 flex-wrap items-baseline justify-between gap-x-[8px] gap-y-[4px]">
           <Kicker>{t('learn.nav')}</Kicker>
-          <span className="flex items-center gap-0.5 font-mono text-[11px] tabular-nums text-ui-mutedText">
+          {stars!==null&&<span className="flex items-center gap-0.5 font-mono text-[11px] tabular-nums text-ui-mutedText">
             {t('learn.levelShort', { n: levelOf(stars).level })} · <Star className="h-3 w-3 fill-gold-500 text-gold-600" />{stars}
-          </span>
+          </span>}
         </div>
         <Title>{next ? tl(`${next.lesson.id}.title`) : cur ? t('learn.allDone') : t('learn.nav')}</Title>
         <Sub>{next ? (started ? t('home.learnResume') : t('home.learnNext')) : t('home.learnDesc')}</Sub>
@@ -341,8 +344,15 @@ function ActivityStatusTile({ label, loading, retry, Icon }: {
 /** The puzzle of the day: one puzzle near your rating, the same all day, and
  *  how many days in a row you've done it (server/src/chess/tactics.ts). */
 function DailyPuzzleTile() {
+  const {user,sessionEpoch}=useAuth();
+  // A same-ID recreated account or a fresh login is a distinct daily visit.
+  // Remount the day clock as well as the query, so a replacement login made
+  // after midnight cannot issue an old account's day with its new cookie.
+  return <AccountDailyPuzzleTile key={JSON.stringify([user?.id,user?.created_at,sessionEpoch])}/>;
+}
+function AccountDailyPuzzleTile() {
   const { t } = useTranslation();
-  const { user } = useAuth();
+  const { user,sessionEpoch } = useAuth();
   // Include both the player and local calendar day in the cache identity.
   // Otherwise another account (or tomorrow's session) can see yesterday's
   // solved status and streak until the old cache is evicted.
@@ -364,9 +374,10 @@ function DailyPuzzleTile() {
     };
   }, []);
   const { data, isPending, isError, refetch } = useQuery({
-    queryKey: ['tactics-daily', user?.id, today],
+    queryKey: ['tactics-daily', user?.id, user?.created_at, today,sessionEpoch],
     enabled: user?.id != null,
-    queryFn: () => api.get<DailyPuzzle>(`/api/tactics/daily?today=${today}`),
+    queryFn: ({signal}) => api.get<DailyPuzzle>(`/api/tactics/daily?today=${today}&timezone=${encodeURIComponent(Intl.DateTimeFormat().resolvedOptions().timeZone||'UTC')}`,{signal,...(user?.created_at?{headers:{'X-Patzer-Account-Created-At':user.created_at}}:{})}),
+    refetchInterval:60_000,
   });
   if ((isPending || isError) && !data) {
     return <ActivityStatusTile label={t('home.todayPuzzle')} loading={isPending} retry={() => void refetch()} Icon={Target} />;
@@ -610,9 +621,9 @@ function RecentGames({ games, loading, error, retry }: { games: GameRow[]; loadi
                       with it on 320px phones hides the one detail that lets
                       people distinguish their games: the opponent. */}
                   <div data-home-recent-name className="flex min-w-0 flex-wrap items-start gap-x-[4px] sm:hidden">
-                    <span className="shrink-0 text-ui-mutedText">{t('players.vs')}</span>
-                    <span data-home-recent-opponent className="line-clamp-2 min-w-[120px] flex-1 break-words font-semibold text-ui-foreground">
-                      {g.user_color === 'white' ? g.black : g.white}
+                    {g.user_color && <span className="shrink-0 text-ui-mutedText">{t('players.vs')}</span>}
+                    <span data-home-recent-opponent={g.user_color ? '' : undefined} className="line-clamp-2 min-w-[120px] flex-1 break-words font-semibold text-ui-foreground">
+                      {g.user_color === 'white' ? g.black : g.user_color === 'black' ? g.white : `${g.white} ${t('players.vs')} ${g.black}`}
                     </span>
                   </div>
                   <div data-home-recent-desktop-matchup className="hidden min-w-0 items-center gap-1.5 sm:flex">
@@ -653,7 +664,7 @@ function RecentGames({ games, loading, error, retry }: { games: GameRow[]; loadi
                     </span>
                   )}
                 </div>
-                {g.analyzed && (
+                {g.analyzed && g.user_color && (
                   <div data-home-mobile-accuracy className="mt-[4px] flex min-w-0 flex-wrap gap-x-[8px] gap-y-[2px] text-xs text-ui-mutedText sm:hidden">
                     <span className="min-w-0 max-w-full break-words">
                       {t('players.you', { defaultValue: 'You' })}: {' '}

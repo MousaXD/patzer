@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { chromium } from 'playwright';
 import { Chess } from 'chess.js';
-import { analysisSourceHash, loadAnalysisGameSource } from '../../server/dist/chess/analysisSource.js';
+import { admitStoredAnalysis, analysisSourceHash, loadAnalysisGameSource } from '../../server/dist/chess/analysisSource.js';
 
 const port = 8894;
 const base = 'http://127.0.0.1:' + port;
@@ -72,15 +72,22 @@ function seed(db, userId, {name, moves=[], fen, classifications=[]}) {
   return {id,pgn,analyzed};
 }
 function presentationOnly(db, scoringVersion, game) {
-  // Never treat synthetic classifications as proof that Stockfish is correct.
-  // Presentation fixtures still need a complete canonical source snapshot;
-  // unversioned rows now intentionally exercise the legacy-reanalysis UI.
+  // These presentation fixtures are only a neutral, internally consistent
+  // zero-loss timeline. They do not claim to be measured Stockfish output;
+  // the separate real-engine test below verifies tactical classifications.
+  // The live evidence gate recomputes classifications and aggregates, so
+  // arbitrary labels or 83/85% from zero-loss plies would be rejected.
   const source = loadAnalysisGameSource(db, game.id);
   const hash = source && analysisSourceHash(source);
   assert.ok(hash, 'presentation fixture needs a valid canonical source');
+  const neutral = game.analyzed.map(move => ({...move, classification:'best'}));
   db.prepare(`INSERT INTO analyses (game_id,depth,moves_json,accuracy_white,accuracy_black,scoring_version,
-    source_hash,source_revision,analysis_generation) VALUES (?,12,?,83,85,?,?,?,1)`)
-    .run(game.id, JSON.stringify(game.analyzed), scoringVersion, hash, source.source_revision);
+    source_hash,source_revision,analysis_generation) VALUES (?,12,?,?,?, ?,?,?,1)`)
+    .run(game.id, JSON.stringify(neutral), neutral.length ? 100 : 0, neutral.length ? 100 : 0,
+      scoringVersion, hash, source.source_revision);
+  const recorded = db.prepare('SELECT * FROM analyses WHERE game_id=?').get(game.id);
+  const admission = admitStoredAnalysis(loadAnalysisGameSource(db, game.id), recorded);
+  assert.equal(admission.status, 'valid', 'presentation fixture must pass the live saved-evidence gate: '+JSON.stringify(admission));
 }
 async function setTheme(cookie, site_theme) {
   const r = await api('/api/settings/profile', {method:'PATCH',cookie,body:{site_theme}});
@@ -151,6 +158,7 @@ try {
     const m=r.json?.analysis?.moves;
     assert.equal(m?.length,4);
     assert.ok(['mistake','blunder','miss'].includes(m[2].classification),'2.g4 was not marked harmful');
+    special.engine.harmfulClass=m[2].classification;
     for(const x of m){
       assert.match(x.uci,/^([a-h][1-8]){2}[qrbn]?$/);
       assert.ok(Number.isFinite(x.centipawn_loss),'finite cp loss');
@@ -326,19 +334,36 @@ try {
     await page.getByText('2 / 8', { exact: true }).waitFor({ timeout: 8000 });
     // The new navigation rail contains a Home link at top-left. Clicking
     // body at (3,3) accidentally navigates Home; only clear field focus.
-    await page.evaluate(() => { if (document.activeElement instanceof HTMLElement) document.activeElement.blur(); });
+    await page.evaluate(() => {
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+      window.__patzerPlyKeys=[];
+      window.addEventListener('keydown',e=>window.__patzerPlyKeys.push({key:e.key,prevented:e.defaultPrevented,target:e.target?.tagName}));
+    });
     const expectPly = async (expected) => {
-      await page.waitForFunction(ply => {
-        const actual = new URL(window.location.href).searchParams.get('ply');
-        return ply === 0 ? actual === null : actual === String(ply);
-      }, expected, {timeout: 8000});
-      const current = await page.locator('cg-board').first().isVisible();
-      assert.equal(current,true,'board must remain visible after keyboard navigation');
+      try {
+        // URL replacement is asynchronous and is not a rendered-position
+        // acknowledgement. Check both oracles before the next key event.
+        await page.getByText(`${expected} / 8`, {exact:true}).waitFor({timeout:8000});
+        await page.waitForFunction(ply => {
+          const actual = new URL(window.location.href).searchParams.get('ply');
+          return ply === 0 ? actual === null : actual === String(ply);
+        }, expected, {timeout: 8000});
+        await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve()))));
+        assert.equal(await page.getByText(`${expected} / 8`, {exact:true}).count(),1);
+        const actual=new URL(page.url()).searchParams.get('ply');
+        assert.equal(actual,expected===0?null:String(expected));
+        assert.equal(await page.locator('cg-board').first().isVisible(),true,'board must remain visible after keyboard navigation');
+      } catch(error) {
+        throw Error(`Expected ply ${expected}; URL ${page.url()}; keyboard events ${JSON.stringify(await page.evaluate(()=>window.__patzerPlyKeys))}`,{cause:error});
+      }
     };
     await page.keyboard.press('ArrowLeft'); await expectPly(1);
     await page.keyboard.press('ArrowRight'); await expectPly(2);
     await page.keyboard.press('End'); await expectPly(8);
     await page.keyboard.press('Home'); await expectPly(0);
+    const keys=await page.evaluate(()=>window.__patzerPlyKeys);
+    assert.deepEqual(keys.map(x=>x.key),['ArrowLeft','ArrowRight','End','Home']);
+    assert.ok(keys.every(x=>x.prevented),'Review did not consume navigation keys: '+JSON.stringify(keys));
   });
   await test('Desktop review fills space without clipped or promotional chrome',async()=>{
     await page.setViewportSize({width:1704,height:857});
@@ -404,8 +429,8 @@ try {
     await movesTab.focus();
     assert.equal(await movesTab.getAttribute('aria-selected'),'true');
     await page.keyboard.press('ArrowRight');
-    await page.getByRole('tab',{name:/AI report/i}).waitFor();
-    assert.equal(await page.getByRole('tab',{name:/AI report/i}).getAttribute('aria-selected'),'true');
+    await page.getByRole('tab',{name:/game report/i}).waitFor();
+    assert.equal(await page.getByRole('tab',{name:/game report/i}).getAttribute('aria-selected'),'true');
     assert.equal(await page.getByText('2 / 8',{exact:true}).count(),1,'tab arrow should not change chess ply');
     await page.keyboard.press('End');
     assert.equal(await page.getByRole('tab',{name:/key moments/i}).getAttribute('aria-selected'),'true');
@@ -418,7 +443,7 @@ try {
     await pageReady(page,main.id,2);
     const version=page.getByRole('button',{name:/patzer version .* view changelog/i});
     await version.click();
-    const modal=page.getByRole('dialog',{name:/changelog/i});
+    const modal=page.getByRole('dialog',{name:/release notes/i});
     await modal.waitFor({state:'visible'});
     await page.keyboard.press('ArrowRight');
     assert.equal(await page.getByText('2 / 8',{exact:true}).count(),1,'arrow navigated behind dialog');
@@ -436,15 +461,16 @@ try {
     assert.equal(await slider.getAttribute('aria-valuenow'),'3');
   });
   await test('Quality badge matches persisted class and is anchored to board',async()=>{
-    await pageReady(page,main.id,5);
-    const marker=page.locator('[title="mistake"]').first();
+    await pageReady(page,special.engine.id,3);
+    assert.ok(special.engine.harmfulClass,'real engine classification was not captured');
+    const marker=page.locator(`[title="${special.engine.harmfulClass}"]`).first();
     await marker.waitFor({state:'visible'});
     const b=await page.locator('cg-board').first().boundingBox(),m=await marker.boundingBox();
     assert.ok(b&&m&&m.x>b.x-30&&m.y>b.y-30&&m.x<b.x+b.width+30&&m.y<b.y+b.height+30,'badge outside board');
   });
   await test('Marker position follows flipped board orientation',async()=>{
-    await pageReady(page,main.id,5);
-    const marker=page.locator('[title="mistake"]').first();
+    await pageReady(page,special.engine.id,3);
+    const marker=page.locator(`[title="${special.engine.harmfulClass}"]`).first();
     const before=await marker.boundingBox();
     assert.ok(before,'initial marker visible');
     // The current button's accessible name is the visible action "Flip";
@@ -462,11 +488,16 @@ try {
       })});
     });
     try {
-      await page.getByRole('button',{name:/show top engine lines/i}).click();
+      const disclosure=page.getByRole('button',{name:/^engine lines$/i});
+      assert.equal(await disclosure.getAttribute('aria-expanded'),'false');
+      await disclosure.click();
+      assert.equal(await disclosure.getAttribute('aria-expanded'),'true');
       const tryMove=page.getByRole('button',{name:/try engine move d4/i});
       await tryMove.waitFor({state:'visible',timeout:6000});
       await tryMove.click();
-      await page.waitForFunction(()=>document.querySelector('section[aria-label="Analysis variations"]')?.textContent?.includes('Variation 1'),undefined,{timeout:7000});
+      const branch=page.getByRole('region',{name:'Interactive analysis'}).getByRole('button',{name:/^Variation 1 · 1 moves$/i});
+      await branch.waitFor({state:'visible',timeout:7000});
+      assert.equal(await branch.getAttribute('aria-pressed'),'true');
       assert.ok(at(await pieces(page),'pawn','d4'),'clicking best-line button did not play d4');
       assert.equal((await api('/api/games/'+main.id,{cookie})).json?.game?.pgn,main.pgn);
     } finally {await page.unroute('**/api/analyze/position');}
@@ -494,9 +525,13 @@ try {
     try {
       await move(page,'f1','c4');
       await page.getByText(/Move not scored/i).waitFor({timeout:8000});
-      assert.equal(await page.getByLabel('Position evaluation unavailable').count(),1);
-      assert.equal(await page.getByRole('img',{name:'Evaluation unavailable'}).count(),1);
-      assert.ok(!(await page.locator('[aria-label="Position evaluation unavailable"]').innerText()).includes('0.00'));
+      // The live move summary and the eval bar are two separate, accessible
+      // presentations of unavailable evidence; neither may imply equality.
+      const summary=page.locator('[data-review-move-summary] [aria-label="Position evaluation unavailable"]');
+      assert.equal(await summary.count(),1);
+      assert.equal(await page.getByRole('img',{name:'Position evaluation unavailable'}).count(),1);
+      assert.ok(!(await summary.innerText()).includes('0.00'));
+      assert.equal(await page.locator('[data-review-eval-chip]').count(),0);
     } finally {await page.unroute('**/api/analyze/variation-move');}
   });
   await test('Review variation Bc4 is legal and saved PGN immutable',async()=>{

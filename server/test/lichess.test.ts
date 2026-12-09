@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
-import { fetchRecentGames, parseNdjson, toImportRow, type FetchLike, type LichessGame } from '../src/chess/lichess.js';
+import { fetchRecentGames, parseNdjson, toImportRow, streamAllGames, type FetchLike, type LichessGame } from '../src/chess/lichess.js';
+import {boundedPublicBody} from '../src/chess/importPermit.js';
 
 // Shape as returned by GET /api/games/user/{username}?pgnInJson=true (NDJSON).
 function game(over: Partial<LichessGame> = {}): LichessGame {
@@ -21,6 +22,57 @@ function game(over: Partial<LichessGame> = {}): LichessGame {
     ...over,
   };
 }
+
+describe('bounded provider streams',()=>{
+  it('releases a durable claimant rather than queuing behind an active legacy export',async()=>{
+    const payload=JSON.stringify(game())+'\n';
+    const legacy=streamAllGames('fixture',async()=>new Response(payload));
+    expect((await legacy.next()).done).toBe(false);
+    const permit={signal:new AbortController().signal,assert(){}};
+    let calls=0;
+    const fetcher=async()=>{calls++;return new Response(payload);};
+    try {
+      await expect(streamAllGames('fixture',fetcher,undefined,permit,{maxMs:500}).next()).rejects.toThrow('lichess_local_busy');
+      expect(calls).toBe(0);
+    } finally {await legacy.return(undefined);}
+    const resumed=streamAllGames('fixture',fetcher,undefined,permit,{maxMs:500});
+    expect((await resumed.next()).done).toBe(false);
+    expect((await resumed.next()).done).toBe(true);
+    expect(calls).toBe(1);
+  });
+  it('does not yield another record from a buffered chunk after cancellation',async()=>{
+    const controller=new AbortController();
+    const payload=(JSON.stringify(game())+'\n').repeat(3);
+    const stream=streamAllGames('fixture',async()=>new Response(payload),undefined,{signal:controller.signal,assert(){}});
+    expect((await stream.next()).done).toBe(false);
+    controller.abort();
+    await expect(stream.next()).rejects.toThrow();
+  });
+  it('rejects an oversized bounded slice before parsing a giant response',async()=>{
+    let cancelled=false;
+    const response=new Response(new ReadableStream({start(c){c.enqueue(new Uint8Array(32*1024*1024+1));},cancel(){cancelled=true;}}));
+    const stream=streamAllGames('fixture',async()=>response,undefined,undefined,{maxMs:1000});
+    await expect(stream.next()).rejects.toThrow('lichess_slice_too_large');
+    expect(cancelled).toBe(true);
+  });
+  it('cancels a stalled response at the request deadline rather than accepting partial EOF',async()=>{
+    let cancelled=false;
+    const response=new Response(new ReadableStream({cancel(){cancelled=true;}}));
+    const controller=new AbortController();
+    const permit={signal:new AbortController().signal,assert(){}};
+    const pending=boundedPublicBody(response,permit,1024,controller.signal);
+    controller.abort(Error('fixture deadline'));
+    await expect(pending).rejects.toThrow('fixture deadline');
+    expect(cancelled).toBe(true);
+  });
+  it('cancels a stalled history slice and reports a timeout instead of completion',async()=>{
+    let cancelled=false;
+    const fixture=async()=>new Response(new ReadableStream({cancel(){cancelled=true;}}));
+    const read=async()=>{for await(const _ of streamAllGames('fixture',fixture as typeof fetch,undefined,undefined,{maxMs:20})){}};
+    await expect(read()).rejects.toThrow('lichess_slice_timeout');
+    expect(cancelled).toBe(true);
+  });
+});
 
 describe('toImportRow', () => {
   it('maps a game onto Patzer columns from the importing user’s side', () => {

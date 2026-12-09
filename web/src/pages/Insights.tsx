@@ -12,8 +12,10 @@ import { api } from '../api';
 import { useAuth } from '../state/auth';
 import type { Classification } from '../types';
 import ClassificationIcon from '../components/ClassificationIcon';
+import { movePrefixFromFen } from '../components/review/moveHistoryModel';
 import { buildActivityGrid } from '../lib/insightsActivity';
 import { condenseRatingHistory, ratingHistorySeries } from '../lib/ratingHistory';
+import InsightsCohort,{MetricCoverage,MetricRates,OpeningCoverage,EcoEvidenceLabel,type EcoEvidence,type CohortCoverage,type OpeningPopulation} from '../components/InsightsCohort';
 
 type Achievement = {
   id: string;
@@ -28,15 +30,27 @@ type Achievement = {
 };
 
 type Color = 'white' | 'black';
-interface OpeningRow { eco: string; name: string; color: Color; played: number; wins: number; draws: number; losses: number; avg_accuracy: number | null }
+interface OpeningRow { eco_evidence?:EcoEvidence; eco: string; name: string; color: Color; played: number; wins: number; draws: number; losses: number; analyzed_games?: number; accuracy_games?: number; avg_accuracy: number | null }
+type PatternExample={game_id:number;ply:number;san:string;source_revision:number;analysis_generation:number;analysis_epoch:number;practice_available:boolean};
 interface InsightsV2 {
+  pattern_evidence?:{version:number;denominator:string;missed_opportunities?:{mate_line:{tagged_moves:number;affected_games:number};other:{tagged_moves:number;affected_games:number}};categories:Record<string,{affected_games:number;eligible_games:number;tagged_moves:number;eligible_user_moves:number;opportunity_moves?:number|null;opportunity_games?:number|null;examples:PatternExample[];practice_example:PatternExample|null}>};
+  retention?:{scope:string;study_day:string|null;timezone:string|null;
+    activity?:{scope:'counted_study_day_receipts';since:string;through:string;window_days:number;days:{day:string;personal:number;openings:number;tactics_daily:number;tactics_recall:number}[]};
+    personal:{counted:number;checked_lines:number;checked_alternatives:number;first_failures?:{move:number;hint:number;reveal:number;unknown:number}};tactics:{scheduled:number;due:number;events:{counted:number;verified_solves:number}};openings:{scheduled:number;events:{counted:number;first_answer_correct:number;corrected_after_retry:number}}};
   games_total: number;
+  games_eligible?: number;
   games_analyzed: number;
+  coverage?:CohortCoverage;
+  score_pct_known_results?:number|null;
+  avg_accuracy?:number|null;
   personal_puzzle_positions?: boolean;
   activity_heatmap: { day: string; games: number; wins: number }[];
   rating_trajectory: Record<string, { t: string; r: number }[]>;
-  time_class_stats: Record<string, { games: number; wins: number; draws: number; losses: number; analyzed_games?: number; accuracy_games?: number; avg_accuracy: number | null }>;
+  rating_trajectory_counts?: Record<string,number>;
+  time_class_stats: Record<string, { games: number; results_known?:number; other_results?:number; wins: number; draws: number; losses: number; analyzed_games?: number; accuracy_games?: number; avg_accuracy: number | null }>;
   opening_repertoire: OpeningRow[];
+  opening_population?:OpeningPopulation;
+  opening_eco_evidence?:EcoEvidence;
   mistake_taxonomy: {
     hung_pieces: number; back_rank: number; missed_mate: number;
     opening_pitfalls: number; endgame_drift: number;
@@ -44,10 +58,11 @@ interface InsightsV2 {
   };
   phase_accuracy: { opening: number; middlegame: number; endgame: number };
   phase_samples?: { opening: number; middlegame: number; endgame: number };
+  phase_measurements?: {version:1;unit:"percent";denominator:"games_with_measured_player_phase";phases:Record<"opening"|"middlegame"|"endgame",{samples:number;accuracy:number|null}>};
   accuracy_trend: { t: string; acc: number; result: string | null }[];
   move_quality?: {
     counts: Record<string, number>;
-    brilliant: { game_id: number; ply: number; san: string; end_time: string | null; opponent: string }[];
+    brilliant: { game_id: number; ply: number; san: string; move_number?:number; side?:'white'|'black'; fen_before?: string; end_time: string | null; opponent: string }[];
   };
 }
 
@@ -89,7 +104,7 @@ export default function Insights() {
       <button type="button" onClick={() => void refetch()} className="btn-primary text-sm">{t('common.retry', { defaultValue: 'Retry' })}</button>
     </div>
   );
-  if (!data || data.games_total === 0) {
+  if (!data || (data.games_total === 0&&!data.retention?.tactics.events.counted&&!data.retention?.openings.events.counted)) {
     return (
       <div className="card flex flex-col items-center gap-2 p-10 text-center">
         <BarChart3 className="h-8 w-8 text-chesscom-400" />
@@ -113,13 +128,20 @@ export default function Insights() {
         })}</p>
         <p className="mt-1 text-xs text-chesscom-500 dark:text-chesscom-400">
           {t('insights.statisticsCoverage', {
-            defaultValue: 'Results include your full game history. Openings include games with ECO tags; accuracy and move-quality statistics use analyzed games only.',
+            defaultValue: 'Saved games include custom positions. Statistics below exclude games marked as custom-start; opening rows include ECO-tagged games with a known side. Accuracy and move quality require current admitted analysis.',
           })}
         </p>
+        {!data.coverage&&data.games_eligible !== undefined && <p className="mt-1 text-xs text-chesscom-500 dark:text-chesscom-400">{t('insights.eligibleCoverage',{defaultValue:'{{count}} saved games without a recorded custom start.',count:data.games_eligible})}</p>}
+        {data.coverage&&<MetricCoverage data={data.coverage}/>}
+        {data.score_pct_known_results!==undefined&&data.avg_accuracy!==undefined&&<MetricRates data={{score_pct_known_results:data.score_pct_known_results,avg_accuracy:data.avg_accuracy}}/>}
       </header>
+
+      {data.coverage&&user?.id!=null&&<InsightsCohort key={user.id} owner={user.id}/>}
 
       {/* Facts from current-version analyses, translated into a next action. */}
       <NextStepCard data={data} />
+
+      {data.retention&&<RetentionCard data={data.retention}/>}
 
       {/* Achievements */}
       <AchievementsSection sectionRef={achievementsRef} achievements={achievementsData?.achievements ?? null}
@@ -127,7 +149,7 @@ export default function Insights() {
 
       {/* Phase accuracy + Time-class breakdown side-by-side */}
       <div className="grid gap-4 md:grid-cols-2">
-        {data.games_analyzed ? <PhaseAccuracyCard data={data.phase_accuracy} samples={data.phase_samples} /> : (
+        {data.games_analyzed ? <PhaseAccuracyCard data={data.phase_accuracy} samples={data.phase_samples} measurements={data.phase_measurements} /> : (
           <div className="card flex flex-col justify-center gap-2 p-4">
             <h2 className="text-sm font-semibold">Accuracy requires game analysis</h2>
             <p className="text-xs text-chesscom-500">Your results are already counted below. Analyze a game to unlock move-level accuracy and mistakes.</p>
@@ -144,17 +166,40 @@ export default function Insights() {
 
       {/* Rating trajectory + accuracy trend */}
       <div className="grid gap-4 md:grid-cols-2">
-        <RatingTrajectoryCard data={data.rating_trajectory} />
+        <RatingTrajectoryCard data={data.rating_trajectory} counts={data.rating_trajectory_counts} />
         {data.games_analyzed > 0 && <AccuracyTrendCard data={data.accuracy_trend} />}
       </div>
 
       {/* Mistake taxonomy + Opening repertoire */}
       <div className="grid gap-4 lg:grid-cols-[1.1fr_1fr]">
-        {data.games_analyzed > 0 && <MistakeTaxonomyCard data={data.mistake_taxonomy} />}
-        <OpeningRepertoireCard data={data.opening_repertoire} />
+        {data.games_analyzed > 0 && <MistakeTaxonomyCard data={data.mistake_taxonomy} evidence={data.pattern_evidence} />}
+        <OpeningRepertoireCard data={data.opening_repertoire} population={data.opening_population} evidence={data.opening_eco_evidence} />
       </div>
     </div>
   );
+}
+
+function RetentionCard({data}:{data:NonNullable<InsightsV2['retention']>}){
+  const {t}=useTranslation();
+  return <section className="card p-4 space-y-3" aria-labelledby="retention-heading">
+    <h2 id="retention-heading" className="text-sm font-semibold">{t('insights.retentionTitle',{defaultValue:'Recorded learning history'})}</h2>
+    <p className="text-xs text-chesscom-500">{t('insights.retentionScope',{defaultValue:'Acknowledged practice observations, not proof of mastery or improved playing strength.'})}</p>
+    {data.study_day&&<p className="text-xs">{data.study_day} · {data.timezone}</p>}
+    <div className="grid gap-3 sm:grid-cols-3 text-sm">
+      <div><p className="font-semibold">{t('insights.personalRecall',{defaultValue:'Personal practice'})}</p><p>{data.personal.checked_lines} {t('insights.checkedLines',{defaultValue:'checked lines'})} · {data.personal.checked_alternatives} {t('insights.checkedAlternatives',{defaultValue:'checked alternatives'})}</p>{data.personal.first_failures&&<p className="text-xs text-chesscom-500">{t('train.mine.firstFailureSummary',{...data.personal.first_failures})}</p>}<Link to="/train" className="underline">{t('insights.practicePositions',{defaultValue:'Practice positions'})}</Link></div>
+      <div><p className="font-semibold">{t('insights.tacticsRecall',{defaultValue:'Unrated tactics recall'})}</p><p>{data.tactics.events.verified_solves} {t('insights.checkedSolves',{defaultValue:'checked solves'})} · {data.tactics.due} {t('insights.due',{defaultValue:'due'})}</p><Link to="/train?tab=puzzles" className="underline">{t('insights.openTactics',{defaultValue:'Open tactics'})}</Link></div>
+      <div><p className="font-semibold">{t('insights.openingRecall',{defaultValue:'Opening recall'})}</p><p>{data.openings.events.first_answer_correct} {t('insights.firstAnswer',{defaultValue:'correct first answers'})} · {data.openings.events.corrected_after_retry} {t('insights.assisted',{defaultValue:'correct after retry'})}</p><Link to="/openings?tab=trainer" className="underline">{t('insights.openOpeningTrainer',{defaultValue:'Opening trainer'})}</Link></div>
+    </div>
+    {data.activity&&<details className="text-xs text-chesscom-600 dark:text-chesscom-300">
+      <summary className="cursor-pointer font-medium">{t('insights.activityDays',{defaultValue:'Study-day activity (past {{count}} days)',count:data.activity.window_days})}</summary>
+      <p className="mt-2 text-chesscom-500">{t('insights.activityScope',{defaultValue:'Counted personal practice, opening attempts, daily tactics and opt-in tactics recall, grouped by recorded study day. Regular tactics without an assigned study day are excluded.'})}</p>
+      {data.activity.days.length===0?<p className="mt-2">{t('insights.noStudyDayActivity',{defaultValue:'No counted study-day events in this window.'})}</p>:
+        <div className="mt-2 max-h-60 overflow-auto"><table className="w-full min-w-[22rem] text-left tabular-nums">
+          <thead><tr><th className="py-1 pr-2">{t('insights.studyDay',{defaultValue:'Study day'})}</th><th className="px-2">{t('insights.personalShort',{defaultValue:'Personal'})}</th><th className="px-2">{t('insights.openingsShort',{defaultValue:'Openings'})}</th><th className="px-2">{t('insights.dailyShort',{defaultValue:'Daily tactics'})}</th><th className="pl-2">{t('insights.recallShort',{defaultValue:'Recall'})}</th></tr></thead>
+          <tbody>{data.activity.days.map(day=><tr key={day.day} className="border-t border-chesscom-200 dark:border-chesscom-700"><th className="py-1 pr-2 font-medium">{day.day}</th><td className="px-2">{day.personal}</td><td className="px-2">{day.openings}</td><td className="px-2">{day.tactics_daily}</td><td className="pl-2">{day.tactics_recall}</td></tr>)}</tbody>
+        </table></div>}
+    </details>}
+  </section>;
 }
 
 /** The categories are counted from analyzed moves; one move can match more than one. */
@@ -163,17 +208,20 @@ function NextStepCard({ data }: { data: InsightsV2 }) {
   const patterns: { key: keyof InsightsV2['mistake_taxonomy']; label: string }[] = [
     { key: 'hung_pieces', label: t('insights.tax.hung', { defaultValue: 'High-cost mistakes' }) },
     { key: 'one_move_blunders', label: t('insights.tax.oneMove', { defaultValue: 'One-move blunders' }) },
-    { key: 'back_rank', label: t('insights.tax.backRank', { defaultValue: 'Back-rank weakness' }) },
-    { key: 'missed_mate', label: t('insights.tax.missedMate', { defaultValue: 'Missed wins / mates' }) },
+    { key: 'back_rank', label: t('insights.tax.backRankSignature', { defaultValue: 'Back-rank risk signature' }) },
+    { key: 'missed_mate', label: t('insights.tax.missedOpportunity', { defaultValue: 'Missed opportunities' }) },
     { key: 'opening_pitfalls', label: t('insights.tax.openingTrap', { defaultValue: 'Opening mistakes' }) },
     { key: 'endgame_drift', label: t('insights.tax.endgameDrift', { defaultValue: 'Endgame drift' }) },
     { key: 'promising_to_losing', label: t('insights.tax.promisingLosing', { defaultValue: 'Squandered advantages' }) },
   ];
-  const leading = patterns.reduce<(typeof patterns)[number] | null>((best, row) => {
-    const count = data.mistake_taxonomy[row.key] ?? 0;
-    return count > 0 && (!best || count > (data.mistake_taxonomy[best.key] ?? 0)) ? row : best;
-  }, null);
-  const count = leading ? data.mistake_taxonomy[leading.key] : 0;
+  const evidence=(key:string)=>data.pattern_evidence?.categories[key];
+  const ranked=patterns.filter(p=>data.mistake_taxonomy[p.key]>0).sort((a,b)=>(evidence(b.key)?.affected_games??0)-(evidence(a.key)?.affected_games??0)||data.mistake_taxonomy[b.key]-data.mistake_taxonomy[a.key]);
+  const leading=ranked[0]??null;
+  const count=leading?data.mistake_taxonomy[leading.key]:0;
+  const support=leading?evidence(leading.key):undefined;
+  const practice=support?.practice_example;
+  const recurring=!!support&&support.affected_games>=3&&support.eligible_games>=3&&!!practice;
+  const practiceHref=practice?'/train?'+new URLSearchParams({game_id:String(practice.game_id),ply:String(practice.ply),source_revision:String(practice.source_revision),analysis_generation:String(practice.analysis_generation),analysis_epoch:String(practice.analysis_epoch)}).toString():null;
 
   return (
     <section className="card border-board-dark/25 p-4 sm:p-5" aria-labelledby="insights-next-step">
@@ -188,10 +236,14 @@ function NextStepCard({ data }: { data: InsightsV2 }) {
               <p className="text-base font-semibold text-chesscom-900 dark:text-chesscom-100">{leading.label}</p>
               <p className="text-sm text-chesscom-600 dark:text-chesscom-300">
                 {t('insights.nextPattern', {
-                  defaultValue: '{{count}} tagged moves across your analyzed games. This is the most frequent listed pattern to investigate.',
+                  defaultValue: '{{count}} tagged moves across your analyzed games. This is a listed pattern to investigate.',
                   count,
                 })}
               </p>
+              {support&&<p className="text-sm">{t('insights.patternCoverage',{defaultValue:'{{affected}} of {{eligible}} measured games · {{moves}} of {{total}} measured player moves tagged.',affected:support.affected_games,eligible:support.eligible_games,moves:support.tagged_moves,total:support.eligible_user_moves})}</p>}
+              {support?.opportunity_moves!=null&&<p className="text-xs">{support.opportunity_games!=null?t('insights.phaseOpportunityGames',{defaultValue:'{{games}} games with {{moves}} measured player moves in this phase.',games:support.opportunity_games,moves:support.opportunity_moves}):t('insights.phaseOpportunity',{defaultValue:'{{count}} measured player moves in this phase.',count:support.opportunity_moves})}</p>}
+              {support&&<p className="text-xs">{recurring?t('insights.recurringEvidence',{defaultValue:'Repeated across separate games; worth focused practice.'}):t('insights.insufficientRecurrence',{defaultValue:'Worth investigating; not enough evidence for a focused recurring-weakness recommendation.'})}</p>}
+              {support&&support.examples.length>0&&<div className="flex flex-wrap gap-2">{support.examples.slice(0,3).map(example=><Link key={example.game_id} to={`/review/${example.game_id}?ply=${example.ply}`} className="underline text-xs">{t('insights.patternExample',{defaultValue:'Review game {{game}}, ply {{ply}}',game:example.game_id,ply:example.ply})}</Link>)}</div>}
               <p className="text-xs text-chesscom-500">{t('insights.nextPatternCaveat', { defaultValue: 'Categories are based on move analysis and can overlap; this does not automatically mean a recurring habit.' })}</p>
             </>
           ) : (
@@ -210,7 +262,8 @@ function NextStepCard({ data }: { data: InsightsV2 }) {
           )}
         </div>
         <div className="flex shrink-0 flex-wrap gap-2 sm:max-w-[14rem] sm:justify-end">
-          {data.games_analyzed > 0 && (data.personal_puzzle_positions
+          {recurring&&practiceHref&&<Link to={practiceHref} className="btn-primary text-sm">{t('insights.practicePattern',{defaultValue:'Practice a matching position'})}</Link>}
+          {!recurring&&data.games_analyzed > 0 && (data.personal_puzzle_positions
             ? <Link to="/train" className="btn-primary text-sm">{t('insights.explorePositions', { defaultValue: 'Explore my positions' })}</Link>
             : <Link to="/train?tab=puzzles" className="btn-primary text-sm">{t('insights.tryTactics', { defaultValue: 'Try tactical puzzles' })}</Link>)}
           <Link to="/review" className={data.games_analyzed > 0 ? 'btn-secondary text-sm' : 'btn-primary text-sm'}>{t('review.title', { defaultValue: 'Review games' })}</Link>
@@ -237,12 +290,6 @@ const QUALITY_ROWS: { key: Classification; bar: string }[] = [
   { key: 'blunder', bar: 'bg-move-blunder' },
   { key: 'forced', bar: 'bg-move-forced' },
 ];
-
-/** "12." for White's move, "12…" for Black's. */
-function moveNumber(ply: number): string {
-  const n = Math.ceil(ply / 2);
-  return ply % 2 === 1 ? `${n}.` : `${n}…`;
-}
 
 function MoveQualityCard({ data }: { data: NonNullable<InsightsV2['move_quality']> }) {
   const { t, i18n } = useTranslation();
@@ -285,7 +332,8 @@ function MoveQualityCard({ data }: { data: NonNullable<InsightsV2['move_quality'
                     to={`/review/${b.game_id}?ply=${b.ply}`}
                     className="group flex items-center gap-2 rounded-md px-2 py-1.5 text-xs hover:bg-chesscom-100 dark:hover:bg-chesscom-700/40"
                   >
-                    <span className="font-mono font-semibold text-move-brilliant">{moveNumber(b.ply)}{b.san}!!</span>
+                    <span className="font-mono font-semibold text-move-brilliant">{Number.isSafeInteger(b.move_number) && b.move_number! > 0 && (b.side === 'white' || b.side === 'black')
+                      ? `${b.move_number}${b.side === 'white' ? '.' : '…'}` : movePrefixFromFen(b.fen_before) ?? `#${b.ply} · `}{b.san}!!</span>
                     <span className="truncate text-chesscom-600 dark:text-chesscom-300">{t('insights.vsOpponent', { name: b.opponent })}</span>
                     <span className="ml-auto shrink-0 text-chesscom-400">{date(b.end_time)}</span>
                     <ChevronRight className="h-3.5 w-3.5 shrink-0 text-chesscom-400 transition-transform group-hover:translate-x-0.5" />
@@ -301,10 +349,11 @@ function MoveQualityCard({ data }: { data: NonNullable<InsightsV2['move_quality'
 }
 
 /* ───── Phase accuracy ─────────────────────────────────────────────────── */
-function PhaseAccuracyCard({ data, samples }: {
-  data: InsightsV2['phase_accuracy']; samples?: InsightsV2['phase_samples'];
+function PhaseAccuracyCard({ data, samples, measurements }: {
+  data: InsightsV2['phase_accuracy']; samples?: InsightsV2['phase_samples']; measurements?:InsightsV2['phase_measurements'];
 }) {
   const { t } = useTranslation();
+  const phase=(key:"opening"|"middlegame"|"endgame")=>measurements?.version===1?measurements.phases[key]:{accuracy:data[key],samples:samples?.[key]??0};
   return (
     <section className="card p-4">
       <div className="mb-3 flex items-center gap-2">
@@ -312,18 +361,18 @@ function PhaseAccuracyCard({ data, samples }: {
         <h2 className="text-xs font-semibold uppercase tracking-wider text-chesscom-500">{t('insights.phaseAccuracy', { defaultValue: 'Phase accuracy' })}</h2>
       </div>
       <div className="grid grid-cols-3 gap-2">
-        <PhaseStat label={t('review.opening', { defaultValue: 'Opening' })} value={data.opening} samples={samples?.opening ?? 0} />
-        <PhaseStat label={t('review.middlegame', { defaultValue: 'Middlegame' })} value={data.middlegame} samples={samples?.middlegame ?? 0} />
-        <PhaseStat label={t('review.endgame', { defaultValue: 'Endgame' })} value={data.endgame} samples={samples?.endgame ?? 0} />
+        <PhaseStat label={t('review.opening', { defaultValue: 'Opening' })} value={phase("opening").accuracy} samples={phase("opening").samples} />
+        <PhaseStat label={t('review.middlegame', { defaultValue: 'Middlegame' })} value={phase("middlegame").accuracy} samples={phase("middlegame").samples} />
+        <PhaseStat label={t('review.endgame', { defaultValue: 'Endgame' })} value={phase("endgame").accuracy} samples={phase("endgame").samples} />
       </div>
       <p className="mt-3 text-xs text-chesscom-500">{t('insights.phaseCoverage', { defaultValue: 'Each score averages analyzed games with moves in that phase. A dash means there are no measured games for that phase.' })}</p>
     </section>
   );
 }
 
-function PhaseStat({ label, value, samples }: { label: string; value: number; samples: number }) {
+function PhaseStat({ label, value, samples }: { label: string; value: number|null; samples: number }) {
   const { t } = useTranslation();
-  const measured = samples > 0 && Number.isFinite(value);
+  const measured = samples > 0 && value!==null && Number.isFinite(value);
   const tone = !measured ? 'text-chesscom-400' : value >= 80 ? 'text-board-dark' : value >= 60 ? 'text-gold-600' : 'text-mistake';
   return (
     <div className="rounded-md bg-chesscom-50/70 px-3 py-3 text-center dark:bg-chesscom-900/40">
@@ -414,7 +463,7 @@ function TimeClassCard({ data }: { data: InsightsV2['time_class_stats'] }) {
         })}
       </div>
       <p className="mt-3 text-[11px] leading-relaxed text-chesscom-500">
-        {t('insights.tcCoverage', { defaultValue: 'Results count saved games with a recorded outcome. Accuracy is averaged only over games with measured player-side analysis; other outcomes are not losses.' })}
+        {t('insights.tcCoverage', { defaultValue: 'Includes saved games without a custom start, even if the result is missing. Accuracy uses measured player-side analysis; other outcomes are not losses.' })}
       </p>
     </section>
   );
@@ -495,7 +544,7 @@ function ActivityHeatmap({ data }: { data: InsightsV2['activity_heatmap'] }) {
 }
 
 /* ───── Rating trajectory ─────────────────────────────────────────────── */
-function RatingTrajectoryCard({ data }: { data: InsightsV2['rating_trajectory'] }) {
+function RatingTrajectoryCard({ data,counts }: { data: InsightsV2['rating_trajectory'];counts?:Record<string,number> }) {
   const { t, i18n } = useTranslation();
   const series = ratingHistorySeries(data);
 
@@ -531,7 +580,7 @@ function RatingTrajectoryCard({ data }: { data: InsightsV2['rating_trajectory'] 
   const pad = Math.max(20, Math.round((max - min) * 0.08));
   min -= pad; max += pad;
   const plotted = series.map((s) => ({ ...s, plotPoints: condenseRatingHistory(s.points) }));
-  const condensed = plotted.some((s) => s.plotPoints.length < s.points.length);
+  const condensed = plotted.some((s) => s.plotPoints.length < (counts?.[s.key] ?? s.points.length));
 
   const W = 480, H = 140, padX = 28, padY = 14;
   const colors: Record<string, string> = {
@@ -544,7 +593,7 @@ function RatingTrajectoryCard({ data }: { data: InsightsV2['rating_trajectory'] 
   // it rather than leaving a tiny dot glued to the chart's left edge.
   const xScale = (t: number) => tMin === tMax ? W / 2 : padX + ((t - tMin) / (tMax - tMin)) * (W - 2 * padX);
   const yScale = (r: number) => H - padY - ((r - min) / (max - min)) * (H - 2 * padY);
-  const date = (t: string | number) => new Date(t).toLocaleDateString(i18n.language, { month: 'short', day: 'numeric', year: 'numeric' });
+  const date = (t: string | number) => new Date(t).toLocaleDateString(i18n.language, { month: 'short', day: 'numeric', year: 'numeric',timeZone:'UTC' });
 
   return (
     <section className="card p-4">
@@ -570,7 +619,7 @@ function RatingTrajectoryCard({ data }: { data: InsightsV2['rating_trajectory'] 
               <path d={path} fill="none" stroke={colors[s.key]} strokeWidth={1.5} />
               {s.plotPoints.map((p, i) => (
                 <circle key={i} cx={xScale(new Date(p.t).getTime())} cy={yScale(p.r)} r={s.plotPoints.length === 1 ? 3.6 : 2.5} fill={colors[s.key]}>
-                  <title>{`${t(`players.tc.${s.key}`)} ${p.r} · ${new Date(p.t).toLocaleDateString()}`}</title>
+                  <title>{`${t(`players.tc.${s.key}`)} ${p.r} · ${date(p.t)}`}</title>
                 </circle>
               ))}
             </g>
@@ -582,6 +631,9 @@ function RatingTrajectoryCard({ data }: { data: InsightsV2['rating_trajectory'] 
         {tMin !== tMax && <span>{date(tMax)}</span>}
       </div>
       <p className="mt-3 text-xs leading-relaxed text-chesscom-500">
+        {t('insights.ratingSource',{defaultValue:'Local rated PvP history · dates in UTC'})}
+      </p>
+      <p className="mt-1 text-xs leading-relaxed text-chesscom-500">
         {t('insights.ratingExplanation', { defaultValue: 'Only recorded rating updates appear here. Changes compare the first and last recorded value in each time class.' })}
       </p>
       {condensed && (
@@ -609,8 +661,8 @@ function RatingTrajectoryCard({ data }: { data: InsightsV2['rating_trajectory'] 
             </p>
             <p className="mt-1 text-[11px] text-chesscom-500">
               {t('insights.ratingEntries', {
-                defaultValue: s.points.length === 1 ? '{{count}} recorded rating' : '{{count}} recorded ratings',
-                count: s.points.length,
+                defaultValue: (counts?.[s.key] ?? s.points.length) === 1 ? '{{count}} recorded rating' : '{{count}} recorded ratings',
+                count: counts?.[s.key] ?? s.points.length,
               })}
               {s.points.length > 1 && ` · ${date(s.first.t)} – ${date(s.last.t)}`}
             </p>
@@ -701,13 +753,13 @@ function AccuracyTrendCard({ data }: { data: InsightsV2['accuracy_trend'] }) {
 }
 
 /* ───── Mistake taxonomy ──────────────────────────────────────────────── */
-function MistakeTaxonomyCard({ data }: { data: InsightsV2['mistake_taxonomy'] }) {
+function MistakeTaxonomyCard({ data,evidence }: { data: InsightsV2['mistake_taxonomy'];evidence?:InsightsV2['pattern_evidence'] }) {
   const { t } = useTranslation();
   const buckets: { key: keyof InsightsV2['mistake_taxonomy']; label: string; desc: string }[] = [
     { key: 'hung_pieces', label: t('insights.tax.hung', { defaultValue: 'High-cost mistakes' }), desc: t('insights.tax.hungDesc', { defaultValue: 'Moves losing ≥2 pawns of engine evaluation, not necessarily material.' }) },
     { key: 'one_move_blunders', label: t('insights.tax.oneMove', { defaultValue: 'One-move blunders' }), desc: t('insights.tax.oneMoveDesc', { defaultValue: 'Sudden cliff edges' }) },
-    { key: 'back_rank', label: t('insights.tax.backRank', { defaultValue: 'Back-rank weakness' }), desc: t('insights.tax.backRankDesc', { defaultValue: 'King exposed on home rank' }) },
-    { key: 'missed_mate', label: t('insights.tax.missedMate', { defaultValue: 'Missed wins / mates' }), desc: t('insights.tax.missedMateDesc', { defaultValue: 'You had it — and walked away' }) },
+    { key: 'back_rank', label: t('insights.tax.backRankSignature', { defaultValue: 'Back-rank risk signature' }), desc: t('insights.tax.backRankDesc', { defaultValue: 'King exposed on home rank' }) },
+    { key: 'missed_mate', label: t('insights.tax.missedOpportunity', { defaultValue: 'Missed opportunities' }), desc: t('insights.tax.missedOpportunityDesc', { defaultValue: 'Classifier-tagged missed opportunity; not necessarily a proven forced mate.' }) },
     { key: 'opening_pitfalls', label: t('insights.tax.openingTrap', { defaultValue: 'Opening mistakes' }), desc: t('insights.tax.openingTrapDesc', { defaultValue: 'Mistakes in positions classified as the opening phase.' }) },
     { key: 'endgame_drift', label: t('insights.tax.endgameDrift', { defaultValue: 'Endgame drift' }), desc: t('insights.tax.endgameDriftDesc', { defaultValue: 'Errors in technical positions' }) },
     { key: 'promising_to_losing', label: t('insights.tax.promisingLosing', { defaultValue: 'Squandered advantages' }), desc: t('insights.tax.promisingLosingDesc', { defaultValue: '+1.5 → flat in one move' }) },
@@ -720,12 +772,16 @@ function MistakeTaxonomyCard({ data }: { data: InsightsV2['mistake_taxonomy'] })
           <AlertTriangle className="h-4 w-4 text-mistake" />
           <h2 className="text-xs font-semibold uppercase tracking-wider text-chesscom-500">{t('insights.taxonomy', { defaultValue: 'Mistake taxonomy' })}</h2>
         </div>
-        <Link to="/train" className="text-xs font-medium text-board-dark hover:underline">{t('insights.trainCta', { defaultValue: 'Train these →' })}</Link>
+        <Link to="/train" className="text-xs font-medium text-board-dark hover:underline">{t('insights.explorePractice', { defaultValue: 'Explore practice' })}</Link>
       </div>
       <div className="space-y-1.5">
         {buckets.sort((a, b) => data[b.key] - data[a.key]).map((b) => {
           const v = data[b.key];
           const pct = (v / max) * 100;
+          const support=evidence?.categories[b.key];
+          const example=support?.practice_example;
+          const first=support?.examples[0];
+          const exercise=example?'/train?'+new URLSearchParams({game_id:String(example.game_id),ply:String(example.ply),source_revision:String(example.source_revision),analysis_generation:String(example.analysis_generation),analysis_epoch:String(example.analysis_epoch)}).toString():null;
           return (
             <div key={b.key} className="grid grid-cols-[1fr_auto] items-center gap-2">
               <div className="min-w-0">
@@ -737,6 +793,13 @@ function MistakeTaxonomyCard({ data }: { data: InsightsV2['mistake_taxonomy'] })
                   <div className="h-full bg-mistake/70" style={{ width: `${pct}%` }} />
                 </div>
                 <div className="mt-0.5 break-words text-[11px] leading-relaxed text-chesscom-600 dark:text-chesscom-300">{b.desc}</div>
+                {v>0&&support&&<p className="mt-1 text-[11px] text-chesscom-500">{t('insights.taxonomyCoverage',{defaultValue:'{{games}} / {{eligible}} measured games · {{moves}} tagged moves',games:support.affected_games,eligible:support.eligible_games,moves:support.tagged_moves})}</p>}
+                {b.key==='missed_mate'&&evidence?.missed_opportunities&&<p className="mt-1 text-[11px] text-chesscom-500">{t('insights.missBreakdown',{mate:evidence.missed_opportunities.mate_line.tagged_moves,other:evidence.missed_opportunities.other.tagged_moves})}</p>}
+                {support?.opportunity_games!=null&&support.opportunity_moves!=null&&<p className="mt-1 text-[11px] text-chesscom-500">{t('insights.phaseOpportunityGames',{defaultValue:'{{games}} games with {{moves}} measured player moves in this phase.',games:support.opportunity_games,moves:support.opportunity_moves})}</p>}
+                {v>0&&(exercise||first)&&<div className="mt-1 flex flex-wrap gap-3 text-xs">
+                  {exercise&&<Link to={exercise} className="text-board-dark underline underline-offset-2">{t('insights.practiceTaggedExample',{defaultValue:'Practice a saved example'})}</Link>}
+                  {first&&<Link to={`/review/${first.game_id}?ply=${first.ply}`} className="text-chesscom-600 underline underline-offset-2 dark:text-chesscom-300">{t('insights.reviewTaggedExample',{defaultValue:'Review supporting game'})}</Link>}
+                </div>}
               </div>
             </div>
           );
@@ -747,7 +810,7 @@ function MistakeTaxonomyCard({ data }: { data: InsightsV2['mistake_taxonomy'] })
 }
 
 /* ───── Opening repertoire ────────────────────────────────────────────── */
-function OpeningRepertoireCard({ data }: { data: OpeningRow[] }) {
+function OpeningRepertoireCard({ data,population,evidence }: { data: OpeningRow[];population?:OpeningPopulation;evidence?:EcoEvidence }) {
   const { t } = useTranslation();
   if (data.length === 0) {
     return (
@@ -756,6 +819,8 @@ function OpeningRepertoireCard({ data }: { data: OpeningRow[] }) {
           <BookOpen className="h-4 w-4 text-gold-500" />
           <h2 className="text-xs font-semibold uppercase tracking-wider text-chesscom-500">{t('insights.openings', { defaultValue: 'Top openings' })}</h2>
         </div>
+        {population&&<OpeningCoverage data={population}/>}
+        {evidence&&<EcoEvidenceLabel data={evidence}/>}
         <div className="py-6 text-center text-xs text-chesscom-400">—</div>
       </section>
     );
@@ -766,6 +831,7 @@ function OpeningRepertoireCard({ data }: { data: OpeningRow[] }) {
         <BookOpen className="h-4 w-4 text-gold-500" />
         <h2 className="text-xs font-semibold uppercase tracking-wider text-chesscom-500">{t('insights.openings', { defaultValue: 'Top openings' })}</h2>
       </div>
+      {population&&<div className="px-4 py-2"><OpeningCoverage data={population}/>{evidence&&<EcoEvidenceLabel data={evidence}/>}</div>}
       <div className="overflow-x-auto">
       <table className="w-full min-w-[28rem] text-xs">
         <thead className="bg-chesscom-50/50 text-[11px] uppercase tracking-wide text-chesscom-500 dark:bg-chesscom-900/40">
@@ -779,9 +845,9 @@ function OpeningRepertoireCard({ data }: { data: OpeningRow[] }) {
         </thead>
         <tbody>
           {data.map((o) => {
-            const total = Math.max(1, o.played);
-            const score = (o.wins + 0.5 * o.draws) / total;
-            const tone = score >= 0.55 ? 'text-board-dark' : score <= 0.4 ? 'text-mistake' : 'text-chesscom-700 dark:text-chesscom-200';
+            const known = o.wins + o.draws + o.losses;
+            const score = known ? (o.wins + 0.5 * o.draws) / known : null;
+            const tone = score !== null && score >= 0.55 ? 'text-board-dark' : score !== null && score <= 0.4 ? 'text-mistake' : 'text-chesscom-700 dark:text-chesscom-200';
             return (
               <tr key={`${o.color}|${o.eco}`} className="border-t border-chesscom-100 dark:border-chesscom-700/60">
                 <td className="px-3 py-1.5">
@@ -789,14 +855,16 @@ function OpeningRepertoireCard({ data }: { data: OpeningRow[] }) {
                     <span className="rounded bg-chesscom-100 px-1 py-px text-[11px] font-mono text-chesscom-600 dark:bg-chesscom-900/60 dark:text-chesscom-300">{o.eco}</span>
                     <span className="truncate font-medium text-chesscom-800 dark:text-chesscom-100">{o.name}</span>
                   </div>
+                  {o.eco_evidence&&<EcoEvidenceLabel data={o.eco_evidence}/>}
                 </td>
                 <td className="px-2 py-1.5 text-center">{o.color === 'white' ? '♔' : '♚'}</td>
                 <td className="px-2 py-1.5 text-right font-mono tabular-nums">{o.played}</td>
                 <td className="px-2 py-1.5 text-right">
-                  <span className={`font-mono tabular-nums ${tone}`}>{(score * 100).toFixed(0)}%</span>
+                  <span className={`font-mono tabular-nums ${tone}`}>{score === null ? '—' : `${(score * 100).toFixed(0)}%`}</span>
                   <span className="ml-1 text-[11px] text-chesscom-400">{o.wins}/{o.draws}/{o.losses}</span>
+                  <span className="block text-[11px] text-chesscom-500">{t('insights.knownResults',{defaultValue:'{{known}} known · {{unknown}} unknown',known,unknown:o.played-known})}</span>
                 </td>
-                <td className="whitespace-nowrap px-2 py-1.5 text-right font-mono tabular-nums">{o.avg_accuracy != null ? `${o.avg_accuracy.toFixed(1)}` : '—'}</td>
+                <td className="whitespace-nowrap px-2 py-1.5 text-right font-mono tabular-nums">{o.avg_accuracy != null ? `${o.avg_accuracy.toFixed(1)}` : '—'}{o.accuracy_games !== undefined && <span className="block text-[11px] text-chesscom-500">{t('insights.measuredCoverage',{defaultValue:'{{measured}} measured / {{analyzed}} analyzed',measured:o.accuracy_games,analyzed:o.analyzed_games??0})}</span>}</td>
               </tr>
             );
           })}

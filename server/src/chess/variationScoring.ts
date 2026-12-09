@@ -1,11 +1,14 @@
+import { rankedLegalCandidates } from './searchCandidates.js';
+import { validBoardScore } from './engineScore.js';
 import { Chess } from 'chess.js';
 import {
-  classifyByWpDrop, cpLossForPly, cpToWinPct, mateToCp,
+  classifyByWpDrop, cpLossForPly, cpToWinPct,
   normalizeEval, refineClassification, SCORING_VERSION, winDropForPly,
 } from './classifier.js';
 import type { AnalysisEngine } from './engine.js';
 import type { EngineMultiEval } from './stockfish.js';
 import type { Classification } from '../types.js';
+import { AD_HOC_OPTIONS, adHocProvenance, type AdHocProvenance } from './adHocProvenance.js';
 
 export interface VariationMoveRequest {
   fen_before: string;
@@ -41,6 +44,9 @@ export interface VariationMoveQuality {
   depth_after: number | null;
   candidate_count: number;
   terminal: 'checkmate' | 'draw' | null;
+  /** Claimable is not a terminal result or a fabricated zero score. */
+  draw_claim_available: boolean;
+  engine_provenance: AdHocProvenance;
 }
 
 export type VariationErrorCode =
@@ -55,14 +61,6 @@ export class VariationScoringError extends Error {
 }
 
 const UCI = /^[a-h][1-8][a-h][1-8][qrbn]?$/;
-
-function validScore(e: EngineMultiEval): boolean {
-  // normalizeEval prefers mate when present. Reject non-finite mate values
-  // instead of accidentally propagating NaN through its score conversion.
-  return e.mate !== null
-    ? Number.isFinite(e.mate)
-    : (e.cp !== null && Number.isFinite(e.cp));
-}
 
 /** Convert a PV to SAN only while each move remains legal. */
 function sanPv(fen: string, pv: readonly string[], limit: number): string[] {
@@ -102,7 +100,7 @@ export async function scoreVariationMove(
   let before: Chess;
   try { before = new Chess(request.fen_before); }
   catch { throw new VariationScoringError('invalid_fen'); }
-  if (before.isGameOver()) throw new VariationScoringError('terminal_position');
+  if (before.isCheckmate()||before.isStalemate()||before.isInsufficientMaterial()||Number(before.fen().split(' ')[4])>=150) throw new VariationScoringError('terminal_position');
   if (!UCI.test(request.move_uci)) throw new VariationScoringError('invalid_move');
 
   const sideToMove = before.turn() === 'w' ? 'white' : 'black';
@@ -127,17 +125,18 @@ export async function scoreVariationMove(
   }
   const fenBefore = before.fen();
   const fenAfter = after.fen();
-  const terminal = after.isCheckmate() ? 'checkmate' : after.isDraw() ? 'draw' : null;
+  const terminal = after.isCheckmate() ? 'checkmate' : (after.isStalemate()||after.isInsufficientMaterial()||Number(after.fen().split(' ')[4])>=150) ? 'draw' : null;
+  const draw_claim_available=terminal===null&&after.isDrawByFiftyMoves();
 
   const engine = makeEngine();
   let timer: ReturnType<typeof setTimeout> | undefined;
   const work = (async (): Promise<VariationMoveQuality> => {
     await engine.start();
-    await engine.setOption('Threads', '2');
-    await engine.setOption('Hash', '64');
+    await engine.setOption('Threads', String(AD_HOC_OPTIONS.threads));
+    await engine.setOption('Hash', String(AD_HOC_OPTIONS.hash_mb));
     await engine.newGame();
     const pre = await engine.evaluateMulti(fenBefore, request.depth, 3);
-    if (!validScore(pre) || !pre.bestMoveUci || !UCI.test(pre.bestMoveUci)) {
+    if (!validBoardScore(pre, before) || !pre.bestMoveUci || !UCI.test(pre.bestMoveUci)) {
       throw new VariationScoringError('engine_error');
     }
 
@@ -147,8 +146,8 @@ export async function scoreVariationMove(
     const post: EngineMultiEval = terminal
       ? { cp: terminal === 'draw' ? 0 : null, mate: terminal === 'checkmate' ? 0 : null,
           bestMoveUci: null, pv: [], depth: 0, candidates: [] }
-      : await engine.evaluateMulti(fenAfter, request.depth, 1);
-    if (!validScore(post)) throw new VariationScoringError('engine_error');
+      : await engine.evaluateMulti(fenAfter, request.depth, 3);
+    if (!validBoardScore(post, after, terminal === 'draw')) throw new VariationScoringError('engine_error');
 
     const whiteBefore = normalizeEval(pre.cp, pre.mate, before.turn());
     const whiteAfter = normalizeEval(post.cp, post.mate, after.turn());
@@ -163,18 +162,9 @@ export async function scoreVariationMove(
 
     // Before-position MultiPV scores use the mover's perspective, regardless
     // of whether it is White or Black to move. A mate always dominates cp.
-    const candidates = [...pre.candidates]
-      .sort((a, b) => a.multipv - b.multipv)
-      .filter((cand) => (cand.mate !== null && Number.isFinite(cand.mate))
-        || (cand.cp !== null && Number.isFinite(cand.cp)));
-    // No fabricated #1-versus-#2 gap if the engine omitted a PV rank.
-    const first = candidates.find((cand) => cand.multipv === 1);
-    const second = candidates.find((cand) => cand.multipv === 2);
-    const rankOneMatchesBest = first?.pv[0] === pre.bestMoveUci;
-    const ranked = rankOneMatchesBest && first ? (second ? [first, second] : [first]) : [];
-    const candidatePlayerCps = ranked.map((cand) => cand.mate !== null && Number.isFinite(cand.mate)
-      ? mateToCp(cand.mate)
-      : cand.cp!);
+    const candidates=rankedLegalCandidates(pre,before,3);
+    const afterCandidates=terminal?[]:rankedLegalCandidates(post,after,3);
+    const candidatePlayerCps=candidates.map(c=>normalizeEval(c.cp,c.mate,'w'));
 
     const classification = refineClassification({
       base,
@@ -220,7 +210,11 @@ export async function scoreVariationMove(
       depth_before: pre.depth,
       depth_after: terminal ? null : post.depth,
       candidate_count: candidates.length,
-      terminal,
+      terminal, draw_claim_available,
+      engine_provenance: adHocProvenance(engine.kind, 'white', request.depth, [
+        { requested_multipv: 3, evaluation: { ...pre,candidates } },
+        { requested_multipv: 3, evaluation: terminal ? null : {...post,candidates:afterCandidates} },
+      ]),
     };
   })();
 
@@ -233,7 +227,7 @@ export async function scoreVariationMove(
     ]);
   } finally {
     if (timer) clearTimeout(timer);
-    // Local Stockfish.quit sends stop/quit and force-kills after 250ms;
+    // Local Stockfish.quit owns bounded stop/kill/observed-exit handling;
     // rejections of outstanding work are consumed by Promise.race.
     try { await engine.quit(); } catch { /* preserve original error */ }
   }

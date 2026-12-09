@@ -18,7 +18,7 @@ Thanks for considering a contribution. Patzer is a small, opinionated project �
 
 ## Local dev
 
-Requirements: Node ≥ 20.11.
+Requirements: Node 22.12+ (Node 22 line) for development, builds and tests. The compiled server targets Node 20.11+ with production dependencies only.
 
 ```bash
 git clone https://github.com/SikamikanikoBG/patzer.git
@@ -59,7 +59,7 @@ npm test
 npm run build
 ```
 
-All three must be green. CI runs them on Node 20 and 22, plus the regression suites below
+All three must be green. CI builds and runs tests on Node 22, then checks compiled production dependencies and migrations on Node 20 and 22, plus the regression suites below
 (`test:e2e`, `test:resume`, `test:oidc`, `test:ui`, `test:resume-ui`) against a real server, a Docker image
 build that has to boot, and — when lesson content changes — `verify:lessons`. A PR is only
 merged with all of it green.

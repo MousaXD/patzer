@@ -4,6 +4,8 @@ import { describe, expect, it } from 'vitest';
 import ClassificationBadge, { markerGeometry } from './ClassificationBadge';
 import { CLASS_STYLE, GLYPH_SVG, qualityMatchesPosition, styleFor } from '../lib/classification';
 import ClassificationIcon, { MOVE_ICON_SOURCES } from './ClassificationIcon';
+const srcAttribute = (url: string) => 'src="' + url.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/'/g, '&#x27;').replace(/</g, '&lt;').replace(/>/g, '&gt;') + '"';
+
 
 const render = (props: Parameters<typeof ClassificationBadge>[0]) => renderToStaticMarkup(createElement(ClassificationBadge, props));
 
@@ -20,7 +22,7 @@ describe('move-quality SVG badge', () => {
         const source = MOVE_ICON_SOURCES[classification as keyof typeof MOVE_ICON_SOURCES];
         expect(source).toBeDefined();
         expect(markup).toContain('<img');
-        expect(markup).toContain(source);
+        expect(markup).toContain(srcAttribute(source));
       }
       expect(markup).not.toContain('<text');
       expect(markup).not.toContain('font-family');
@@ -32,7 +34,7 @@ describe('move-quality SVG badge', () => {
   it('renders the approved orange question-mark SVG without duplicating a badge circle', () => {
     const html = render({ classification: 'mistake', square: 'e4' });
     expect(CLASS_STYLE.mistake.hex).toBe('#ef904e');
-    expect(html).toContain(MOVE_ICON_SOURCES.mistake);
+    expect(html).toContain(srcAttribute(MOVE_ICON_SOURCES.mistake));
     expect(html).not.toContain('#262626');
     expect(html).toContain('mistake move to e4');
     expect(html).toContain('pointer-events-none');
@@ -40,7 +42,7 @@ describe('move-quality SVG badge', () => {
 
   it('keeps SVG assets decorative while labels remain on their surrounding controls', () => {
     const html = renderToStaticMarkup(createElement(ClassificationIcon, { classification: 'best', size: 24 }));
-    expect(html).toContain(MOVE_ICON_SOURCES.best);
+    expect(html).toContain(srcAttribute(MOVE_ICON_SOURCES.best));
     expect(html).toContain('alt=""');
     expect(html).toContain('aria-hidden="true"');
     expect(html).toContain('draggable="false"');

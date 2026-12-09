@@ -1,10 +1,23 @@
+import { acquireSharedHttpAnalysis } from '../chess/engineProcessBudget.js';
+import { withEngineOwner } from '../chess/sharedEngineBudget.js';
+import { recordedTermination } from '../chess/recordedTermination.js';
+import { searchHistoryDigest } from '../chess/searchHistory.js';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { Chess } from 'chess.js';
 import { db } from '../db.js';
 import { requireAuth } from '../auth/middleware.js';
-import { createAnalysisEngine, engineBackend } from '../chess/engine.js';
-import { AnalysisAdmission, AnalysisResultCache, stopEngineOnAbort } from '../chess/analysisAgentWork.js';
+import { sessionBelongsTo } from '../auth/sessions.js';
+import { applicationDrain } from '../applicationDrain.js';
+import { requestedAnalysisStatus,requestedAnalysisList,enqueueRequestedAnalysis,cancelRequestedAnalysis } from '../chess/requestedAnalysisJobs.js';
+import { mcpComputeGuard, mcpComputeStatus } from '../mcp/computeGuard.js';
+import { createAnalysisEngine, engineBackend, type EngineBackend } from '../chess/engine.js';
+import { rankedLegalCandidates } from '../chess/searchCandidates.js';
+import { validBoardScore } from '../chess/engineScore.js';
+import { configuredLocalFingerprint, type EngineMultiEval } from '../chess/stockfish.js';
+import { sameLocalIdentity, reusableLocalIdentity } from '../chess/localEngineIdentity.js';
+import { AD_HOC_OPTIONS, adHocProvenance, reusableAdHoc, type AdHocProvenance } from '../chess/adHocProvenance.js';
+import { ownerAnalysisAdmission, AnalysisResultCache, stopEngineOnAbort } from '../chess/analysisAgentWork.js';
 import { scoreVariationMove, VariationScoringError, type VariationMoveQuality } from '../chess/variationScoring.js';
 import {
   classifyByWpDrop, refineClassification, normalizeEval, cpToWinPct,
@@ -16,10 +29,11 @@ import { extractKeyMoments } from '../chess/keyMoments.js';
 import { lookupOpeningByEpd, fenToEpd, lookupOpeningFromPgn } from '../chess/openings.js';
 import { startFenOf } from '../chess/startFen.js';
 import {
-  analysisMatchesGame, loadAnalysisGameSource, persistAnalysisIfFresh,
-  type AnalysisGameSource,
+  admitStoredAnalysis, loadAnalysisSnapshot, persistAnalysisIfFresh, persistAnalysisSnapshotIfFresh,
+  type OwnedAnalysisGameSource,
 } from '../chess/analysisSource.js';
-import type { AnalysisResult, AnalyzedMove, Color, KeyMomentSummary, PhaseSplit } from '../types.js';
+import { canonicalAnalysis, parseAnalysisPayload, type AnalysisPayloadRow } from '../chess/analysisEvidence.js';
+import type { AnalysisResult, AnalyzedMove, ArchivedSearchEvidence, Color, EngineProvenance, EngineSearchCoverage, KeyMomentSummary, LocalEngineIdentity, PhaseSplit } from '../types.js';
 
 const router = new Hono();
 router.use('*', requireAuth);
@@ -30,28 +44,75 @@ const schema = z.object({
   force: z.boolean().default(false),
 });
 
-// Single-flight guard: only one analysis per user at a time. Without this, a
-// double-click on "Analyze" — or two browser tabs — spawns two concurrent
-// Stockfish processes against the same PGN, doubling CPU and racing inserts.
-const inflight = new Map<number, Promise<unknown>>();
-// Same idea for ad-hoc position evals — the "Explorer" view in the frontend
-// keeps the engine fed as the user clicks through moves, and we don't want
-// two boards racing each other.
-const positionInflight = new Map<number, Promise<unknown>>();
-// One process-wide budget prevents many different users from independently
-// spawning unbounded multi-threaded engines. No queue of stale navigation jobs.
-const engineSlots = new AnalysisAdmission(2);
+// One active compute job per owner across full game, position and
+// variation, independent of browser/MCP credential. Two shared HTTP slots;
+// no queue of stale navigation requests. Native child budget remains separate.
+// Reserve synchronously before any awaited admission. The optional shared
+// ticket spans the whole request, while the native child row independently
+// stays charged until observed exit even if teardown times out.
+async function acquireHttpWork(owner:number,guard:ReturnType<typeof mcpComputeGuard>){
+  const local=ownerAnalysisAdmission.tryAcquire(owner);
+  if(!local)return null;
+  let shared:Awaited<ReturnType<typeof acquireSharedHttpAnalysis>>;
+  let success=false;
+  try{
+    guard.start();
+    shared=await acquireSharedHttpAnalysis(db.name,owner,guard.signal);
+    if(shared===null||guard.signal.aborted)return null;
+    guard.assert();
+    success=true;
+    return {
+      async run<T>(work:()=>T):Promise<Awaited<T>>{return await withEngineOwner(db.name,owner,work,shared?.token);},
+      release(){try{shared?.release();}finally{local();}}
+    };
+  }finally{
+    if(!success){try{shared?.release();}finally{guard.close();local();}}
+  }
+}
+
 interface PositionResult {
   fen: string;
   depth: number;
+  cp: number | null;
+  mate: number | null;
+  score_perspective: 'side_to_move';
+  engine_provenance: AdHocProvenance;
   lines: Array<{ uci: string; san: string; pv_san: string[]; cp: number | null; mate: number | null; multipv: number }>;
 }
-// Cache only successful ad-hoc results. Keys include user, backend, depth and
-// MultiPV count; never reuse a shallower or differently ranked evaluation.
+// Cache only observed matching local results. The fingerprint contains the
+// executable bytes, sent option policy, scoring version and search shape.
 const positionCache = new AnalysisResultCache<PositionResult>(128, 60_000);
 const variationCache = new AnalysisResultCache<VariationMoveQuality>(128, 60_000);
 const MAX_PGN_LENGTH = 256_000;
 const MAX_PGN_PLIES = 2048;
+
+function gameOptions() {
+  return {
+    threads: Math.trunc(Math.max(1, Math.min(16, Number(process.env.STOCKFISH_THREADS) || 2))),
+    hash_mb: Math.trunc(Math.max(16, Math.min(4096, Number(process.env.STOCKFISH_HASH) || 128))),
+    skill_level: 20,
+  };
+}
+
+function reusableGameProvenance(analysis: AnalysisResult, depth: number): boolean {
+  const p = analysis.engine_provenance;
+  if (!p || p.version !== 4 || engineBackend() !== 'local' || p.configured_backend !== 'local'
+    || p.actual_backend !== 'local' || !p.local?.uci_name || !p.local.binary_sha256
+    || p.requested_depth < depth
+    || !analysis.moves.length || !analysis.moves.every(m => m.eval_before_cp !== null && m.eval_after_cp !== null)
+    || !p.positions.some(position => position.kind === 'search')) return false;
+  // All searched roots must supply the requested number of legal candidates,
+  // capped at actual legal moves (e.g. a forced reply has only one).
+  try {
+    if (!p.positions.every((position, i) => {
+      if (position.kind !== 'search') return true;
+      const fen = i === analysis.moves.length ? analysis.moves[i-1]!.fen_after : analysis.moves[i]!.fen_before;
+      const legal = new Chess(fen).moves().length;
+      return legal > 0 && position.depth >= depth && position.candidate_count >= Math.min(p.requested_multipv, legal);
+    })) return false;
+  } catch { return false; }
+  return reusableLocalIdentity(p.local, configuredLocalFingerprint(), gameOptions(), 3);
+}
 
 const positionSchema = z.object({
   fen: z.string().min(10).max(128),
@@ -67,50 +128,65 @@ const variationSchema = z.object({
   ply: z.number().int().min(1).max(1024).optional(),
 }).strict();
 
-export interface AnalysisRow {
-  depth: number;
+export interface AnalysisRow extends AnalysisPayloadRow {
   accuracy_white: number;
   accuracy_black: number;
-  estimated_elo_white: number | null;
-  estimated_elo_black: number | null;
-  performance_white: number | null;
-  performance_black: number | null;
-  opening_eco: string | null;
-  opening_name: string | null;
-  key_moments_json: string | null;
-  phase_split_json: string | null;
-  moves_json: string;
 }
 
-interface GameRow {
-  pgn: string;
-  user_color: 'white' | 'black' | null;
-  opponent_user_id: number | null;
-  time_class: string | null;
-  user_rating_before: number | null;
-  opponent_rating_before: number | null;
-  user_rd_before: number | null;
-  result: 'win' | 'loss' | 'draw' | string | null;
-  start_fen: string | null;
-  source_revision: number;
-}
-
+/** For the automatic report worker, after checkReviewAnalysisSource. */
 export function rowToAnalysis(row: AnalysisRow): AnalysisResult {
-  return {
-    depth: row.depth,
-    accuracy_white: row.accuracy_white,
-    accuracy_black: row.accuracy_black,
-    estimated_elo_white: row.estimated_elo_white,
-    estimated_elo_black: row.estimated_elo_black,
-    performance_white: row.performance_white,
-    performance_black: row.performance_black,
-    opening_eco: row.opening_eco,
-    opening_name: row.opening_name,
-    key_moments: row.key_moments_json ? (JSON.parse(row.key_moments_json) as KeyMomentSummary[]) : [],
-    phase_split: row.phase_split_json ? (JSON.parse(row.phase_split_json) as PhaseSplit) : null,
-    moves: JSON.parse(row.moves_json) as AnalyzedMove[],
-  };
+  return canonicalAnalysis(parseAnalysisPayload(row) as AnalysisResult);
 }
+
+// Deliberate persistent, single-game study consent. Existing request-bound
+// /analyze and all MCP grants retain their original behavior.
+const backgroundCommand=z.object({operation_id:z.string().uuid(),source_revision:z.number().int().nonnegative(),
+  analysis_epoch:z.number().int().nonnegative(),confirm:z.literal(true)}).strict();
+const backgroundCancel=z.object({operation_id:z.string().uuid()}).strict();
+router.get('/background',c=>{
+  c.header('Cache-Control','private, no-store');
+  if(c.get('grantScope'))return c.json({error:'forbidden'},403);
+  return c.json(requestedAnalysisList(db,c.get('user')));
+});
+router.get('/background/:id',c=>{
+  c.header('Cache-Control','private, no-store');
+  const id=Number(c.req.param('id')),owner=c.get('user');
+  if(c.get('grantScope'))return c.json({error:'forbidden'},403);
+  if(!Number.isSafeInteger(id)||id<1)return c.json({error:'invalid_input'},400);
+  const status=db.transaction(()=>requestedAnalysisStatus(db,owner,id))();
+  return status?c.json(status):c.json({error:'not_found'},404);
+});
+router.post('/background/:id',async c=>{
+  c.header('Cache-Control','private, no-store');
+  if(c.get('grantScope'))return c.json({error:'forbidden'},403);
+  const id=Number(c.req.param('id')),owner=c.get('user'),cookie=c.get('authenticatedCookie');
+  const command=backgroundCommand.safeParse(await c.req.json().catch(()=>null));
+  if(!Number.isSafeInteger(id)||id<1||!command.success)return c.json({error:'invalid_input'},400);
+  if(applicationDrain.draining)return c.json({error:'unavailable'},503);
+  return db.transaction(()=>{
+    if(!cookie||!sessionBelongsTo(cookie,owner.id))return c.json({error:'unauthorized'},401);
+    const result=enqueueRequestedAnalysis(db,owner,id,command.data);
+    if(result==='not_found')return c.json({error:'not_found'},404);
+    if(result==='busy')return c.json({error:'analysis_queue_full'},429);
+    if(result==='invalid')return c.json({error:'invalid_pgn'},422);
+    if(result==='conflict')return c.json({error:'analysis_intent_conflict'},409);
+    return c.json(requestedAnalysisStatus(db,owner,id));
+  }).immediate();
+});
+router.post('/background/:id/cancel',async c=>{
+  c.header('Cache-Control','private, no-store');
+  if(c.get('grantScope'))return c.json({error:'forbidden'},403);
+  const id=Number(c.req.param('id')),owner=c.get('user'),cookie=c.get('authenticatedCookie');
+  const command=backgroundCancel.safeParse(await c.req.json().catch(()=>null));
+  if(!Number.isSafeInteger(id)||id<1||!command.success)return c.json({error:'invalid_input'},400);
+  return db.transaction(()=>{
+    if(!cookie||!sessionBelongsTo(cookie,owner.id))return c.json({error:'unauthorized'},401);
+    const result=cancelRequestedAnalysis(db,owner,id,command.data.operation_id);
+    if(result==='not_found')return c.json({error:'not_found'},404);
+    if(result==='conflict')return c.json({error:'analysis_intent_conflict'},409);
+    return c.json(requestedAnalysisStatus(db,owner,id));
+  }).immediate();
+});
 
 router.post('/', async (c) => {
   const user = c.get('user');
@@ -119,66 +195,93 @@ router.post('/', async (c) => {
   if (!parsed.success) return c.json({ error: 'invalid_input' }, 400);
   const { game_id, depth, force } = parsed.data;
 
-  const game = db.prepare(`
-    SELECT pgn, user_color, opponent_user_id, time_class, start_fen, source_revision,
-           user_rating_before, opponent_rating_before, user_rd_before, result
-      FROM games WHERE id = ? AND user_id = ?
-  `).get(game_id, user.id) as GameRow | undefined;
-  if (!game) return c.json({ error: 'not_found' }, 404);
+  const snapshot = loadAnalysisSnapshot(db, game_id, user.id);
+  if (!snapshot) return c.json({ error: 'not_found' }, 404);
+  const { game, analysis: existing } = snapshot;
+  const guard = mcpComputeGuard(c, user.id, { id: game_id, revision: game.source_revision });
+  const denied = guard.check();
+  if (denied) return c.json({ error: denied }, mcpComputeStatus(denied));
 
-  if (inflight.has(user.id)) return c.json({ error: 'already_analyzing' }, 429);
+  const sourceCurrent=(epoch:number)=>!!db.prepare(`SELECT 1 FROM games
+    WHERE id=? AND user_id=? AND source_revision=? AND analysis_epoch=?`)
+    .get(game_id,user.id,game.source_revision,epoch);
+  if (ownerAnalysisAdmission.hasOwner(user.id)) return c.json({ error: guard.protectedRequest?'mcp_compute_busy':'already_analyzing' }, 429);
 
-  if (!force) {
-    const existing = db.prepare('SELECT depth, scoring_version, source_hash, source_revision, analysis_generation, moves_json FROM analyses WHERE game_id = ?').get(game_id) as
-      | { depth: number; scoring_version: number; source_hash: string | null; source_revision: number | null; analysis_generation: number; moves_json: string }
-      | undefined;
-    if (existing && existing.depth >= depth && existing.scoring_version >= SCORING_VERSION
-      && existing.analysis_generation > 0
-      && analysisMatchesGame(game as AnalysisGameSource, existing)) {
-      const cached = db.prepare(`SELECT depth, accuracy_white, accuracy_black,
-                                        estimated_elo_white, estimated_elo_black,
-                                        performance_white, performance_black,
-                                        opening_eco, opening_name,
-                                        key_moments_json, phase_split_json, moves_json
-                                   FROM analyses WHERE game_id = ?`).get(game_id) as AnalysisRow;
-      // Snapshot could have changed between SELECTs (e.g. a second SQLite
-      // writer). Re-check provenance immediately before returning cached data.
-      const latest = loadAnalysisGameSource(db, game_id);
-      if (latest && analysisMatchesGame(latest, { ...existing, moves_json: cached.moves_json }))
-        return c.json({ analysis: rowToAnalysis(cached), cached: true });
+  if (!force && existing && existing.depth >= depth) {
+    const admitted = admitStoredAnalysis(game, existing);
+    if (admitted.status === 'valid' && reusableGameProvenance(admitted.analysis, depth)) {
+      const issue = guard.check();
+      if (issue) return c.json({ error: issue }, mcpComputeStatus(issue));
+      if(!sourceCurrent(game.analysis_epoch))return c.json({error:'analysis_source_changed',stale:true},409);
+      return c.json({ analysis: { ...admitted.analysis, ...admitted.stamp, analysis_epoch:game.analysis_epoch,
+        score_perspective: 'white', engine_provenance: admitted.analysis.engine_provenance ?? null,
+        legacy_key_moment_actor_corrected: admitted.legacyActorCorrected }, cached: true });
     }
   }
 
-  const release = engineSlots.tryAcquire();
-  if (!release) return c.json({ error: 'engine_busy' }, 429);
+  let admission:Awaited<ReturnType<typeof acquireHttpWork>>;
+  try{admission=await acquireHttpWork(user.id,guard);}
+  catch{const issue=guard.check();return issue?c.json({error:issue},mcpComputeStatus(issue)):c.json({error:'engine_error'},503);}
+  if(!admission){
+    const issue=guard.check();
+    return issue?c.json({error:issue},mcpComputeStatus(issue)):guard.signal.aborted?c.json({error:'analysis_cancelled'},503):c.json({error:'engine_busy'},429);
+  }
 
-  const work = (async () => {
+  const sourceController=new AbortController();
+  let obsolete=false;
+  const checkSource=()=>{
+    try {if(sourceCurrent(game.analysis_epoch))return true;}catch{/* fail closed */}
+    obsolete=true;sourceController.abort();return false;
+  };
+  const watch=setInterval(checkSource,200);watch.unref();
+  const signal=AbortSignal.any([guard.signal,sourceController.signal]);
+  const work = admission.run(async () => {
+    guard.assert();
+    if(!checkSource())throw Error('analysis_source_changed');
     const result = await analyzePgnFull(game.pgn, depth, {
-      score: scoreFromResultForUser(game.result, game.user_color ?? 'white'),
-      userColor: game.user_color ?? 'white',
+      score: scoreFromResultForUser(game.result, game.user_color),
+      userColor: game.user_color,
       opponentRating: game.opponent_rating_before,
       // Opponent RD is not stored on the games row. Passing our own RD would
       // silently corrupt the performance-blend confidence weighting. Use null;
       // estimateGamePerformance defaults to RD=350 (low confidence).
       opponentRd: null,
-    }, c.req.raw.signal);
-    if (!saveAnalysis(game_id, result, game as AnalysisGameSource)) throw new Error('analysis_source_changed');
-    return result;
-  })();
-
-  inflight.set(user.id, work);
+    }, signal);
+    clearInterval(watch);
+    if(!checkSource())throw Error('analysis_source_changed');
+    signal.throwIfAborted();
+    const persist = () => {
+      guard.assert();
+      const value = persistAnalysisSnapshotIfFresh(db, game_id, result, game, SCORING_VERSION);
+      guard.assert();
+      return value;
+    };
+    const saved = db.transaction(persist).immediate();
+    if (saved.status !== 'saved') throw new Error(saved.status === 'stale'
+      ? 'analysis_source_changed' : 'analysis_invalid_evidence');
+    return { ...saved.analysis, ...saved.stamp, analysis_epoch:Math.max(game.analysis_epoch+1,saved.stamp.analysis_generation), score_perspective: 'white', engine_provenance: saved.analysis.engine_provenance ?? null,
+      legacy_key_moment_actor_corrected: false };
+  });
   try {
     const result = await work;
+    const issue = guard.check();
+    if (issue) return c.json({ error: issue }, mcpComputeStatus(issue));
+    if(!sourceCurrent(result.analysis_epoch))return c.json({error:'analysis_source_changed',stale:true},409);
     return c.json({ analysis: result, cached: false });
   } catch (error) {
-    const code = error instanceof Error ? error.message : '';
+    const issue = guard.check();
+    if (issue) return c.json({ error: issue }, mcpComputeStatus(issue));
+    const code = obsolete?'analysis_source_changed':error instanceof Error ? error.message : '';
+    if (code === 'engine_busy') return c.json({ error: code }, 429);
     if (code === 'pgn_too_large') return c.json({ error: code }, 413);
     if (code === 'invalid_pgn') return c.json({ error: code }, 400);
     if (code === 'analysis_source_changed') return c.json({ error: code, stale: true }, 409);
+    if (code === 'analysis_invalid_evidence') return c.json({ error: code }, 503);
     return c.json({ error: 'analysis_failed' }, 503);
   } finally {
-    inflight.delete(user.id);
-    release();
+    clearInterval(watch);
+    guard.close();
+    admission.release();
   }
 });
 
@@ -204,31 +307,54 @@ router.post('/position', async (c) => {
     return c.json({ error: 'invalid_fen' }, 400);
   }
 
-  const cacheKey = `${engineBackend()}|${user.id}|${depth}|${lines}|${fen}`;
-  const cached = positionCache.get(cacheKey);
-  if (cached) return c.json(cached);
-  if (positionInflight.has(user.id)) return c.json({ error: 'already_analyzing' }, 429);
-  const release = engineSlots.tryAcquire();
-  if (!release) return c.json({ error: 'engine_busy' }, 429);
+  const guard = mcpComputeGuard(c, user.id);
+  const denied = guard.check();
+  if (denied) return c.json({ error: denied }, mcpComputeStatus(denied));
+  const backend = engineBackend();
+  const digest = backend === 'local' ? configuredLocalFingerprint() : null;
+  const cacheKey = digest ? JSON.stringify([digest, AD_HOC_OPTIONS, SCORING_VERSION, user.id, depth, lines, fen]) : null;
+  const cached = cacheKey ? positionCache.get(cacheKey) : undefined;
+  if (cached) {
+    const issue = guard.check();
+    return issue ? c.json({ error: issue }, mcpComputeStatus(issue)) : c.json(cached);
+  }
+  if (ownerAnalysisAdmission.hasOwner(user.id)) return c.json({ error: guard.protectedRequest?'mcp_compute_busy':'already_analyzing' }, 429);
+  let admission:Awaited<ReturnType<typeof acquireHttpWork>>;
+  try{admission=await acquireHttpWork(user.id,guard);}
+  catch{const issue=guard.check();return issue?c.json({error:issue},mcpComputeStatus(issue)):c.json({error:'engine_error'},503);}
+  if(!admission){
+    const issue=guard.check();
+    return issue?c.json({error:issue},mcpComputeStatus(issue)):guard.signal.aborted?c.json({error:'analysis_cancelled'},503):c.json({error:'engine_busy'},429);
+  }
 
-  const work = (async () => {
-    const engine = createAnalysisEngine();
-    const signal = c.req.raw.signal;
+  const work = admission.run(async () => {
+    guard.assert();
+    // A 150-halfmove FEN proves an automatic draw without any engine
+    // request or invented observation. Checkmate takes precedence.
+    if(Number(probe.fen().split(' ')[4])>=150&&!probe.isCheckmate()){
+      return {fen,depth:0,cp:0,mate:null,score_perspective:'side_to_move',
+        engine_provenance:adHocProvenance(backend,'side_to_move',depth,[{requested_multipv:lines,evaluation:null,terminal:true}]),
+        lines:[]} satisfies PositionResult;
+    }
+    const engine = createAnalysisEngine(backend);
+    const signal = guard.signal;
     const onAbort = () => { void engine.quit().catch(() => undefined); };
     signal.addEventListener('abort', onAbort, { once: true });
     try {
       if (signal.aborted) throw new Error('analysis_cancelled');
       await engine.start();
-      await engine.setOption('Threads', '2');
-      await engine.setOption('Hash', '64');
+      await engine.setOption('Threads', String(AD_HOC_OPTIONS.threads));
+      await engine.setOption('Hash', String(AD_HOC_OPTIONS.hash_mb));
       const result = await engine.evaluateMulti(fen, depth, lines);
       // Terminal checkmates/stalemates must carry mate 0 / cp 0, not a blank
       // score that the client could mistake for an evaluated 0.00 position.
-      if (!validPositionScore(result)) throw new Error('engine_invalid_score');
+      if (!validPositionScore(result, probe)) throw new Error('engine_invalid_score');
       // Build the response: convert UCI → SAN by replaying the PV against a
       // fresh Chess for each candidate. Cap PV at 8 plies — beyond that the
       // engine's projection is noisy and the payload bloats.
-      const linesOut = result.candidates.map((cand) => {
+      const terminal = probe.isCheckmate() || probe.isStalemate() || probe.isInsufficientMaterial();
+      const ranked = terminal ? [] : rankedLegalCandidates(result, probe, lines);
+      const linesOut = ranked.map((cand) => {
         const first = cand.pv[0] ?? '';
         let uci = first;
         let san: string | null = null;
@@ -254,25 +380,35 @@ router.post('/position', async (c) => {
       return {
         fen,
         depth: result.depth,
+        cp: result.cp, mate: result.mate,
+        score_perspective: 'side_to_move',
+        engine_provenance: adHocProvenance(engine.kind, 'side_to_move', depth, [
+          { requested_multipv: lines, evaluation: { ...result, candidates: ranked }, terminal },
+        ]),
         lines: linesOut,
       } satisfies PositionResult;
     } finally {
       signal.removeEventListener('abort', onAbort);
       await engine.quit();
     }
-  })();
-
-  positionInflight.set(user.id, work);
+  });
   try {
     const result = await work;
-    if (!c.req.raw.signal.aborted) positionCache.set(cacheKey, result);
+    const issue = guard.check();
+    if (issue) return c.json({ error: issue }, mcpComputeStatus(issue));
+    if(guard.signal.aborted)return c.json({error:'analysis_cancelled'},503);
+    if (cacheKey && reusableAdHoc(result.engine_provenance, digest))
+      positionCache.set(cacheKey, result);
     return c.json(result);
-  } catch {
+  } catch (error) {
+    const issue = guard.check();
+    if (issue) return c.json({ error: issue }, mcpComputeStatus(issue));
+    if(error instanceof Error&&error.message==='engine_busy')return c.json({error:'engine_busy'},429);
     // Never send local binary paths or process diagnostics to the browser.
     return c.json({ error: 'engine_error' }, 503);
   } finally {
-    positionInflight.delete(user.id);
-    release();
+    guard.close();
+    admission.release();
   }
 });
 
@@ -284,28 +420,54 @@ router.post('/variation-move', async (c) => {
   const parsed = variationSchema.safeParse(body);
   if (!parsed.success) return c.json({ error: 'invalid_input' }, 400);
   const r = parsed.data;
-  const cacheKey = `${engineBackend()}|${user.id}|${r.fen_before}|${r.move_uci}|${r.depth}|${r.ply ?? ''}`;
-  const cached = variationCache.get(cacheKey);
-  if (cached) return c.json({ quality: cached });
-  if (positionInflight.has(user.id)) return c.json({ error: 'already_analyzing' }, 429);
-  const signal = c.req.raw.signal;
+  const guard=mcpComputeGuard(c,user.id);
+  const denied=guard.check();
+  if(denied)return c.json({error:denied},mcpComputeStatus(denied));
+  const backend = engineBackend();
+  const digest = backend === 'local' ? configuredLocalFingerprint() : null;
+  const cacheKey = digest ? JSON.stringify([digest, AD_HOC_OPTIONS, SCORING_VERSION, user.id, r.fen_before, r.move_uci, r.depth, r.ply ?? null, 'matched-multipv-v2', 3, 3]) : null;
+  const cached = cacheKey ? variationCache.get(cacheKey) : undefined;
+  if(cached){
+    const issue=guard.check();
+    if(issue)return c.json({error:issue},mcpComputeStatus(issue));
+    if(guard.signal.aborted)return c.json({error:'analysis_cancelled'},503);
+    return c.json({quality:{...cached,score_perspective:'white'}});
+  }
+  if (ownerAnalysisAdmission.hasOwner(user.id)) return c.json({ error: guard.protectedRequest?'mcp_compute_busy':'already_analyzing' }, 429);
+  const signal = guard.signal;
   if (signal.aborted) return c.json({ error: 'analysis_cancelled' }, 503);
-  const release = engineSlots.tryAcquire();
-  if (!release) return c.json({ error: 'engine_busy' }, 429);
+  let admission:Awaited<ReturnType<typeof acquireHttpWork>>;
+  try{admission=await acquireHttpWork(user.id,guard);}
+  catch{const issue=guard.check();return issue?c.json({error:issue},mcpComputeStatus(issue)):c.json({error:'engine_error'},503);}
+  if(!admission){
+    const issue=guard.check();
+    return issue?c.json({error:issue},mcpComputeStatus(issue)):guard.signal.aborted?c.json({error:'analysis_cancelled'},503):c.json({error:'engine_busy'},429);
+  }
   let removeAbort: () => void = () => {};
-  const work = scoreVariationMove(parsed.data, () => {
-    const engine = createAnalysisEngine();
+  const work = admission.run(()=>{
+    guard.assert();
+    signal.throwIfAborted();
+    return scoreVariationMove(parsed.data, () => {
+    guard.assert();
+    signal.throwIfAborted();
+    const engine = createAnalysisEngine(backend);
     // The scorer still owns the final quit and the 30-second timeout. This
     // listener releases local Stockfish promptly after abandoned navigation.
     removeAbort = stopEngineOnAbort(signal, engine);
     return engine;
+    });
   });
-  positionInflight.set(user.id, work);
   try {
     const quality = await work;
-    if (!signal.aborted) variationCache.set(cacheKey, quality);
-    return c.json({ quality });
+    const issue=guard.check();
+    if(issue)return c.json({error:issue},mcpComputeStatus(issue));
+    if(signal.aborted)return c.json({error:'analysis_cancelled'},503);
+    if (cacheKey && !signal.aborted && reusableAdHoc(quality.engine_provenance, digest))
+      variationCache.set(cacheKey, quality);
+    return c.json({ quality: { ...quality, score_perspective: 'white' } });
   } catch (error) {
+    const issue=guard.check();if(issue)return c.json({error:issue},mcpComputeStatus(issue));
+    if(error instanceof Error&&error.message==='engine_busy')return c.json({error:'engine_busy'},429);
     if (error instanceof VariationScoringError) {
       const status = error.code === 'engine_timeout' ? 504
         : error.code === 'engine_error' ? 503 : 400;
@@ -314,14 +476,14 @@ router.post('/variation-move', async (c) => {
     // Never expose local binary paths or process error messages to the client.
     return c.json({ error: 'engine_error' }, 503);
   } finally {
+    guard.close();
     removeAbort();
-    positionInflight.delete(user.id);
-    release();
+    admission.release();
   }
 });
 
-export function scoreFromResultForUser(result: string | null, color: 'white' | 'black'): 0 | 0.5 | 1 | null {
-  if (!result) return null;
+export function scoreFromResultForUser(result: string | null, color: 'white' | 'black' | null): 0 | 0.5 | 1 | null {
+  if (!result || !color) return null;
   if (result === 'win') return 1;
   if (result === 'loss') return 0;
   if (result === 'draw') return 0.5;
@@ -334,7 +496,7 @@ export function scoreFromResultForUser(result: string | null, color: 'white' | '
 
 interface PerformanceContext {
   score: 0 | 0.5 | 1 | null;
-  userColor: 'white' | 'black';
+  userColor: 'white' | 'black' | null;
   opponentRating: number | null;
   opponentRd: number | null;
 }
@@ -343,7 +505,7 @@ interface PerformanceContext {
 export async function analyzePgn(pgn: string, depth: number): Promise<AnalysisResult> {
   return analyzePgnFull(pgn, depth, {
     score: null,
-    userColor: 'white',
+    userColor: null,
     opponentRating: null,
     opponentRd: null,
   });
@@ -354,6 +516,8 @@ export async function analyzePgnFull(
   depth: number,
   perf: PerformanceContext,
   signal?: AbortSignal,
+  backend?: EngineBackend,
+  onProgress?:(done:number,total:number)=>void,
 ): Promise<AnalysisResult> {
   if (pgn.length > MAX_PGN_LENGTH) throw new Error('pgn_too_large');
   const chess = new Chess();
@@ -362,7 +526,10 @@ export async function analyzePgnFull(
   const history = chess.history({ verbose: true });
   if (history.length > MAX_PGN_PLIES) throw new Error('pgn_too_large');
 
-  const engine = createAnalysisEngine();
+  const termination=recordedTermination(chess);
+  if(!termination.valid)throw Error('invalid_pgn');
+  onProgress?.(0,history.length);
+  const engine = createAnalysisEngine(backend);
   const onAbort = () => { void engine.quit().catch(() => undefined); };
   signal?.addEventListener('abort', onAbort, { once: true });
   try {
@@ -370,8 +537,7 @@ export async function analyzePgnFull(
   await engine.start();
   await engine.setOption('Skill Level', 20);
   // Operational tunables — bigger boxes can spend more. Defaults match v6.
-  const threads = Math.max(1, Math.min(16, Number(process.env.STOCKFISH_THREADS) || 2));
-  const hashMb = Math.max(16, Math.min(4096, Number(process.env.STOCKFISH_HASH) || 128));
+  const { threads, hash_mb: hashMb } = gameOptions();
   await engine.setOption('Threads', String(threads));
   await engine.setOption('Hash', String(hashMb));
   // `ucinewgame` clears the transposition table so this analysis isn't
@@ -382,15 +548,43 @@ export async function analyzePgnFull(
   // Replay through positions — from the game's own start for a game played
   // from a position.
   const replay = new Chess(startFenOf(chess));
+  const rootFen=replay.fen();
+  const prefix:string[]=[];
+  const evaluate=()=>engine.evaluateMulti(replay.fen(),depth,3,
+    engine.kind==='local'?{startFen:rootFen,moves:[...prefix]}:undefined);
   const moves: AnalyzedMove[] = [];
+  const positions: EngineSearchCoverage[] = [];
+  let localIdentity: LocalEngineIdentity | null = null;
+  let unobservedSearch = false;
+  let historyObserved=engine.kind==='local';
+  let anyHistoryObserved=false;
+  const recordCoverage = (evaluation: EngineMultiEval, claimedDraw = false, automaticDraw=false) => {
+    const terminal = evaluation.depth === 0 &&
+      (replay.isCheckmate() || replay.isStalemate() || replay.isInsufficientMaterial());
+    const kind = claimedDraw ? 'claimed_draw' : automaticDraw?'automatic_draw':terminal ? 'terminal' : 'search';
+    const evidence = archiveSearchEvidence(evaluation, replay, kind === 'search');
+    if(kind==='search') {
+      if(evaluation.history_sha256!==undefined) {
+        anyHistoryObserved=true;
+        if(evaluation.history_sha256!==searchHistoryDigest(rootFen,prefix)) throw Error('engine_invalid_history');
+      } else historyObserved=false;
+    }
+    positions.push({ rank_one_nodes:kind==='search'&&evaluation.search_limit?.kind==='depth'&&evaluation.search_limit.value===depth?evaluation.rank_one_nodes??null:null, history_sha256:kind==='search'?evaluation.history_sha256??null:null, depth: evaluation.depth, candidate_count: evidence.candidates.length, kind,
+      ...(history.length ? { evidence } : {}) });
+    if (evaluation.local_identity) {
+      if (localIdentity && !sameLocalIdentity(localIdentity, evaluation.local_identity)) unobservedSearch = true;
+      localIdentity = evaluation.local_identity;
+    } else if (kind === 'search') unobservedSearch = true;
+  };
 
   // Pre-evaluate starting position with MultiPV=3 so we can detect "Great"
   // (only-good-move) and gap-aware "Brilliant" via the second-best candidate.
-  let prevEval = await engine.evaluateMulti(replay.fen(), depth, 3);
+  let prevEval = history.length===0&&replay.isInsufficientMaterial()?{cp:0,mate:null,bestMoveUci:null,pv:[],depth:0,candidates:[]}:await evaluate();
   // isGameOver() also includes claimable repetition/50-move positions; it
   // does not authorize inventing 0cp when an engine returns no evaluation.
   // True terminals must supply a factual cp 0 or mate 0 as well.
-  if (!validPositionScore(prevEval)) throw new Error('engine_invalid_score');
+  if (!validPositionScore(prevEval, replay)) throw new Error('engine_invalid_score');
+  recordCoverage(prevEval);
   // Depth each search actually reached. The local engine always reaches the
   // requested depth; a time-capped remote one (chess-api.com) stops short.
   const reachedDepths: number[] = [prevEval.depth];
@@ -413,42 +607,16 @@ export async function analyzePgnFull(
     if (!move) continue;
     const sideToMove: Color = replay.turn() === 'w' ? 'white' : 'black';
     const fenBefore = replay.fen();
-    let bestUci = prevEval.bestMoveUci;
-
-    let bestSan: string | null = null;
-    if (bestUci) {
-      try {
-        const probe = new Chess(fenBefore);
-        const m = probe.move({ from: bestUci.slice(0, 2), to: bestUci.slice(2, 4), promotion: bestUci.slice(4) || undefined });
-        if (m) bestSan = m.san;
-        else bestUci = null;
-      } catch {
-        // PV is advisory; a malformed move from a remote/failed UCI engine
-        // must not discard the valid search score and entire game analysis.
-        bestUci = null;
-      }
-    }
-
-    const pvSan: string[] = [];
-    if (prevEval.pv.length) {
-      const pvProbe = new Chess(fenBefore);
-      for (const u of prevEval.pv.slice(0, 6)) {
-        try {
-          const m = pvProbe.move({ from: u.slice(0, 2), to: u.slice(2, 4), promotion: u.slice(4) || undefined });
-          if (!m) break;
-          pvSan.push(m.san);
-        } catch { break; }
-      }
-    }
-
-    const legalMoveCount = new Chess(fenBefore).moves().length;
-
-    const candidatePlayerCps: number[] = prevEval.candidates.map((cand) => {
-      if (cand.mate !== null) return cand.mate > 0 ? 10000 - cand.mate * 10 : -10000 - cand.mate * 10;
-      return cand.cp ?? 0;
-    });
+    const beforeEvidence = positions[i]!.evidence!;
+    const bestUci = beforeEvidence.best;
+    const pvProbe = new Chess(fenBefore);
+    const bestSan = bestUci ? new Chess(fenBefore).move(bestUci).san : null;
+    const pvSan = beforeEvidence.pv.map(uci => pvProbe.move(uci).san);
+    const legalMoveCount = replay.moves().length;
+    const candidatePlayerCps = beforeEvidence.candidates.map(([, cp, mate]) => normalizeEval(cp, mate, 'w'));
 
     replay.move({ from: move.from, to: move.to, promotion: move.promotion });
+    prefix.push(move.lan);
     const fenAfter = replay.fen();
 
     // FEN alone contains no repetition history. If the recorded game ends in
@@ -456,13 +624,15 @@ export async function analyzePgnFull(
     // that history and proves the final score is 0. Do not let a FEN-only
     // engine search overwrite this fact. A claimable repetition in an
     // unfinished game is NOT automatically treated as an accepted draw.
-    const claimedDraw = i === history.length - 1
+    const automaticDraw=i===history.length-1&&termination.automatic!==null;
+    const claimedDraw = !automaticDraw && i === history.length - 1
       && chess.header().Result === '1/2-1/2'
       && (replay.isThreefoldRepetition() || replay.isDrawByFiftyMoves());
-    const nextEval = claimedDraw
+    const nextEval = claimedDraw||automaticDraw
       ? { cp: 0, mate: null, bestMoveUci: null, pv: [], depth: 0, candidates: [] }
-      : await engine.evaluateMulti(fenAfter, depth, 3);
-    if (!validPositionScore(nextEval)) throw new Error('engine_invalid_score');
+      : await evaluate();
+    if (!validPositionScore(nextEval, replay, claimedDraw||automaticDraw)) throw new Error('engine_invalid_score');
+    recordCoverage(nextEval, claimedDraw,automaticDraw&&termination.automatic!=='insufficient_material');
     reachedDepths.push(nextEval.depth);
     const nextWhiteCp = normalizeEval(nextEval.cp, nextEval.mate, replay.turn());
 
@@ -511,6 +681,7 @@ export async function analyzePgnFull(
     // Safety ceiling — chess.com almost never tags book past ply 20.
     if ((i + 1) > 20) inBookEpd = false;
 
+    beforeEvidence.book_eligible = inBookEpd;
     const cls = refineClassification({
       base: baseCls,
       isBest,
@@ -523,7 +694,7 @@ export async function analyzePgnFull(
       ply: i + 1,
       legalMoveCount,
       candidatePlayerCps,
-      pvAfterPlayed: nextEval.pv,
+      pvAfterPlayed: positions[i + 1]!.evidence!.pv,
       inBook: inBookEpd,
     });
 
@@ -561,6 +732,7 @@ export async function analyzePgnFull(
 
     prevEval = nextEval;
     prevWhiteCp = nextWhiteCp;
+    onProgress?.(moves.length,history.length);
   }
 
   // Independent Stockfish-based accuracy (volatility-weighted + harmonic mean).
@@ -579,7 +751,7 @@ export async function analyzePgnFull(
   // Only computed on the user's side when we know the score + opponent rating.
   let performance_white: number | null = null;
   let performance_black: number | null = null;
-  if (perf.score !== null && (perf.userColor === 'white' ? whiteCplN : blackCplN)) {
+  if (perf.userColor !== null && perf.score !== null && (perf.userColor === 'white' ? whiteCplN : blackCplN)) {
     const userPerf = estimateGamePerformance({
       accuracy: perf.userColor === 'white' ? accuracy_white : accuracy_black,
       acpl: perf.userColor === 'white' ? acplWhite : acplBlack,
@@ -621,6 +793,11 @@ export async function analyzePgnFull(
   }));
 
   if (signal?.aborted) throw new Error('analysis_cancelled');
+  const historyArchived=history.length>0&&historyObserved&&!unobservedSearch&&!!localIdentity&&positions.some(p=>p.kind==='search');
+  // Never relabel mixed/contradictory history evidence as FEN-only.
+  if(history.length&&anyHistoryObserved&&!historyArchived) throw Error('engine_inconsistent_history');
+  const nodesArchived=historyArchived&&positions.every(p=>p.kind!=='search'||(Number.isSafeInteger(p.rank_one_nodes)&&p.rank_one_nodes!>0));
+  for(const p of positions){if(!historyArchived)delete p.history_sha256;if(!nodesArchived)delete p.rank_one_nodes;}
   return {
     // Record what the engine really did, so the stored depth isn't a claim the
     // remote backend never met — and so switching back to local re-analyzes
@@ -637,10 +814,19 @@ export async function analyzePgnFull(
     opening_name: opening?.name ?? null,
     key_moments,
     phase_split,
+    engine_provenance: {
+      version: nodesArchived?4:historyArchived ? 3 : history.length ? 2 : 1,
+      ...(history.length ? { evidence_score_perspective: 'side_to_move' as const, position_mode: historyArchived ? 'uci_history' as const : 'fen_only' as const } : {}),
+      configured_backend: engine.kind,
+      actual_backend: localIdentity && !unobservedSearch ? 'local' : 'unknown',
+      local: localIdentity && !unobservedSearch ? localIdentity : null,
+      score_perspective: 'white', requested_depth: depth, requested_multipv: 3,
+      positions,
+    },
   };
   } finally {
     signal?.removeEventListener('abort', onAbort);
-    await engine.quit();
+    try{await engine.quit();}catch(error){if(onProgress)throw Error("analysis_cleanup_unconfirmed",{cause:error});throw error;}
     // The request can disappear during shutdown, after the last ply was
     // scored but before this promise resolves. Never hand that abandoned
     // result to the route for persistence.
@@ -648,10 +834,35 @@ export async function analyzePgnFull(
   }
 }
 
-function validPositionScore(e: { cp: number | null; mate: number | null; depth: number }): boolean {
-  return Number.isInteger(e.depth) && e.depth >= 0
-    && ((e.mate !== null && Number.isFinite(e.mate))
-      || (e.cp !== null && Number.isFinite(e.cp)));
+function validPositionScore(e: { cp: number | null; mate: number | null; depth: number }, board: Chess, claimedDraw = false): boolean {
+  return Number.isInteger(e.depth) && e.depth >= 0 && e.depth <= 255
+    && validBoardScore(e, board, claimedDraw);
+}
+
+
+/** Capture only legal, bounded evidence that will actually enter the
+ * classification decision. A malformed optional line cannot add candidates
+ * or manufacture a score. Root scores were already validated separately. */
+function archiveSearchEvidence(evaluation: EngineMultiEval, board: Chess, searched: boolean): ArchivedSearchEvidence {
+  const legal = new Set(board.moves({ verbose: true }).map(m => m.lan));
+  const best = searched && evaluation.bestMoveUci && legal.has(evaluation.bestMoveUci)
+    ? evaluation.bestMoveUci : null;
+  const pv: string[] = [];
+  if (best && evaluation.pv[0] === best) {
+    const probe = new Chess(board.fen());
+    for (const uci of evaluation.pv.slice(0, 6)) {
+      try {
+        if (!/^[a-h][1-8][a-h][1-8][qrbn]?$/.test(uci)) break;
+        const move = probe.move(uci);
+        if (move.lan !== uci) break;
+        pv.push(uci);
+      } catch { break; }
+    }
+  }
+  const candidates: ArchivedSearchEvidence['candidates'] = searched
+    ? rankedLegalCandidates(evaluation, board, 3).map(c => [c.pv[0]!, c.cp, c.mate])
+    : [];
+  return { cp: evaluation.cp, mate: evaluation.mate, best, pv, candidates, book_eligible: null };
 }
 
 function medianDepth(depths: number[]): number {
@@ -663,7 +874,7 @@ function medianDepth(depths: number[]): number {
 /** Upsert a full analysis row for a game, and backfill the game's opening so
  *  list endpoints can show it without joining `analyses`. */
 export function saveAnalysis(
-  gameId: number, result: AnalysisResult, source: AnalysisGameSource,
+  gameId: number, result: AnalysisResult, source: OwnedAnalysisGameSource,
 ): boolean {
   return persistAnalysisIfFresh(db, gameId, result, source, SCORING_VERSION);
 }

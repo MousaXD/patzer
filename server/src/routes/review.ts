@@ -1,12 +1,15 @@
 import { Hono } from 'hono';
-import { streamSSE } from 'hono/streaming';
+import { ownedSse } from '../ownedSse.js';
 import { db } from '../db.js';
 import { requireAuth } from '../auth/middleware.js';
+import { sessionBelongsTo } from '../auth/sessions.js';
 import { llmConfigured } from '../coach/llm.js';
-import { buildGameReview, isMarkedReviewScoringStale, reviewCacheKey, type GameReview } from '../coach/review.js';
+import { buildGameReview, isMarkedReviewScoringStale, reviewCacheKey, type GameReview, type ProgressEvent } from '../coach/review.js';
+import { buildNeutralGameReview } from '../coach/neutralReview.js';
 import { isReviewSourceUnchanged, saveReviewIfFresh, type ReviewCacheSource } from '../coach/reviewCache.js';
 import { checkReviewAnalysisSource, reviewSourceDigest } from '../coach/reviewSource.js';
-import type { AnalysisResult, AnalyzedMove, KeyMomentSummary, PhaseSplit } from '../types.js';
+import type { AnalysisResult } from '../types.js';
+import { canonicalAnalysis, parseAnalysisPayload } from '../chess/analysisEvidence.js';
 
 const router = new Hono();
 router.use('*', requireAuth);
@@ -28,6 +31,7 @@ interface GameRow {
   opponent_rating_before: number | null;
   user_rd_before: number | null;
   current_source_revision: number;
+  current_analysis_epoch: number;
 }
 
 interface JoinedRow extends GameRow, AnalysisRow { game_id: number | null }
@@ -37,7 +41,7 @@ interface JoinedRow extends GameRow, AnalysisRow { game_id: number | null }
 function loadReviewRow(id: number, userId: number): (GameRow & Partial<AnalysisRow> & { game_id: number | null }) | undefined {
   return db.prepare(`SELECT g.pgn, g.user_color, g.user_id, g.result,
       g.start_fen, g.opponent_rating_before, g.user_rd_before,
-      g.source_revision AS current_source_revision, a.*
+      g.source_revision AS current_source_revision, g.analysis_epoch AS current_analysis_epoch, a.*
     FROM games g LEFT JOIN analyses a ON a.game_id = g.id
     WHERE g.id = ? AND g.user_id = ?`).get(id, userId) as JoinedRow | undefined;
 }
@@ -50,20 +54,7 @@ const staleProse = (reason: string, action: 'reanalyze_game' | 'regenerate_repor
 });
 
 function rowToAnalysis(row: AnalysisRow): AnalysisResult {
-  return {
-    depth: row.depth,
-    accuracy_white: row.accuracy_white,
-    accuracy_black: row.accuracy_black,
-    estimated_elo_white: row.estimated_elo_white,
-    estimated_elo_black: row.estimated_elo_black,
-    performance_white: row.performance_white,
-    performance_black: row.performance_black,
-    opening_eco: row.opening_eco,
-    opening_name: row.opening_name,
-    key_moments: row.key_moments_json ? (JSON.parse(row.key_moments_json) as KeyMomentSummary[]) : [],
-    phase_split: row.phase_split_json ? (JSON.parse(row.phase_split_json) as PhaseSplit) : null,
-    moves: JSON.parse(row.moves_json) as AnalyzedMove[],
-  };
+  return canonicalAnalysis(parseAnalysisPayload(row) as AnalysisResult);
 }
 
 router.get('/:id/review', (c) => {
@@ -71,10 +62,12 @@ router.get('/:id/review', (c) => {
   const id = Number(c.req.param('id'));
   const game = loadReviewRow(id, user.id);
   if (!game) return c.json({ error: 'not_found' }, 404);
+  if (game.user_color !== null && game.user_color !== 'white' && game.user_color !== 'black') return c.json({ review: null, reason: 'player_color_invalid' });
   if (game.game_id === null) return c.json({ review: null });
   const row = game as JoinedRow;
   const issue = checkReviewAnalysisSource(game, row);
   if (issue) return c.json(staleProse(issue, 'reanalyze_game'));
+  if (!rowToAnalysis(row).moves.every(m => m.eval_before_cp !== null && m.eval_after_cp !== null)) return c.json(staleProse('incomplete_score_coverage', 'reanalyze_game'));
   if (!row.prose_json) return c.json({ review: null });
   // Validate the cached prose was generated for the same lang+audience+version.
   const wantKey = reviewCacheKey({ language: user.profile.language, audience: user.profile.audience });
@@ -87,6 +80,8 @@ router.get('/:id/review', (c) => {
       || saved.accuracy_model_version !== row.scoring_version
       || saved.version !== row.prose_version
       || saved.language !== user.profile.language || saved.audience !== user.profile.audience
+      || (game.user_color === null && (saved.perspective !== 'neutral' || saved.generation_mode !== 'local'))
+      || (game.user_color !== null && saved.perspective === 'neutral')
       || saved.source_integrity !== reviewSourceDigest(game, row, id)) {
       return c.json(staleProse('unverifiable_or_changed_source', 'regenerate_report'));
     }
@@ -101,6 +96,7 @@ router.post('/:id/review', async (c) => {
   const id = Number(c.req.param('id'));
   const game = loadReviewRow(id, user.id);
   if (!game) return c.json({ error: 'not_found' }, 404);
+  if (game.user_color !== null && game.user_color !== 'white' && game.user_color !== 'black') return c.json({ error: 'player_color_invalid' }, 409);
   if (game.game_id === null) return c.json({ error: 'analysis_required', action: 'analyze_game' }, 409);
   const row = game as JoinedRow;
   const issue = checkReviewAnalysisSource(game, row);
@@ -110,20 +106,30 @@ router.post('/:id/review', async (c) => {
   }
 
   const analysis = rowToAnalysis(row);
-  const userColor = game.user_color ?? 'white';
+  if (!analysis.moves.every(m => m.eval_before_cp !== null && m.eval_after_cp !== null)) return c.json({ error: 'analysis_source_stale', reason: 'incomplete_score_coverage', action: 'reanalyze_game' }, 409);
+  const userColor = game.user_color;
   const language = user.profile.language;
   const audience = user.profile.audience;
+  const mode=c.req.query('mode')??'local';
+  if(mode!=='local'&&mode!=='model')return c.json({error:'invalid_input'},400);
+  // A player-specific model prompt would have to guess whose moves belonged
+  // to the account. Only the local, explicitly neutral path supports unknown
+  // ownership, with side labels from the admitted FEN trajectory.
+  if(mode==='model'&&userColor===null)return c.json({error:'player_color_unknown',action:'use_local_report'},409);
+  if(mode==='model'&&!llmConfigured())return c.json({error:'model_unavailable'},409);
+  const cookie=c.get('authenticatedCookie');
+  const authorized=()=>!!cookie&&sessionBelongsTo(cookie,user.id);
 
-  return streamSSE(c, async (stream) => {
+  return ownedSse.run(c,user.id,async (stream,transportSignal) => {
     const controller = new AbortController();
     const onRequestAbort = () => controller.abort();
-    c.req.raw.signal.addEventListener('abort', onRequestAbort, { once: true });
-    stream.onAbort(onRequestAbort);
+    transportSignal.addEventListener('abort',onRequestAbort,{once:true});
+    if(transportSignal.aborted)onRequestAbort();
     let obsolete = false;
     const assertStillCurrent = () => {
       if (controller.signal.aborted) return false;
       try {
-        if (isReviewSourceUnchanged(db, id, row, game, language, audience)) return true;
+        if (authorized()&&isReviewSourceUnchanged(db, id, row, game, language, audience)) return true;
       } catch { /* DB became unavailable: never continue on unverified evidence */ }
       obsolete = true;
       controller.abort('review_source_changed');
@@ -134,20 +140,20 @@ router.post('/:id/review', async (c) => {
     const watch = setInterval(() => { assertStillCurrent(); }, 750);
     watch.unref();
     try {
-      const review = await buildGameReview({
-        pgn: game.pgn, analysis, language, audience, userColor, userId: user.id,
-        llmEnabled: llmConfigured(),
-        signal: controller.signal,
-        onProgress: async (ev) => {
-          if (!assertStillCurrent()) throw new Error('review_source_changed');
-          await stream.writeSSE({ event: 'progress', data: JSON.stringify(ev) });
-        },
-      });
+      if(!assertStillCurrent())throw new Error('review_source_changed');
+      const onProgress = async (ev: ProgressEvent) => {
+        if (!assertStillCurrent()) throw new Error('review_source_changed');
+        await stream.writeSSE({ event: 'progress', data: JSON.stringify(ev) });
+      };
+      const review = userColor === null
+        ? await buildNeutralGameReview({ analysis, language, audience, signal: controller.signal, onProgress })
+        : await buildGameReview({ pgn: game.pgn, analysis, language, audience, userColor,
+          userId: user.id, llmEnabled: mode === 'model', signal: controller.signal, onProgress });
       controller.signal.throwIfAborted();
       if (!assertStillCurrent()) throw new Error('review_source_changed');
       // A re-analysis, score migration, game update or newer report may have
       // arrived while the model was generating. Never overwrite its cache.
-      if (!saveReviewIfFresh(db, id, row, game, review, language, audience, true)) {
+      if (!db.transaction(()=>authorized()&&saveReviewIfFresh(db, id, row, game, review, language, audience, true)).immediate()) {
         throw new Error('review_source_changed');
       }
       clearInterval(watch);
@@ -170,7 +176,7 @@ router.post('/:id/review', async (c) => {
       }
     } finally {
       clearInterval(watch);
-      c.req.raw.signal.removeEventListener('abort', onRequestAbort);
+      transportSignal.removeEventListener('abort',onRequestAbort);
     }
   });
 });

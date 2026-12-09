@@ -16,7 +16,7 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    name: Typecheck + build (Node ${{ matrix.node }})
+    name: Node 22 build + production runtime (Node ${{ matrix.node }})
     strategy:
       matrix:
         node: ['20', '22']
@@ -26,20 +26,37 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: ${{ matrix.node }}
+          node-version: '22'
           cache: npm
 
       - name: Install dependencies
         run: npm ci
 
+      - name: Check release prerequisites
+        run: node scripts/check-release-contract.mjs
+
       - name: Typecheck (server + web + tests)
         run: npm run typecheck
 
       - name: Unit tests
+        if: matrix.node == '22'
         run: npm test
 
       - name: Build (server + web)
         run: npm run build
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - name: Install production runtime dependencies
+        run: npm ci --omit=dev --workspace=server
+      - name: Verify native runtime and compiled migration/rollback
+        run: |
+          node --version
+          node -p 'JSON.stringify({abi:process.versions.modules,arch:process.arch})'
+          node scripts/test-review-migration.mjs
+          node --test scripts/database-snapshot.test.mjs
+          node scripts/marathon-compiled-runtime.mjs
 
   # Regression suites against a real server: two WebSocket clients through a
   # full PvP game, reconnect/resume after a dropped socket, and the same two
@@ -47,7 +64,9 @@ jobs:
   # can't — a board that renders but ignores clicks has shipped twice. Every
   # PR must pass them.
   regression:
-    runs-on: ubuntu-latest
+    # Keep the browser host on the supported LTS for the pinned Playwright.
+    # ubuntu-latest moved to 26.04, which 1.56.1 cannot install Chromium on.
+    runs-on: ubuntu-24.04
     name: Regression (e2e + browser)
     timeout-minutes: 20
     steps:
@@ -72,7 +91,7 @@ jobs:
       # binary from node_modules, so it goes into its own prefix and is linked in.
       - name: Install playwright + Chromium
         run: |
-          npm install --prefix "$RUNNER_TEMP/pw" --no-audit --no-fund playwright
+          npm install --prefix "$RUNNER_TEMP/pw" --no-audit --no-fund --save-exact playwright@1.56.1
           ln -sfn "$RUNNER_TEMP/pw/node_modules/playwright" node_modules/playwright
           "$RUNNER_TEMP/pw/node_modules/.bin/playwright" install --with-deps chromium
 
@@ -105,9 +124,12 @@ jobs:
 
   docker:
     runs-on: ubuntu-latest
-    name: Docker image builds
+    name: Docker image builds and persistent-volume smoke
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: docker/setup-buildx-action@v3
       - name: Build (no push)
         uses: docker/build-push-action@v6
@@ -119,12 +141,14 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      # The image must actually start: a fresh database, migrations, the API
-      # and the web app, from the image users pull.
-      - name: Boot smoke test
-        run: |
-          docker run -d --name patzer-ci -p 8800:8800 patzer:ci
-          for i in $(seq 1 30); do curl -sf http://127.0.0.1:8800/api/meta && break; sleep 2; done
-          curl -sf http://127.0.0.1:8800/api/meta
-          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8800/)" = 200
-          docker logs patzer-ci
+      # Exercise the exact locally built image; no published port or network.
+      # A replacement container must retain the fresh fixture's original session.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Verify offline Compose contract
+        run: node scripts/check-compose-contract.mjs
+      - name: Fresh and reused-volume image smoke
+        run: bash scripts/check-docker-image.sh "$(docker image inspect --format '{{.Id}}' patzer:ci)"
+      - name: Offline learning on the exact candidate
+        run: bash scripts/check-docker-offline-learning.sh "$(docker image inspect --format '{{.Id}}' patzer:ci)"
