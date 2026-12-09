@@ -1,0 +1,72 @@
+name: Marathon runtime compatibility
+on:
+  push:
+    branches: [marathon/audits-20261208]
+    paths:
+      - '.github/workflows/marathon-compatibility.yml'
+      - 'package*.json'
+      - 'server/**'
+      - 'web/**'
+      - 'integrations/mcp/**'
+      - 'scripts/test-review-migration.mjs'
+      - 'scripts/rehearse-review-migration.mjs'
+permissions:
+  contents: read
+concurrency:
+  group: marathon-compatibility-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  runtime:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        node: ['20', '22']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - name: Exact revision and runtime
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          node --version
+          npm --version
+          node -p 'JSON.stringify({abi:process.versions.modules,platform:process.platform,arch:process.arch})'
+      - run: npm ci
+      - name: Load native SQLite and check backup integrity
+        run: |
+          node --input-type=module <<'JS'
+          import Database from 'better-sqlite3';
+          import assert from 'node:assert/strict';
+          import {mkdtempSync,rmSync} from 'node:fs';
+          import {tmpdir} from 'node:os';
+          import {join} from 'node:path';
+          const dir=mkdtempSync(join(tmpdir(),'marathon-abi-'));
+          try {
+            const db=new Database(join(dir,'source.db'));
+            db.pragma('journal_mode=WAL');
+            db.exec('CREATE TABLE fixture(id INTEGER PRIMARY KEY, value TEXT NOT NULL)');
+            db.prepare('INSERT INTO fixture VALUES(?,?)').run(1,'synthetic');
+            console.log(JSON.stringify({sqlite:db.prepare('SELECT sqlite_version() AS version').get().version,abi:process.versions.modules}));
+            await db.backup(join(dir,'backup.db'));
+            db.close();
+            const backup=new Database(join(dir,'backup.db'),{readonly:true});
+            assert.equal(backup.pragma('integrity_check',{simple:true}),'ok');
+            assert.deepEqual(backup.prepare('SELECT * FROM fixture').all(),[{id:1,value:'synthetic'}]);
+            backup.close();
+          } finally {rmSync(dir,{recursive:true,force:true});}
+          JS
+      - run: npm run typecheck
+      - run: npm run build
+      - name: Synthetic migration and rollback
+        run: node scripts/test-review-migration.mjs
+      - name: Local MCP transport and scope tests
+        run: |
+          node integrations/mcp/test.mjs
+          node integrations/mcp/transport.test.mjs
