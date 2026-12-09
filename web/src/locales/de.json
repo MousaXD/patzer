@@ -1256,6 +1256,28 @@
     }
   },
   "insights": {
+    "cohort": {
+      "title": "Partiegruppen vergleichen",
+      "help": "Vergleiche eine ausgewählte Gruppe mit den Lebenszeitwerten oben. Datumsgrenzen beziehen sich auf das UTC-Partieende; das Enddatum ist ausgeschlossen. Der gespeicherte ECO-Code bestätigt keine Variante.",
+      "population": "{{saved}} gespeichert · {{eligible}} ohne erfasste Sonderstartstellung",
+      "outcomes": "{{known}} bekannte Ergebnisse · {{unknown}} unbekannt · S/U/N {{wins}}/{{draws}}/{{losses}}",
+      "measurement": "{{current}} geprüfte Analysen · {{measured}} gemessene Genauigkeit · {{unverified}} ungeprüft · {{missing}} fehlend",
+      "identity": "{{side}} bekannte Farben · {{eco}} gespeicherte ECO-Codes · {{opponents}} identifizierte Gegner",
+      "score": "Punktquote bekannter Ergebnisse",
+      "accuracy": "Gemessene Genauigkeit",
+      "classical": "Klassisch",
+      "correspondence": "Fernschach",
+      "side": "Spielerfarbe",
+      "anySide": "Beliebige Farbe",
+      "from": "Ab UTC-Datum (einschließlich)",
+      "until": "Bis UTC-Datum (ausschließlich)",
+      "opponent": "Genauer Gegnername beim Anbieter",
+      "localOpponent": "Lokale Gegner-ID (optional)",
+      "compare": "Ausgewählte Partien vergleichen",
+      "loading": "Ausgewählte Partien werden ausgewertet…",
+      "error": "Auswertung fehlgeschlagen. Prüfe den Zeitraum und versuche es erneut.",
+      "descriptive": "Diese Stichproben beschreiben Beobachtungen, nicht Spielstärke oder Verbesserung."
+    },
     "title": "Statistiken",
     "explorePositions": "Eigene Stellungen erkunden",
     "tryTactics": "Taktikaufgaben üben",
@@ -1553,6 +1575,9 @@
     "playFromHint": "Ab hier spielen geht, wenn Weiß am Zug ist – oder direkt nach einem Zug, den du hier im Lab gemacht hast."
   },
   "home": {
+    "statSavedGames": "gespeicherte Partien (alle Startstellungen)",
+    "statKnownWinRate": "Siegquote (bekannte Ergebnisse)",
+    "statMeasuredAccuracy": "Genauigkeit ({{count}} gemessene Partien)",
     "greeting": "Hallo, {{name}}!",
     "playTitle": "Spielen",
     "playDesc": "Gegen einen Bot spielen oder einen Freund herausfordern",

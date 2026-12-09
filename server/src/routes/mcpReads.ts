@@ -3,6 +3,7 @@ import { Hono } from 'hono';
 import { readGrantUser } from '../mcp/grants.js';
 import { computeProgress,type GoalRow } from '../chess/goals.js';
 import { lifetimeInsights } from './insightsV2.js';
+import { cohortInsights,parseCohort } from '../chess/insightsCohort.js';
 import { personalPracticeStats,blindPracticePrompt } from './train.js';
 import { studyCalendar } from '../chess/studyCalendar.js';
 import { studyDay,dailyDone,dailyStreak,statsOf } from '../chess/tactics.js';
@@ -33,7 +34,16 @@ router.get('/learning',c=>{
     if(!grant?.learning_reads||grant.user.id!==c.get('user').id)return c.json({error:'unauthorized'},401);
     const owner=grant.user.id;
     const query=c.req.query(),keys=Object.keys(query);
-    if(keys.length){
+    const cohortRequested=keys.includes('cohort');
+    let cohortFilter:ReturnType<typeof parseCohort>=null;
+    if(cohortRequested){
+      const params=new URL(c.req.url).searchParams;
+      if(params.getAll('cohort').length!==1||params.get('cohort')!=='1')return c.json({error:'invalid_input'},400);
+      params.delete('cohort');
+      cohortFilter=parseCohort(params);
+      if(cohortFilter===null)return c.json({error:'invalid_input'},400);
+    }
+    if(keys.length&&!cohortRequested){
       const required=['practice_game_id','practice_ply','source_revision','analysis_generation','analysis_epoch'];
       if(keys.length!==required.length||required.some(k=>!keys.includes(k)||c.req.queries(k)?.length!==1))return c.json({error:'invalid_input'},400);
       const id=safeId(query.practice_game_id??''),ply=safeId(query.practice_ply??'');
@@ -52,6 +62,7 @@ router.get('/learning',c=>{
       COALESCE(length(CAST(a.engine_provenance_json AS BLOB)),0)),0) AS bytes
       FROM games g LEFT JOIN analyses a ON a.game_id=g.id WHERE g.user_id=?`).get(owner) as {games:number;analyses:number;bytes:number};
     if(size.games>2000||size.analyses>300||size.bytes>32*1024*1024)return c.json({error:'learning_scope_limit'},413);
+    if(cohortFilter!==null)return c.json(cohortInsights(owner,cohortFilter));
     for(const table of ['rating_history','puzzle_attempts','personal_practice_events','personal_practice_legacy_snapshots','tactics_attempts','tactics_daily_completions','tactics_recall','tactics_practice_receipts','opening_misses','opening_practice_events'] as const){
       const row=db.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE user_id=?`).get(owner) as {n:number};
       if(row.n>5000)return c.json({error:'learning_scope_limit'},413);
@@ -63,7 +74,7 @@ router.get('/learning',c=>{
     const calendar=studyCalendar(owner),timezone=calendar?.timezone??null,day=calendar?.day??studyDay('UTC');
     const insights=lifetimeInsights(owner),practice=personalPracticeStats(owner,day),tactics=statsOf(owner);
     const payload={schema_version:1,scope:'owner_learning_aggregates',study_day:day,study_timezone:timezone,retention:insights.retention,plan:{scope:'existing_active_objectives',goals:plan},
-      insights:{games_total:insights.games_total,games_eligible:insights.games_eligible,games_analyzed:insights.games_analyzed,
+      insights:{games_total:insights.games_total,games_eligible:insights.games_eligible,games_analyzed:insights.games_analyzed,coverage:insights.coverage,score_pct_known_results:insights.score_pct_known_results,avg_accuracy:insights.avg_accuracy,
         time_class_stats:insights.time_class_stats,opening_repertoire:insights.opening_repertoire.map(({name,...row})=>row),
         phase_accuracy:insights.phase_accuracy,phase_samples:insights.phase_samples,move_quality:insights.move_quality.counts,mistake_taxonomy:insights.mistake_taxonomy,pattern_evidence:{...insights.pattern_evidence,categories:Object.fromEntries(Object.entries(insights.pattern_evidence.categories).map(([key,value])=>[key,{...value,examples:value.examples.map(({san,...example})=>example),practice_example:value.practice_example?(({san,...example})=>example)(value.practice_example):null}]))},rating_origin:insights.rating_origin},
       personal_practice:{current_total:practice.current_total,current_solved:practice.current_solved,current_accuracy:practice.current_accuracy,due:practice.due,recall_scheduled:practice.recall_scheduled,outdated_attempts:practice.outdated_attempts,practice_events:practice.practice_events,legacy_practice_snapshots:practice.legacy_practice_snapshots},

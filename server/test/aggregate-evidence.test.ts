@@ -63,4 +63,9 @@ describe('measured profile and achievement evidence',()=>{
     expect(await stat()).toMatchObject({avg_accuracy:null,accuracy_games:0});
     expect(await profile(1)).toMatchObject({avg_accuracy:null});
   });
+  it('reports saved and recognized-result populations separately, preserving the legacy non-null total',async()=>{
+    const before=await stat() as {total:number;saved_total:number;results_known:number;other_results:number};
+    db.prepare("INSERT INTO games(user_id,source,pgn,result,user_color) VALUES(1,'imported','1. e4 e5 *',NULL,'white'),(1,'imported','1. d4 d5 *','unknown','white'),(2,'imported','1. c4 e5 *',NULL,'white')").run();
+    expect(await stat()).toMatchObject({total:before.total+1,saved_total:before.saved_total+2,results_known:before.results_known,other_results:before.other_results+2});
+  });
 });

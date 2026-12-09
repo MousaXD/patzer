@@ -60,6 +60,11 @@ beforeEach(() => {
 afterEach(() => { cleanup(); vi.clearAllMocks(); });
 
 describe('Home statistics failure', () => {
+  it('counts saved games but computes win rate only over recognized results',async()=>{
+    mocks.get.mockImplementation((url:string)=>Promise.resolve(url==='/api/stats/me'?{total:3,saved_total:4,results_known:2,other_results:2,wins:1,losses:1,draws:0,avg_accuracy:80,accuracy_games:1,streak:null}:url.startsWith('/api/games')?{games:[]}:url==='/api/plan'?{goals:[]}:url==='/api/achievements'?{achievements:[]}:{puzzle:null,done:null,streak:0}));
+    mount();await waitFor(()=>expect(document.querySelectorAll('[data-home-stat]')).toHaveLength(3));
+    expect(Array.from(document.querySelectorAll('[data-home-stat-value]')).map(e=>e.textContent)).toEqual(['4','50%','80%']);
+  });
   it('keeps large Home statistics and localized labels together without overflowing a narrow hero', async () => {
     mocks.get.mockImplementation((url: string) => {
       if (url === '/api/stats/me') return Promise.resolve({

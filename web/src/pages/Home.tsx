@@ -52,6 +52,7 @@ type PlanGoal = {
 
 interface Stats {
   total: number; wins: number; losses: number; draws: number;
+  saved_total?:number;results_known?:number;other_results?:number;accuracy_games?:number;
   avg_accuracy: number | null;
   streak: { kind: 'win' | 'loss' | 'draw'; count: number } | null;
 }
@@ -131,8 +132,10 @@ function Hero({ displayName, avatar, stats, tagline, loading, error, retry }: {
       : greetingKey === 'afternoon' ? 'Good afternoon' : 'Good evening',
   });
 
-  const hasGames = stats && stats.total > 0;
-  const winPct = stats && stats.total ? Math.round((stats.wins / stats.total) * 100) : 0;
+  const savedGames=stats?.saved_total??stats?.total??0;
+  const knownResults=stats?.results_known??((stats?.wins??0)+(stats?.losses??0)+(stats?.draws??0));
+  const hasGames = stats && savedGames > 0;
+  const winPct = stats && knownResults ? Math.round((stats.wins / knownResults) * 100) : null;
 
   return (
     <motion.section
@@ -179,10 +182,10 @@ function Hero({ displayName, avatar, stats, tagline, loading, error, retry }: {
             </div>
           ) : hasGames ? (
             <div className="mt-5 flex flex-wrap items-baseline gap-x-5 gap-y-1 text-sm text-white/75">
-              <StatInline value={stats!.total.toLocaleString()} label={t('home.statGames', { defaultValue: 'games' })} />
-              <StatInline value={`${winPct}%`} label={t('home.statWinRate', { defaultValue: 'win rate' })} />
+              <StatInline value={savedGames.toLocaleString()} label={t('home.statSavedGames', { defaultValue: 'saved games' })} />
+              <StatInline value={winPct===null?'—':`${winPct}%`} label={t('home.statKnownWinRate', { defaultValue: 'win rate (known results)' })} />
               {stats!.avg_accuracy != null && (
-                <StatInline value={`${stats!.avg_accuracy}%`} label={t('home.statAccuracy', { defaultValue: 'accuracy' })} />
+                <StatInline value={`${stats!.avg_accuracy}%`} label={stats!.accuracy_games===undefined?t('home.statAccuracy',{defaultValue:'accuracy'}):t('home.statMeasuredAccuracy',{defaultValue:'accuracy ({{count}} measured games)',count:stats!.accuracy_games})} />
               )}
               {stats!.streak && (
                 <StatInline

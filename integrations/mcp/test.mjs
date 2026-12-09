@@ -32,6 +32,7 @@ const mock=http.createServer(async(req,res)=>{
     if(req.url==='/api/mcp-grants/identity') {res.setHeader('content-type','application/json');res.end(JSON.stringify({user:sessionUser,scope:grantScope,...(learningConsent?{learning_reads:true}:{})}));return;}
   } else if(req.headers.cookie !== 'patzer_session=testsession') {res.writeHead(401);res.end('{}');return;}
   if(req.url==='/api/mcp-read/learning'&&learningConsent&&req.headers.authorization){res.setHeader('content-type','application/json');res.end('{"scope":"owner_learning_aggregates"}');return;}
+  if(req.url==='/api/mcp-read/learning?cohort=1&source=lichess&opponent=Same&from_utc=2026-01-01&until_utc=2026-02-01'&&learningConsent&&req.headers.authorization){res.setHeader('content-type','application/json');res.end('{"scope":"owner_game_cohort"}');return;}
   if(req.url==='/api/mcp-read/learning?practice_game_id=42&practice_ply=3&source_revision=0&analysis_generation=1&analysis_epoch=1'&&learningConsent&&req.headers.authorization){res.setHeader('content-type','application/json');res.end('{"scope":"blind_saved_position"}');return;}
   if(req.url==='/api/auth/me') {res.setHeader('content-type','application/json');res.end(JSON.stringify({user:sessionUser}));return;}
   if(req.url==='/api/mcp-read/games?limit=2') {res.setHeader('content-type','application/json');res.end('{"games":[{"id":42}]}');return;}
@@ -159,6 +160,19 @@ try {
       assert.equal(list.tools.find(t=>t.name==='get_learning_summary').annotations.readOnlyHint,true);
       assert.equal(JSON.parse(result.content[0].text).scope,'owner_learning_aggregates');
       assert.deepEqual(calls.slice(before+1),['/api/mcp-grants/identity','/api/mcp-read/learning']);
+    }finally{learningConsent=false;}
+  });
+  await test('cohort discovery, strict arguments and dispatch preserve learning consent',async()=>{
+    const body={source:'lichess',opponent:'Same',from_utc:'2026-01-01',until_utc:'2026-02-01'},request=tool('get_game_cohort',body),env={...grantEnv,PATZER_MCP_LEARNING_READS:'true'};
+    const [disabled]=await run([request],grantEnv);assert.equal(disabled.isError,true);
+    const [denied]=await run([request],env);assert.equal(denied.isError,true);
+    learningConsent=true;const before=calls.length;
+    try{
+      const [list,unqualified,badDate,otherOwner,badRange,result]=await run([{method:'tools/list'},tool('get_game_cohort',{opponent:'Same'}),tool('get_game_cohort',{from_utc:'2026-02-30'}),tool('get_game_cohort',{owner_id:2}),tool('get_game_cohort',{from_utc:'2026-02-01',until_utc:'2026-01-01'}),request],env);
+      assert.equal(list.tools.find(t=>t.name==='get_game_cohort').annotations.readOnlyHint,true);
+      for(const invalid of [unqualified,badDate,otherOwner,badRange])assert.equal(invalid.isError,true);
+      assert.equal(JSON.parse(result.content[0].text).scope,'owner_game_cohort');
+      assert.deepEqual(calls.slice(before),['/api/mcp-grants/identity','/api/mcp-read/learning?cohort=1&source=lichess&opponent=Same&from_utc=2026-01-01&until_utc=2026-02-01']);
     }finally{learningConsent=false;}
   });
   await test('blind prompt discovery, exact stamps and consent mirror the read-only dispatch',async()=>{

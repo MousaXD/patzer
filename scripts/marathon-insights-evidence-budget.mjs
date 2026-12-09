@@ -109,6 +109,9 @@ if (process.argv[2] === '--read') {
       assert.equal(data.games_total,count);
       assert.equal(data.games_eligible,count);
       assert.equal(data.games_analyzed,valid.length);
+      assert.deepEqual(data.coverage,{saved_total:count,no_recorded_custom_start:count,known_result:count,player_color_known:own.filter(x=>x.color!==null).length,eco_recognized:0,identified_opponent:0,wins:count,draws:0,losses:0,stored_analysis:count,current_analysis:valid.length,measured_player_accuracy:measured.length,evaluated_actor_moves:Object.values(expectedQuality).reduce((a,b)=>a+b,0),unknown_result:0,unverified_analysis:count-valid.length,missing_analysis:0});
+      assert.equal(data.avg_accuracy,measured.length?round(mean(measured.map(x=>x.personal))):null);
+      assert.equal(data.score_pct_known_results,100);
       assert.deepEqual(data.move_quality.counts,expectedQuality);
       assert.deepEqual(data.move_quality.brilliant,[]);
       assert.deepEqual(data.mistake_taxonomy,expectedTax);
@@ -161,13 +164,29 @@ if (process.argv[2] === '--read') {
       if(order==='library-first'){await lib();await insights();}
       else {await insights();await lib();}
     }
+    // A separate filtered selection after the cold/warm measurements. This
+    // oracle uses fixture membership and independent per-game values, not the
+    // unfiltered response or application filtering helper.
+    const selected=own.filter(x=>x.color==='black'),admitted=selected.filter(x=>x.id!==corrupt),measuredSelected=admitted.filter(x=>x.personal!==null);
+    const cohortStart=performance.now();
+    const cohortTurn=new Promise(resolve=>setImmediate(()=>resolve(Math.round(performance.now()-cohortStart))));
+    const cohortResponse=await route.request('/cohort?source=imported&player_color=black&from_utc=2023-11-14&until_utc=2023-11-15',{headers});
+    assert.equal(cohortResponse.status,200);
+    const cohortRaw=await cohortResponse.text(),cohort=JSON.parse(cohortRaw),cohort_ms=Math.round(performance.now()-cohortStart),cohort_turn_delay_ms=await cohortTurn;
+    assert.equal(cohort.coverage.saved_total,selected.length);assert.equal(cohort.coverage.current_analysis,admitted.length);
+    assert.equal(cohort.coverage.known_result,selected.length);assert.equal(cohort.coverage.measured_player_accuracy,measuredSelected.length);
+    assert.equal(cohort.coverage.unverified_analysis,selected.length-admitted.length);
+    assert.equal(cohort.coverage.evaluated_actor_moves,admitted.reduce((sum,x)=>sum+Object.values(x.quality).reduce((a,b)=>a+b,0),0));
+    assert.equal(cohort.avg_accuracy,measuredSelected.length?round(mean(measuredSelected.map(x=>x.personal))):null);
+    assert.equal(cohort.score_pct_known_results,selected.length?100:null);
+    for(const p of phases){const values=admitted.flatMap(x=>x.phaseAccuracy[p]===undefined?[]:[x.phaseAccuracy[p]]);assert.deepEqual(cohort.phase_accuracy[p],{samples:values.length,accuracy:values.length?round(mean(values)):null});}
     const otherHeaders={Cookie:SESSION_COOKIE_NAME+'='+createSession(2)};
     const other=await route.request('/',{headers:otherHeaders});
     const otherData=await other.json();
     assert.equal(otherData.games_total,1);assert.equal(otherData.games_analyzed,1);
     assert.equal(otherData.move_quality.counts.excellent,2);
     assert.equal(otherData.rating_trajectory_counts.rapid,0);
-    console.log(JSON.stringify({order,insights_ms:times,insights_turn_delay_ms:insightStall,library_ms:library,library_turn_delay_ms:stall,insights_bytes:insightBytes,library_bytes:libraryBytes,max_rss_kib:process.resourceUsage().maxRSS,oracle:'PASS',owner_isolation:'PASS'}));
+    console.log(JSON.stringify({order,insights_ms:times,insights_turn_delay_ms:insightStall,library_ms:library,library_turn_delay_ms:stall,insights_bytes:insightBytes,library_bytes:libraryBytes,cohort_ms,cohort_turn_delay_ms,cohort_bytes:Buffer.byteLength(cohortRaw),cohort_oracle:'PASS',max_rss_kib:process.resourceUsage().maxRSS,oracle:'PASS',owner_isolation:'PASS'}));
   } finally {db.close();}
   process.exit(0);
 }

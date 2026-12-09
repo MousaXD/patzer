@@ -67,7 +67,11 @@ let authInProgress;
 let ownerId;
 let revoked = false;
 
+const cohortSources=['chesscom','lichess','played','imported','pvp'];
+const cohortClasses=['bullet','blitz','rapid','daily','classical','correspondence','other'];
+const cohortProperties={source:{type:'string',enum:cohortSources},time_class:{type:'string',enum:cohortClasses},player_color:{type:'string',enum:['white','black']},eco:{type:'string',pattern:'^[A-E][0-9]{2}$'},opponent:{type:'string',pattern:'^[A-Za-z0-9_-]{2,40}$',description:'Exact provider username; source must be chesscom or lichess'},opponent_user_id:{type:'integer',minimum:1,maximum:2147483647,description:'Explicit local opponent ID; source must be pvp'},from_utc:{type:'string',pattern:'^\\d{4}-\\d{2}-\\d{2}$',description:'Inclusive UTC end-date'},until_utc:{type:'string',pattern:'^\\d{4}-\\d{2}-\\d{2}$',description:'Exclusive UTC end-date'}};
 const defs = [
+  {name:'get_game_cohort',description:'Compare one exact owned saved-game cohort using known outcomes and current admitted player accuracy. Dates are UTC; excludes recorded custom starts from metrics. Stored ECO is not proof of a verified variation. Requires learning consent; no new analysis.',inputSchema:{type:'object',properties:cohortProperties,additionalProperties:false}},
   { name:'get_practice_prompt',description:'Read a blind position from an explicitly selected owned completed game and current saved exercise. No answer, evaluation, notes, new analysis or practice credit. Requires learning opt-in; use a separate explicit reveal via saved Review after the user attempts it.',inputSchema:{type:'object',properties:{game_id:{type:'integer',minimum:1,maximum:2147483647},ply:{type:'integer',minimum:1,maximum:2048},source_revision:{type:'integer',minimum:0,maximum:Number.MAX_SAFE_INTEGER},analysis_generation:{type:'integer',minimum:1,maximum:Number.MAX_SAFE_INTEGER},analysis_epoch:{type:'integer',minimum:1,maximum:Number.MAX_SAFE_INTEGER}},required:['game_id','ply','source_revision','analysis_generation','analysis_epoch'],additionalProperties:false}},
   { name: 'get_learning_summary', description: 'Read bounded owner learning aggregates and current admitted evidence. Requires explicit learning grant consent; no game positions, notes or new analysis.', inputSchema: { type: 'object', properties: {}, additionalProperties: false } },
   { name: 'list_games', description: 'List a bounded recent window of your completed saved games. Read only; invalid records may be omitted.', inputSchema: { type: 'object', properties: { limit: { type: 'integer', minimum: 1, maximum: 100, description: 'Maximum recent candidates to scan' } }, additionalProperties: false } },
@@ -81,12 +85,12 @@ const defs = [
 ];
 // Advertise correct read/write semantics in MCP tool discovery.
 for (const d of defs) {
-  const readOnly = ['get_practice_prompt','get_learning_summary','list_games','get_game','get_game_review','analyze_position'].includes(d.name);
+  const readOnly = ['get_game_cohort','get_practice_prompt','get_learning_summary','list_games','get_game','get_game_review','analyze_position'].includes(d.name);
   d.annotations = { readOnlyHint: readOnly, destructiveHint: false, openWorldHint: d.name.startsWith('import_'), idempotentHint: !d.name.startsWith('import_') && !['generate_game_review','analyze_game'].includes(d.name) };
 }
 const byName = new Map(defs.map(d => [d.name, d]));
 const cachedReads = new Set(['list_games', 'get_game', 'get_game_review']);
-const enabled = n => ['get_learning_summary','get_practice_prompt'].includes(n)?learningReads:grantMode && grantScope === 'local_analysis'
+const enabled = n => ['get_game_cohort','get_learning_summary','get_practice_prompt'].includes(n)?learningReads:grantMode && grantScope === 'local_analysis'
   ? ['analyze_game','analyze_position'].includes(n)
   : grantMode && grantScope==='local_public_imports' ? n===('import_'+importProvider+'_games')
   : cachedReads.has(n) || (legacyTools && isLoopback && byName.has(n));
@@ -109,6 +113,22 @@ function checkArgs(n, a) {
   if (n === 'analyze_position') { if (typeof a.fen !== 'string' || a.fen.length < 10 || a.fen.length > 128) fail('Invalid FEN'); if(!['study','post_game'].includes(a.purpose)) fail('Declare purpose: study or post_game'); integer(a.depth,'depth',8,22,16); integer(a.lines,'lines',1,5,3); }
   if (n.startsWith('import_')) { name(a.username,n==='import_chesscom_games'?40:30); integer(a.limit,'limit',1,200,20); if(a.confirm_import!==true) fail('Explicit confirm_import=true required'); }
   if(n==='get_practice_prompt'){gameId(a);integer(a.ply,'ply',1,2048);integer(a.source_revision,'source_revision',0,Number.MAX_SAFE_INTEGER);integer(a.analysis_generation,'analysis_generation',1,Number.MAX_SAFE_INTEGER);integer(a.analysis_epoch,'analysis_epoch',1,Number.MAX_SAFE_INTEGER);}
+  if(n==='get_game_cohort'){
+    for(const [key,value] of Object.entries(a)){
+      const rule=cohortProperties[key];
+      if(rule.enum&&!rule.enum.includes(value))fail('Invalid cohort '+key);
+      if(rule.type==='string'&&typeof value!=='string')fail('Invalid cohort '+key);
+      if(rule.pattern&&!new RegExp(rule.pattern).test(value))fail('Invalid cohort '+key);
+      if(rule.type==='integer')integer(value,key,rule.minimum,rule.maximum);
+      if(key==='from_utc'||key==='until_utc'){
+        const d=new Date(value+'T00:00:00.000Z');
+        if(!Number.isFinite(d.getTime())||d.toISOString().slice(0,10)!==value)fail('Invalid UTC date');
+      }
+    }
+    if(a.opponent&&!['chesscom','lichess'].includes(a.source))fail('Opponent requires its provider');
+    if(a.opponent_user_id&&a.source!=='pvp')fail('Local opponent requires pvp source');
+    if(a.from_utc&&a.until_utc&&a.from_utc>=a.until_utc)fail('UTC date range is empty or reversed');
+  }
   if (n==='list_games') {if(a.limit!==undefined) integer(a.limit,'limit',1,100); }
 }
 function revoke(message) {
@@ -180,6 +200,7 @@ async function callTool(n,a) {
   checkArgs(n,a);
   if (grantMode && a.force === true) fail('Forced refresh is unavailable for scoped grants');
   switch(n) {
+    case 'get_game_cohort': return request('/api/mcp-read/learning?'+new URLSearchParams({cohort:'1',...a}));
     case 'get_practice_prompt': return request('/api/mcp-read/learning?'+new URLSearchParams({practice_game_id:String(gameId(a)),practice_ply:String(a.ply),source_revision:String(a.source_revision),analysis_generation:String(a.analysis_generation),analysis_epoch:String(a.analysis_epoch)}));
     case 'get_learning_summary': return request('/api/mcp-read/learning');
     case 'list_games': { const p=new URLSearchParams();if(a.limit!==undefined)p.set('limit',String(a.limit));return request(`/api/mcp-read/games${p.size?'?'+p:''}`); }

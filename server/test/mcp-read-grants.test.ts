@@ -56,6 +56,7 @@ beforeAll(async () => {
   app.route('/api/games', games);
   app.route('/api/games', reviews);
   app.route('/api/mcp-read', (await import('../src/routes/mcpReads.js')).default);
+  app.route('/api/insights/v2',(await import('../src/routes/insightsV2.js')).default);
   // Negative controls for routes that otherwise bypass requireAuth or use
   // admin-cookie authentication. Any execution is a test failure.
   app.post('/api/analyze', requireAuth, async (c) => { effects++; return c.json({ ok: true, owner: c.get('user').id, body: await c.req.json() }); });
@@ -74,6 +75,22 @@ beforeAll(async () => {
 });
 
 describe('explicit learning aggregates',()=>{
+  it('exposes the exact REST cohort under existing consent, without accepting other owner or mixed-mode selectors',async()=>{
+    const ordinary=await issue(),grant=await (await req('/api/mcp-grants','POST',{Cookie:ownerCookie},{include_learning:true})).json() as Grant;
+    const path='/api/mcp-read/learning?cohort=1&source=imported&player_color=white';
+    try{
+      expect((await req(path,'GET',bearer(ordinary))).status).toBe(401);
+      expect((await req(path,'GET',{Cookie:ownerCookie})).status).toBe(401);
+      const res=await req(path,'GET',bearer(grant));expect(res.status).toBe(200);
+      const actual=await res.json() as Record<string,unknown>;
+      const expected=await (await req('/api/insights/v2/cohort?source=imported&player_color=white','GET',{Cookie:ownerCookie})).json() as Record<string,unknown>;
+      expect({...actual,as_of_utc:null}).toEqual({...expected,as_of_utc:null});
+      expect(actual).toMatchObject({coverage:{saved_total:1,wins:1},score_pct_known_results:100});
+      expect(JSON.stringify(actual)).not.toContain('Opponent');
+      for(const q of ['&owner_id=2','&cohort=1','&source=lichess','&practice_game_id=11','&opponent=Opponent'])expect((await req(path+q,'GET',bearer(grant))).status).toBe(400);
+      expect((await req('/api/insights/v2/cohort','GET',bearer(grant))).status).toBe(403);
+    }finally{for(const g of [ordinary,grant])await req('/api/mcp-grants/'+g.id,'DELETE',{Cookie:ownerCookie});}
+  });
   it('reports existing owner goal progress without creating or completing goals',async()=>{
     const insert=db.prepare("INSERT INTO goals(user_id,kind,title,description,target,status,created_at,completes_at) VALUES(?,'win_streak','Private title','Private description',1,'active',datetime('now','-1 day'),datetime('now','+1 day'))");
     const own=Number(insert.run(1).lastInsertRowid),other=Number(insert.run(2).lastInsertRowid);

@@ -24,6 +24,19 @@ function flatten(tree: Tree, prefix = ''): Record<string, string> {
 
 const placeholders = (s: string) => (s.match(/{{\s*\w+\s*}}/g) ?? []).sort();
 
+describe.each([['de',de],['es',es],['ru',ru],['bg',bg]] as const)('%s exact cohort labels',(lang,locale)=>{
+  it('localizes coverage, dates, selection and metric explanations with matching placeholders',()=>{
+    const english=flatten(en.insights.cohort),translated=flatten(locale.insights.cohort);
+    expect(Object.keys(translated).sort()).toEqual(Object.keys(english).sort());
+    for(const [key,value] of Object.entries(english)){
+      expect(translated[key]?.trim().length,lang+':'+key).toBeGreaterThan(0);
+      expect(placeholders(translated[key]),key).toEqual(placeholders(value));
+      expect(translated[key],key).not.toEqual(value);
+    }
+    expect(placeholders(locale.home.statMeasuredAccuracy)).toEqual(['{{count}}']);
+  });
+});
+
 // Practice is a safety-sensitive, accessible journey: missing translations
 // otherwise silently display English controls in a non-English exercise.
 // Validate all five supported locales and the interpolated move metadata.

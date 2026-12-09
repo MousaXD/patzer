@@ -1256,6 +1256,28 @@
     }
   },
   "insights": {
+    "cohort": {
+      "title": "Compare a game cohort",
+      "help": "Compare a selected group with the lifetime figures above. Dates use UTC game end times; the end date is excluded. ECO is a stored code, not a verified variation.",
+      "population": "{{saved}} saved · {{eligible}} without a recorded custom start",
+      "outcomes": "{{known}} known results · {{unknown}} unknown · W/D/L {{wins}}/{{draws}}/{{losses}}",
+      "measurement": "{{current}} admitted analyses · {{measured}} measured accuracy · {{unverified}} unverified · {{missing}} missing",
+      "identity": "{{side}} known sides · {{eco}} stored ECO codes · {{opponents}} identified opponents",
+      "score": "Known-result score",
+      "accuracy": "Measured accuracy",
+      "classical": "Classical",
+      "correspondence": "Correspondence",
+      "side": "Player side",
+      "anySide": "Any side",
+      "from": "From UTC date (inclusive)",
+      "until": "Until UTC date (exclusive)",
+      "opponent": "Exact provider opponent username",
+      "localOpponent": "Local opponent ID (optional)",
+      "compare": "Compare selected games",
+      "loading": "Measuring selected games…",
+      "error": "Could not measure this selection. Check the date range and retry.",
+      "descriptive": "These are descriptive samples, not proof of skill or improvement."
+    },
     "title": "Insights",
     "explorePositions": "Explore my positions",
     "tryTactics": "Try tactical puzzles",
@@ -1553,6 +1575,9 @@
     "playFromHint": "Playing from here needs White to move — or a move you made here in the Lab just before."
   },
   "home": {
+    "statSavedGames": "saved games (all starts)",
+    "statKnownWinRate": "win rate (known results)",
+    "statMeasuredAccuracy": "accuracy ({{count}} measured games)",
     "greeting": "Hi, {{name}}!",
     "playTitle": "Play",
     "playDesc": "Play a bot or challenge a friend",

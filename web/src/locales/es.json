@@ -906,6 +906,28 @@
     }
   },
   "insights": {
+    "cohort": {
+      "title": "Comparar un grupo de partidas",
+      "help": "Compara un grupo seleccionado con las cifras históricas anteriores. Las fechas usan el final de partida en UTC; la fecha final queda excluida. ECO es un código guardado, no una variante verificada.",
+      "population": "{{saved}} guardadas · {{eligible}} sin posición inicial personalizada registrada",
+      "outcomes": "{{known}} resultados conocidos · {{unknown}} desconocidos · V/E/D {{wins}}/{{draws}}/{{losses}}",
+      "measurement": "{{current}} análisis admitidos · {{measured}} con precisión medida · {{unverified}} sin verificar · {{missing}} ausentes",
+      "identity": "{{side}} colores conocidos · {{eco}} códigos ECO guardados · {{opponents}} rivales identificados",
+      "score": "Puntuación con resultados conocidos",
+      "accuracy": "Precisión medida",
+      "classical": "Clásico",
+      "correspondence": "Correspondencia",
+      "side": "Color del jugador",
+      "anySide": "Cualquier color",
+      "from": "Desde fecha UTC (incluida)",
+      "until": "Hasta fecha UTC (excluida)",
+      "opponent": "Nombre exacto del rival en la plataforma",
+      "localOpponent": "ID local del rival (opcional)",
+      "compare": "Comparar partidas seleccionadas",
+      "loading": "Midiendo partidas seleccionadas…",
+      "error": "No se pudo medir esta selección. Comprueba el intervalo de fechas y reintenta.",
+      "descriptive": "Estas muestras son descriptivas, no prueban habilidad ni mejora."
+    },
     "title": "Estadísticas",
     "subv2": "Patrones en tus últimas {{n}} partidas analizadas.",
     "empty": "Aún no hay estadísticas",
@@ -1025,6 +1047,9 @@
     "playFromHint": "Jugar desde aquí funciona con las blancas al turno, o justo después de una jugada que hiciste aquí en el Laboratorio."
   },
   "home": {
+    "statSavedGames": "partidas guardadas (todos los inicios)",
+    "statKnownWinRate": "tasa de victorias (resultados conocidos)",
+    "statMeasuredAccuracy": "precisión ({{count}} partidas medidas)",
     "greeting": "¡Hola, {{name}}!",
     "playTitle": "Jugar",
     "playDesc": "Juega contra un bot o reta a un amigo",

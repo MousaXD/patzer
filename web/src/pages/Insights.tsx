@@ -15,6 +15,7 @@ import ClassificationIcon from '../components/ClassificationIcon';
 import { movePrefixFromFen } from '../components/review/moveHistoryModel';
 import { buildActivityGrid } from '../lib/insightsActivity';
 import { condenseRatingHistory, ratingHistorySeries } from '../lib/ratingHistory';
+import InsightsCohort,{MetricCoverage,MetricRates,type CohortCoverage} from '../components/InsightsCohort';
 
 type Achievement = {
   id: string;
@@ -37,6 +38,9 @@ interface InsightsV2 {
   games_total: number;
   games_eligible?: number;
   games_analyzed: number;
+  coverage?:CohortCoverage;
+  score_pct_known_results?:number|null;
+  avg_accuracy?:number|null;
   personal_puzzle_positions?: boolean;
   activity_heatmap: { day: string; games: number; wins: number }[];
   rating_trajectory: Record<string, { t: string; r: number }[]>;
@@ -122,8 +126,12 @@ export default function Insights() {
             defaultValue: 'Saved games include custom positions. Statistics below exclude games marked as custom-start; opening rows include ECO-tagged games with a known side. Accuracy and move quality require current admitted analysis.',
           })}
         </p>
-        {data.games_eligible !== undefined && <p className="mt-1 text-xs text-chesscom-500 dark:text-chesscom-400">{t('insights.eligibleCoverage',{defaultValue:'{{count}} saved games without a recorded custom start.',count:data.games_eligible})}</p>}
+        {!data.coverage&&data.games_eligible !== undefined && <p className="mt-1 text-xs text-chesscom-500 dark:text-chesscom-400">{t('insights.eligibleCoverage',{defaultValue:'{{count}} saved games without a recorded custom start.',count:data.games_eligible})}</p>}
+        {data.coverage&&<MetricCoverage data={data.coverage}/>}
+        {data.score_pct_known_results!==undefined&&data.avg_accuracy!==undefined&&<MetricRates data={{score_pct_known_results:data.score_pct_known_results,avg_accuracy:data.avg_accuracy}}/>}
       </header>
+
+      {data.coverage&&user?.id!=null&&<InsightsCohort key={user.id} owner={user.id}/>}
 
       {/* Facts from current-version analyses, translated into a next action. */}
       <NextStepCard data={data} />

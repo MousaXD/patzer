@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter } from 'react-router-dom';
@@ -34,6 +34,28 @@ function mount() {
 afterEach(() => { cleanup(); vi.clearAllMocks(); });
 
 describe('Insights data states', () => {
+  it('measures an explicit provider-qualified UTC cohort on demand and clears obsolete results on edit',async()=>{
+    const coverage={saved_total:5,no_recorded_custom_start:4,known_result:2,unknown_result:2,player_color_known:3,eco_recognized:2,identified_opponent:2,stored_analysis:2,current_analysis:1,measured_player_accuracy:1,evaluated_actor_moves:4,wins:1,draws:1,losses:0,unverified_analysis:1,missing_analysis:2};
+    const selected={...coverage,saved_total:2,no_recorded_custom_start:2,known_result:0,unknown_result:2,wins:0,draws:0,stored_analysis:0,current_analysis:0,measured_player_accuracy:0,unverified_analysis:0,missing_analysis:2};
+    mocks.get.mockImplementation((url:string)=>Promise.resolve(url==='/api/achievements'?{achievements:[]}:url.startsWith('/api/insights/v2/cohort?')?{coverage:selected,score_pct_known_results:null,avg_accuracy:null}: {
+      games_total:5,games_eligible:4,games_analyzed:1,coverage,score_pct_known_results:75,avg_accuracy:80,activity_heatmap:[],rating_trajectory:{},time_class_stats:{},opening_repertoire:[],mistake_taxonomy:{},phase_accuracy:{opening:0,middlegame:0,endgame:0},accuracy_trend:[],
+    }));
+    mount();const source=await screen.findByLabelText('Game source');
+    expect(mocks.get.mock.calls.some(([url])=>String(url).includes('/cohort?'))).toBe(false);
+    expect(screen.getByText('Known-result score: 75% · Measured accuracy: 80%')).toBeTruthy();
+    fireEvent.change(source,{target:{value:'lichess'}});
+    fireEvent.change(screen.getByLabelText('Exact provider opponent username'),{target:{value:'Same'}});
+    fireEvent.change(screen.getByLabelText('From UTC date (inclusive)'),{target:{value:'2026-01-01'}});
+    fireEvent.change(screen.getByLabelText('Until UTC date (exclusive)'),{target:{value:'2026-02-01'}});
+    fireEvent.click(screen.getByRole('button',{name:'Compare selected games'}));
+    await screen.findByText('Known-result score: — · Measured accuracy: —');
+    const call=mocks.get.mock.calls.find(([url])=>String(url).includes('/cohort?'));
+    expect(Object.fromEntries(new URLSearchParams(String(call?.[0]).split('?')[1]))).toEqual({source:'lichess',opponent:'Same',from_utc:'2026-01-01',until_utc:'2026-02-01'});
+    expect(screen.getByText('0 known results · 2 unknown · W/D/L 0/0/0')).toBeTruthy();
+    fireEvent.change(source,{target:{value:'imported'}});
+    await waitFor(()=>expect(screen.queryByText('Known-result score: — · Measured accuracy: —')).toBeNull());
+    expect(screen.queryByLabelText('Exact provider opponent username')).toBeNull();
+  });
   it('shows known-outcome scores and explicit sample counts, not false losses for unknown games',async()=>{
     mocks.get.mockImplementation((url:string)=>Promise.resolve(url==='/api/achievements'?{achievements:[]}: {
       games_total:7,games_eligible:6,games_analyzed:0,activity_heatmap:[],rating_trajectory:{},time_class_stats:{},

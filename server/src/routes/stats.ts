@@ -16,12 +16,14 @@ router.get('/me', (c) => {
   return db.transaction(()=>{
   const counts = db.prepare(`
     SELECT
-      COUNT(*) AS total,
+      COUNT(CASE WHEN result IS NOT NULL THEN 1 END) AS total,
+      COUNT(*) AS saved_total,
+      COUNT(CASE WHEN result IN ('win','loss','draw') THEN 1 END) AS results_known,
       SUM(CASE WHEN result = 'win' THEN 1 ELSE 0 END) AS wins,
       SUM(CASE WHEN result = 'loss' THEN 1 ELSE 0 END) AS losses,
       SUM(CASE WHEN result = 'draw' THEN 1 ELSE 0 END) AS draws
-    FROM games WHERE user_id = ? AND result IS NOT NULL
-  `).get(me.id) as { total: number; wins: number; losses: number; draws: number };
+    FROM games WHERE user_id = ?
+  `).get(me.id) as { total: number; saved_total:number;results_known:number;wins: number; losses: number; draws: number };
 
   // Average accuracy across analyses (player's side)
   const accs = db.prepare(`
@@ -50,6 +52,9 @@ router.get('/me', (c) => {
 
   return c.json({
     total: counts.total ?? 0,
+    saved_total:counts.saved_total,
+    results_known:counts.results_known,
+    other_results:counts.saved_total-counts.results_known,
     wins: counts.wins ?? 0,
     losses: counts.losses ?? 0,
     draws: counts.draws ?? 0,

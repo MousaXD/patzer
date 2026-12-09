@@ -20,6 +20,7 @@ import { db } from '../db.js';
 import { requireAuth } from '../auth/middleware.js';
 import { USER_ANALYSIS_COLUMNS, CURRENT_USER_EVIDENCE_SQL, type UserAnalysisRow } from '../chess/currentUserAnalysis.js';
 import { personalAnalysisSummary, PHASES, emptyQuality, emptyTaxonomy, type PatternKey,type PatternExample } from '../chess/personalAnalysisSummary.js';
+import { cohortPopulation,cohortCoverage,cohortInsights,cohortRates,parseCohort } from '../chess/insightsCohort.js';
 import type { Classification, GamePhase, Color } from '../types.js';
 
 const router = new Hono();
@@ -40,11 +41,7 @@ const BRILLIANT_LIST = 10;
 export function lifetimeInsights(userId:number) {
   return db.transaction(() => {
 
-    const gamesTotal = db.prepare(`
-      SELECT COUNT(*) AS total,
-             COALESCE(SUM(CASE WHEN start_fen IS NULL THEN 1 ELSE 0 END), 0) AS eligible
-      FROM games WHERE user_id = ?
-    `).get(userId) as { total: number; eligible: number };
+    const population=cohortPopulation(userId);
 
     // Activity heatmap — last 365 days. Aggregated server-side so the wire
     // payload is at most ~365 rows even on heavy users.
@@ -135,6 +132,7 @@ export function lifetimeInsights(userId:number) {
       ORDER BY g.end_time DESC, g.id DESC
     `).iterate(userId) as IterableIterator<AnalysisRow>;
     let analyzedCount = 0;
+    let measuredAccuracyCount=0,evaluatedActorMoves=0,accuracySum=0;
     // An analyzed game does not imply a playable *personal* puzzle. A next-step
     // link to personal practice needs an attributable mistake with an actual
     // legal first solution, not merely a nonzero count of engine reports.
@@ -185,6 +183,7 @@ export function lifetimeInsights(userId:number) {
       if (!summary) continue;
       analyzedCount++;
       const {accuracy}=summary;
+      if(accuracy!==null){measuredAccuracyCount++;accuracySum+=accuracy;}
       const timeKey=r.time_class || 'other';
       const tc=time_class_stats[timeKey];
       if (tc) {
@@ -209,6 +208,7 @@ export function lifetimeInsights(userId:number) {
       personalPuzzlePositions ||= summary.hasPuzzle;
       for(const key of Object.keys(quality) as Classification[]) quality[key]+=summary.quality[key];
       const measuredMoves=Object.values(summary.quality).reduce((a,b)=>a+b,0);
+      evaluatedActorMoves+=measuredMoves;
       for(const key of Object.keys(tax) as PatternKey[]){
         const n=summary.taxonomy[key],pattern=patterns[key];tax[key]+=n;
         if(measuredMoves>0)pattern.eligible_games++;
@@ -241,15 +241,18 @@ export function lifetimeInsights(userId:number) {
       return {
         eco:e.eco,name:e.name,color:e.color,played:e.played,wins:e.wins,draws:e.draws,losses:e.losses,
         results_known:e.wins+e.draws+e.losses,other_results:e.played-e.wins-e.draws-e.losses,
+        score_pct_known_results:e.wins+e.draws+e.losses?Math.round(1000*(e.wins+e.draws/2)/(e.wins+e.draws+e.losses))/10:null,
         analyzed_games:measured.analyzed,accuracy_games:measured.measured,
         avg_accuracy:measured.measured?Math.round(measured.sum/measured.measured*10)/10:null,
       };
     });
 
     return {
-      games_total: gamesTotal.total,
-      games_eligible: gamesTotal.eligible,
+      games_total: population.saved_total,
+      games_eligible: population.no_recorded_custom_start,
       games_analyzed: analyzedCount,
+      coverage:cohortCoverage(population,analyzedCount,measuredAccuracyCount,evaluatedActorMoves),
+      ...cohortRates(population,measuredAccuracyCount,accuracySum),
       personal_puzzle_positions: personalPuzzlePositions,
       activity_heatmap: heatmap,
       rating_trajectory: trajectory,
@@ -283,5 +286,9 @@ export function lifetimeInsights(userId:number) {
   })();
 }
 router.get('/',c=>c.json(lifetimeInsights(c.get('user').id)));
+router.get('/cohort',c=>{
+  const filter=parseCohort(new URL(c.req.url).searchParams);
+  return filter===null?c.json({error:'invalid_input'},400):c.json(cohortInsights(c.get('user').id,filter));
+});
 
 export default router;
