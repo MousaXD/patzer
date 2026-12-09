@@ -1,4 +1,5 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import Database from 'better-sqlite3';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -216,6 +217,44 @@ describe('current owned personal evidence', () => {
     expect(await get('/tree?eco=B00&color=black')).toMatchObject({total_games:0});
     expect(await get('/tree?eco=C50&color=black',2)).toMatchObject({total_games:1});
     expect(await get('/tree')).toMatchObject({total_games:2});
+  });
+
+  it('reuses exact aggregate evidence for tree counts but fully admits only matching trainer lines', async () => {
+    insert(1, trap, 'black', 1, true);
+    insert(2, quiet, 'black');
+    insert(3, trap, 'black', 2, true);
+    const {materializeOpeningPrefixBatch}=await import('../src/chess/openingExposure.js');
+    expect(materializeOpeningPrefixBatch(db)).toMatchObject({written:3});
+    const admission=await import('../src/chess/currentUserAnalysis.js');
+    const spy=vi.spyOn(admission,'admitUserAnalysis');
+    const replay=vi.spyOn(Chess.prototype,'loadPgn');
+    const writer=new Database(db.name);
+    try {
+      const expected=(fixtureResult(trap,true).accuracy_black+fixtureResult(quiet).accuracy_black)/2;
+      replay.mockClear();
+      const original=await get('/tree');
+      expect(original).toMatchObject({total_games:2,root:{analyzed_games:2,accuracy_games:2,avg_accuracy:Math.round(expected*10)/10}});
+      expect(await get('/tree')).toEqual(original);
+      expect(spy).not.toHaveBeenCalled();
+      expect(replay).not.toHaveBeenCalled();
+      expect(await get('/trainer/repertoire?moves=e4%20e5%20Qh5')).toMatchObject({black:{exposure_games:1,games:1,moves:['e4','e5','Qh5']}});
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(spy.mock.calls[0]![0].game_id).toBe(1);
+      spy.mockClear();
+      const old=writer.prepare('SELECT moves_json FROM analyses WHERE game_id=1').get() as {moves_json:string};
+      writer.prepare("UPDATE analyses SET moves_json='[]' WHERE game_id=1").run();
+      expect(await get('/tree')).toMatchObject({total_games:2,root:{analyzed_games:1,accuracy_games:1,avg_accuracy:100}});
+      expect(spy).toHaveBeenCalledTimes(1);
+      writer.prepare('UPDATE analyses SET moves_json=? WHERE game_id=1').run(old.moves_json);
+      expect(await get('/tree')).toEqual(original);
+      expect(spy).toHaveBeenCalledTimes(2); // analysis epoch changed, old signature cannot suffice
+      writer.prepare('UPDATE games SET pgn=? WHERE id=1').run(quiet);
+      writer.prepare('UPDATE games SET pgn=? WHERE id=1').run(trap);
+      expect(await get('/tree')).toMatchObject({total_games:2,root:{analyzed_games:1,accuracy_games:1}});
+      expect(await get('/trainer/repertoire?moves=e4%20e5%20Qh5')).toMatchObject({black:{exposure_games:1,games:0}});
+      save(1,fixtureResult(trap,true));
+      expect(await get('/tree')).toEqual(original);
+    }finally{writer.close();spy.mockRestore();replay.mockRestore();}
   });
 
   it('uses only current validated engine alternatives for repertoire branches', async () => {

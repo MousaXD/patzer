@@ -11,11 +11,12 @@ import { openingReceipt } from '../chess/openingReceipts.js';
 
 import { Hono } from 'hono';
 import { z } from 'zod';
-import { openingPrefix,openingSourceShape,OPENING_SOURCE_SQL,OPENING_PREFIX_PLIES,STANDARD_OPENING_FEN,type OpeningSource } from '../chess/openingExposure.js';
+import { openingPrefix,OPENING_SOURCE_SQL,STANDARD_OPENING_FEN,type OpeningSource } from '../chess/openingExposure.js';
 import { db } from '../db.js';
 import { requireAuth } from '../auth/middleware.js';
 import { sessionBelongsTo } from '../auth/sessions.js';
-import { admitUserAnalysis, hasMeasuredAccuracy, scoredChoice, USER_ANALYSIS_COLUMNS, CURRENT_USER_EVIDENCE_SQL, type UserAnalysisRow } from '../chess/currentUserAnalysis.js';
+import { admitUserAnalysis, scoredChoice, USER_ANALYSIS_COLUMNS, CURRENT_USER_EVIDENCE_SQL, type UserAnalysisRow } from '../chess/currentUserAnalysis.js';
+import { personalAnalysisSummary } from '../chess/personalAnalysisSummary.js';
 import { lookupOpeningByEpd, fenToEpd } from '../chess/openings.js';
 import { parseCohort,cohortSelection,type CohortFilter } from '../chess/insightsCohort.js';
 import { masterStats } from '../chess/explorer.js';
@@ -117,26 +118,23 @@ function finalize(node: MutableNode): TreeNode {
   };
 }
 
-/** Exposure is independent of analysis. Keep the source/evidence reads in
- * the same snapshot; only an admitted analysis can supply accuracy. */
-function* treeGames(userId: number,filter:CohortFilter={}) {
-  const evidence = db.prepare(`SELECT ${USER_ANALYSIS_COLUMNS} FROM analyses a JOIN games g ON g.id=a.game_id
-    WHERE g.id=? AND g.user_id=? AND (${CURRENT_USER_EVIDENCE_SQL})`);
+/** Source-only replay or exact signed source prefix, independent of analysis.
+ * Consumers keep these reads and any analysis lookup in one DB snapshot. */
+function* openingGames(userId: number,filter:CohortFilter={}) {
   const {where,values}=cohortSelection(userId,filter);
   const rows = db.prepare(`SELECT g.id,g.user_id AS owner_id,g.source_revision,g.start_fen,g.pgn,CAST(g.pgn AS BLOB) AS pgn_bytes,g.user_color,g.result
     FROM games g WHERE ${where} AND ${OPENING_SOURCE_SQL}
     ORDER BY g.end_time DESC,g.id DESC`)
     .iterate(...values) as IterableIterator<OpeningSource&{user_color:Color|null;result:string|null}>;
   for (const row of rows) {
-    if(!openingSourceShape(row))continue;
-    const candidate = evidence.get(row.id,userId) as UserAnalysisRow|undefined;
-    const admitted = candidate ? admitUserAnalysis(candidate) : null;
-    if(admitted?.status==='valid'&&admitted.analysis.moves[0]?.fen_before===standardFen){
-      yield {row,analysis:admitted.analysis,moves:admitted.analysis.moves.slice(0,OPENING_PREFIX_PLIES).map(m=>({san:m.san,fen:m.fen_after}))};
-      continue;
-    }
-    const moves=openingPrefix(db,row);if(moves)yield {row,analysis:null,moves};
+    const moves=openingPrefix(db,row);if(moves)yield {row,moves};
   }
+}
+
+function openingEvidenceReader(userId:number){
+  const evidence=db.prepare(`SELECT ${USER_ANALYSIS_COLUMNS} FROM analyses a JOIN games g ON g.id=a.game_id
+    WHERE g.id=? AND g.user_id=? AND (${CURRENT_USER_EVIDENCE_SQL})`);
+  return (id:number)=>evidence.get(id,userId) as UserAnalysisRow|undefined;
 }
 
 function openingFilter(url:string,trainer=false):CohortFilter|null{
@@ -162,8 +160,14 @@ router.get('/tree', (c) => {
   if(!filter)return c.json({error:'invalid_input'},400);
   const payload=db.transaction(()=>{
   const root = makeNode('', 0, standardFen);
+  const evidence=openingEvidenceReader(me.id);
 
-  for (const { row: r, analysis, moves } of treeGames(me.id,filter)) {
+  for (const { row: r, moves } of openingGames(me.id,filter)) {
+    // Only aggregate evidence is needed here. The exact joined row and
+    // summary signature fence analysis changes independently of source proof.
+    const candidate=evidence(r.id);
+    const summary=candidate?personalAnalysisSummary(candidate,db):null;
+    const analyzed=summary?.nonempty===true;
 
     // Per-game outcome from the user's perspective. Anything we don't
     // recognize as win/loss/draw is ignored for W/D/L bookkeeping.
@@ -173,13 +177,11 @@ router.get('/tree', (c) => {
     else if (r.result === 'draw') draw = 1;
 
     const color = r.user_color;
-    const acc = analysis && (color === 'white' || color === 'black') && hasMeasuredAccuracy(analysis.moves, color)
-      ? color === 'white' ? analysis.accuracy_white : analysis.accuracy_black
-      : null;
+    const acc=analyzed?summary.accuracy:null;
 
     const count=(node:MutableNode)=>{
       node.played++;node.wins+=win;node.draws+=draw;node.losses+=loss;
-      if(analysis)node.analyzed++;
+      if(analyzed)node.analyzed++;
       if(color!=='white'&&color!=='black')node.unknownSide++;
       if(acc!==null){node.accSum+=acc;node.accN++;}
     };
@@ -265,14 +267,20 @@ router.get('/trainer/repertoire', (c) => {
     black: { exposure: 0, games: [], flawed: [], best: [] },
   };
   db.transaction(()=>{
-  for (const { row: r, analysis, moves: exposure } of treeGames(me.id,filter)) {
+  const evidence=openingEvidenceReader(me.id);
+  for (const { row: r, moves: exposure } of openingGames(me.id,filter)) {
     if (r.user_color !== 'white' && r.user_color !== 'black') continue;
     const color = r.user_color;
-    if (sans.every((san,i)=>exposure[i]?.san===san)) byColor[color].exposure++;
-    if (!analysis) continue;
+    // No branch considered by the trainer diverges before this prefix.
+    // Exclude nonmatching source trajectories before fetching analysis JSON.
+    if(!sans.every((san,i)=>exposure[i]?.san===san))continue;
+    byColor[color].exposure++;
+    const candidate=evidence(r.id);
+    const admitted=candidate?admitUserAnalysis(candidate):null;
+    if(admitted?.status!=='valid'||admitted.analysis.moves[0]?.fen_before!==standardFen)continue;
     // The gate has compared every move's SAN, UCI and before/after FEN to
     // the exact PGN. A coincidentally equal SAN cannot lend a stale verdict.
-    const moves = analysis.moves.slice(0, MAX_REPERTOIRE_PLIES);
+    const moves = admitted.analysis.moves.slice(0, MAX_REPERTOIRE_PLIES);
     byColor[color].games.push(moves.map(m => m.san));
     byColor[color].flawed.push(moves.map(m => scoredChoice(m, color) && FLAWS.has(m.classification)));
     byColor[color].best.push(moves.map(m => scoredChoice(m, color) ? m.best_move_san : null));

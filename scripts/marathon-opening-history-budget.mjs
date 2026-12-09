@@ -49,10 +49,24 @@ function checkLife(data,rows){
 function checkTree(data,rows){
   const e=expected(rows);
   assert.equal(data.total_games,e.root.played);
-  for(const [k,v] of Object.entries(e.root))assert.equal(data.root[k],v,'tree root '+k);
-  const counts=new Map();
-  for(const r of rows.filter(r=>r.legal))counts.set(r.first,(counts.get(r.first)??0)+1);
-  assert.deepEqual(data.root.children.map(c=>[c.san,c.played]),[...counts.entries()].sort((a,b)=>b[1]-a[1]||(a[0]<b[0]?-1:1)).slice(0,8));
+  let visited=0;
+  const check=(node,pool,ply)=>{
+    visited++;
+    const counts=expected(pool).root;
+    for(const [k,v] of Object.entries(counts))assert.equal(node[k],v,'tree ply '+ply+' '+node.san+' '+k);
+    assert.equal(node.ply,ply);
+    if(ply)assert.equal(node.fen,pool[0].prefix[ply-1].fen);
+    const branches=new Map();
+    for(const r of pool){const m=r.prefix[ply];if(!m)continue;
+      if(!branches.has(m.san))branches.set(m.san,[]);branches.get(m.san).push(r);
+    }
+    const sorted=[...branches.entries()].sort((a,b)=>b[1].length-a[1].length||(a[0]<b[0]?-1:1));
+    assert.equal(node.hidden_branches,Math.max(0,sorted.length-8));
+    assert.deepEqual(node.children.map(c=>[c.san,c.played]),sorted.slice(0,8).map(([san,matching])=>[san,matching.length]));
+    node.children.forEach((child,i)=>check(child,sorted[i][1],ply+1));
+  };
+  check(data.root,rows.filter(r=>r.legal),0);
+  return visited;
 }
 async function reader(){
   const dir=dirname(process.env.DB_PATH??'');
@@ -84,10 +98,11 @@ async function reader(){
       const before=db.prepare('SELECT total_changes() n').get().n;
       const obs={pid:process.pid};
       const measure=async(key,path,check,h)=>{const {data,...metrics}=await read(path,h);check(data);obs[key]=metrics;return data;};
+      if(msg.treeFirst)await measure('tree_cold','/api/openings/tree',d=>{obs.tree_nodes=checkTree(d,own);});
       await measure('life_first','/api/insights/v2',d=>checkLife(d,own));
       if(msg.full){
         await measure('life_warm','/api/insights/v2',d=>checkLife(d,own));
-        await measure('tree_first','/api/openings/tree',d=>checkTree(d,own));
+        await measure('tree_first','/api/openings/tree',d=>{obs.tree_nodes=checkTree(d,own);});
         await measure('tree_warm','/api/openings/tree',d=>checkTree(d,own));
         const cohort=await measure('cohort','/api/insights/v2/cohort?'+filtered,d=>{
           assert.deepEqual(d.opening_population,expected(selected).population);assert.deepEqual(d.opening_repertoire,groups(selected));
@@ -105,7 +120,7 @@ async function reader(){
           assert(!JSON.stringify(d).includes('Synthetic private label'));
         },auth);
         await measure('other_owner','/api/openings/tree',d=>checkTree(d,others),other);
-      }
+      }else if(!msg.treeFirst)await measure('tree_first','/api/openings/tree',d=>{obs.tree_nodes=checkTree(d,own);});
       assert.equal(db.prepare('SELECT total_changes() n').get().n,before,'read must not write derived evidence or learning state');
       process.send({ok:true,...obs,max_rss_kib:process.resourceUsage().maxRSS,oracle:'PASS'});
     }catch(e){process.send({ok:false,error:e.stack??String(e)});}
@@ -125,7 +140,7 @@ else{
     child.once('message',onMessage);child.once('exit',onExit);
   });
   const startReader=async()=>{const child=fork(self,['--reader'],{execArgv:['--import','tsx'],stdio:['ignore','inherit','inherit','ipc']});children.add(child);assert.equal((await wait(child)).ready,true);return child;};
-  const measure=async(child,full=true)=>{const result=wait(child);child.send({type:'read',full});const r=await result;assert.equal(r.ok,true,r.error);return r;};
+  const measure=async(child,full=true,treeFirst=false)=>{const result=wait(child);child.send({type:'read',full,treeFirst});const r=await result;assert.equal(r.ok,true,r.error);return r;};
   const close=async child=>{const done=new Promise((resolve,reject)=>{const timer=setTimeout(()=>reject(Error('reader exit deadline exceeded')),10000);child.once('exit',(code,signal)=>{clearTimeout(timer);resolve({code,signal});});});child.send({type:'close'});const result=await done;children.delete(child);assert.deepEqual(result,{code:0,signal:null});};
   try{
     ({db}=await import('../server/src/db.ts'));
@@ -150,7 +165,7 @@ else{
         board.move(moves[seed%moves.length]);if(board.isGameOver()){board.undo();break;}
         choices.push(moves.length>1);
       }
-      const n=board.history().length;plies+=n;
+      const moves=board.history({verbose:true}),n=moves.length;plies+=n;
       let color=Math.floor(i/4)%2===0?'white':'black',result=['win','draw','loss'][i%3];
       const winner=result==='draw'?null:result==='win'?color:color==='white'?'black':'white';
       const marker=winner==='white'?'1-0':winner==='black'?'0-1':'1/2-1/2';
@@ -161,7 +176,7 @@ else{
       const custom=source==='imported'&&owner===1&&i%20===1,hidden=source==='imported'&&owner===1&&i%20===2,invalid=source==='imported'&&owner===1&&i%10===0;
       const pgn=invalid?'1. e4 e5 2. e5 *':hidden?'[FEN "'+startFen+'"]\n'+originalPgn:originalPgn;
       if(source==='imported'&&i%7===0)color=null;if(source==='imported'&&i%9===0)result=null;
-      const row={owner,source,external,color,result,time,eco,first,legal:!custom&&!hidden&&!invalid,custom,admitted:false,measured:false,plies:n,choices};
+      const row={owner,source,external,color,result,time,eco,first,legal:!custom&&!hidden&&!invalid,custom,admitted:false,measured:false,plies:n,choices,prefix:moves.slice(0,20).map(m=>({san:m.san,fen:m.after}))};
       oracle.push(row);
       if(source==='chesscom'){
         const outcome=side=>result==='draw'?'agreed':winner===side?'win':'resigned';
@@ -198,6 +213,7 @@ else{
     assert.equal(written,oracle.filter(r=>r.legal).length);
     const materializedBytes=db.prepare('SELECT SUM(length(prefix_json)+length(source_digest)+length(signature)) n FROM opening_source_prefixes').get().n;
     const signedReader=await startReader(),materialized_restart=await measure(signedReader);
+    const treeReader=await startReader(),tree_first_restart=await measure(treeReader,false,true);await close(treeReader);
     const stale=oracle.find(r=>r.owner===1&&r.legal&&!r.admitted&&r.source==='imported');
     const oldPgn=db.prepare('SELECT pgn FROM games WHERE id=?').get(stale.id).pgn;
     const oldProof=db.prepare('SELECT source_digest FROM opening_source_prefixes WHERE game_id=?').get(stale.id).source_digest;
@@ -213,7 +229,7 @@ else{
     const aba_worker=await measure(legacyReader,false),aba_signed_worker=await measure(signedReader,false);
     await close(legacyReader);await close(signedReader);
     const restart=await startReader(),aba_restart=await measure(restart,false);await close(restart);
-    console.log(JSON.stringify({status:'PASS',owner_games:1000,other_games:20,generated_plies:plies,analysis_rows:analysisRows.length,source_counts:{chesscom:400,lichess:400,legacy:200},import_ms,imported_prefixes:800,backfill:{checked,written,skipped,ms:backfill_ms,materialized_bytes:materializedBytes},database_bytes:statSync(db.name).size,expected:expected(oracle.filter(r=>r.owner===1)).population,imported_restart,legacy_restart,materialized_restart,changed_worker,changed_signed_worker,aba_worker,aba_signed_worker,aba_restart,oracle:'PASS',scope:'synthetic neutral scores and all legal main-line exposure; not production latency or independent audit acceptance'},null,2));
+    console.log(JSON.stringify({status:'PASS',owner_games:1000,other_games:20,generated_plies:plies,analysis_rows:analysisRows.length,source_counts:{chesscom:400,lichess:400,legacy:200},import_ms,imported_prefixes:800,backfill:{checked,written,skipped,ms:backfill_ms,materialized_bytes:materializedBytes},database_bytes:statSync(db.name).size,expected:expected(oracle.filter(r=>r.owner===1)).population,imported_restart,legacy_restart,materialized_restart,tree_first_restart,changed_worker,changed_signed_worker,aba_worker,aba_signed_worker,aba_restart,oracle:'PASS',scope:'synthetic neutral scores and all legal main-line exposure; not production latency or independent audit acceptance'},null,2));
   }finally{
     for(const child of children){if(child.exitCode===null)child.kill();await new Promise(resolve=>{if(child.exitCode!==null||child.signalCode!==null)resolve();else child.once('exit',resolve);});}
     db?.close();rmSync(scratch,{recursive:true,force:true});
