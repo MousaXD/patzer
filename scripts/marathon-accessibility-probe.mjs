@@ -146,19 +146,31 @@ try{
     };
     const dialog=page.getByRole('dialog',{name:'Choose promotion piece'});
     const queen=dialog.getByRole('button',{name:'Promote to Queen'}),knight=dialog.getByRole('button',{name:'Promote to Knight'});
+    const cancel=dialog.getByRole('button',{name:'Cancel',exact:true});
     await move();await dialog.waitFor({state:'visible'});
     assert(await queen.evaluate(el=>document.activeElement===el));
+    // The explicit Cancel control is part of the modal's tab order.
+    await page.keyboard.press('Shift+Tab');assert(await cancel.evaluate(el=>document.activeElement===el));
     await page.keyboard.press('Shift+Tab');assert(await knight.evaluate(el=>document.activeElement===el));
+    await page.keyboard.press('Tab');assert(await cancel.evaluate(el=>document.activeElement===el));
     await page.keyboard.press('Tab');assert(await queen.evaluate(el=>document.activeElement===el));
     await page.keyboard.press('Escape');await dialog.waitFor({state:'hidden'});
     assert(await page.evaluate(()=>document.activeElement!==document.body));
     assert(await page.getByText(fen,{exact:true}).isVisible());
     await move();await dialog.waitFor({state:'visible'});
-    await page.keyboard.press('Shift+Tab');await page.keyboard.press('Enter');await dialog.waitFor({state:'hidden'});
+    assert(await queen.evaluate(el=>document.activeElement===el));
+    await page.keyboard.press('Shift+Tab');assert(await cancel.evaluate(el=>document.activeElement===el));
+    await page.keyboard.press('Enter');await dialog.waitFor({state:'hidden'});
+    assert(await page.evaluate(()=>document.activeElement!==document.body));
+    assert(await page.getByText(fen,{exact:true}).isVisible());
+    await move();await dialog.waitFor({state:'visible'});
+    await page.keyboard.press('Shift+Tab');assert(await cancel.evaluate(el=>document.activeElement===el));
+    await page.keyboard.press('Shift+Tab');assert(await knight.evaluate(el=>document.activeElement===el));
+    await page.keyboard.press('Enter');await dialog.waitFor({state:'hidden'});
     const expected=new Chess(fen);expected.move({from,to,promotion:'n'});
     await page.getByText(expected.fen(),{exact:true}).waitFor({state:'visible'});
     assert(await page.evaluate(()=>document.activeElement!==document.body));
-    observe('promotion-'+color,{orientation,pointer:true,initialFocus:true,tabCycle:true,escape:true,restoredFocus:true,exactKnight:true});
+    observe('promotion-'+color,{orientation,pointer:true,initialFocus:true,tabCycle:true,escape:true,explicitCancel:true,restoredFocus:true,exactKnight:true});
   }
   // Two actual browser sessions on the disposable instance. The second editor
   // saves via the real authenticated API while the first keeps a dirty draft.
@@ -267,13 +279,25 @@ try{
     }else await route.continue();
   });
   const recoveryBoard=page.locator('cg-container').first();
-  await recoveryBoard.waitFor();
-  const recoveryBounds=await recoveryBoard.boundingBox();assert(recoveryBounds);
+  await recoveryBoard.waitFor({state:'visible'});
+  // This second puzzle has the now-populated stats/history header. A raw
+  // mouse click does not auto-scroll, and the board can be partly below
+  // the viewport. Exercise the visible board, not an offscreen coordinate.
+  await recoveryBoard.scrollIntoViewIfNeeded();
   for(const sq of ['e2','e4']){
-    await page.mouse.click(recoveryBounds.x+recoveryBounds.width*('abcdefgh'.indexOf(sq[0])+.5)/8,recoveryBounds.y+recoveryBounds.height*(8-Number(sq[1])+.5)/8);
+    const file='abcdefgh'.indexOf(sq[0]),rank=8-Number(sq[1]);
+    const point=await recoveryBoard.evaluate((el,{file,rank})=>{
+      const r=el.getBoundingClientRect();
+      const x=r.left+r.width*(file+.5)/8,y=r.top+r.height*(rank+.5)/8;
+      return {x,y,hit:el.contains(document.elementFromPoint(x,y)),visible:y>=0&&y<innerHeight&&x>=0&&x<innerWidth};
+    },{file,rank});
+    assert(point.visible&&point.hit,'personal recovery pointer must hit the actual board: '+sq);
+    await page.mouse.click(point.x,point.y);
     await delay(150);
   }
   await page.getByRole('button',{name:'Retry saving',exact:true}).waitFor();
+  assert.equal(personalCommands.length,1);
+  assert.equal(personalCommands[0].game_id,recoveryId);
   assert.equal(personalReceipt.verification,'canonical_line');
   assert.equal(personalReceipt.counted,true);
   const personalRows=()=>db.prepare('SELECT * FROM personal_practice_events WHERE user_id=? AND game_id=?').all(user.id,recoveryId);
