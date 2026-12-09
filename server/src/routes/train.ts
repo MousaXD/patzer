@@ -25,7 +25,7 @@ import { studyCalendar,previousStudyDay,studyOffer,validStudyOffer,type StudyCal
 import { dayOf } from '../chess/openingTrainer.js';
 import { afterRecallTry, recallDue, isPuzzleMove, positionAfter, puzzleLine, type RecallState } from '../chess/gamePuzzles.js';
 import { USER_ANALYSIS_COLUMNS, CURRENT_USER_EVIDENCE_SQL, admitUserAnalysis, scoredChoice, type UserAnalysisRow } from '../chess/currentUserAnalysis.js';
-import { evidenceDigest } from '../chess/personalAnalysisSummary.js';
+import { evidenceDigest, personalAnalysisSummary } from '../chess/personalAnalysisSummary.js';
 import { signAlternative,readAlternative,type AlternativeEvidence,type AlternativeKind } from '../chess/practiceAlternative.js';
 import type { AnalyzedMove } from '../types.js';
 
@@ -191,8 +191,9 @@ export function revealBlindPractice(owner:number,gameId:number,ply:number,exerci
 /** Count only historical attempts that could still be served as playable
  * puzzles. Stream one admitted analysis per game, not one full blob per
  * attempt. On /next, only scan games with potentially due attempts. */
-function currentAttemptCoverage(userId: number, today: string, dueOnly = false) {
-  const recall=studyCalendar(userId)?.recall_enabled??false;
+function currentAttemptCoverage(userId: number, today: string, dueOnly = false,
+  onDue?: (row: AttemptRow, game: PuzzleCandidate, move: AnalyzedMove) => void,
+  recall=studyCalendar(userId)?.recall_enabled??false) {
   const dueClause = dueOnly ? `AND (p.solved = 0 ${recall?'OR p.recall_stage IS NOT NULL':''})
     AND (p.due_on IS NULL OR p.due_on <= ?)
     AND (p.last_day IS NULL OR p.last_day < ?)` : '';
@@ -215,14 +216,13 @@ function currentAttemptCoverage(userId: number, today: string, dueOnly = false) 
       total++;
       if (row.solved === 1) solved++;
       if(recall&&row.recall_stage!=null)scheduled++;
-      if (recallDue(row,today,recall)) due++;
+      if (recallDue(row,today,recall)) {
+        due++;
+        onDue?.(row,game,move);
+      }
     }
   }
   return { total, solved, due,scheduled };
-}
-
-function dueCount(userId: number, today: string): number {
-  return currentAttemptCoverage(userId, today, true).due;
 }
 
 function awaitingAnalysisCount(userId: number): number {
@@ -234,8 +234,8 @@ function awaitingAnalysisCount(userId: number): number {
   `).get(userId) as { n: number };
   let admitted = 0;
   for (const game of db.prepare(`${GAME_SQL} AND ${finished}`).iterate(userId) as Iterable<PuzzleCandidate>) {
-    const moves = admittedMoves(game);
-    if (moves && moves.every(m => m.eval_before_cp !== null && m.eval_after_cp !== null)) admitted++;
+    if (Number.isSafeInteger(game.current_analysis_epoch) && game.current_analysis_epoch >= game.analysis_generation &&
+        personalAnalysisSummary(game,db)?.completeScores) admitted++;
   }
   return Math.max(0, row.n - admitted);
 }
@@ -288,24 +288,22 @@ router.get('/next', (c) => {
       skipped.add(key);
     }
   }
-  const due = dueCount(me.id, today);
-
-  const tried = new Map<string, AttemptRow>();
-  for (const r of db.prepare(`SELECT game_id, ply, fen, solution_uci, solved, due_on, last_day,recall_stage,recall_line_json FROM puzzle_attempts WHERE user_id = ?`).all(me.id) as AttemptRow[]) {
-    tried.set(`${r.game_id}:${r.ply}`, r);
-  }
-
-  // Reviews first, oldest first — they may come from games older than the 60
-  // scanned below.
-  if (excludeSolved && filterGameId == null) {
-    const dueRows = [...tried.values()]
-      .filter((r) => recallDue(r,today,recall) && !skipped.has(`${r.game_id}:${r.ply}`))
-      .sort((a, b) => (a.due_on ?? '').localeCompare(b.due_on ?? ''));
-    for (const r of dueRows) {
-      const found = loadPuzzleMove(me.id, r.game_id, r.ply);
-      const puzzle = found && samePuzzle(r, found.move) && toPuzzle(found.game, found.move, true,calendar);
-      if (puzzle) return c.json({ puzzle, due });
-    }
+  // Count and select due reviews in the same admitted, game-grouped pass.
+  // Retain only the oldest eligible unskipped candidate, not the owner's
+  // entire attempt history or a second list sorted in JavaScript. Resolve
+  // equal due dates deterministically by game ID then ply.
+  const selected: { value?: { row: AttemptRow; game: PuzzleCandidate; move: AnalyzedMove } } = {};
+  const {due} = currentAttemptCoverage(me.id,today,true,(row,game,move)=>{
+    if (!excludeSolved || filterGameId !== null || skipped.has(`${row.game_id}:${row.ply}`)) return;
+    const prior=selected.value?.row;
+    const order=prior ? (row.due_on??'').localeCompare(prior.due_on??'') : -1;
+    if (!prior || order<0 || (order===0 && (row.game_id<prior.game_id || (row.game_id===prior.game_id && row.ply<prior.ply))))
+      selected.value={row,game,move};
+  },recall);
+  if (selected.value) {
+    const {game,move}=selected.value;
+    const puzzle=toPuzzle(game,move,true,calendar);
+    if(puzzle)return c.json({puzzle,due});
   }
 
   // Search the full analyzed-game library, not just its first 60 games.
@@ -316,14 +314,21 @@ router.get('/next', (c) => {
   const params: unknown[] = [me.id];
   if (filterGameId != null) params.push(filterGameId);
   const candidates = db.prepare(`${GAME_SQL} ${where} ORDER BY g.end_time DESC, g.id DESC`);
+  const findAttempt=db.prepare(`SELECT game_id, ply, fen, solution_uci, solved, due_on, last_day,recall_stage,recall_line_json
+    FROM puzzle_attempts WHERE user_id=? AND game_id=? AND ply=?`);
 
   for (const r of candidates.iterate(...params) as Iterable<PuzzleCandidate>) {
+    // Only an exact, admitted summary can rule out all personal puzzles in
+    // this game. A positive hint still requires the full current replay.
+    // Legacy, corrupt, changed and unsigned evidence follows admission;
+    // neither a scan limit nor a stale summary can report false exhaustion.
+    if(personalAnalysisSummary(r,db)?.hasPuzzle===false)continue;
     const moves = admittedMoves(r);
     if (!moves) continue;
     for (const m of moves) {
       if (skipped.has(`${r.game_id}:${m.ply}`)) continue;
       if (!eligibleMove(m, r)) continue;
-      const previous = tried.get(`${r.game_id}:${m.ply}`);
+      const previous = findAttempt.get(me.id,r.game_id,m.ply) as AttemptRow|undefined;
       const before = previous && samePuzzle(previous, m) ? previous : null;
       if (excludeSolved && before && !recallDue(before,today,recall)) continue;
       const puzzle = toPuzzle(r, m, !!before && recallDue(before,today,recall),calendar);
