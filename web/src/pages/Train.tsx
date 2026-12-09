@@ -25,6 +25,7 @@ import { operationId } from '../lib/operationId';
 
 
 interface Stats {
+  recall_scheduled?:number;
   total: number; solved: number; failed: number; accuracy: number; due: number;
   current_total?: number; current_solved?: number; current_accuracy?: number | null; outdated_attempts?: number;
   practice_events?: {total:number;solved:number;canonical:number;alternatives?:number;self_reported:number};
@@ -133,6 +134,7 @@ function FromYourGames({ onPuzzles }: { onPuzzles: () => void }) {
               })}
             </p>
           )}
+          {!!stats.recall_scheduled&&<p className="text-xs text-chesscom-500" role="status">{t('train.recallScheduled',{defaultValue:'{{count}} current positions scheduled for recall',count:stats.recall_scheduled})}</p>}
           {!!stats.practice_events?.total && <p className="text-[11px] text-chesscom-500" role="status">
             {t('train.mine.retainedPractice',{defaultValue:'Recorded practice: {{solved}} / {{total}} reported solves · {{canonical}} checked solution lines',...stats.practice_events})}
             {!!stats.practice_events.alternatives&&<span> · {t('train.mine.checkedAlternatives',{defaultValue:'{{count}} checked alternative positions',count:stats.practice_events.alternatives})}</span>}
@@ -235,6 +237,7 @@ interface AlternativeReceipt {operation_id:string;alternative_receipt:string;alt
 interface AttemptResult { counted: boolean; done: boolean; due_on: string | null; operation_id:string; verification:'canonical_line'|'self_reported'|'verified_alternative';alternative_kind?:AlternativeKind }
 interface AttemptPayload {
   game_id: number; ply: number; source_revision: number; analysis_generation: number; analysis_epoch?: number;
+  evidence_digest?:string;study_day?:string;study_offer?:string;
   solved: boolean; attempted_uci?: string; today: string;
   owner_id:number;operation_id:string;played_line?:string[];alternative_receipt?:string;
 }
@@ -327,8 +330,8 @@ function OwnPuzzle({ puzzle, onNext, onLeaveUnsaved }: { puzzle: Puzzle; onNext:
     if (attemptRef.current || !user || !currentOwner()) return;
     const body: AttemptPayload = {
       game_id: puzzle.game_id, ply: puzzle.ply,
-      source_revision: puzzle.source_revision, analysis_generation: puzzle.analysis_generation, analysis_epoch: puzzle.analysis_epoch,
-      solved, attempted_uci: attempted, today: localDay(),owner_id:user.id,operation_id:alternative?.operation_id??operationId(),played_line,alternative_receipt:alternative?.alternative_receipt,
+      source_revision: puzzle.source_revision, analysis_generation: puzzle.analysis_generation, analysis_epoch: puzzle.analysis_epoch,evidence_digest:puzzle.evidence_digest,
+      solved, attempted_uci: attempted, today: localDay(),study_day:puzzle.study_day,study_offer:puzzle.study_offer,owner_id:user.id,operation_id:alternative?.operation_id??operationId(),played_line,alternative_receipt:alternative?.alternative_receipt,
     };
     attemptRef.current = body;
     persist(body);
@@ -410,7 +413,7 @@ function OwnPuzzle({ puzzle, onNext, onLeaveUnsaved }: { puzzle: Puzzle; onNext:
     setStatus('checking');
     api.post<{ ok: boolean | null; engine?: boolean }&Partial<AlternativeReceipt>>('/api/train/check', {
       game_id: puzzle.game_id, ply: puzzle.ply,
-      source_revision: puzzle.source_revision, analysis_generation: puzzle.analysis_generation, analysis_epoch: puzzle.analysis_epoch,
+      source_revision: puzzle.source_revision, analysis_generation: puzzle.analysis_generation, analysis_epoch: puzzle.analysis_epoch,evidence_digest:puzzle.evidence_digest,
       step: n, uci,owner_id:user?.id,operation_id:checkOperation,
     })
       .then((r) => {
@@ -543,7 +546,8 @@ function OwnPuzzle({ puzzle, onNext, onLeaveUnsaved }: { puzzle: Puzzle; onNext:
                 {alt ? t('train.mine.alternativePosition', { defaultValue:'Alternative position accepted — canonical continuation not completed.' }) : t('train.correct', { defaultValue: 'Correct!' })}
               </div>
               {alt&&<p className="text-xs text-chesscom-500">{alt.kind==='engine_estimate'?t('train.mine.alternativeEstimate',{defaultValue:'Accepted by a bounded engine comparison, not proof of equal optimal value.'}):alt.kind==='terminal_mate'?t('train.mine.alternativeMate',{defaultValue:'Your move delivers checkmate.'}):t('train.mine.alternativeDraw',{defaultValue:'Both positions have a board-proven draw.'})}</p>}
-              {clean && puzzle.review && saveState === 'saved' && receipt?.done && receipt.counted && <div className="text-xs text-chesscom-500">{t('train.mine.learned')}</div>}
+              {saveState==='saved'&&receipt?.counted&&receipt.due_on&&<p role="status" className="text-xs text-chesscom-500">{t('train.nextRecall',{defaultValue:'Next recall: {{day}}',day:receipt.due_on})}</p>}
+              {clean && puzzle.review && saveState === 'saved' && receipt?.done && receipt.counted && !receipt.due_on && <div className="text-xs text-chesscom-500">{t('train.mine.learned')}</div>}
             </div>
           )}
           {status === 'shown' && (

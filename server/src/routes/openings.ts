@@ -1,3 +1,4 @@
+import { studyCalendar,previousStudyDay,validStudyOffer } from '../chess/studyCalendar.js';
 import { openingReceipt } from '../chess/openingReceipts.js';
 // Opening tree — a trie built from replayable standard-start games in the user's history,
 // keyed by (ply, san-sequence). Each node tells the user "this is how often
@@ -13,12 +14,13 @@ import { z } from 'zod';
 import { Chess } from 'chess.js';
 import { db } from '../db.js';
 import { requireAuth } from '../auth/middleware.js';
+import { sessionBelongsTo } from '../auth/sessions.js';
 import { admitUserAnalysis, hasMeasuredAccuracy, scoredChoice, USER_ANALYSIS_COLUMNS, CURRENT_USER_EVIDENCE_SQL, type UserAnalysisRow } from '../chess/currentUserAnalysis.js';
 import { lookupOpeningByEpd, fenToEpd } from '../chess/openings.js';
 import { masterStats } from '../chess/explorer.js';
 import {
   TRAINER_LINES, LEARNED_AFTER, MAX_LINE_PLIES, MAX_REPERTOIRE_PLIES,
-  replayLine, lineName, repertoireLine, repertoireBranches, recordMiss, removeMiss, queueSummary, dueReviews, answerReview, checkReview, dayOf,
+  replayLine, lineName, repertoireLine, repertoireBranches, recordMiss, removeMiss, queueSummary, dueReviews, answerReview, checkReview, dayOf,reviewRow,openingDigest,recordFirstOpeningMiss,sanOf,openingPracticeSummary,
 } from '../chess/openingTrainer.js';
 import type { Color } from '../types.js';
 
@@ -218,7 +220,7 @@ router.get('/explorer', async (c) => {
 // ---- Opening trainer (roadmap #6) — see chess/openingTrainer.ts ----------
 
 // The browser's calendar day (?today= or { today }), see dayOf.
-const todayOf = (v: unknown) => dayOf(typeof v === 'string' ? v : null);
+const todayOf = (userId:number,v: unknown) => studyCalendar(userId)?.day??dayOf(typeof v === 'string' ? v : null);
 
 // Classifications that make a move a habit worth losing, not drilling.
 const FLAWS = new Set(['mistake', 'blunder', 'miss']);
@@ -227,7 +229,7 @@ router.get('/trainer', (c) => {
   const me = c.get('user');
   const expectedOwner = c.req.query('owner_id');
   if (expectedOwner !== undefined && expectedOwner !== String(me.id)) return c.json({error:'account_changed'},409);
-  return c.json({ lines: TRAINER_LINES, learned_after: LEARNED_AFTER, ...queueSummary(me.id, todayOf(c.req.query('today'))) });
+  return c.json({ lines: TRAINER_LINES, learned_after: LEARNED_AFTER, ...queueSummary(me.id, todayOf(me.id,c.req.query('today'))),practice:openingPracticeSummary(me.id) });
 });
 
 // A line from your own repertoire: the moves up to a tree node, continued the
@@ -294,7 +296,9 @@ router.post('/trainer/miss', async (c) => {
   if (d.operation_id && d.owner_id === undefined) return c.json({error:'invalid_input'},400);
   if (d.owner_id !== undefined && d.owner_id !== me.id) return c.json({error:'account_changed'},409);
   const result = openingReceipt(me.id,d.operation_id,['miss',d],() => {
-    const res = recordMiss(me.id, { moves:d.moves, color:d.color, lineName:d.line_name }, todayOf(d.today));
+    const cookie=c.get('authenticatedCookie');
+    if(!cookie||!sessionBelongsTo(cookie,me.id))return {status:409,body:{error:'session_revoked'}};
+    const res = recordMiss(me.id, { moves:d.moves, color:d.color, lineName:d.line_name }, todayOf(me.id,d.today),d.operation_id);
     if (res === 'invalid') return {status:400,body:{error:'invalid_line'}};
     if (res === 'full') return {status:409,body:{error:'queue_full'}};
     return {status:200,body:{ok:true}};
@@ -306,7 +310,7 @@ router.get('/trainer/review', (c) => {
   const me = c.get('user');
   const expectedOwner = c.req.query('owner_id');
   if (expectedOwner !== undefined && expectedOwner !== String(me.id)) return c.json({error:'account_changed'},409);
-  return c.json({ items: dueReviews(me.id, todayOf(c.req.query('today'))) });
+  return c.json({ items: dueReviews(me.id, todayOf(me.id,c.req.query('today'))) });
 });
 
 // "Remove from review": the move leaves the queue for good.
@@ -331,6 +335,8 @@ router.delete('/trainer/review/:id', (c) => {
 const answerFields = {
   ...operation,
   revision: z.number().int().nonnegative().optional(),
+  study_day:z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  study_offer:z.string().regex(/^[a-f0-9]{64}$/).optional(),
 };
 const answerSchema = z.union([
   z.object({ ...answerFields, uci: z.string().regex(/^[a-h][1-8][a-h][1-8][nbrq]?$/i), first: z.boolean().optional(), today: z.string().max(10).optional() }),
@@ -349,21 +355,24 @@ router.post('/trainer/review/:id', async (c) => {
   }
   if (d.owner_id !== undefined && d.owner_id !== me.id) return c.json({error:'account_changed'},409);
   const result = openingReceipt(me.id,d.operation_id,['review',id,d],() => {
-    const today = todayOf(d.today);
-    if (d.revision !== undefined) {
-      const row = db.prepare('SELECT revision,due_on FROM opening_misses WHERE id=? AND user_id=?')
-        .get(id,me.id) as {revision:number;due_on:string|null}|undefined;
-      if (!row) return {status:404,body:{error:'not_found'}};
-      if (row.revision !== d.revision || !row.due_on || row.due_on > today) {
-        return {status:409,body:{error:'stale_review'}};
-      }
-    }
+    const cookie=c.get('authenticatedCookie');
+    if(!cookie||!sessionBelongsTo(cookie,me.id))return {status:409,body:{error:'session_revoked'}};
+    const calendar=studyCalendar(me.id);
+    const today=d.study_day??todayOf(me.id,d.today);
+    const row=reviewRow(me.id,id,today);
+    if(!row)return {status:404,body:{error:'not_found'}};
+    if(d.study_day!==undefined&&(!calendar||(today!==calendar.day&&today!==previousStudyDay(me.id,calendar.day))||!validStudyOffer(me.id,today,openingDigest(row),d.study_offer)))return {status:409,body:{error:'stale_review'}};
+    if(d.revision!==undefined&&(row.revision!==d.revision||!row.is_due||(row.last_study_day!==null&&row.last_study_day>=today)))return {status:409,body:{error:'stale_review'}};
+    if('uci' in d&&sanOf(row.fen,d.uci.toLowerCase())===null)return {status:400,body:{error:'invalid_move'}};
     if ('uci' in d && d.first) {
       const right = checkReview(me.id,id,d.uci.toLowerCase());
       if (right === null) return {status:404,body:{error:'not_found'}};
-      if (!right) return {status:200,body:{correct:false,retry:true}};
+      if (!right) {
+        if(row.is_due)recordFirstOpeningMiss(me.id,row,d.uci.toLowerCase(),today,d.operation_id);
+        return {status:200,body:{correct:false,retry:true}};
+      }
     }
-    const answer = answerReview(me.id,id,'uci' in d ? d.uci.toLowerCase() : null,today);
+    const answer = answerReview(me.id,id,'uci' in d ? d.uci.toLowerCase() : null,today,d.operation_id);
     return answer ? {status:200,body:answer} : {status:404,body:{error:'not_found'}};
   });
   return c.json(result.body,result.status);

@@ -31,6 +31,7 @@ type Achievement = {
 type Color = 'white' | 'black';
 interface OpeningRow { eco: string; name: string; color: Color; played: number; wins: number; draws: number; losses: number; analyzed_games?: number; accuracy_games?: number; avg_accuracy: number | null }
 interface InsightsV2 {
+  retention?:{scope:string;study_day:string|null;timezone:string|null;personal:{counted:number;checked_lines:number;checked_alternatives:number};tactics:{scheduled:number;due:number;events:{counted:number;verified_solves:number}};openings:{scheduled:number;events:{counted:number;first_answer_correct:number;corrected_after_retry:number}}};
   games_total: number;
   games_eligible?: number;
   games_analyzed: number;
@@ -92,7 +93,7 @@ export default function Insights() {
       <button type="button" onClick={() => void refetch()} className="btn-primary text-sm">{t('common.retry', { defaultValue: 'Retry' })}</button>
     </div>
   );
-  if (!data || data.games_total === 0) {
+  if (!data || (data.games_total === 0&&!data.retention?.tactics.events.counted&&!data.retention?.openings.events.counted)) {
     return (
       <div className="card flex flex-col items-center gap-2 p-10 text-center">
         <BarChart3 className="h-8 w-8 text-chesscom-400" />
@@ -124,6 +125,8 @@ export default function Insights() {
 
       {/* Facts from current-version analyses, translated into a next action. */}
       <NextStepCard data={data} />
+
+      {data.retention&&<RetentionCard data={data.retention}/>}
 
       {/* Achievements */}
       <AchievementsSection sectionRef={achievementsRef} achievements={achievementsData?.achievements ?? null}
@@ -159,6 +162,20 @@ export default function Insights() {
       </div>
     </div>
   );
+}
+
+function RetentionCard({data}:{data:NonNullable<InsightsV2['retention']>}){
+  const {t}=useTranslation();
+  return <section className="card p-4 space-y-3" aria-labelledby="retention-heading">
+    <h2 id="retention-heading" className="text-sm font-semibold">{t('insights.retentionTitle',{defaultValue:'Recorded learning history'})}</h2>
+    <p className="text-xs text-chesscom-500">{t('insights.retentionScope',{defaultValue:'Acknowledged practice observations, not proof of mastery or improved playing strength.'})}</p>
+    {data.study_day&&<p className="text-xs">{data.study_day} · {data.timezone}</p>}
+    <div className="grid gap-3 sm:grid-cols-3 text-sm">
+      <div><p className="font-semibold">{t('insights.personalRecall',{defaultValue:'Personal practice'})}</p><p>{data.personal.checked_lines} {t('insights.checkedLines',{defaultValue:'checked lines'})} · {data.personal.checked_alternatives} {t('insights.checkedAlternatives',{defaultValue:'checked alternatives'})}</p><Link to="/train" className="underline">{t('insights.practicePositions',{defaultValue:'Practice positions'})}</Link></div>
+      <div><p className="font-semibold">{t('insights.tacticsRecall',{defaultValue:'Unrated tactics recall'})}</p><p>{data.tactics.events.verified_solves} {t('insights.checkedSolves',{defaultValue:'checked solves'})} · {data.tactics.due} {t('insights.due',{defaultValue:'due'})}</p><Link to="/train?tab=puzzles" className="underline">{t('insights.openTactics',{defaultValue:'Open tactics'})}</Link></div>
+      <div><p className="font-semibold">{t('insights.openingRecall',{defaultValue:'Opening recall'})}</p><p>{data.openings.events.first_answer_correct} {t('insights.firstAnswer',{defaultValue:'correct first answers'})} · {data.openings.events.corrected_after_retry} {t('insights.assisted',{defaultValue:'correct after retry'})}</p><Link to="/openings?tab=trainer" className="underline">{t('insights.openOpeningTrainer',{defaultValue:'Opening trainer'})}</Link></div>
+    </div>
+  </section>;
 }
 
 /** The categories are counted from analyzed moves; one move can match more than one. */

@@ -476,6 +476,12 @@ db.exec(`CREATE TABLE IF NOT EXISTS opening_misses (
 )`);
 db.exec(`CREATE INDEX IF NOT EXISTS idx_opening_misses_due ON opening_misses(user_id, due_on)`);
 ensureColumn('opening_misses', 'revision', 'INTEGER NOT NULL DEFAULT 0');
+ensureColumn('opening_misses','incarnation','TEXT');
+ensureColumn('opening_misses','last_study_day','TEXT');
+ensureColumn('opening_misses','recall_stage','INTEGER');
+db.exec("UPDATE opening_misses SET incarnation=lower(hex(randomblob(16))) WHERE incarnation IS NULL");
+db.exec(`CREATE TRIGGER IF NOT EXISTS opening_card_incarnation AFTER INSERT ON opening_misses
+  WHEN NEW.incarnation IS NULL BEGIN UPDATE opening_misses SET incarnation=lower(hex(randomblob(16))) WHERE id=NEW.id; END;`);
 // Receipts outlive queue entries so a lost acknowledgement cannot recreate
 // a removed miss. User deletion cascades both progress and receipts.
 db.exec(`CREATE TABLE IF NOT EXISTS opening_save_receipts (
@@ -561,6 +567,63 @@ CREATE TABLE IF NOT EXISTS tactics_practice_receipts (
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   PRIMARY KEY(user_id,operation_id)
 );`);
+ensureColumn('tactics_study_calendar','revision','INTEGER NOT NULL DEFAULT 0');
+ensureColumn('tactics_study_calendar','recall_enabled','INTEGER NOT NULL DEFAULT 0 CHECK(recall_enabled IN (0,1))');
+ensureColumn('puzzle_attempts','recall_stage','INTEGER');
+ensureColumn('puzzle_attempts','recall_line_json','TEXT');
+ensureColumn('personal_practice_events','recall_stage','INTEGER');
+ensureColumn('personal_practice_events','expected_line_json','TEXT');
+ensureColumn('personal_practice_events','evidence_digest','TEXT');
+db.exec(`CREATE TABLE IF NOT EXISTS study_timezone_transitions (
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  revision INTEGER NOT NULL,
+  previous_day TEXT NOT NULL,
+  first_day TEXT NOT NULL,
+  timezone TEXT NOT NULL,
+  effective_at TEXT NOT NULL,
+  PRIMARY KEY(user_id,revision)
+);
+CREATE TABLE IF NOT EXISTS study_calendar_receipts (
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  operation_id TEXT NOT NULL,
+  request_hash TEXT NOT NULL,
+  result_json TEXT NOT NULL,
+  PRIMARY KEY(user_id,operation_id)
+);`);
+db.exec(`CREATE TABLE IF NOT EXISTS tactics_recall (
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  puzzle_id TEXT NOT NULL,
+  catalog_digest TEXT NOT NULL,
+  solved INTEGER NOT NULL CHECK(solved IN (0,1)),
+  recall_stage INTEGER NOT NULL CHECK(recall_stage BETWEEN 0 AND 5),
+  last_day TEXT NOT NULL,
+  due_on TEXT NOT NULL,
+  PRIMARY KEY(user_id,puzzle_id)
+);
+CREATE INDEX IF NOT EXISTS idx_tactics_recall_due ON tactics_recall(user_id,due_on,puzzle_id);
+CREATE TABLE IF NOT EXISTS opening_practice_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  card_id INTEGER NOT NULL,
+  card_revision INTEGER NOT NULL,
+  position TEXT NOT NULL,
+  expected_uci TEXT NOT NULL,
+  attempted_uci TEXT,
+  study_day TEXT NOT NULL,
+  verdict TEXT NOT NULL CHECK(verdict IN ('first_miss','independent_recall','assisted_recall','miss','reveal')),
+  operation_id TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE(user_id,operation_id)
+);
+CREATE INDEX IF NOT EXISTS idx_opening_practice_card ON opening_practice_events(user_id,card_id,card_revision,study_day);
+`);
+ensureColumn('opening_practice_events','incarnation','TEXT');
+ensureColumn('opening_practice_events','counted','INTEGER NOT NULL DEFAULT 0');
+ensureColumn('opening_practice_events','due_on','TEXT');
+ensureColumn('opening_practice_events','recall_stage','INTEGER');
+ensureColumn('tactics_practice_receipts','recall_day','TEXT');
+ensureColumn('tactics_practice_receipts','recall_counted','INTEGER');
+ensureColumn('tactics_practice_receipts','recall_stage','INTEGER');
 db.exec(`CREATE TABLE IF NOT EXISTS tactics_ratings (
   user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
   rating REAL NOT NULL,

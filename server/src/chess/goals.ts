@@ -85,9 +85,11 @@ export function computeProgress(db: Database.Database, userId: number, row: Goal
             SELECT puzzle_id FROM tactics_attempts WHERE user_id=? AND solved=1 AND datetime(created_at)>=datetime(?) AND datetime(created_at)<datetime(?)
             UNION
             SELECT puzzle_id FROM tactics_daily_completions WHERE user_id=? AND solved=1 AND datetime(completed_at)>=datetime(?) AND datetime(completed_at)<datetime(?)
+            UNION
+            SELECT puzzle_id FROM tactics_practice_receipts WHERE user_id=? AND recall_counted=1 AND solved=1 AND verification IN ('canonical_line','terminal_mate') AND datetime(created_at)>=datetime(?) AND datetime(created_at)<datetime(?)
           )) AS c
       `).get(userId, row.created_at, row.completes_at, userId,row.created_at,row.completes_at,userId,row.created_at,row.completes_at,
-        userId, row.created_at, row.completes_at,userId,row.created_at,row.completes_at) as { c: number };
+        userId, row.created_at, row.completes_at,userId,row.created_at,row.completes_at,userId,row.created_at,row.completes_at) as { c: number };
       return r.c;
     }
     case 'opening_play': {

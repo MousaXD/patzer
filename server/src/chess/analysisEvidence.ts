@@ -1,5 +1,5 @@
 import { searchHistoryPrefixDigests } from './searchHistory.js';
-import { Chess, type Square } from 'chess.js';
+import { Chess, type Square, type Move } from 'chess.js';
 import {
   BOOK_PLIES, CLASSIFICATION_ORDER, SCORING_VERSION, classifyByWpDrop,
   cpLossForPly, cpToWinPct, normalizeEval, refineClassification, winDropForPly,
@@ -302,9 +302,17 @@ function validMove(value: unknown, i: number): value is AnalyzedMove {
   return true;
 }
 
-function legalLine(move: AnalyzedMove): boolean {
+function legalLine(move: AnalyzedMove,played?:Move): boolean {
   if ((move.best_move_uci === null) !== (move.best_move_san === null)) return false;
   if(move.best_move_uci===null&&!move.best_pv.length)return true;
+  // A canonical root already proved by the exact source replay need not
+  // be played a second time. Still validate SAN and every remaining PV ply.
+  if(played&&move.best_move_uci===played.lan){
+    if(move.best_move_san!==played.san||(move.best_pv.length&&move.best_pv[0]!==played.san))return false;
+    if(move.best_pv.length<=1)return true;
+    const suffix=new Chess(played.after);
+    return move.best_pv.slice(1).every(san=>suffix.move(san,{strict:true}).san===san);
+  }
   const board=new Chess(move.fen_before);
   if (move.best_move_uci !== null) {
     const uci = move.best_move_uci;
@@ -417,7 +425,7 @@ function validPhases(value: unknown, totalPlies: number): value is PhaseSplit | 
  * separately checks exact legal PGN identity before admitting the payload.
  * Recomputable claims must agree with the current scoring model. Historical
  * missing scores remain missing; they cannot be used to recompute summaries. */
-export function validateAnalysisPayload(value: unknown, scoringVersion: number): AnalysisResult | null {
+export function validateAnalysisPayload(value: unknown, scoringVersion: number, replayed?:readonly Move[]): AnalysisResult | null {
   try {
     if (!record(value) || !Number.isSafeInteger(value.depth) || !range(value.depth, 0, 22)
       || !range(value.accuracy_white, 0, 100) || !range(value.accuracy_black, 0, 100)
@@ -429,6 +437,9 @@ export function validateAnalysisPayload(value: unknown, scoringVersion: number):
       || !Array.isArray(value.key_moments) || value.key_moments.length > value.moves.length
       || !validPhases(value.phase_split, value.moves.length)) return null;
     const moves = value.moves as AnalyzedMove[];
+    // Only trust the actual chess.js source trajectory after comparing all
+    // fields. Other callers still use the independent legality path.
+    if(replayed&&(replayed.length!==moves.length||!moves.every((m,i)=>{const r=replayed[i]!;return m.uci===r.lan&&m.san===r.san&&m.fen_before===r.before&&m.fen_after===r.after;})))return null;
     const currentModel = scoringVersion === SCORING_VERSION;
     const archived=record(value.engine_provenance)&&[2,3,4].includes(value.engine_provenance.version as number);
     const facts=positionFacts(archived);
@@ -437,7 +448,7 @@ export function validateAnalysisPayload(value: unknown, scoringVersion: number):
       // Exact FEN/trajectory admission still checks the played move; hint
       // only affects the order of legal enumeration, never the result.
       const legalCount = facts(m.fen_before,m.uci.slice(0,2) as Square).legalCount;
-      if (!legalLine(m) || !validMate(m.eval_before_cp, m.mate_before, m.fen_before, currentModel,facts)
+      if (!legalLine(m,replayed?.[i]) || !validMate(m.eval_before_cp, m.mate_before, m.fen_before, currentModel,facts)
         || !validMate(m.eval_after_cp, m.mate_after, m.fen_after, currentModel,facts)) return null;
       const previous = moves[i - 1];
       if (previous && previous.eval_after_cp !== null && m.eval_before_cp !== null

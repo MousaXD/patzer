@@ -1,3 +1,4 @@
+import StudyCalendarSettings from '../components/StudyCalendarSettings';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useBlocker } from 'react-router-dom';
@@ -245,6 +246,7 @@ export default function Settings() {
       )}
 
       {/* Profile */}
+      {user&&<StudyCalendarSettings key={user.id} owner={user.id}/>}
       <section className="card overflow-hidden">
         <div className="section-header">
           <div className="section-icon bg-accent-500/15 text-accent-600"><UserIcon className="h-4 w-4" /></div>

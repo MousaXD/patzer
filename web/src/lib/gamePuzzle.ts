@@ -8,6 +8,9 @@ export interface GamePuzzle {
   source_revision: number;
   analysis_generation: number;
   analysis_epoch?: number;
+  evidence_digest?:string;
+  study_day?:string;
+  study_offer?:string;
   fen: string;
   side_to_move: 'white' | 'black';
   played_san: string;

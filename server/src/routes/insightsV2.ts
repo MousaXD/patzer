@@ -15,6 +15,7 @@
 // All templated (no LLM); fast page render.
 
 import { Hono } from 'hono';
+import { learningRetention } from '../chess/learningRetention.js';
 import { db } from '../db.js';
 import { requireAuth } from '../auth/middleware.js';
 import { USER_ANALYSIS_COLUMNS, CURRENT_USER_EVIDENCE_SQL, type UserAnalysisRow } from '../chess/currentUserAnalysis.js';
@@ -232,6 +233,7 @@ export function lifetimeInsights(userId:number) {
       activity_heatmap: heatmap,
       rating_trajectory: trajectory,
       rating_trajectory_counts,
+      retention:learningRetention(userId),
       time_class_stats,
       opening_repertoire,
       mistake_taxonomy: tax,

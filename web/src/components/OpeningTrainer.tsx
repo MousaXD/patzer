@@ -27,8 +27,8 @@ export interface TrainerInfo {
 }
 
 interface RepertoireSide { games: number; exposure_games?: number; moves: string[]; name: string | null; stoppedBefore?: string; branches: Branch[] }
-interface ReviewItem { id: number; revision: number; line_name: string; line_id: string | null; color: Side; moves: string[]; fen: string; misses: number; streak: number }
-interface ReviewAnswer { correct: boolean; expected_san: string; expected_uci: string; streak: number; learned: boolean }
+interface ReviewItem { study_day?:string;study_offer?:string;id: number; revision: number; line_name: string; line_id: string | null; color: Side; moves: string[]; fen: string; misses: number; streak: number }
+interface ReviewAnswer { due_on?:string|null;assisted?:boolean;correct: boolean; expected_san: string; expected_uci: string; streak: number; learned: boolean }
 /** A first wrong try in the review: nothing given away, one more go. */
 interface ReviewRetry { correct: false; retry: true }
 
@@ -693,7 +693,7 @@ function Review({ learnedAfter, onExit }: { learnedAfter: number; onExit: () => 
   // the move is given away.
   const [tried, setTried] = useState(false);
   const [busy, setBusy] = useState(false);
-  type ReviewCommand = { id:number; body: ({uci:string;first?:boolean}|{reveal:true}) & {today:string;operation_id:string;owner_id:number;revision:number} };
+  type ReviewCommand = { id:number; body: ({uci:string;first?:boolean}|{reveal:true}) & {today:string;operation_id:string;owner_id:number;revision:number;study_day?:string;study_offer?:string} };
   const command = useRef<ReviewCommand|null>(null);
   const inFlight = useRef(false);
   const [saveError, setSaveError] = useState<string|null>(null);
@@ -740,7 +740,7 @@ function Review({ learnedAfter, onExit }: { learnedAfter: number; onExit: () => 
       setCounted(n=>n+1);
       setRevealed('reveal' in cmd.body);
       if (r.correct) {
-        setRight(n=>n+1);
+        if(!r.assisted)setRight(n=>n+1);
         soundForMove(inferMoveFlagsFromSan(r.expected_san));
       } else setBoardKey(k=>k+1);
       void qc.invalidateQueries({queryKey:[...TRAINER_QUERY_KEY,owner]});
@@ -756,7 +756,7 @@ function Review({ learnedAfter, onExit }: { learnedAfter: number; onExit: () => 
   }
   function submit(body: {uci:string;first?:boolean}|{reveal:true}) {
     if (!item || command.current || owner === undefined || !sameOwner(owner)) return;
-    command.current={id:item.id,body:{...body,today,operation_id:operationId(),owner_id:owner,revision:item.revision}};
+    command.current={id:item.id,body:{...body,today,operation_id:operationId(),owner_id:owner,revision:item.revision,study_day:item.study_day,study_offer:item.study_offer}};
     void persistReview(command.current);
   }
 
@@ -869,10 +869,11 @@ function Review({ learnedAfter, onExit }: { learnedAfter: number; onExit: () => 
               <Check className="mt-0.5 h-4 w-4 shrink-0 text-board-dark" /> {t('openings.trainer.correct')}
             </div>
             <div className="mt-1 text-xs text-chesscom-500">
-              {answer.learned
+              {answer.due_on? t('openings.trainer.scheduledRecall',{defaultValue:'Next recall: {{day}}',day:answer.due_on}):answer.learned
                 ? t('openings.trainer.learned')
                 : t('openings.trainer.backTomorrow', { streak: answer.streak, n: learnedAfter })}
             </div>
+            {answer.assisted&&<p role="status" className="text-xs">{t('openings.trainer.assistedRecall',{defaultValue:'Correct after a retry; not an independent first answer.'})}</p>}
             <button onClick={next} className="btn-primary mt-3 w-full text-sm">
               {t('openings.trainer.next')} <ArrowRight className="h-4 w-4" />
             </button>

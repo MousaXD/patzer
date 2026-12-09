@@ -30,7 +30,8 @@ interface Stats {
   recent: { solved: boolean; rating: number }[];
   total: number;
 }
-interface Attempt { rated: boolean; rating_before: number; rating_after: number; streak?: number; operation_id:string; verification:'canonical_line'|'terminal_mate'|'self_reported'; day?:string;daily_counted?:boolean }
+type RecallOffer={day:string;digest:string;offer:string;cutoff_utc:string};
+interface Attempt { recall_day?:string;recall_counted?:boolean;due_on?:string; rated: boolean; rating_before: number; rating_after: number; streak?: number; operation_id:string; verification:'canonical_line'|'terminal_mate'|'self_reported'; day?:string;daily_counted?:boolean }
 interface Daily { day: string; timezone?:string; puzzle: TacticsPuzzle | null; done: { solved: boolean } | null; streak: number }
 
 const THEMES = ['mate', 'fork', 'pin', 'discovered', 'sacrifice', 'hanging', 'defence', 'endgame'] as const;
@@ -42,11 +43,12 @@ const DAILY_KEY = ['tactics-daily'];
 // line is done; 'shown': "show me" played the rest for you.
 type Status = 'play' | 'wrong' | 'solved' | 'shown';
 type AttemptSaveState = 'idle' | 'pending' | 'saved' | 'error';
-interface AttemptBody { id: string; solved: boolean; daily?: string;owner_id:number;operation_id:string;played_line?:string[] }
+interface AttemptBody { id: string; solved: boolean; daily?: string;owner_id:number;operation_id:string;played_line?:string[];recall?:RecallOffer }
 
 export default function TacticsPuzzles({ daily = false, onLeaveDaily }: { daily?: boolean; onLeaveDaily?: () => void }) {
   const { t } = useTranslation();
   const { user } = useAuth();
+  const [recallMode,setRecallMode]=useState(false);
   const [theme, setTheme] = useState<string | null>(null);
   const [run, setRun] = useState(0);
   const [attemptBusy, setAttemptBusy] = useState(false);
@@ -80,12 +82,13 @@ export default function TacticsPuzzles({ daily = false, onLeaveDaily }: { daily?
     refetchOnWindowFocus: false,
   });
   const { data: next, isLoading, isError, refetch: retryNext } = useQuery({
-    queryKey: ['tactics-next', user?.id, theme, run, skipParam],
+    queryKey: ['tactics-next', user?.id, theme, run, skipParam,recallMode],
     queryFn: () => {
       const search = new URLSearchParams();
+      if(recallMode)search.set('recall','1');
       if (theme) search.set('theme', theme);
       if (skipParam) search.set('skip', skipParam);
-      return api.get<{ puzzle: TacticsPuzzle | null }>(`/api/tactics/next${search.size ? `?${search}` : ''}`);
+      return api.get<{ puzzle: TacticsPuzzle | null;recall?:RecallOffer|null;recall_enabled?:boolean }>(`/api/tactics/next${search.size ? `?${search}` : ''}`);
     },
     enabled: !daily && user?.id != null,
     staleTime: Infinity,
@@ -131,6 +134,7 @@ export default function TacticsPuzzles({ daily = false, onLeaveDaily }: { daily?
 
   return (
     <div className="space-y-3">
+      <div className="flex flex-wrap items-center gap-2"><button type="button" aria-pressed={!recallMode} disabled={attemptBusy} className="btn-secondary" onClick={()=>{setRecallMode(false);setRun(r=>r+1);}}>{t('train.puzzles.newRated',{defaultValue:'New rated puzzles'})}</button><button type="button" aria-pressed={recallMode} disabled={attemptBusy} className="btn-secondary" onClick={()=>{setRecallMode(true);setRun(r=>r+1);}}>{t('train.puzzles.recall',{defaultValue:'Unrated recall'})}</button></div>
       <div className="flex flex-wrap items-center gap-1.5">
         <ThemeChip active={theme === null} disabled={attemptBusy} onClick={() => { setTheme(null); setRun((r) => r + 1); }} label={t('train.puzzles.themes.all')} />
         {THEMES.map((th) => (
@@ -152,7 +156,7 @@ export default function TacticsPuzzles({ daily = false, onLeaveDaily }: { daily?
             : <Trophy className="h-8 w-8 text-gold-500" aria-hidden="true" />}
           <div className="text-base font-semibold">{skipped.length > 0
             ? t('train.mine.sessionSkippedTitle', { defaultValue: 'No more unskipped puzzles in this session' })
-            : t('train.puzzles.allDone')}</div>
+            : recallMode?next?.recall_enabled?t('train.puzzles.recallEmpty',{defaultValue:'No recall puzzles due in this selection.'}):t('train.puzzles.recallDisabled',{defaultValue:'Enable spaced recall in Settings to review earlier misses.'}):t('train.puzzles.allDone')}</div>
           {skipped.length > 0 && (
             <>
               <p className="max-w-md text-center text-sm text-chesscom-600 dark:text-chesscom-300">
@@ -170,7 +174,7 @@ export default function TacticsPuzzles({ daily = false, onLeaveDaily }: { daily?
         </div>
       )}
       {data?.puzzle && (
-        <Puzzle key={`${user?.id}:${data.puzzle.id}-${run}`} puzzle={data.puzzle} stats={stats ?? null}
+        <Puzzle key={`${user?.id}:${data.puzzle.id}-${run}`} puzzle={data.puzzle} stats={stats ?? null} recall={recallMode?next?.recall??undefined:undefined}
           onNext={() => setRun((r) => r + 1)}
           onLeaveUnsaved={() => { skipUnsaved(data.puzzle!.id); setRun((r) => r + 1); }}
           onBusyChange={setAttemptBusy} />
@@ -195,8 +199,8 @@ function ThemeChip({ active, onClick, label, disabled = false }: { active: boole
   );
 }
 
-function Puzzle({ puzzle, stats, daily, onNext, onLeaveUnsaved, onBusyChange }: {
-  puzzle: TacticsPuzzle; stats: Stats | null; daily?: string;
+function Puzzle({ puzzle, stats, daily, recall,onNext, onLeaveUnsaved, onBusyChange }: {
+  puzzle: TacticsPuzzle; stats: Stats | null; daily?: string;recall?:RecallOffer;
   onNext: () => void; onLeaveUnsaved: () => void; onBusyChange: (busy: boolean) => void;
 }) {
   const { t } = useTranslation();
@@ -253,7 +257,7 @@ function Puzzle({ puzzle, stats, daily, onNext, onLeaveUnsaved, onBusyChange }: 
     void api.post<Attempt>('/api/tactics/attempt', body)
       .then((r) => {
         if (!mountedRef.current||useAuth.getState().user?.id!==body.owner_id) return;
-        if(r?.operation_id!==body.operation_id||typeof r.rated!=='boolean'||!Number.isFinite(r.rating_before)||!Number.isFinite(r.rating_after)||!['canonical_line','terminal_mate','self_reported'].includes(r.verification)||(body.daily!==undefined&&(r.day!==body.daily||typeof r.daily_counted!=='boolean')))throw Error('missing_acknowledgement');
+        if(r?.operation_id!==body.operation_id||typeof r.rated!=='boolean'||!Number.isFinite(r.rating_before)||!Number.isFinite(r.rating_after)||!['canonical_line','terminal_mate','self_reported'].includes(r.verification)||(body.daily!==undefined&&(r.day!==body.daily||typeof r.daily_counted!=='boolean'))||(body.recall!==undefined&&(r.recall_day!==body.recall.day||typeof r.recall_counted!=='boolean'||r.rated)))throw Error('missing_acknowledgement');
         setResult(r);
         setSaveState('saved');
         onBusyChange(false);
@@ -267,7 +271,7 @@ function Puzzle({ puzzle, stats, daily, onNext, onLeaveUnsaved, onBusyChange }: 
     // The first try is the only rated one. Retry must resend that *same*
     // result, even if the player found the full line after a failed request.
     if (attemptRef.current||!user||useAuth.getState().user?.id!==user.id) return;
-    const body: AttemptBody = { id: puzzle.id, solved, owner_id:user.id,operation_id:operationId(),...(played_line?{played_line}:{}), ...(daily ? { daily } : {}) };
+    const body: AttemptBody = { id: puzzle.id, solved, owner_id:user.id,operation_id:operationId(),...(played_line?{played_line}:{}), ...(daily ? { daily } : {}),...(recall?{recall}:{}) };
     attemptRef.current = body;
     persist(body);
   }
@@ -408,6 +412,7 @@ function Puzzle({ puzzle, stats, daily, onNext, onLeaveUnsaved, onBusyChange }: 
             </div>
           )}
           {alternate&&<p role="status" className="mt-1 text-xs text-chesscom-500">{t('train.puzzles.alternateMate',{defaultValue:'You found another checkmate. Your actual ending position is shown.'})}</p>}
+          {recall&&result&&<p role="status" className="mt-1 text-xs text-chesscom-500">{result.recall_counted?t('train.puzzles.recallDue',{defaultValue:'Unrated recall saved. Next review: {{day}}.',day:result.due_on}):t('train.puzzles.recallAlready',{defaultValue:'This recall was already recorded.'})}</p>}
           {daily&&result&&result.daily_counted===false&&<p role="status" className="mt-1 text-xs text-chesscom-500">{t('train.puzzles.dailyAlreadyCounted',{defaultValue:'This study day already has a recorded result.'})}</p>}
           {status === 'shown' && (
             <div className="flex items-start gap-2 text-sm text-chesscom-700 dark:text-chesscom-200">

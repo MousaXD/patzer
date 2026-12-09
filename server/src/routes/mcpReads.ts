@@ -4,8 +4,10 @@ import { readGrantUser } from '../mcp/grants.js';
 import { computeProgress,type GoalRow } from '../chess/goals.js';
 import { lifetimeInsights } from './insightsV2.js';
 import { personalPracticeStats } from './train.js';
-import { studyDay,studyTimezone,dailyDone,dailyStreak,statsOf } from '../chess/tactics.js';
+import { studyCalendar } from '../chess/studyCalendar.js';
+import { studyDay,dailyDone,dailyStreak,statsOf } from '../chess/tactics.js';
 import { db } from '../db.js';
+import { queueSummary } from '../chess/openingTrainer.js';
 import { requireAuth } from '../auth/middleware.js';
 import { admitStoredAnalysis } from '../chess/analysisSource.js';
 import type { StoredAnalysisRow } from '../chess/analysisSource.js';
@@ -36,7 +38,7 @@ router.get('/learning',c=>{
       COALESCE(length(CAST(a.engine_provenance_json AS BLOB)),0)),0) AS bytes
       FROM games g LEFT JOIN analyses a ON a.game_id=g.id WHERE g.user_id=?`).get(owner) as {games:number;analyses:number;bytes:number};
     if(size.games>2000||size.analyses>300||size.bytes>32*1024*1024)return c.json({error:'learning_scope_limit'},413);
-    for(const table of ['rating_history','puzzle_attempts','personal_practice_events','personal_practice_legacy_snapshots','tactics_attempts','tactics_daily_completions'] as const){
+    for(const table of ['rating_history','puzzle_attempts','personal_practice_events','personal_practice_legacy_snapshots','tactics_attempts','tactics_daily_completions','tactics_recall','tactics_practice_receipts','opening_misses','opening_practice_events'] as const){
       const row=db.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE user_id=?`).get(owner) as {n:number};
       if(row.n>5000)return c.json({error:'learning_scope_limit'},413);
     }
@@ -44,14 +46,15 @@ router.get('/learning',c=>{
     const objectives=db.prepare("SELECT id,user_id,kind,target,status,created_at,completes_at,completed_at,CASE WHEN length(CAST(metadata AS BLOB))<=4096 THEN metadata ELSE NULL END AS metadata,COALESCE(length(CAST(metadata AS BLOB)),0) AS metadata_bytes,'' AS title,'' AS description FROM goals WHERE user_id=? AND status='active' ORDER BY id LIMIT 21").all(owner) as (GoalRow&{metadata_bytes:number})[];
     if(objectives.length>20||objectives.some(row=>row.metadata_bytes>4096))return c.json({error:'learning_scope_limit'},413);
     const plan=objectives.map(row=>({id:row.id,kind:row.kind,target:row.target,progress:Math.min(row.target,computeProgress(db,owner,row)),recorded_status:row.status,window_start:row.created_at,window_end:row.completes_at}));
-    const timezone=studyTimezone(owner),day=studyDay(timezone??'UTC');
+    const calendar=studyCalendar(owner),timezone=calendar?.timezone??null,day=calendar?.day??studyDay('UTC');
     const insights=lifetimeInsights(owner),practice=personalPracticeStats(owner,day),tactics=statsOf(owner);
-    const payload={schema_version:1,scope:'owner_learning_aggregates',study_day:day,study_timezone:timezone,plan:{scope:'existing_active_objectives',goals:plan},
+    const payload={schema_version:1,scope:'owner_learning_aggregates',study_day:day,study_timezone:timezone,retention:insights.retention,plan:{scope:'existing_active_objectives',goals:plan},
       insights:{games_total:insights.games_total,games_eligible:insights.games_eligible,games_analyzed:insights.games_analyzed,
         time_class_stats:insights.time_class_stats,opening_repertoire:insights.opening_repertoire.map(({name,...row})=>row),
         phase_accuracy:insights.phase_accuracy,phase_samples:insights.phase_samples,move_quality:insights.move_quality.counts,mistake_taxonomy:insights.mistake_taxonomy},
-      personal_practice:{current_total:practice.current_total,current_solved:practice.current_solved,current_accuracy:practice.current_accuracy,due:practice.due,outdated_attempts:practice.outdated_attempts,practice_events:practice.practice_events,legacy_practice_snapshots:practice.legacy_practice_snapshots},
-      tactics:{rating:tactics.rating,provisional:tactics.provisional,played:tactics.played,solved:tactics.solved,daily_done:dailyDone(owner,day),daily_streak:dailyStreak(owner,day)}};
+      personal_practice:{current_total:practice.current_total,current_solved:practice.current_solved,current_accuracy:practice.current_accuracy,due:practice.due,recall_scheduled:practice.recall_scheduled,outdated_attempts:practice.outdated_attempts,practice_events:practice.practice_events,legacy_practice_snapshots:practice.legacy_practice_snapshots},
+      openings:{...queueSummary(owner,day),...insights.retention.openings},
+      tactics:{recall:insights.retention.tactics,rating:tactics.rating,provisional:tactics.provisional,played:tactics.played,solved:tactics.solved,daily_done:dailyDone(owner,day),daily_streak:dailyStreak(owner,day)}};
     if(Buffer.byteLength(JSON.stringify(payload))>65536)return c.json({error:'learning_scope_limit'},413);
     return c.json(payload);
   })();

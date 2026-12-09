@@ -12,6 +12,9 @@
 import { db } from '../db.js';
 import { Chess } from 'chess.js';
 import { createHash } from 'node:crypto';
+import { studyCalendar,studyTimezone,studyDay,studyCutoff,previousStudyDay,studyOffer,validStudyOffer } from './studyCalendar.js';
+import { afterRecallTry,type RecallState } from './gamePuzzles.js';
+export { studyTimezone,studyDay,studyCutoff } from './studyCalendar.js';
 import { GLICKO_DEFAULTS, PROVISIONAL_RD_THRESHOLD, inflateRd, updateGlicko } from './glicko.js';
 import TACTICS_SET from './tacticsSet.json' with { type: 'json' };
 
@@ -53,8 +56,10 @@ export function allPuzzles(): TacticsPuzzle[] {
   return cache;
 }
 
+let catalogById:Map<string,TacticsPuzzle>|null=null;
 function puzzleById(id: string): TacticsPuzzle | undefined {
-  return allPuzzles().find((p) => p.id === id);
+  catalogById??=new Map(allPuzzles().map(p=>[p.id,p]));
+  return catalogById.get(id);
 }
 
 interface RatingRow { rating: number; rd: number; best: number; updated_at: string }
@@ -115,28 +120,6 @@ export function dayBefore(day: string): string {
 
 /** Your puzzle of the day for `day` (the browser's calendar day). Null only
  *  when you have tried every puzzle in the set. */
-export function studyDay(timezone:string,now=new Date()):string {
-  const parts=new Intl.DateTimeFormat('en-CA',{timeZone:timezone,year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(now);
-  const get=(type:string)=>parts.find(p=>p.type===type)!.value;
-  return `${get('year')}-${get('month')}-${get('day')}`;
-}
-export function studyTimezone(userId:number,requested?:string):string|null {
-  const existing=db.prepare('SELECT timezone FROM tactics_study_calendar WHERE user_id=?').get(userId) as {timezone:string}|undefined;
-  if(existing)return existing.timezone;
-  if(requested===undefined)return null;
-  // Intl validates IANA identifiers and normalizes aliases. No location or IP inference.
-  const timezone=new Intl.DateTimeFormat('en',{timeZone:requested}).resolvedOptions().timeZone;
-  db.prepare('INSERT INTO tactics_study_calendar(user_id,timezone) VALUES(?,?) ON CONFLICT(user_id) DO NOTHING').run(userId,timezone);
-  return (db.prepare('SELECT timezone FROM tactics_study_calendar WHERE user_id=?').get(userId) as {timezone:string}).timezone;
-}
-/** Locate the first instant of the calendar day in the fixed study timezone.
- * Binary search handles 23/25-hour days and nonintegral UTC offsets. */
-export function studyCutoff(day:string,timezone:string):string {
-  const center=Date.parse(day+'T00:00:00Z');
-  let lo=center-36*3600000,hi=center+36*3600000;
-  while(hi-lo>1){const mid=Math.floor((hi+lo)/2);if(studyDay(timezone,new Date(mid))<day)lo=mid;else hi=mid;}
-  return new Date(hi).toISOString().slice(0,19).replace('T',' ');
-}
 type DailyAssignment={puzzle_json:string|null;timezone:string};
 function assignment(userId:number,day:string):DailyAssignment|undefined {
   return db.prepare('SELECT puzzle_json,timezone FROM tactics_daily_assignments WHERE user_id=? AND day=?').get(userId,day) as DailyAssignment|undefined;
@@ -146,7 +129,8 @@ export function dailyPuzzle(userId: number, day: string, timezone='UTC'): Tactic
   const existing=assignment(userId,day);
   if(existing)return existing.puzzle_json?JSON.parse(existing.puzzle_json) as TacticsPuzzle:null;
   const done = db.prepare('SELECT puzzle_id FROM tactics_attempts WHERE user_id = ? AND daily_on = ?').get(userId, day) as { puzzle_id: string } | undefined;
-  const cutoff=studyCutoff(day,timezone);
+  const calendar=studyCalendar(userId);
+  const cutoff=calendar?.day===day&&calendar.timezone===timezone?calendar.cutoff_utc:studyCutoff(day,timezone);
   const before = (db.prepare('SELECT puzzle_id, rating_after FROM tactics_attempts WHERE user_id = ? AND datetime(created_at) < datetime(?) ORDER BY datetime(created_at) DESC, rowid DESC')
     .all(userId, cutoff) as { puzzle_id: string; rating_after: number }[]);
   const tried = new Set(before.map((r) => r.puzzle_id));
@@ -176,9 +160,9 @@ export function dailyDone(userId: number, day: string): { solved: boolean } | nu
 export function dailyStreak(userId: number, day: string): number {
   const days = new Set((db.prepare('SELECT daily_on FROM tactics_attempts WHERE user_id = ? AND daily_on IS NOT NULL UNION SELECT day AS daily_on FROM tactics_daily_completions WHERE user_id=?').all(userId,userId) as { daily_on: string }[])
     .map((r) => r.daily_on));
-  let d = days.has(day) ? day : dayBefore(day);
+  let d = days.has(day) ? day : previousStudyDay(userId,day);
   let streak = 0;
-  while (days.has(d)) { streak++; d = dayBefore(d); }
+  while (days.has(d)) { streak++; d = previousStudyDay(userId,d); }
   return streak;
 }
 
@@ -222,7 +206,30 @@ export function recordAttempt(userId: number, puzzleId: string, solved: boolean,
   }).immediate();
 }
 
-export type TacticsCommand={id:string;solved:boolean;owner_id:number;operation_id:string;daily?:string;played_line?:string[]};
+export type RecallOffer={day:string;digest:string;offer:string;cutoff_utc:string};
+const catalogDigest=(p:TacticsPuzzle)=>createHash('sha256').update(JSON.stringify(p)).digest('hex');
+type TacticsRecallRow=RecallState&{catalog_digest:string;puzzle_id:string};
+function recallRow(userId:number,id:string):TacticsRecallRow|undefined{
+  return db.prepare('SELECT puzzle_id,catalog_digest,solved,recall_stage,last_day,due_on FROM tactics_recall WHERE user_id=? AND puzzle_id=?').get(userId,id) as TacticsRecallRow|undefined;
+}
+export function nextRecallPuzzle(userId:number,theme:string|null,skip:ReadonlySet<string>,now=new Date()){
+  const calendar=studyCalendar(userId,now);
+  if(!calendar?.recall_enabled)return {puzzle:null,recall_enabled:false,recall:null};
+  const tags=theme?THEME_FILTERS[theme]:null;
+  const candidates=db.prepare(`SELECT a.puzzle_id,r.catalog_digest FROM tactics_attempts a LEFT JOIN tactics_recall r USING(user_id,puzzle_id)
+    WHERE a.user_id=? AND ((r.puzzle_id IS NULL AND a.solved=0 AND datetime(a.created_at)<datetime(?))
+      OR (r.due_on<=? AND r.last_day<?))
+    ORDER BY COALESCE(r.due_on,'') ASC,a.created_at,a.puzzle_id`).iterate(userId,calendar.cutoff_utc,calendar.day,calendar.day) as Iterable<{puzzle_id:string;catalog_digest:string|null}>;
+  for(const row of candidates){
+    const puzzle=puzzleById(row.puzzle_id);
+    if(!puzzle||skip.has(puzzle.id)||(tags&&!puzzle.themes.some(t=>tags.includes(t))))continue;
+    const digest=catalogDigest(puzzle);
+    if(row.catalog_digest!==null&&row.catalog_digest!==digest)continue;
+    return {puzzle,recall_enabled:true,recall:{day:calendar.day,digest,cutoff_utc:calendar.cutoff_utc,offer:studyOffer(userId,calendar.day,digest+":"+calendar.cutoff_utc)}};
+  }
+  return {puzzle:null,recall_enabled:true,recall:null};
+}
+export type TacticsCommand={id:string;solved:boolean;owner_id:number;operation_id:string;daily?:string;played_line?:string[];recall?:RecallOffer};
 /** Check the submitted trajectory, not a claim of unaided recall. Only
  * exact catalog moves or an actual terminal mating alternative qualify. */
 export function verifyTacticsLine(puzzle:TacticsPuzzle,line:readonly string[]):'canonical_line'|'terminal_mate'|null {
@@ -246,8 +253,8 @@ export function recordTacticsCommand(userId:number,command:TacticsCommand,now=ne
     let puzzle=puzzleById(command.id);
     if(command.daily){
       const assigned=assignment(userId,command.daily);
-      const today=studyDay(studyTimezone(userId)??assigned?.timezone??'UTC',now);
-      if(!assigned||!assigned.puzzle_json||(command.daily!==today&&command.daily!==dayBefore(today)))return {status:409,body:{error:'daily_assignment_stale'}};
+      const today=studyCalendar(userId,now)?.day??studyDay(assigned?.timezone??'UTC',now);
+      if(!assigned||!assigned.puzzle_json||(command.daily!==today&&command.daily!==previousStudyDay(userId,today)))return {status:409,body:{error:'daily_assignment_stale'}};
       const snapshot=JSON.parse(assigned.puzzle_json) as TacticsPuzzle;
       if(snapshot.id!==command.id||!puzzle||JSON.stringify(snapshot)!==JSON.stringify(puzzle))return {status:409,body:{error:'daily_assignment_changed'}};
       puzzle=snapshot;
@@ -256,6 +263,22 @@ export function recordTacticsCommand(userId:number,command:TacticsCommand,now=ne
     const proof=command.played_line&&command.solved?verifyTacticsLine(puzzle,command.played_line):null;
     if(command.played_line&&!proof)return {status:400,body:{error:'invalid_practice_line'}};
     const verification=proof??'self_reported';
+    if(command.recall){
+      const calendar=studyCalendar(userId,now),r=command.recall,digest=catalogDigest(puzzle);
+      if(command.daily||!calendar?.recall_enabled||r.digest!==digest||!validStudyOffer(userId,r.day,digest+":"+r.cutoff_utc,r.offer)||
+        (r.day!==calendar.day&&r.day!==previousStudyDay(userId,calendar.day)))return {status:409,body:{error:'recall_stale'}};
+      const before=recallRow(userId,command.id);
+      const ratedBefore=db.prepare('SELECT solved,created_at FROM tactics_attempts WHERE user_id=? AND puzzle_id=?').get(userId,command.id) as {solved:number;created_at:string}|undefined;
+      if(!ratedBefore||(!before&&(ratedBefore.solved!==0||Date.parse(ratedBefore.created_at.replace(' ','T')+'Z')>=Date.parse(r.cutoff_utc.replace(' ','T')+'Z')))||
+        (before&&before.catalog_digest!==digest))return {status:409,body:{error:'recall_stale'}};
+      const next=afterRecallTry(before??null,command.solved,proof!==null,r.day,true);
+      if(next.counts)db.prepare(`INSERT INTO tactics_recall(user_id,puzzle_id,catalog_digest,solved,recall_stage,last_day,due_on)
+        VALUES(?,?,?,?,?,?,?) ON CONFLICT(user_id,puzzle_id) DO UPDATE SET solved=excluded.solved,recall_stage=excluded.recall_stage,last_day=excluded.last_day,due_on=excluded.due_on`).run(userId,command.id,digest,next.solved,next.recall_stage,next.last_day,next.due_on);
+      const rating=Math.round(ratingOf(userId).rating);
+      const body={rated:false,rating_before:rating,rating_after:rating,verification,operation_id:command.operation_id,recall_day:r.day,recall_counted:next.counts,recall_stage:next.recall_stage,due_on:next.due_on};
+      db.prepare(`INSERT INTO tactics_practice_receipts(user_id,operation_id,request_hash,puzzle_id,solved,played_line_json,verification,result_json,recall_day,recall_counted,recall_stage) VALUES(?,?,?,?,?,?,?,?,?,?,?)`).run(userId,command.operation_id,hash,command.id,Number(command.solved),command.played_line?JSON.stringify(command.played_line):null,verification,JSON.stringify(body),r.day,Number(next.counts),next.recall_stage);
+      return {status:200,body};
+    }
     const rated=recordAttempt(userId,command.id,command.solved)!;
     let dailyCounted=false;
     if(command.daily&&!dailyDone(userId,command.daily))dailyCounted=db.prepare('INSERT INTO tactics_daily_completions(user_id,day,puzzle_id,solved,verification,operation_id) VALUES(?,?,?,?,?,?)').run(userId,command.daily,command.id,Number(command.solved),verification,command.operation_id).changes===1;
@@ -291,4 +314,17 @@ export function statsOf(userId: number): TacticsStats {
     recent: recent.map((x) => ({ solved: x.solved === 1, rating: Math.round(x.rating_after) })),
     total: allPuzzles().length,
   };
+}
+
+export function tacticsRecallSummary(owner:number,now=new Date()){
+  const calendar=studyCalendar(owner,now);
+  const rows=db.prepare('SELECT puzzle_id,catalog_digest,recall_stage,last_day,due_on FROM tactics_recall WHERE user_id=?').iterate(owner) as Iterable<{puzzle_id:string;catalog_digest:string;recall_stage:number;last_day:string;due_on:string}>;
+  let scheduled=0,due=0,changed=0;
+  for(const row of rows){
+    const p=puzzleById(row.puzzle_id);
+    if(!p||catalogDigest(p)!==row.catalog_digest){changed++;continue;}
+    scheduled++;if(calendar?.recall_enabled&&row.last_day<calendar.day&&row.due_on<=calendar.day)due++;
+  }
+  const events=db.prepare("SELECT COUNT(*) AS counted,COALESCE(SUM(CASE WHEN solved=1 AND verification IN ('canonical_line','terminal_mate') THEN 1 ELSE 0 END),0) AS verified_solves FROM tactics_practice_receipts WHERE user_id=? AND recall_counted=1").get(owner);
+  return {enabled:calendar?.recall_enabled??false,scheduled,due,changed,events};
 }

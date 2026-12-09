@@ -21,8 +21,9 @@ import { runOwnerAnalysis } from '../chess/engineProcessBudget.js';
 import { stopEngineOnAbort } from '../chess/analysisAgentWork.js';
 import { validRawScore } from '../chess/engineScore.js';
 import { createAnalysisEngine, type AnalysisEngine } from '../chess/engine.js';
+import { studyCalendar,previousStudyDay,studyOffer,validStudyOffer } from '../chess/studyCalendar.js';
 import { dayOf } from '../chess/openingTrainer.js';
-import { afterTry, isDue, isPuzzleMove, positionAfter, puzzleLine, type QueueState } from '../chess/gamePuzzles.js';
+import { afterRecallTry, recallDue, isPuzzleMove, positionAfter, puzzleLine, type RecallState } from '../chess/gamePuzzles.js';
 import { USER_ANALYSIS_COLUMNS, CURRENT_USER_EVIDENCE_SQL, admitUserAnalysis, scoredChoice, type UserAnalysisRow } from '../chess/currentUserAnalysis.js';
 import { evidenceDigest } from '../chess/personalAnalysisSummary.js';
 import { signAlternative,readAlternative,type AlternativeEvidence,type AlternativeKind } from '../chess/practiceAlternative.js';
@@ -41,7 +42,7 @@ interface PuzzleCandidate extends UserAnalysisRow {
   black: string;
 }
 
-type AttemptRow = QueueState & { game_id: number; ply: number; fen: string; solution_uci: string };
+type AttemptRow = RecallState & { recall_line_json?:string|null; game_id: number; ply: number; fen: string; solution_uci: string };
 
 // A game can be re-imported and reanalyzed at the same ply with a different
 // board or best move. Such a position is a *new* puzzle, not an old review.
@@ -49,11 +50,12 @@ type AttemptRow = QueueState & { game_id: number; ply: number; fen: string; solu
 // compare the stored position and answer before reusing its learning state.
 function samePuzzle(attempt: AttemptRow, move: AnalyzedMove): boolean {
   return attempt.fen === move.fen_before
-    && attempt.solution_uci.toLowerCase() === move.best_move_uci?.toLowerCase();
+    && attempt.solution_uci.toLowerCase() === move.best_move_uci?.toLowerCase()
+    && (attempt.recall_line_json==null||attempt.recall_line_json===JSON.stringify(safePuzzleLine(move)?.uci));
 }
 
 // The browser's calendar day (?today= or { today }), like the opening trainer.
-const todayOf = (v: unknown) => dayOf(typeof v === 'string' ? v : null);
+const todayOf = (userId:number,v: unknown) => studyCalendar(userId)?.day??dayOf(typeof v === 'string' ? v : null);
 
 const GAME_SQL = `
   SELECT ${USER_ANALYSIS_COLUMNS}, g.end_time, g.white, g.black
@@ -87,12 +89,17 @@ function toPuzzle(r: PuzzleCandidate, m: AnalyzedMove, review: boolean) {
   if (!eligibleMove(m, r)) return null;
   const line = safePuzzleLine(m);
   if (!line) return null;
+  const digest=evidenceDigest(r,true);
+  const calendar=studyCalendar(r.evidence_owner_id);
   return {
     game_id: r.game_id,
     ply: m.ply,
     source_revision: r.source_revision,
     analysis_generation: r.analysis_generation,
     analysis_epoch: r.current_analysis_epoch,
+    evidence_digest:digest??undefined,
+    study_day:calendar?.day,
+    study_offer:calendar&&digest?studyOffer(r.evidence_owner_id,calendar.day,digest+':'+m.ply):undefined,
     fen: m.fen_before,
     side_to_move: r.user_color,
     played_san: m.san,
@@ -133,18 +140,20 @@ function loadPuzzleMove(userId: number, gameId: number, ply: number): { game: Pu
  * puzzles. Stream one admitted analysis per game, not one full blob per
  * attempt. On /next, only scan games with potentially due attempts. */
 function currentAttemptCoverage(userId: number, today: string, dueOnly = false) {
-  const dueClause = dueOnly ? `AND p.solved = 0
+  const recall=studyCalendar(userId)?.recall_enabled??false;
+  const dueClause = dueOnly ? `AND (p.solved = 0 ${recall?'OR p.recall_stage IS NOT NULL':''})
     AND (p.due_on IS NULL OR p.due_on <= ?)
     AND (p.last_day IS NULL OR p.last_day < ?)` : '';
   const dateArgs = dueOnly ? [today, today] : [];
   const games = db.prepare(`${GAME_SQL} AND EXISTS (
     SELECT 1 FROM puzzle_attempts p WHERE p.game_id = g.id AND p.user_id = g.user_id ${dueClause}
   )`);
-  const attempts = db.prepare(`SELECT p.game_id, p.ply, p.fen, p.solution_uci, p.solved, p.due_on, p.last_day
+  const attempts = db.prepare(`SELECT p.game_id, p.ply, p.fen, p.solution_uci, p.solved, p.due_on, p.last_day,p.recall_stage,p.recall_line_json
     FROM puzzle_attempts p WHERE p.user_id = ? AND p.game_id = ? ${dueClause}`);
   let total = 0;
   let solved = 0;
   let due = 0;
+  let scheduled=0;
   for (const game of games.iterate(userId, ...dateArgs) as Iterable<PuzzleCandidate>) {
     const moves = admittedMoves(game);
     if (!moves) continue;
@@ -153,10 +162,11 @@ function currentAttemptCoverage(userId: number, today: string, dueOnly = false) 
       if (!move || !eligibleMove(move, game) || !samePuzzle(row, move) || !safePuzzleLine(move)) continue;
       total++;
       if (row.solved === 1) solved++;
-      else if (isDue(row, today)) due++;
+      if(recall&&row.recall_stage!=null)scheduled++;
+      if (recallDue(row,today,recall)) due++;
     }
   }
-  return { total, solved, due };
+  return { total, solved, due,scheduled };
 }
 
 function dueCount(userId: number, today: string): number {
@@ -186,7 +196,8 @@ function awaitingAnalysisCount(userId: number): number {
 //   ?skip=game:ply,...     client-only unsaved skips for this single request
 router.get('/next', (c) => {
   const me = c.get('user');
-  const today = todayOf(c.req.query('today'));
+  const today = todayOf(me.id,c.req.query('today'));
+  const recall=studyCalendar(me.id)?.recall_enabled??false;
   const excludeSolved = c.req.query('exclude_solved') !== '0';
   const owner=c.req.query('owner_id');
   if(owner!==undefined&&owner!==String(me.id))return c.json({error:'account_changed'},409);
@@ -207,8 +218,8 @@ router.get('/next', (c) => {
       if(!found)return c.json({puzzle:null,due:0,target_status:'unavailable'});
       if(stamped&&!matchesSnapshot(found.game,{source_revision:Number(stamps[0]),analysis_generation:Number(stamps[1]),analysis_epoch:Number(stamps[2])}))
         return c.json({puzzle:null,due:0,target_status:'stale'});
-      const before=db.prepare('SELECT game_id,ply,fen,solution_uci,solved,due_on,last_day FROM puzzle_attempts WHERE user_id=? AND game_id=? AND ply=?').get(me.id,filterGameId,Number(plyQ)) as AttemptRow|undefined;
-      const puzzle=toPuzzle(found.game,found.move,!!before&&samePuzzle(before,found.move)&&before.solved===0);
+      const before=db.prepare('SELECT game_id,ply,fen,solution_uci,solved,due_on,last_day,recall_stage,recall_line_json FROM puzzle_attempts WHERE user_id=? AND game_id=? AND ply=?').get(me.id,filterGameId,Number(plyQ)) as AttemptRow|undefined;
+      const puzzle=toPuzzle(found.game,found.move,!!before&&samePuzzle(before,found.move)&&recallDue(before,today,recall));
       return c.json({puzzle,due:0,target_status:puzzle?'ready':'unavailable'});
     })();
   }
@@ -226,7 +237,7 @@ router.get('/next', (c) => {
   const due = dueCount(me.id, today);
 
   const tried = new Map<string, AttemptRow>();
-  for (const r of db.prepare(`SELECT game_id, ply, fen, solution_uci, solved, due_on, last_day FROM puzzle_attempts WHERE user_id = ?`).all(me.id) as AttemptRow[]) {
+  for (const r of db.prepare(`SELECT game_id, ply, fen, solution_uci, solved, due_on, last_day,recall_stage,recall_line_json FROM puzzle_attempts WHERE user_id = ?`).all(me.id) as AttemptRow[]) {
     tried.set(`${r.game_id}:${r.ply}`, r);
   }
 
@@ -234,7 +245,7 @@ router.get('/next', (c) => {
   // scanned below.
   if (excludeSolved && filterGameId == null) {
     const dueRows = [...tried.values()]
-      .filter((r) => isDue(r, today) && !skipped.has(`${r.game_id}:${r.ply}`))
+      .filter((r) => recallDue(r,today,recall) && !skipped.has(`${r.game_id}:${r.ply}`))
       .sort((a, b) => (a.due_on ?? '').localeCompare(b.due_on ?? ''));
     for (const r of dueRows) {
       const found = loadPuzzleMove(me.id, r.game_id, r.ply);
@@ -260,8 +271,8 @@ router.get('/next', (c) => {
       if (!eligibleMove(m, r)) continue;
       const previous = tried.get(`${r.game_id}:${m.ply}`);
       const before = previous && samePuzzle(previous, m) ? previous : null;
-      if (excludeSolved && before && !isDue(before, today)) continue;
-      const puzzle = toPuzzle(r, m, !!before && before.solved === 0);
+      if (excludeSolved && before && !recallDue(before,today,recall)) continue;
+      const puzzle = toPuzzle(r, m, !!before && recallDue(before,today,recall));
       if (puzzle) return c.json({ puzzle, due });
     }
   }
@@ -277,13 +288,15 @@ const snapshotSchema = {
   source_revision: z.number().int().nonnegative(),
   analysis_generation: z.number().int().positive(),
   analysis_epoch: z.number().int().nonnegative().optional(),
+  evidence_digest:z.string().regex(/^[a-f0-9]{64}$/).optional(),
 };
-function matchesSnapshot(game: PuzzleCandidate, snapshot: { source_revision: number; analysis_generation: number; analysis_epoch?: number }) {
+function matchesSnapshot(game: PuzzleCandidate, snapshot: { source_revision: number; analysis_generation: number; analysis_epoch?: number; evidence_digest?:string }) {
   return game.source_revision === snapshot.source_revision
     && game.analysis_generation === snapshot.analysis_generation
     // Old clients can submit only if no intervening evidence mutation occurred
     // after the generation was written. A new client must echo the exact epoch.
-    && game.current_analysis_epoch === (snapshot.analysis_epoch ?? snapshot.analysis_generation);
+    && game.current_analysis_epoch === (snapshot.analysis_epoch ?? snapshot.analysis_generation)
+    && (snapshot.evidence_digest===undefined||evidenceDigest(game,true)===snapshot.evidence_digest);
 }
 
 // Compare exact raw evidence, not only the generation/revision or puzzle's
@@ -308,6 +321,8 @@ const attemptSchema = z.object({
   solved: z.boolean(),
   attempted_uci: uciSchema.optional(),
   today: z.string().max(10).optional(),
+  study_day:z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  study_offer:z.string().regex(/^[a-f0-9]{64}$/).optional(),
   owner_id: z.number().int().positive().safe().optional(),
   operation_id: z.string().uuid().optional(),
   played_line: z.array(uciSchema).min(1).max(5).optional(),
@@ -319,7 +334,7 @@ router.post('/attempt', async (c) => {
   const parsed = attemptSchema.safeParse(await c.req.json().catch(() => ({})));
   if (!parsed.success) return c.json({ error: 'invalid_input' }, 400);
   const { game_id, ply, solved, attempted_uci } = parsed.data;
-  const today = todayOf(parsed.data.today);
+
   const {owner_id,operation_id,played_line}=parsed.data;
   if(owner_id!==undefined&&owner_id!==me.id)return c.json({error:'account_changed'},409);
   if(operation_id!==undefined&&owner_id===undefined)return c.json({error:'invalid_input'},400);
@@ -330,10 +345,6 @@ router.post('/attempt', async (c) => {
   return db.transaction(() => {
     const cookie=c.get('authenticatedCookie');
     if(!cookie||!sessionBelongsTo(cookie,me.id))return c.json({error:'analysis_session_revoked'},403);
-    const found = loadPuzzleMove(me.id, game_id, ply);
-    if (!found) return c.json({ error: 'not_found' }, 404);
-    const { game, move } = found;
-    if (!matchesSnapshot(game, parsed.data)) return c.json({ error: 'stale_puzzle' }, 409);
     if(operation_id){
       const receipt=db.prepare('SELECT request_hash,counted,done,due_on,verification,alternative_kind FROM personal_practice_events WHERE user_id=? AND operation_id=?').get(me.id,operation_id) as {request_hash:string;counted:number;done:number;due_on:string|null;verification:string;alternative_kind:AlternativeKind|null}|undefined;
       if(receipt){
@@ -341,6 +352,13 @@ router.post('/attempt', async (c) => {
         return c.json({counted:!!receipt.counted,done:!!receipt.done,due_on:receipt.due_on,verification:receipt.alternative_kind?'verified_alternative':receipt.verification,...(receipt.alternative_kind?{alternative_kind:receipt.alternative_kind}:{}),operation_id});
       }
     }
+    const found = loadPuzzleMove(me.id, game_id, ply);
+    if (!found) return c.json({ error: 'not_found' }, 404);
+    const { game, move } = found;
+    if (!matchesSnapshot(game, parsed.data)) return c.json({ error: 'stale_puzzle' }, 409);
+    const calendar=studyCalendar(me.id);
+    const today=calendar?(parsed.data.study_day??calendar.day):todayOf(me.id,parsed.data.today);
+    if(calendar&&((today!==calendar.day&&today!==previousStudyDay(me.id,calendar.day))||(parsed.data.study_day!==undefined&&(!parsed.data.evidence_digest||!validStudyOffer(me.id,today,parsed.data.evidence_digest+':'+ply,parsed.data.study_offer)))))return c.json({error:'study_day_stale'},409);
     // A canonical replay is checked against the admitted current line. This
     // proves only the submitted sequence, not unaided human recall.
     const canonical=safePuzzleLine(move)!.uci;
@@ -356,14 +374,15 @@ router.post('/attempt', async (c) => {
     const verification=verified?'canonical_line':'self_reported';
 
     const before = db.prepare(`
-      SELECT game_id, ply, fen, solution_uci, solved, due_on, last_day FROM puzzle_attempts WHERE user_id = ? AND game_id = ? AND ply = ?
+      SELECT game_id, ply, fen, solution_uci, solved, due_on, last_day,recall_stage,recall_line_json FROM puzzle_attempts WHERE user_id = ? AND game_id = ? AND ply = ?
     `).get(me.id, game_id, ply) as AttemptRow | undefined;
     // Preserve current queue semantics: a different position/answer is a
     // fresh exercise, even if it appeared in an older game revision. The
     // immutable ledger retains that older learning credit separately.
     const previous=before&&samePuzzle(before,move)?before:null;
     if(before?.last_day&&before.last_day>today)return c.json({error:'study_day_before_last_attempt'},409);
-    const next = afterTry(previous??null, solved, today);
+    const next = afterRecallTry(previous??null,solved,verified||alternative?.kind==='terminal_mate'||alternative?.kind==='terminal_draw',today,calendar?.recall_enabled??false);
+    const recallLine=next.recall_stage!=null?JSON.stringify(canonical):null;
 
     if(before&&(!previous||next.counts)){
       db.prepare(`INSERT INTO personal_practice_legacy_snapshots(original_attempt_id,user_id,game_id,ply,fen,solution_uci,attempted_uci,solved,due_on,last_day,created_at)
@@ -376,29 +395,29 @@ router.post('/attempt', async (c) => {
 
     if (!before) {
       db.prepare(`
-        INSERT INTO puzzle_attempts (user_id, game_id, ply, fen, solution_uci, attempted_uci, solved, due_on, last_day)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(me.id, game_id, ply, move.fen_before, move.best_move_uci!.toLowerCase(), attempted_uci?.toLowerCase() ?? null, next.solved, next.due_on, next.last_day);
+        INSERT INTO puzzle_attempts (user_id, game_id, ply, fen, solution_uci, attempted_uci, solved, due_on, last_day,recall_stage,recall_line_json)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(me.id, game_id, ply, move.fen_before, move.best_move_uci!.toLowerCase(), attempted_uci?.toLowerCase() ?? null, next.solved, next.due_on, next.last_day,next.recall_stage??null,recallLine);
     } else if (!samePuzzle(before,move)) {
       // Switch the current queue projection; the event ledger retains the
       // old state without reviving it in the new exercise.
       db.prepare(`
         UPDATE puzzle_attempts
         SET fen = ?, solution_uci = ?, attempted_uci = ?, solved = ?, due_on = ?,
-            last_day = ?, created_at = datetime('now')
+            last_day = ?, recall_stage=?, recall_line_json=?, created_at = datetime('now')
         WHERE user_id = ? AND game_id = ? AND ply = ?
       `).run(move.fen_before, move.best_move_uci!.toLowerCase(), attempted_uci?.toLowerCase() ?? null,
-        next.solved, next.due_on, next.last_day, me.id, game_id, ply);
+        next.solved, next.due_on, next.last_day,next.recall_stage??null,recallLine, me.id, game_id, ply);
     } else if (next.counts) {
       db.prepare(`
-        UPDATE puzzle_attempts SET solved = ?, due_on = ?, last_day = ?, attempted_uci = ?, created_at = datetime('now')
+        UPDATE puzzle_attempts SET solved = ?, due_on = ?, last_day = ?, attempted_uci = ?, recall_stage=?, recall_line_json=?, created_at = datetime('now')
         WHERE user_id = ? AND game_id = ? AND ply = ?
-      `).run(next.solved, next.due_on, next.last_day, attempted_uci?.toLowerCase() ?? null, me.id, game_id, ply);
+      `).run(next.solved, next.due_on, next.last_day, attempted_uci?.toLowerCase() ?? null,next.recall_stage??null,recallLine, me.id, game_id, ply);
     }
 
     if(next.counts||operation_id){
-      db.prepare(`INSERT INTO personal_practice_events(user_id,game_id,ply,source_revision,analysis_generation,analysis_epoch,fen,solution_uci,attempted_uci,study_day,played_line_json,reported_solved,verification,counted,done,due_on,operation_id,request_hash,alternative_kind,alternative_evidence_json,event_version)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(me.id,game_id,ply,game.source_revision,game.analysis_generation,game.current_analysis_epoch,move.fen_before,move.best_move_uci!.toLowerCase(),attempted_uci?.toLowerCase()??null,today,alternative?JSON.stringify(alternative.line):verified?JSON.stringify(canonical):null,Number(solved),verification,Number(next.counts),next.solved,next.due_on,operation_id??null,operation_id?requestHash:null,alternative?.kind??null,alternative?JSON.stringify(alternative):null,alternative?2:1);
+      db.prepare(`INSERT INTO personal_practice_events(user_id,game_id,ply,source_revision,analysis_generation,analysis_epoch,fen,solution_uci,attempted_uci,study_day,played_line_json,reported_solved,verification,counted,done,due_on,operation_id,request_hash,alternative_kind,alternative_evidence_json,event_version,recall_stage,expected_line_json,evidence_digest)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(me.id,game_id,ply,game.source_revision,game.analysis_generation,game.current_analysis_epoch,move.fen_before,move.best_move_uci!.toLowerCase(),attempted_uci?.toLowerCase()??null,today,alternative?JSON.stringify(alternative.line):verified?JSON.stringify(canonical):null,Number(solved),verification,Number(next.counts),next.solved,next.due_on,operation_id??null,operation_id?requestHash:null,alternative?.kind??null,alternative?JSON.stringify(alternative):null,next.recall_stage!=null?3:alternative?2:1,next.recall_stage??null,JSON.stringify(canonical),evidenceDigest(game,true));
     }
     return c.json({ counted: next.counts, done: next.solved === 1, due_on: next.due_on, ...(operation_id?{verification:alternative?'verified_alternative':verification,...(alternative?{alternative_kind:alternative.kind}:{}),operation_id}:{}) });
   }).immediate();
@@ -581,12 +600,13 @@ export function personalPracticeStats(userId:number,today:string) {
     current_accuracy: current.total > 0 ? Math.round(((current.solved ?? 0) / current.total) * 100) : null,
     outdated_attempts: (stats.total ?? 0) - current.total,
     due: current.due,
+    recall_scheduled:current.scheduled,
     practice_events: {...events,self_reported:events.total-events.canonical-events.alternatives},
     legacy_practice_snapshots:legacy.total,
     recent,
   };
   })();
 }
-router.get('/stats',c=>c.json(personalPracticeStats(c.get('user').id,todayOf(c.req.query('today')))));
+router.get('/stats',c=>c.json(personalPracticeStats(c.get('user').id,todayOf(c.get('user').id,c.req.query('today')))));
 
 export default router;

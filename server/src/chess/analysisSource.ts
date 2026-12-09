@@ -176,7 +176,7 @@ export function admitStoredAnalysis(
   }
   try {
     const payload = parseAnalysisPayload(row);
-    const analysis = validateAnalysisPayload(payload, row.scoring_version);
+    const analysis = validateAnalysisPayload(payload, row.scoring_version,trajectory.history);
     if (!analysis) return { status: 'invalid', reason: 'analysis_malformed' };
     if (!matchesTrajectory(trajectory, analysis.moves) || !provenanceMatchesSource(trajectory.chess, analysis)) {
       return { status: 'invalid', reason: 'analysis_game_mismatch' };
@@ -240,7 +240,7 @@ export function persistAnalysisSnapshotIfFresh(
     trajectory = loadSourceTrajectory(source.pgn);
     hash = trajectory ? trajectoryHash(source, trajectory) : null;
   } catch { return { status: 'invalid' }; }
-  const validated = validateAnalysisPayload(result, scoringVersion);
+  const validated = validateAnalysisPayload(result, scoringVersion,trajectory?.history);
   if (!Number.isSafeInteger(source.user_id) || source.user_id < 1
     || !Number.isSafeInteger(source.analysis_epoch) || source.analysis_epoch<0 || source.analysis_epoch>=Number.MAX_SAFE_INTEGER
     || !Number.isSafeInteger(scoringVersion) || scoringVersion < 1

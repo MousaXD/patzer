@@ -14,7 +14,8 @@ import { z } from 'zod';
 import { requireAuth } from '../auth/middleware.js';
 import { sessionBelongsTo } from '../auth/sessions.js';
 import { db } from '../db.js';
-import { THEME_FILTERS, dailyDone, dailyPuzzle, dailyStreak, nextPuzzle, recordAttempt, statsOf, studyTimezone, studyDay, recordTacticsCommand } from '../chess/tactics.js';
+import { THEME_FILTERS, dailyDone, dailyPuzzle, dailyStreak, nextPuzzle, nextRecallPuzzle, recordAttempt, statsOf, studyTimezone, recordTacticsCommand,tacticsRecallSummary } from '../chess/tactics.js';
+import { studyCalendar,changeStudyCalendar } from '../chess/studyCalendar.js';
 import { dayOf } from '../chess/openingTrainer.js';
 
 const router = new Hono();
@@ -22,6 +23,7 @@ router.use('*', requireAuth);
 
 router.get('/next', (c) => {
   const me = c.get('user');
+  if(c.req.query('owner_id')!==undefined&&c.req.query('owner_id')!==String(me.id))return c.json({error:'account_changed'},409);
   const theme = c.req.query('theme') || null;
   if (theme && !(theme in THEME_FILTERS)) return c.json({ error: 'invalid_theme' }, 400);
   // Session-only exclusions from an explicitly unsaved attempt. Never record
@@ -36,6 +38,7 @@ router.get('/next', (c) => {
       skip.add(id);
     }
   }
+  if(c.req.query('recall')==='1')return c.json(nextRecallPuzzle(me.id,theme,skip));
   return c.json({ puzzle: nextPuzzle(me.id, theme, Math.random, skip), themes: Object.keys(THEME_FILTERS) });
 });
 
@@ -46,6 +49,7 @@ const attemptSchema = z.object({
   daily: z.string().max(10).optional(),
   owner_id:z.number().int().positive().safe().optional(),
   operation_id:z.string().uuid().optional(),
+  recall:z.object({cutoff_utc:z.string().regex(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/),day:z.string().regex(/^\d{4}-\d{2}-\d{2}$/),digest:z.string().regex(/^[a-f0-9]{64}$/),offer:z.string().regex(/^[a-f0-9]{64}$/)}).strict().optional(),
   played_line:z.array(z.string().regex(/^[a-h][1-8][a-h][1-8][qrbn]?$/)).min(2).max(64).optional(),
 });
 
@@ -64,7 +68,7 @@ router.post('/attempt', async (c) => {
     const result=recordTacticsCommand(me.id,{...input,owner_id,operation_id});
     return c.json(result.body,result.status as 200|400|404|409);
   }
-  if(input.played_line||owner_id!==undefined)return c.json({error:'invalid_input'},400);
+  if(input.played_line||input.recall||owner_id!==undefined)return c.json({error:'invalid_input'},400);
   // Old clients retain ordinary rating behavior, but must reload to submit
   // daily credit once the account has adopted a fixed study calendar.
   if(input.daily!==undefined&&studyTimezone(me.id))return c.json({error:'daily_client_update_required'},409);
@@ -81,8 +85,27 @@ router.post('/attempt', async (c) => {
   }).immediate();
 });
 
+router.get('/calendar',c=>{
+  const me=c.get('user');
+  if(c.req.query('owner_id')!==String(me.id))return c.json({error:'account_changed'},409);
+  return c.json({calendar:studyCalendar(me.id)});
+});
+const calendarSchema=z.object({owner_id:z.number().int().positive().safe(),operation_id:z.string().uuid(),revision:z.number().int().nonnegative().safe(),timezone:z.string().min(1).max(128),recall_enabled:z.boolean()}).strict();
+router.post('/calendar',async c=>{
+  const me=c.get('user');
+  const parsed=calendarSchema.safeParse(await c.req.json().catch(()=>null));
+  if(!parsed.success)return c.json({error:'invalid_input'},400);
+  return db.transaction(()=>{
+    const cookie=c.get('authenticatedCookie');
+    if(!cookie||!sessionBelongsTo(cookie,me.id))return c.json({error:'unauthorized'},401);
+    const result=changeStudyCalendar(me.id,parsed.data);
+    return c.json(result.body,result.status as 200|400|409);
+  }).immediate();
+});
+
 router.get('/daily', (c) => {
   const me = c.get('user');
+  if(c.req.query('owner_id')!==undefined&&c.req.query('owner_id')!==String(me.id))return c.json({error:'account_changed'},409);
   const requested=c.req.query('timezone');
   if(requested!==undefined&&(!requested||requested.length>128))return c.json({error:'invalid_timezone'},400);
   return db.transaction(()=>{
@@ -90,14 +113,16 @@ router.get('/daily', (c) => {
     if(!cookie||!sessionBelongsTo(cookie,me.id))return c.json({error:'unauthorized'},401);
     let timezone:string|null;
     try{timezone=studyTimezone(me.id,requested);}catch{return c.json({error:'invalid_timezone'},400);}
-    const day = timezone?studyDay(timezone):dayOf(c.req.query('today') ?? null);
-    return c.json({ day, timezone:timezone??'UTC', puzzle: dailyPuzzle(me.id, day,timezone??'UTC'), done: dailyDone(me.id, day), streak: dailyStreak(me.id, day) });
+    const calendar=studyCalendar(me.id);
+    const day = calendar?.day??dayOf(c.req.query('today') ?? null);
+    return c.json({ day, timezone:timezone??'UTC', calendar_revision:calendar?.revision??0, pending_timezone:calendar?.pending?.timezone??null, puzzle: dailyPuzzle(me.id, day,timezone??'UTC'), done: dailyDone(me.id, day), streak: dailyStreak(me.id, day) });
   }).immediate();
 });
 
 router.get('/stats', (c) => {
   const me = c.get('user');
-  return c.json(statsOf(me.id));
+  if(c.req.query('owner_id')!==undefined&&c.req.query('owner_id')!==String(me.id))return c.json({error:'account_changed'},409);
+  return c.json({...statsOf(me.id),recall:tacticsRecallSummary(me.id)});
 });
 
 export default router;
