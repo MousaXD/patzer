@@ -3,7 +3,7 @@ import {api,setUnauthorizedHandler} from './api';
 import {useAuth,type User} from './state/auth';
 
 const user=(id:number)=>({id,username:'fixture-'+id,created_at:'2026-12-09',role:'user',profile:{user_id:id}} as User);
-let denied:ReturnType<typeof vi.fn>;
+let denied:ReturnType<typeof vi.fn<() => void>>;
 beforeEach(()=>{
   useAuth.getState().setUser(user(1));
   denied=vi.fn(()=>useAuth.getState().setUser(null));

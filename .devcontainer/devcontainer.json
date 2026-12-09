@@ -1,7 +1,7 @@
 {
   "$schema": "https://raw.githubusercontent.com/devcontainers/spec/main/schemas/devContainer.schema.json",
   "name": "Patzer",
-  "image": "mcr.microsoft.com/devcontainers/javascript-node:20-bookworm",
+  "image": "mcr.microsoft.com/devcontainers/javascript-node:22-bookworm",
   "onCreateCommand": "sudo apt-get update && sudo apt-get install -y --no-install-recommends stockfish && sudo rm -rf /var/lib/apt/lists/* && npm install",
   "postAttachCommand": "npm run dev",
   "forwardPorts": [5173, 8800],

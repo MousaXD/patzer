@@ -61,3 +61,20 @@ assert.match(hubPublish,/push: true/);
 assert.match(hubPublish,/images: \$\{\{ vars.PATZER_DOCKER_IMAGE \}\}/);
 assert.match(hubPublish,/platforms: linux\/amd64/);
 console.log('PASS: exact-head tagged/Docker Hub release prerequisites, fork opt-in and pinned browser QA contract');
+
+// The modern test toolchain requires Node 22. Production runtime compatibility
+// is still a real matrix gate on compiled code plus native SQLite migrations.
+const marathon=readFileSync('.github/workflows/marathon-compatibility.yml','utf8');
+const dockerfile=readFileSync('Dockerfile','utf8');
+for(const [name,body] of [['CI',ci],['release',verify],['Docker Hub',hubVerify],['Marathon',marathon]]){
+  const buildAt=body.indexOf('npm run build');
+  const runtimeAt=body.indexOf('node-version: ${{ matrix.node }}');
+  const prodAt=body.indexOf('npm ci --omit=dev --workspace=server');
+  assert.match(body,/node-version: '22'/,name+' must build with Node22');
+  assert(buildAt>=0&&runtimeAt>buildAt&&prodAt>runtimeAt,name+' must build before production-only runtime install');
+  assert(body.indexOf('node scripts/test-review-migration.mjs',prodAt)>prodAt,name+' must execute compiled migrations on the selected runtime');
+}
+assert.match(dockerfile,/FROM node:22-bookworm-slim AS builder/);
+assert.match(dockerfile,/FROM node:20-bookworm-slim AS prod-deps/);
+assert.match(dockerfile,/FROM node:20-bookworm-slim AS runtime/);
+console.log('PASS: Node22 build and Node20/22 production runtime split');

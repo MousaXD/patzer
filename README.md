@@ -153,7 +153,7 @@ npm run setup   # Install a supported Stockfish binary in ./bin/
 npm run dev
 ```
 
-Requirements: **Node.js 20.11+** for the app (Node 22+ for the optional standalone MCP bridge). Visit <http://localhost:5173> for the development UI; the API listens on <http://localhost:8800>. If you already use port 8800, see [Configuration](#configuration).
+Requirements for source builds, development and tests: **Node.js 22.12+** on the supported Node 22 line. The compiled production server continues to target Node 20.11+; the optional standalone MCP bridge requires Node 22+. Visit <http://localhost:5173> for the development UI; the API listens on <http://localhost:8800>. If you already use port 8800, see [Configuration](#configuration).
 
 **Option C — build your own fork Docker image**
 
@@ -305,7 +305,7 @@ The coach teaches from facts it is handed rather than inventing chess analysis: 
 
 ## Local development
 
-Requirements: **Node.js 20.11+** for Patzer; **Node.js 22+** only if using the optional MCP bridge. Follow [Get started with this fork](#get-started-with-this-fork) for Docker and Codespaces.
+Requirements for building from source: **Node.js 22.12+** on the supported Node 22 line. Compiled production server runtime: Node 20.11+; optional MCP bridge: Node 22+. Follow [Get started with this fork](#get-started-with-this-fork) for Docker and Codespaces.
 
 ```bash
 git clone https://github.com/MousaXD/patzer.git

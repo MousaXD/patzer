@@ -246,6 +246,52 @@ try{
   const stored=db.prepare('SELECT game_id,played_line_json,operation_id,counted,verification FROM personal_practice_events WHERE user_id=?').all(user.id);
   assert.deepEqual(stored,[{game_id:coachId,played_line_json:'["e2e4"]',operation_id:receipt.operation_id,counted:1,verification:'canonical_line'}]);
   observe('retained-personal-practice',{actualSession:true,actualBoard:true,canonicalReceipt:true,postSolveCoach:true,retainedEvent:true});
+  // Separate saved position preserves the first successful post-solve
+  // coaching journey while exercising an actual lost acknowledgement.
+  const recoveryId=Number(db.prepare(`INSERT INTO games(user_id,source,pgn,result,user_color,white,black)
+    VALUES(?,'imported','1. f3 e5 2. g4 0-1','loss','white','Recovery fixture','Opponent')`).run(user.id).lastInsertRowid);
+  saveFixtureAnalysis(db,recoveryId,{scores:[24,0,0,-700],best:{3:'e4'},pv:{3:['e4']}});
+  await page.goto(base+`/review/${recoveryId}?ply=3`);
+  await page.getByRole('link',{name:'Practice this position in Training'}).click();
+  await page.getByText('Specific position selected from Review',{exact:true}).waitFor();
+  const personalCommands=[];
+  let personalReceipt;
+  const personalUrl='**/api/train/attempt';
+  await page.route(personalUrl,async route=>{
+    if(route.request().method()!=='POST')return route.continue();
+    personalCommands.push(route.request().postDataJSON());
+    if(personalCommands.length===1){
+      const response=await route.fetch();assert.equal(response.status(),200);
+      personalReceipt=await response.json();
+      await route.abort('failed');
+    }else await route.continue();
+  });
+  const recoveryBoard=page.locator('cg-container').first();
+  await recoveryBoard.waitFor();
+  const recoveryBounds=await recoveryBoard.boundingBox();assert(recoveryBounds);
+  for(const sq of ['e2','e4']){
+    await page.mouse.click(recoveryBounds.x+recoveryBounds.width*('abcdefgh'.indexOf(sq[0])+.5)/8,recoveryBounds.y+recoveryBounds.height*(8-Number(sq[1])+.5)/8);
+    await delay(150);
+  }
+  await page.getByRole('button',{name:'Retry saving',exact:true}).waitFor();
+  assert.equal(personalReceipt.verification,'canonical_line');
+  assert.equal(personalReceipt.counted,true);
+  const personalRows=()=>db.prepare('SELECT * FROM personal_practice_events WHERE user_id=? AND game_id=?').all(user.id,recoveryId);
+  const personalBefore=personalRows();assert.equal(personalBefore.length,1);
+  page.once('dialog',dialog=>dialog.accept());
+  await page.reload();
+  const personalRetry=page.getByRole('region',{name:'Previous personal practice save'}).getByRole('button',{name:'Retry previous save'});
+  await personalRetry.waitFor();
+  assert.equal(personalCommands.length,1);
+  assert((await personalRetry.boundingBox()).height>=44);
+  const personalReplay=page.waitForResponse(r=>r.url().endsWith('/api/train/attempt')&&r.status()===200);
+  await personalRetry.focus();await personalRetry.press('Enter');
+  assert.deepEqual(await (await personalReplay).json(),personalReceipt);
+  await page.getByText('Previous practice save confirmed. Retrying the identical operation does not create a second result.',{exact:true}).waitFor();
+  assert.deepEqual(personalCommands,[personalCommands[0],personalCommands[0]]);
+  assert.deepEqual(personalRows(),personalBefore);
+  await page.unroute(personalUrl);
+  observe('personal-reload-receipt',{actualSession:true,actualBoard:true,actualLostAck:true,documentReload:true,noAutomaticResubmit:true,exactReplay:true,immutableReceipt:true,keyboardRetry:true});
   await page.goto(base+'/train?tab=puzzles&daily=1');
   await page.getByRole('button',{name:'Hint',exact:true}).waitFor({state:'visible'});
   const dailyCommands=[];

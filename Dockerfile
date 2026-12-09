@@ -1,7 +1,7 @@
 # Multi-stage build for chess: Node web build → tiny runtime with Stockfish.
 
 # ---- Stage 1: build everything ----
-FROM node:20-bookworm-slim AS builder
+FROM node:22-bookworm-slim AS builder
 WORKDIR /app
 
 # Native deps for better-sqlite3 compile
@@ -33,6 +33,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY package.json package-lock.json ./
 COPY server/package.json ./server/
+COPY web/package.json ./web/
 RUN npm ci --omit=dev --workspace=server
 
 # ---- Stage 3: runtime ----

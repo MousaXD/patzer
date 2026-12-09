@@ -16,7 +16,7 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    name: Typecheck + build (Node ${{ matrix.node }})
+    name: Node 22 build + production runtime (Node ${{ matrix.node }})
     strategy:
       matrix:
         node: ['20', '22']
@@ -26,7 +26,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: ${{ matrix.node }}
+          node-version: '22'
           cache: npm
 
       - name: Install dependencies
@@ -39,10 +39,22 @@ jobs:
         run: npm run typecheck
 
       - name: Unit tests
+        if: matrix.node == '22'
         run: npm test
 
       - name: Build (server + web)
         run: npm run build
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - name: Install production runtime dependencies
+        run: npm ci --omit=dev --workspace=server
+      - name: Verify native runtime and compiled migration/rollback
+        run: |
+          node --version
+          node -p 'JSON.stringify({abi:process.versions.modules,arch:process.arch})'
+          node scripts/test-review-migration.mjs
 
   # Regression suites against a real server: two WebSocket clients through a
   # full PvP game, reconnect/resume after a dropped socket, and the same two

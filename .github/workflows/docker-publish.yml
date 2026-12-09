@@ -33,13 +33,25 @@ jobs:
         run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - uses: actions/setup-node@v4
         with:
-          node-version: ${{ matrix.node }}
+          node-version: '22'
           cache: npm
       - run: npm ci
       - run: node scripts/check-release-contract.mjs
       - run: npm run typecheck
       - run: npm test
+        if: matrix.node == '22'
       - run: npm run build
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - name: Install production runtime dependencies
+        run: npm ci --omit=dev --workspace=server
+      - name: Verify native runtime and compiled migration/rollback
+        run: |
+          node --version
+          node -p 'JSON.stringify({abi:process.versions.modules,arch:process.arch})'
+          node scripts/test-review-migration.mjs
 
   regression:
     if: ${{ vars.PATZER_DOCKER_PUBLISH == 'true' && vars.PATZER_DOCKER_IMAGE != '' }}

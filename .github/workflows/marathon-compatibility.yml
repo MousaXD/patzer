@@ -30,7 +30,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
-          node-version: ${{ matrix.node }}
+          node-version: '22'
           cache: npm
       - name: Exact revision and runtime
         run: |
@@ -39,6 +39,18 @@ jobs:
           npm --version
           node -p 'JSON.stringify({abi:process.versions.modules,platform:process.platform,arch:process.arch})'
       - run: npm ci
+      - run: npm run typecheck
+      - run: npm run build
+      - name: Local MCP transport and scope tests
+        run: |
+          node integrations/mcp/test.mjs
+          node integrations/mcp/transport.test.mjs
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - name: Install production runtime dependencies
+        run: npm ci --omit=dev --workspace=server
       - name: Load native SQLite and check backup integrity
         run: |
           node --input-type=module <<'JS'
@@ -62,11 +74,5 @@ jobs:
             backup.close();
           } finally {rmSync(dir,{recursive:true,force:true});}
           JS
-      - run: npm run typecheck
-      - run: npm run build
       - name: Synthetic migration and rollback
         run: node scripts/test-review-migration.mjs
-      - name: Local MCP transport and scope tests
-        run: |
-          node integrations/mcp/test.mjs
-          node integrations/mcp/transport.test.mjs

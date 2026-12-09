@@ -51,8 +51,8 @@ const nextRef = {
 
 function LessonHarness({ next, onExit, onOpenLesson }: {
   next: LessonRef | null;
-  onExit: ReturnType<typeof vi.fn>;
-  onOpenLesson: ReturnType<typeof vi.fn>;
+  onExit: ReturnType<typeof vi.fn<() => void>>;
+  onOpenLesson: ReturnType<typeof vi.fn<(id:string) => void>>;
 }) {
   const navigate = useNavigate();
   return <>

@@ -5,9 +5,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { createMemoryRouter, Link, RouterProvider } from 'react-router-dom';
 
-const mocks = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn(), day:"2026-12-08" }));
+const mocks = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn(), day:"2026-12-08",owner:17,incarnation:'fixture-account-created' }));
 vi.mock('../api', () => ({ api: { get: mocks.get, post: mocks.post } }));
-vi.mock('../state/auth', () => ({ useAuth: Object.assign(() => ({ user: { id: 17, profile: { board_theme: 'green' } } }),{getState:()=>({user:{id:17}})}) }));
+vi.mock('../state/auth', () => {
+  const state=()=>({user:{id:mocks.owner,created_at:mocks.incarnation,profile:{board_theme:'green'}}});
+  return {useAuth:Object.assign(state,{getState:state})};
+});
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string, options?: { defaultValue?: string }) => options?.defaultValue ?? key }) }));
 vi.mock('../lib/sounds', () => ({ soundForMove: vi.fn(), inferMoveFlagsFromSan: vi.fn() }));
 vi.mock('../components/BetaBadge', () => ({ default: () => null }));
@@ -49,6 +52,8 @@ function mount(path = '/train') {
 
 beforeEach(() => {
   mocks.day='2026-12-08';
+  mocks.owner=17;
+  mocks.incarnation='fixture-account-created';
   mocks.get.mockImplementation((url: string) => {
     if (url.startsWith('/api/train/next')) return Promise.resolve({ puzzle, due: 0 });
     if (url.startsWith('/api/train/stats')) return Promise.resolve({ total: 1, solved: 0, failed: 0, accuracy: 0, due: 0 });
@@ -57,9 +62,136 @@ beforeEach(() => {
   });
 });
 
-afterEach(() => { cleanup(); vi.resetAllMocks(); });
+afterEach(() => { cleanup(); sessionStorage.clear(); vi.resetAllMocks(); });
 
 describe('personal puzzle attempt persistence', () => {
+  it('recovers only an actually dispatched exact operation after same-tab reload, without auto-submit or fresh mastery',async()=>{
+    let pending!:(result:unknown)=>void;
+    mocks.post.mockImplementationOnce(()=>new Promise(resolve=>{pending=resolve;}))
+      .mockImplementationOnce((_url,body)=>Promise.resolve({
+        operation_id:body.operation_id,counted:true,done:true,due_on:null,verification:'canonical_line',
+      }));
+    mount();
+    fireEvent.click(await screen.findByRole('button',{name:'Play e4'}));
+    await waitFor(()=>expect(mocks.post).toHaveBeenCalledTimes(1));
+    const first=mocks.post.mock.calls[0]![1] as Record<string,unknown>;
+    expect(first).toMatchObject({owner_id:17,game_id:101,ply:1,source_revision:0,analysis_generation:1,
+      analysis_epoch:1,today:'2026-12-08',played_line:['e2e4'],operation_id:expect.any(String)});
+    expect(sessionStorage.length).toBe(1);
+    cleanup(); // simulate same-tab reload; the first network result is unknown
+    mocks.day='2026-12-09';
+    mount();
+    expect(await screen.findByRole('region',{name:'Previous personal practice save'})).toBeTruthy();
+    expect(screen.getByText(/Original position:/)).toBeTruthy();
+    expect(screen.getByText(/Original study day:/)).toBeTruthy();
+    expect(mocks.post).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText('train.mine.learned')).toBeNull();
+    fireEvent.click(screen.getByRole('button',{name:'Retry previous save'}));
+    await waitFor(()=>expect(mocks.post).toHaveBeenCalledTimes(2));
+    expect(mocks.post.mock.calls[1]).toEqual(mocks.post.mock.calls[0]);
+    expect(await screen.findByText(/Previous practice save confirmed/)).toBeTruthy();
+    expect(screen.queryByText('train.mine.learned')).toBeNull();
+    expect(sessionStorage.length).toBe(0);
+    expect(mocks.post).toHaveBeenCalledTimes(2);
+    void pending; // retained request deliberately never completes
+  });
+
+  it('preserves original signed target, evidence, operation and day even when current selection differs',async()=>{
+    const offered={...puzzle,evidence_digest:'a'.repeat(64),study_day:'2026-12-08',study_offer:'b'.repeat(64)};
+    mocks.get.mockImplementation((url:string)=>{
+      if(url.startsWith('/api/train/next'))return Promise.resolve({puzzle:offered,due:0});
+      if(url.startsWith('/api/train/stats'))return Promise.resolve({total:1,solved:0,failed:0,accuracy:0,due:0});
+      if(url==='/api/coach/status')return Promise.resolve({configured:false});
+      throw Error(url);
+    });
+    mocks.post.mockRejectedValueOnce(new Error('offline'))
+      .mockImplementationOnce((_url,body)=>Promise.resolve({
+        operation_id:body.operation_id,counted:true,done:true,due_on:null,verification:'canonical_line',
+      }));
+    mount('/train?game_id=101&ply=1&source_revision=0&analysis_generation=1&analysis_epoch=1');
+    fireEvent.click(await screen.findByRole('button',{name:'Play e4'}));
+    await screen.findByRole('alert');
+    const first=mocks.post.mock.calls[0]![1];
+    expect(first).toMatchObject({game_id:101,ply:1,source_revision:0,analysis_generation:1,analysis_epoch:1,
+      evidence_digest:'a'.repeat(64),study_day:'2026-12-08',study_offer:'b'.repeat(64),today:'2026-12-08'});
+    cleanup();
+    mocks.day='2026-12-09';
+    mount('/train'); // the recovered command is NOT rebased onto this queue
+    expect(await screen.findByRole('region',{name:'Previous personal practice save'})).toBeTruthy();
+    expect(mocks.post).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole('button',{name:'Retry previous save'}));
+    await waitFor(()=>expect(mocks.post).toHaveBeenCalledTimes(2));
+    expect(mocks.post.mock.calls[1]).toEqual(mocks.post.mock.calls[0]);
+    expect(sessionStorage.length).toBe(0);
+  });
+
+  it('fences a reused owner id by account incarnation without touching the older retry',async()=>{
+    mocks.post.mockRejectedValueOnce(new Error('offline'));
+    mount();
+    fireEvent.click(await screen.findByRole('button',{name:'Play e4'}));
+    await screen.findByRole('alert');
+    expect(sessionStorage.length).toBe(1);
+    cleanup();
+    mocks.incarnation='recreated-account';
+    mount();
+    expect(await screen.findByRole('button',{name:'Play e4'})).toBeTruthy();
+    expect(screen.queryByRole('region',{name:'Previous personal practice save'})).toBeNull();
+    expect(mocks.post).toHaveBeenCalledTimes(1);
+    expect(sessionStorage.length).toBe(1);
+    cleanup();
+    mocks.incarnation='fixture-account-created';
+    mount();
+    expect(await screen.findByRole('region',{name:'Previous personal practice save'})).toBeTruthy();
+    expect(mocks.post).toHaveBeenCalledTimes(1);
+  });
+
+  it('retains an exact rejected source/day command until explicitly discarded, never silently rebases',async()=>{
+    mocks.post.mockRejectedValueOnce(new Error('offline'))
+      .mockRejectedValueOnce(Object.assign(new Error('study_day_stale'),{status:409}));
+    mount();
+    fireEvent.click(await screen.findByRole('button',{name:'Play e4'}));
+    await screen.findByRole('alert');
+    cleanup();
+    mocks.day='2026-12-09';
+    mount();
+    fireEvent.click(await screen.findByRole('button',{name:'Retry previous save'}));
+    const alert=await screen.findByRole('alert');
+    expect(alert.textContent).toContain('The server rejected the original attempt');
+    expect(mocks.post).toHaveBeenCalledTimes(2);
+    expect(mocks.post.mock.calls[1]).toEqual(mocks.post.mock.calls[0]);
+    expect(screen.queryByRole('button',{name:'Retry previous save'})).toBeNull();
+    expect(sessionStorage.length).toBe(1);
+    fireEvent.click(screen.getByRole('button',{name:'Continue without confirmation'}));
+    expect(await screen.findByRole('button',{name:'Play e4'})).toBeTruthy();
+    expect(sessionStorage.length).toBe(0);
+    expect(mocks.post).toHaveBeenCalledTimes(2);
+  });
+
+  it('blocks navigation for a pending recovered retry and accepts no late mutation after account switch',async()=>{
+    let accept!:(result:unknown)=>void;
+    mocks.post.mockRejectedValueOnce(new Error('offline'))
+      .mockImplementationOnce((_url,body)=>new Promise(resolve=>{
+        accept=(result)=>resolve({...result as object,operation_id:body.operation_id});
+      }));
+    mount();
+    fireEvent.click(await screen.findByRole('button',{name:'Play e4'}));
+    await screen.findByRole('alert');
+    cleanup();
+    const router=mount();
+    fireEvent.click(await screen.findByRole('button',{name:'Retry previous save'}));
+    await waitFor(()=>expect(mocks.post).toHaveBeenCalledTimes(2));
+    fireEvent.click(screen.getByRole('link',{name:'Global Home'}));
+    expect(router.state.location.pathname).toBe('/train');
+    expect(screen.getByRole('alertdialog',{name:'Previous practice attempt still saving'})).toBeTruthy();
+    cleanup();
+    mocks.incarnation='recreated-account';
+    accept({counted:true,done:true,due_on:null,verification:'canonical_line'});
+    mount();
+    expect(await screen.findByRole('button',{name:'Play e4'})).toBeTruthy();
+    expect(screen.queryByText(/Previous practice save confirmed/)).toBeNull();
+    expect(sessionStorage.length).toBe(1);
+  });
+
   it('keeps the offered day and exact pending receipt through midnight and advances day only on explicit next',async()=>{
     let acknowledge!:(r:unknown)=>void;
     mocks.post.mockImplementationOnce(()=>new Promise(resolve=>{acknowledge=resolve;}));

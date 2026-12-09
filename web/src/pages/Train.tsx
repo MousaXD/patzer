@@ -66,6 +66,13 @@ export default function Train() {
 function FromYourGames({ onPuzzles }: { onPuzzles: () => void }) {
   const { t } = useTranslation();
   const { user } = useAuth();
+  const recoveryScope = personalRecoveryScope(user);
+  const recoveryKey = recoveryScope ? personalRecoverySlot(recoveryScope) : '';
+  const [recoveryRevision,setRecoveryRevision] = useState(0);
+  const [recoveredConfirmed,setRecoveredConfirmed] = useState<string | null>(null);
+  // Restore only on a new tab/account incarnation or deliberate resolution,
+  // never when a live first attempt is dispatched within this page.
+  const pendingRecovery = useMemo(() => restorePersonalCommand(recoveryScope),[recoveryKey,recoveryRevision]);
   const [params,setParams]=useSearchParams();
   const targetKeys=['game_id','ply','source_revision','analysis_generation','analysis_epoch'];
   const target=new URLSearchParams();
@@ -157,11 +164,25 @@ function FromYourGames({ onPuzzles }: { onPuzzles: () => void }) {
     </header>
   );
 
+  if (pendingRecovery && recoveryScope) return (
+    <PersonalPracticeRecovery key={recoveryKey} scope={recoveryScope} command={pendingRecovery}
+      onResolved={(confirmed) => {
+        setRecoveredConfirmed(confirmed ? recoveryKey : null);
+        setRecoveryRevision(n=>n+1);
+        nextRun(); // current server offer, no new credit for replayed receipt
+      }} />
+  );
+  const confirmed = recoveredConfirmed===recoveryKey && (
+    <p role="status" className="mb-3 text-xs text-chesscom-500">
+      {t('train.mine.recoveryConfirmed',{defaultValue:'Previous practice save confirmed. Retrying the identical operation does not create a second result.'})}
+    </p>
+  );
+
   if (isLoading || user?.id == null) return <div role="status" className="card p-10 text-center text-sm text-chesscom-500">{t('common.loading')}</div>;
 
   if (isError || !data) return (
     <div className="mx-auto max-w-2xl space-y-4">
-      {header}
+      {header}{confirmed}
       <div role="alert" className="card flex flex-col items-center gap-3 p-8 text-center">
         <div className="text-base font-semibold">{t('train.loadFailed', { defaultValue: 'Your personal puzzles could not be loaded' })}</div>
         <p className="max-w-md text-sm text-chesscom-500">{t('train.loadFailedDesc', { defaultValue: 'This is a loading problem, not a completed practice queue. Your games and earlier attempts are safe.' })}</p>
@@ -170,11 +191,11 @@ function FromYourGames({ onPuzzles }: { onPuzzles: () => void }) {
     </div>
   );
 
-  if(targeted&&!puzzle)return <div className="mx-auto max-w-2xl space-y-4">{header}<div className="card flex flex-col items-center gap-3 p-8 text-center"><p role="status">{data.target_status==='stale'?t('train.targetStale',{defaultValue:'This reviewed position has changed. Open the current Review to select it again.'}):t('train.targetUnavailable',{defaultValue:'This exact position is no longer available for personal practice.'})}</p><button type="button" className="btn-primary" onClick={clearTarget}>{t('train.clearTarget',{defaultValue:'Return to personal practice queue'})}</button></div></div>;
+  if(targeted&&!puzzle)return <div className="mx-auto max-w-2xl space-y-4">{header}{confirmed}<div className="card flex flex-col items-center gap-3 p-8 text-center"><p role="status">{data.target_status==='stale'?t('train.targetStale',{defaultValue:'This reviewed position has changed. Open the current Review to select it again.'}):t('train.targetUnavailable',{defaultValue:'This exact position is no longer available for personal practice.'})}</p><button type="button" className="btn-primary" onClick={clearTarget}>{t('train.clearTarget',{defaultValue:'Return to personal practice queue'})}</button></div></div>;
   if (!puzzle) {
     return (
       <div className="mx-auto max-w-2xl space-y-4">
-        {header}
+        {header}{confirmed}
         <div className="card flex flex-col items-center gap-3 p-10 text-center">
           {skipped.length > 0
             ? <RotateCcw className="h-8 w-8 text-chesscom-500" aria-hidden="true" />
@@ -226,7 +247,7 @@ function FromYourGames({ onPuzzles }: { onPuzzles: () => void }) {
 
   return (
     <div className="mx-auto w-full min-w-0 max-w-5xl">
-      {header}
+      {header}{confirmed}
       {targeted&&<div className="mb-3 flex flex-wrap items-center justify-between gap-2 card p-3"><p role="status">{t('train.reviewTarget',{defaultValue:'Specific position selected from Review'})}</p><button type="button" onClick={clearTarget} className="btn-secondary text-sm">{t('train.clearTarget',{defaultValue:'Return to personal practice queue'})}</button></div>}
       <OwnPuzzle key={`${user.id}:${puzzle.game_id}:${puzzle.ply}:${puzzle.source_revision}:${puzzle.analysis_generation}:${puzzle.analysis_epoch}:${today}:${run}`} puzzle={puzzle} assignmentDay={today}
         onNext={() => targeted?clearTarget():nextRun()} onLeaveUnsaved={() => leaveUnsaved(puzzle)} />
@@ -251,6 +272,168 @@ interface AttemptPayload {
 }
 type AttemptSaveState = 'idle' | 'pending' | 'saved' | 'error' | 'stale';
 
+// One exact, actually dispatched command per tab/account incarnation, with no
+// private board position or server credential. The historical receipt is
+// idempotent by (owner, operation_id, request hash); never rebase to a newly
+// offered puzzle/day or turn the replay into a fresh mastery result.
+type PersonalRecoveryScope={owner:number;incarnation:string};
+const PERSONAL_PENDING='patzer.personal.pending.v1:';
+const personalRecoveryScope=(user:ReturnType<typeof useAuth.getState>['user']):PersonalRecoveryScope|null=>
+  user&&Number.isSafeInteger(user.id)&&user.id>0&&typeof user.created_at==='string'&&user.created_at.length>0
+    ?{owner:user.id,incarnation:user.created_at}:null;
+const personalRecoverySlot=(scope:PersonalRecoveryScope)=>PERSONAL_PENDING+JSON.stringify([scope.owner,scope.incarnation]);
+const personalUuid=/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const personalDate=/^\d{4}-\d{2}-\d{2}$/;
+const personalUci=/^[a-h][1-8][a-h][1-8][nbrq]?$/i;
+const intIn=(v:unknown,min:number,max:number)=>typeof v==='number'&&Number.isSafeInteger(v)&&v>=min&&v<=max;
+function validPersonalCommand(value:unknown,scope:PersonalRecoveryScope):value is AttemptPayload{
+  if(!value||typeof value!=='object'||Array.isArray(value))return false;
+  const c=value as Record<string,unknown>;
+  const allowed=['game_id','ply','source_revision','analysis_generation','analysis_epoch','evidence_digest','study_day','study_offer',
+    'solved','attempted_uci','today','owner_id','operation_id','played_line','alternative_receipt','first_failure'];
+  if(Object.keys(c).some(k=>!allowed.includes(k))||c.owner_id!==scope.owner||
+    !intIn(c.game_id,1,2147483647)||!intIn(c.ply,1,2048)||
+    !intIn(c.source_revision,0,Number.MAX_SAFE_INTEGER)||!intIn(c.analysis_generation,1,Number.MAX_SAFE_INTEGER)||
+    (c.analysis_epoch!==undefined&&!intIn(c.analysis_epoch,0,Number.MAX_SAFE_INTEGER))||
+    typeof c.solved!=='boolean'||typeof c.operation_id!=='string'||!personalUuid.test(c.operation_id)||
+    typeof c.today!=='string'||!personalDate.test(c.today))return false;
+  if(c.evidence_digest!==undefined&&(typeof c.evidence_digest!=='string'||!/^[a-f0-9]{64}$/.test(c.evidence_digest)))return false;
+  if(c.study_day!==undefined&&(typeof c.study_day!=='string'||!personalDate.test(c.study_day)||
+    typeof c.study_offer!=='string'||!/^[a-f0-9]{64}$/.test(c.study_offer)||c.evidence_digest===undefined))return false;
+  if(c.study_offer!==undefined&&c.study_day===undefined)return false;
+  if(c.attempted_uci!==undefined&&(typeof c.attempted_uci!=='string'||!personalUci.test(c.attempted_uci)))return false;
+  if(c.played_line!==undefined&&(!c.solved||!Array.isArray(c.played_line)||c.played_line.length<1||
+    c.played_line.length>5||!c.played_line.every(m=>typeof m==='string'&&personalUci.test(m))))return false;
+  if(c.alternative_receipt!==undefined&&(typeof c.alternative_receipt!=='string'||
+    c.alternative_receipt.length===0||c.alternative_receipt.length>4096||!c.solved||
+    c.played_line===undefined||c.attempted_uci===undefined))return false;
+  if(c.first_failure!==undefined){
+    if(c.solved||c.played_line!==undefined||c.alternative_receipt!==undefined||
+      !c.first_failure||typeof c.first_failure!=='object'||Array.isArray(c.first_failure))return false;
+    const f=c.first_failure as Record<string,unknown>;
+    if(Object.keys(f).sort().join(',')!=='kind,prefix,step'||!['move','hint','reveal'].includes(String(f.kind))||
+      !intIn(f.step,0,4)||!Array.isArray(f.prefix)||f.prefix.length!==f.step||
+      !f.prefix.every(m=>typeof m==='string'&&personalUci.test(m))||
+      (f.kind==='move')!==(c.attempted_uci!==undefined))return false;
+  }
+  return true;
+}
+function restorePersonalCommand(scope:PersonalRecoveryScope|null):AttemptPayload|null{
+  if(!scope)return null;
+  try{
+    const raw=sessionStorage.getItem(personalRecoverySlot(scope));
+    if(!raw||raw.length>8192)return null;
+    const saved=JSON.parse(raw) as {scope?:PersonalRecoveryScope;command?:unknown};
+    return saved?.scope?.owner===scope.owner&&saved.scope.incarnation===scope.incarnation&&
+      validPersonalCommand(saved.command,scope)?saved.command:null;
+  }catch{return null;}
+}
+function retainPersonalCommand(scope:PersonalRecoveryScope|null,command:AttemptPayload):boolean{
+  if(!scope||!validPersonalCommand(command,scope))return false;
+  try{
+    const raw=JSON.stringify({scope,command});
+    if(raw.length>8192)return false;
+    sessionStorage.setItem(personalRecoverySlot(scope),raw);
+    return true;
+  }catch{return false;}
+}
+function clearPersonalCommand(scope:PersonalRecoveryScope|null,command:AttemptPayload){
+  if(!scope)return;
+  try{
+    if(JSON.stringify(restorePersonalCommand(scope))===JSON.stringify(command))
+      sessionStorage.removeItem(personalRecoverySlot(scope));
+  }catch{/* unavailable storage does not alter recorded history */}
+}
+function validPersonalAck(result:AttemptResult,body:AttemptPayload){
+  return result?.operation_id===body.operation_id&&typeof result.counted==='boolean'&&
+    typeof result.done==='boolean'&&
+    ['canonical_line','self_reported','verified_alternative'].includes(result.verification)&&
+    (result.due_on===null||typeof result.due_on==='string')&&
+    (body.first_failure===undefined||(result.verification==='self_reported'&&
+      result.first_failure?.kind===body.first_failure.kind&&result.first_failure.step===body.first_failure.step&&
+      JSON.stringify(result.first_failure.prefix)===JSON.stringify(body.first_failure.prefix)&&
+      (body.first_failure.kind!=='move'||typeof result.first_failure.move_legal==='boolean')))&&
+    (body.alternative_receipt===undefined||(result.verification==='verified_alternative'&&
+      ['terminal_mate','terminal_draw','engine_estimate'].includes(result.alternative_kind??'')));
+}
+function PersonalPracticeRecovery({scope,command,onResolved}:{
+  scope:PersonalRecoveryScope;command:AttemptPayload;onResolved:(confirmed:boolean)=>void;
+}){
+  const {t}=useTranslation();
+  const qc=useQueryClient();
+  const [busy,setBusy]=useState(false);
+  const [error,setError]=useState('');
+  const posting=useRef(false);
+  const mounted=useRef(false);
+  useEffect(()=>{mounted.current=true;return()=>{mounted.current=false;};},[]);
+  const stillOwner=()=>{const current=useAuth.getState().user;return current?.id===scope.owner&&current.created_at===scope.incarnation;};
+  const shouldBlock=useCallback<BlockerFunction>(({currentLocation,nextLocation})=>
+    busy&&!['/login','/setup','/signup','/forgot-password','/reset-password','/verify-email'].includes(nextLocation.pathname)&&
+    (currentLocation.pathname!==nextLocation.pathname||currentLocation.search!==nextLocation.search),[busy]);
+  const blocker=useBlocker(shouldBlock);
+  const blockerRef=useRef(blocker);blockerRef.current=blocker;
+  useEffect(()=>{
+    if(!busy)return;
+    const warn=(event:BeforeUnloadEvent)=>{event.preventDefault();event.returnValue='';};
+    window.addEventListener('beforeunload',warn);
+    return()=>window.removeEventListener('beforeunload',warn);
+  },[busy]);
+  const terminal=['stale_puzzle','study_day_stale','study_day_before_last_attempt','operation_conflict','not_found'].includes(error);
+  async function retry(){
+    if(posting.current||!stillOwner())return;
+    posting.current=true;setBusy(true);setError('');
+    try{
+      const result=await api.post<AttemptResult>('/api/train/attempt',command);
+      if(!mounted.current||!stillOwner())return;
+      if(!validPersonalAck(result,command))throw Error('missing_acknowledgement');
+      clearPersonalCommand(scope,command);
+      void qc.invalidateQueries({queryKey:['train-stats',scope.owner]});
+      void invalidateLearningProjections(qc,scope.owner);
+      if(blockerRef.current.state==='blocked'){blockerRef.current.proceed();return;}
+      onResolved(true); // receipt confirmed; NOT a new solve or credit
+    }catch(failure){
+      if(mounted.current&&stillOwner())setError(failure instanceof Error?failure.message:'save_failed');
+    }finally{
+      posting.current=false;
+      if(mounted.current&&stillOwner())setBusy(false);
+    }
+  }
+  function discard(){
+    if(busy||!stillOwner())return;
+    clearPersonalCommand(scope,command); // browser retry only, never server history
+    onResolved(false);
+  }
+  return <div role="region" aria-label={t('train.mine.recoveryRegion',{defaultValue:'Previous personal practice save'})}
+    className="card mx-auto max-w-lg space-y-3 p-5">
+    <p className="text-sm font-semibold">{t('train.mine.recoveryPending',{defaultValue:'A previous personal practice attempt has not been confirmed.'})}</p>
+    <p className="text-xs text-chesscom-600">{t('train.mine.recoveryExact',{defaultValue:'Retry only the original dispatched command. Nothing is sent until you select Retry, and the same receipt cannot create a second result.'})}</p>
+    <p className="text-xs">{t('train.mine.recoveryTarget',{defaultValue:'Original position: game {{game}}, ply {{ply}}, source revision {{source}}, analysis generation {{generation}}.',game:command.game_id,ply:command.ply,source:command.source_revision,generation:command.analysis_generation})}</p>
+    <p className="text-xs">{t('train.mine.recoveryDay',{defaultValue:'Original study day: {{day}}',day:command.study_day??command.today})}</p>
+    {error&&<p role="alert" className="text-xs text-move-mistake">{terminal
+      ?t('train.mine.recoveryStale',{defaultValue:'The server rejected the original attempt ({{reason}}). Do not change its identity; continue to load the current position.',reason:error})
+      :t('train.mine.recoveryError',{defaultValue:'The previous result remains unconfirmed ({{reason}}). Retry exactly or continue without confirmation.',reason:error})}</p>}
+    <div className="flex flex-wrap gap-2">
+      {!terminal&&<button type="button" className="btn-primary min-h-11" disabled={busy} onClick={()=>void retry()}>{busy
+        ?t('train.mine.savingAttempt',{defaultValue:'Saving your practice result…'})
+        :t('train.mine.recoveryRetry',{defaultValue:'Retry previous save'})}</button>}
+      <button type="button" className="btn-secondary min-h-11" disabled={busy} onClick={discard}>
+        {t('train.mine.recoveryDiscard',{defaultValue:'Continue without confirmation'})}
+      </button>
+    </div>
+    <p className="text-xs text-chesscom-500">{t('train.mine.recoveryHistory',{defaultValue:'This attempt may already be recorded. Discarding the browser retry never deletes server history.'})}</p>
+    {blocker.state==='blocked'&&<div className="fixed inset-0 z-[70] flex items-center justify-center bg-black/55 p-4"
+      role="alertdialog" aria-modal="true" aria-label={t('train.mine.recoveryNavigation',{defaultValue:'Previous practice attempt still saving'})}>
+      <div className="card max-w-md space-y-3 p-5">
+        <p>{t('train.mine.recoveryNavigationDesc',{defaultValue:'Wait for confirmation, or explicitly leave while the original attempt remains unconfirmed.'})}</p>
+        <div className="flex gap-2">
+          <button type="button" className="btn-primary" onClick={()=>blocker.reset()}>{t('train.mine.stay',{defaultValue:'Stay here'})}</button>
+          <button type="button" className="btn-secondary" onClick={()=>blocker.proceed()}>{t('train.mine.leaveUnsaved',{defaultValue:'Leave without saving'})}</button>
+        </div>
+      </div>
+    </div>}
+  </div>;
+}
+
 function isObsoletePuzzleError(error: unknown): boolean {
   const status = (error as { status?: unknown } | null)?.status;
   return status === 404 || status === 409;
@@ -259,6 +442,8 @@ function isObsoletePuzzleError(error: unknown): boolean {
 function OwnPuzzle({ puzzle, assignmentDay, onNext, onLeaveUnsaved }: { puzzle: Puzzle; assignmentDay:string;onNext: () => void; onLeaveUnsaved: () => void }) {
   const { t } = useTranslation();
   const { user } = useAuth();
+  const incarnation=user?.created_at;
+  const recoveryScope=personalRecoveryScope(user);
   const qc = useQueryClient();
   // The line in the shape of a Lichess puzzle, for the shared board helpers.
   const line = useMemo<TacticsPuzzle>(() => ({ id: '', fen: puzzle.fen, moves: puzzle.line, rating: 0, themes: [] }), [puzzle]);
@@ -275,10 +460,14 @@ function OwnPuzzle({ puzzle, assignmentDay, onNext, onLeaveUnsaved }: { puzzle: 
   // The move the engine is looking at stays on the board meanwhile.
   const [trying, setTrying] = useState<{ fen: string; lastMove: [string, string] } | null>(null);
   const [saveState, setSaveState] = useState<AttemptSaveState>('idle');
+  const [volatile,setVolatile] = useState(false);
   const [receipt,setReceipt]=useState<AttemptResult|null>(null);
   const active=useRef(false);
   useEffect(()=>{active.current=true;return ()=>{active.current=false;};},[]);
-  const currentOwner=()=>active.current&&useAuth.getState().user?.id===user?.id;
+  const currentOwner=()=>{
+    const current=useAuth.getState().user;
+    return active.current&&current?.id===user?.id&&current?.created_at===incarnation;
+  };
   // The first try is authoritative. A retry must resend that same attempt,
   // not overwrite a failed first move with a later corrected move.
   const attemptRef = useRef<AttemptPayload | null>(null);
@@ -286,16 +475,14 @@ function OwnPuzzle({ puzzle, assignmentDay, onNext, onLeaveUnsaved }: { puzzle: 
 
   function persist(body: AttemptPayload) {
     if(!currentOwner()||body.owner_id!==user?.id)return;
+    setVolatile(!retainPersonalCommand(recoveryScope,body));
     setSaveState('pending');
     void api.post<AttemptResult>('/api/train/attempt', body)
       .then(result => {
         if(!currentOwner())return;
-        if(result?.operation_id!==body.operation_id||typeof result.counted!=='boolean'||typeof result.done!=='boolean'||
-          !['canonical_line','self_reported','verified_alternative'].includes(result.verification)||!(result.due_on===null||typeof result.due_on==='string')||
-          (body.first_failure!==undefined&&(result.verification!=='self_reported'||!result.first_failure||result.first_failure.kind!==body.first_failure.kind||result.first_failure.step!==body.first_failure.step||
-            JSON.stringify(result.first_failure.prefix)!==JSON.stringify(body.first_failure.prefix)||
-            (body.first_failure.kind==='move'&&typeof result.first_failure.move_legal!=='boolean')))||
-          (body.alternative_receipt!==undefined&&(result.verification!=='verified_alternative'||!['terminal_mate','terminal_draw','engine_estimate'].includes(result.alternative_kind??''))))throw Error('missing_acknowledgement');
+        if(!validPersonalAck(result,body))throw Error('missing_acknowledgement');
+        clearPersonalCommand(recoveryScope,body);
+        setVolatile(false);
         setReceipt(result);
         setSaveState('saved');
         void qc.invalidateQueries({ queryKey: ['train-stats', user?.id] });
@@ -304,6 +491,8 @@ function OwnPuzzle({ puzzle, assignmentDay, onNext, onLeaveUnsaved }: { puzzle: 
       .catch((error: unknown) => {
         if(!currentOwner())return;
         if (isObsoletePuzzleError(error)) {
+          clearPersonalCommand(recoveryScope,body);
+          setVolatile(false);
           setSaveState('stale');
           void qc.invalidateQueries({ queryKey: ['train-stats', user?.id] });
         } else setSaveState('error');
@@ -313,6 +502,11 @@ function OwnPuzzle({ puzzle, assignmentDay, onNext, onLeaveUnsaved }: { puzzle: 
   const retrySave = () => {
     if (saveState !== 'error' || !attemptRef.current) return;
     persist(attemptRef.current);
+  };
+  const leaveUnconfirmed = () => {
+    if(attemptRef.current)clearPersonalCommand(recoveryScope,attemptRef.current);
+    setVolatile(false);
+    onLeaveUnsaved();
   };
 
   const unsaved = saveState === 'pending' || saveState === 'error';
@@ -344,8 +538,11 @@ function OwnPuzzle({ puzzle, assignmentDay, onNext, onLeaveUnsaved }: { puzzle: 
       source_revision: puzzle.source_revision, analysis_generation: puzzle.analysis_generation, analysis_epoch: puzzle.analysis_epoch,evidence_digest:puzzle.evidence_digest,
       solved, attempted_uci: attempted, today: alternative?.today??assignmentDay,study_day:puzzle.study_day,study_offer:puzzle.study_offer,owner_id:user.id,operation_id:alternative?.operation_id??operationId(),played_line,alternative_receipt:alternative?.alternative_receipt,first_failure,
     };
-    attemptRef.current = body;
-    persist(body);
+    // Match the transmitted JSON exactly (including omission of undefined
+    // optional properties), so a resumed retry has the same server hash.
+    const dispatched=JSON.parse(JSON.stringify(body)) as AttemptPayload;
+    attemptRef.current = dispatched;
+    persist(dispatched);
   }
   function lose(kind:FirstFailure['kind'],attempted?: string) {
     if (!clean) return;
@@ -577,6 +774,9 @@ function OwnPuzzle({ puzzle, assignmentDay, onNext, onLeaveUnsaved }: { puzzle: 
               {t('train.mine.savingAttempt', { defaultValue: 'Saving your practice result…' })}
             </div>
           )}
+          {volatile && unsaved && <p role="status" className="mt-2 text-xs text-chesscom-500">
+            {t('train.mine.recoveryVolatile',{defaultValue:'Browser storage is unavailable. A reload may lose the exact retry for this attempt.'})}
+          </p>}
           {saveState==='saved'&&receipt&&!receipt.counted&&<p role="status" className="mt-2 text-xs text-chesscom-500">{t('train.mine.practiceOnly',{defaultValue:'Practice recorded without additional queue or goal credit.'})}</p>}
           {saveState === 'error' && (
             <div role="alert" className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-md border border-move-mistake/40 bg-move-mistake/5 p-3 text-xs">
@@ -629,7 +829,7 @@ function OwnPuzzle({ puzzle, assignmentDay, onNext, onLeaveUnsaved }: { puzzle: 
             </div>
           )}
           {finished && saveState === 'error' && (
-            <button type="button" onClick={onLeaveUnsaved} className="mt-2 min-h-10 w-full text-xs text-chesscom-600 underline underline-offset-2 dark:text-chesscom-300">
+            <button type="button" onClick={leaveUnconfirmed} className="mt-2 min-h-10 w-full text-xs text-chesscom-600 underline underline-offset-2 dark:text-chesscom-300">
               {t('train.mine.continueUnsaved', { defaultValue: 'Continue without saving (this puzzle may repeat)' })}
             </button>
           )}
@@ -686,7 +886,7 @@ function OwnPuzzle({ puzzle, assignmentDay, onNext, onLeaveUnsaved }: { puzzle: 
               {saveState === 'error' && <button type="button" onClick={retrySave} className="btn-secondary min-h-11 flex-1 text-sm">
                 {t('train.mine.retrySave', { defaultValue: 'Retry saving' })}
               </button>}
-              <button type="button" onClick={() => blocker.proceed()} className="btn-secondary min-h-11 flex-1 text-sm">
+              <button type="button" onClick={() => { if(attemptRef.current)clearPersonalCommand(recoveryScope,attemptRef.current); blocker.proceed(); }} className="btn-secondary min-h-11 flex-1 text-sm">
                 {t('train.mine.leaveUnsaved', { defaultValue: 'Leave without saving' })}
               </button>
             </div>
