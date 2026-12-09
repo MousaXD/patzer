@@ -77,6 +77,16 @@ try{
   view=new Database(ledger,{readonly:true});
   const totals=()=>view.prepare('SELECT COUNT(*) AS n,SUM(threads) AS t,SUM(hashMb) AS h FROM engine_leases').get();
   assert.deepEqual(totals(),{n:2,t:3,h:96});
+  // Diagnostic only: measure the actual attached fixture engines while both
+  // analysis and protected play are admitted. RSS includes shared pages and
+  // is not equivalent to the configured hash budget or an enforced ceiling.
+  const rssSamples=view.prepare('SELECT child_pid,threads,hashMb FROM engine_leases').all().map(row=>{
+    const status=readFileSync('/proc/'+row.child_pid+'/status','utf8');
+    const rss=Number(/^VmRSS:\s+(\d+)\s+kB$/m.exec(status)?.[1]);
+    assert(Number.isFinite(rss)&&rss>0);
+    return {threads:row.threads,configuredHashMiB:row.hashMb,rssKiB:rss};
+  });
+  console.log(JSON.stringify({diagnostic:'actual attached fixture engine RSS',rssSamples}));
   await denied(a,'hash 65');
   await ok(play,'quit');await ok(a,'threads 1');await ok(a,'hash 16');
   await ok(b,'start analysis');await denied(c,'start analysis');

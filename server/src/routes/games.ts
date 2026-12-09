@@ -371,7 +371,7 @@ const importSchema = z.object({
 const chesscomImportsRunning = new Set<number>();
 
 function requestImportPermit(c:Context,link:ImportLink,username:string){
-  if(!sameImportLink(db,link))throw Error('linked_account_changed');
+  if(link.username!==username.trim().toLowerCase()||!sameImportLink(db,link))throw Error('linked_account_changed');
   const scoped=mcpImportPermit(c,link.owner,link.provider,username);
   const guard=scoped?undefined:browserWorkGuard(c,link.owner);
   const authority=()=>{scoped?.assert();guard?.assert();};

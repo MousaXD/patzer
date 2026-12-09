@@ -1,6 +1,6 @@
 /** Patzer UI primitives v1. No screen or server dependencies. */
 import {
-  forwardRef, useEffect, useId, useRef, useState, cloneElement, isValidElement,
+  forwardRef, useEffect, useLayoutEffect, useId, useRef, useState, cloneElement, isValidElement,
   type ButtonHTMLAttributes, type HTMLAttributes, type InputHTMLAttributes,
   type SelectHTMLAttributes, type TextareaHTMLAttributes, type ReactNode,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -100,12 +100,29 @@ export function Dialog({ open, onOpenChange, title, description, children, foote
   </dialog>;
 }
 export interface TabItem { value: string; label: ReactNode; content: ReactNode; disabled?: boolean }
-export function Tabs({ items, value, onValueChange, label = 'Sections', className }: {
+export function Tabs({ items, value, onValueChange, label = 'Sections', className, unmountInactive = false, pill = false }: {
   items: readonly TabItem[]; value: string;
   onValueChange: (value: string) => void; label?: string; className?: string;
+  unmountInactive?: boolean; pill?: boolean;
 }) {
   const baseId = useId();
   const active = items.find(item => item.value === value && !item.disabled) ?? items.find(item => !item.disabled);
+  const root = useRef<HTMLDivElement>(null);
+  const previous = useRef(active?.value);
+  const pendingFocus = useRef<string|null>(null);
+  const focusedPanel = useRef<string|null>(null);
+  useLayoutEffect(()=>{
+    if(previous.current===active?.value)return;
+    const old=previous.current;
+    previous.current=active?.value;
+    const element=document.activeElement;
+    const focusedOldPanel=focusedPanel.current===old&&
+      (element===document.body||!!(root.current?.contains(element)&&element?.closest('[role="tabpanel"]')));
+    if(pendingFocus.current===active?.value||focusedOldPanel){
+      root.current?.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="true"]')?.focus();
+    }
+    pendingFocus.current=null;
+  },[active?.value]);
   function onKeyDown(event: ReactKeyboardEvent<HTMLButtonElement>, index: number) {
     if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
     event.preventDefault();
@@ -115,14 +132,26 @@ export function Tabs({ items, value, onValueChange, label = 'Sections', classNam
     const target = event.key === 'Home' ? enabled[0] :
       event.key === 'End' ? enabled[enabled.length - 1] :
       enabled[(current + (event.key === 'ArrowRight' ? 1 : -1) + enabled.length) % enabled.length];
-    onValueChange(items[target]!.value);
-    const tabs = event.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="tab"]');
-    tabs?.[target]?.focus();
+    const next=items[target]!.value;
+    if(next===active?.value)return;
+    // Query navigation can be blocked by an unsaved-training guard. Focus
+    // the new tab only after the controlled selection actually commits.
+    pendingFocus.current=next;
+    onValueChange(next);
   }
-  return <div className={className}>
-    <div role="tablist" aria-label={label} className="ui-tablist">
+  return <div ref={root} className={className}
+    onFocusCapture={event=>{
+      const panel=(event.target as HTMLElement).closest('[data-ui-tab-value]');
+      focusedPanel.current=panel?.getAttribute('data-ui-tab-value')??null;
+    }}
+    onBlurCapture={event=>{
+      if(event.relatedTarget&&!root.current?.contains(event.relatedTarget as Node)){
+        focusedPanel.current=null;pendingFocus.current=null;
+      }
+    }}>
+    <div role="tablist" aria-label={label} className={pill?'flex gap-1 border-b border-chesscom-200 dark:border-chesscom-700':'ui-tablist'}>
       {items.map((item, index) =>
-        <button type="button" role="tab" key={item.value} className="ui-tab"
+        <button type="button" role="tab" key={item.value} className={pill?`tab-pill flex items-center gap-1.5 ${active?.value===item.value?'is-active':''}`:'ui-tab'}
           id={baseId + '-tab-' + index} aria-controls={baseId + '-panel-' + index}
           aria-selected={active?.value === item.value}
           disabled={item.disabled} tabIndex={active?.value === item.value ? 0 : -1}
@@ -131,8 +160,8 @@ export function Tabs({ items, value, onValueChange, label = 'Sections', classNam
     </div>
     {items.map((item, index) => <div key={item.value}
       id={baseId + '-panel-' + index} aria-labelledby={baseId + '-tab-' + index}
-      role="tabpanel" tabIndex={active?.value === item.value ? 0 : -1}
-      hidden={active?.value !== item.value} className="ui-tabpanel">{item.content}</div>)}
+      role="tabpanel" data-ui-tab-value={item.value} tabIndex={active?.value === item.value ? 0 : -1}
+      hidden={active?.value !== item.value} className="ui-tabpanel">{(!unmountInactive||active?.value===item.value)&&item.content}</div>)}
   </div>;
 }
 export function Tooltip({ label, children }: { label: string; children: ReactNode }) {

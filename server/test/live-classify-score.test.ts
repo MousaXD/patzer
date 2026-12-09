@@ -29,6 +29,13 @@ describe('live classification requires usable score evidence', () => {
   it('preserves real equality',async () => {
     expect(await classify(score(0,null),score(0,null))).toMatchObject({cp_loss:0,eval_after_cp:0});
   });
+  it('does not praise a root match that drops a non-mated mover into an observed mate',async()=>{
+    const board=new Chess();
+    board.loadPgn('1. e4 c6 2. d4 d5 3. Nc3 dxe4 4. Nxe4 Nf6 5. Qd3 e5 6. dxe5 Qa5+ 7. Bd2 Qxe5 8. O-O-O *');
+    const pre=board.fen();board.move('Nxe4');
+    const result=await classify({...score(-55,null),bestMoveUci:'f6e4'},score(null,3),pre,board.fen(),'f6e4');
+    expect(result).toMatchObject({classification:'blunder',cp_loss:1000,eval_after_cp:9970});
+  });
   it('accepts actual terminal mate zero with the correct winner',async () => {
     const board=new Chess(); for(const m of ['f3','e5','g4']) board.move(m);
     const pre=board.fen(); board.move('Qh4#');

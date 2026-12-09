@@ -20,6 +20,7 @@ import { positionAt, sanAt, type TacticsPuzzle } from '../lib/tactics';
 import { soundForMove, inferMoveFlagsFromSan } from '../lib/sounds';
 import { coachRequest, playedMoveArrow, type GamePuzzle as Puzzle } from '../lib/gamePuzzle';
 import CoachPanel from '../components/CoachPanel';
+import { Tabs } from '../components/ui';
 
 
 interface Stats {
@@ -32,20 +33,13 @@ export default function Train() {
   const [params, setParams] = useSearchParams();
   const tab = params.get('tab') === 'puzzles' ? 'puzzles' : 'mine';
   const setTab = (next: 'mine' | 'puzzles') => setParams(next === 'puzzles' ? { tab: 'puzzles' } : {}, { replace: true });
-  const tabClass = (active: boolean) => `tab-pill flex items-center gap-1.5 ${active ? 'is-active' : ''}`;
-
   return (
     <div className="mx-auto w-full min-w-0 max-w-5xl space-y-4">
-      <div role="tablist" className="flex gap-1 border-b border-chesscom-200 dark:border-chesscom-700">
-        <button role="tab" aria-selected={tab === 'mine'} onClick={() => setTab('mine')} className={tabClass(tab === 'mine')}>
-          <Target className="h-4 w-4" /> {t('train.tabs.mine')}
-        </button>
-        <button role="tab" aria-selected={tab === 'puzzles'} onClick={() => setTab('puzzles')} className={tabClass(tab === 'puzzles')}>
-          <Zap className="h-4 w-4" /> {t('train.tabs.puzzles')}
-          <BetaBadge />
-        </button>
-      </div>
-      {tab === 'puzzles' ? (
+      <Tabs pill unmountInactive label={t('train.tabs.mine')+' / '+t('train.tabs.puzzles')} value={tab}
+        onValueChange={next=>setTab(next==='puzzles'?'puzzles':'mine')} items={[
+          {value:'mine',label:<><Target aria-hidden="true" className="h-4 w-4" /> {t('train.tabs.mine')}</>,
+            content:<FromYourGames onPuzzles={() => setTab('puzzles')} />},
+          {value:'puzzles',label:<><Zap aria-hidden="true" className="h-4 w-4" /> {t('train.tabs.puzzles')} <BetaBadge /></>,content:(
         <>
           <header>
             <h1 className="page-h1 flex items-center gap-2"><Zap className="h-6 w-6 text-gold-600" />{t('train.tabs.puzzles')}</h1>
@@ -60,7 +54,7 @@ export default function Train() {
             <a href="https://database.lichess.org/#puzzles" target="_blank" rel="noreferrer noopener" className="underline underline-offset-2 hover:text-chesscom-600 dark:hover:text-chesscom-200">database.lichess.org</a>
           </footer>
         </>
-      ) : <FromYourGames onPuzzles={() => setTab('puzzles')} />}
+      )}]} />
     </div>
   );
 }

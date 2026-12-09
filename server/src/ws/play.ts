@@ -15,7 +15,7 @@ import { BoundedAnalysisQueue, ensureLiveAnalysisEngine } from '../chess/analysi
 import { db } from '../db.js';
 import { enqueueFinishedAnalysis } from '../chess/finishedAnalysisJobs.js';
 import { kickFinishedAnalysis } from '../finishedAnalysisWorker.js';
-import { classifyByWpDrop, refineClassification, normalizeEval, cpToWinPct, SCORING_VERSION } from '../chess/classifier.js';
+import { classifyByWpDrop, refineClassification, normalizeEval, cpToWinPct, SCORING_VERSION,cpLossForPly,winDropForPly } from '../chess/classifier.js';
 import { classifyTimeControl, type TimeClass } from '../chess/timeClass.js';
 import { GLICKO_DEFAULTS, inflateRd, updatePair } from '../chess/glicko.js';
 import { chatStream, llmConfigured } from '../coach/llm.js';
@@ -262,8 +262,8 @@ export async function quickClassify(args: {
 
   const wpBefore = cpToWinPct(playerBefore);
   const wpAfter = cpToWinPct(playerAfter);
-  const wpDrop = Math.max(0, wpBefore - wpAfter);
-  const cp_loss = Math.max(0, Math.round(playerBefore - playerAfter));
+  const wpDrop = winDropForPly(playerBefore,playerAfter,wpBefore,wpAfter);
+  const cp_loss = cpLossForPly(playerBefore,playerAfter);
 
   const isBest = evBefore.bestMoveUci === args.moveUci;
   const baseCls = classifyByWpDrop(wpDrop, cp_loss, isBest);

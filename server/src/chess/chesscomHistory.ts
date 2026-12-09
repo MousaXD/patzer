@@ -37,6 +37,7 @@ type HistoryDeps = {
   commitMonth?: (progress: HistoryProgress) => void;
   onMonth?: (progress: HistoryProgress) => void | Promise<void>;
   alreadyCompleted?: ReadonlySet<string>;
+  maxMonths?: number;
   // The linked account can change while a multi-year archive downloads.
   // Recheck ownership inside each monthly write transaction, not only on start.
   verifyAccount?: () => void;
@@ -151,8 +152,10 @@ export async function importChessComHistory(
     }
     return url;
   }))];
+  if(deps.alreadyCompleted&&[...deps.alreadyCompleted].some(a=>!safeArchives.includes(a)))
+    throw Error('history_archive_changed');
   const result: HistoryResult = {
-    archives: safeArchives.length, completed: 0, gamesFetched: 0, imported: 0,
+    archives: safeArchives.length, completed: deps.alreadyCompleted?.size??0, gamesFetched: 0, imported: 0,
     duplicates: 0, skippedNonStandardOrInvalid: 0,
   };
   const insert = database.prepare(`
@@ -178,12 +181,15 @@ export async function importChessComHistory(
     deps.commitMonth?.({archive,completed:result.completed+1,archives:safeArchives.length,fetched:games.length,added,duplicates,skipped});
     return { added, duplicates, skipped };
   });
+  let processed=0;
   for (const archive of safeArchives) {
     if (deps.alreadyCompleted?.has(archive)) continue;
+    if(deps.maxMonths!==undefined&&processed>=deps.maxMonths)break;
     deps.verifyAccount?.();
     const games = await retryChessCom(() => {deps.verifyAccount?.();return (deps.month ?? getMonth)(archive);}, delay);
     const { added, duplicates, skipped } = insertMonth.immediate(games,archive);
     result.completed++;
+    processed++;
     result.gamesFetched += games.length;
     result.imported += added;
     result.duplicates += duplicates;

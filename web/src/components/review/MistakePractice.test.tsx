@@ -21,6 +21,15 @@ const quality = {
 };
 
 describe('blind retry UX', () => {
+  it('explains contradictory root and child evidence instead of praising a matching move', async () => {
+    const conflict={...quality,classification:'blunder',centipawn_loss:1000,win_pct_drop:48,
+      best_move_uci:'e2e4',best_move_san:'e4',best_pv:['e4','e5'],is_best:true,scoring_version:11};
+    vi.stubGlobal('fetch',vi.fn().mockResolvedValue({ok:true,json:async()=>({quality:conflict})}));
+    render(<MistakePractice fenBefore={fen} orientation="white" onExit={vi.fn()}/>);
+    fireEvent.change(screen.getByLabelText(/Type a legal chess move/),{target:{value:'e4'}});
+    fireEvent.click(screen.getByRole('button',{name:'Submit move'}));
+    expect(await screen.findByText(/The searches disagree/)).toBeTruthy();
+  });
   it('identifies a verified PV as starting before the attempt, not from the displayed board', async () => {
     const engineLine = new Chess(fen);
     expect(engineLine.move('d4', { strict: true })?.san).toBe('d4');

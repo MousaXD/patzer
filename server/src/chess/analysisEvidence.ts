@@ -351,7 +351,7 @@ function validScoredMove(m: AnalyzedMove, legalCount: number): boolean {
   // A genuine sacrifice may have been rejected by the original full reply PV.
   // A Great move may be supported by an unarchived second candidate's score.
   if (m.classification === 'best' || m.classification === 'great') {
-    return isBest && (m.classification === 'best' || m.ply > BOOK_PLIES);
+    return isBest && base === 'best' && (m.classification === 'best' || m.ply > BOOK_PLIES);
   }
   return false;
 }

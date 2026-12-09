@@ -46,7 +46,9 @@ describe('moveAccuracy (Lichess formula)', () => {
 
 describe('classifyByWpDrop ladder', () => {
   it('follows the documented thresholds', () => {
-    expect(classifyByWpDrop(30, 500, true)).toBe('best'); // isBest wins regardless
+    expect(classifyByWpDrop(30, 500, true)).toBe('blunder'); // rank match cannot override loss
+    expect(classifyByWpDrop(4, 90, true)).toBe('best');
+    expect(classifyByWpDrop(4, 100, true)).toBe('inaccuracy');
     expect(classifyByWpDrop(1, 10, false)).toBe('excellent');
     expect(classifyByWpDrop(1, 60, false)).toBe('good'); // cp guard demotes
     expect(classifyByWpDrop(4, 90, false)).toBe('good');
@@ -92,6 +94,10 @@ describe('refineClassification', () => {
   });
   it('great: eval-flip from losing to equal', () => {
     expect(refineClassification({ ...base, base: 'best', isBest: true, playerEvalBeforeCp: -200, playerEvalAfterCp: -20 })).toBe('great');
+  });
+  it('does not reintroduce praise for contradictory root/child evidence', () => {
+    expect(refineClassification({...base,base:'blunder',isBest:true,cpLoss:1000,
+      playerEvalBeforeCp:-55,playerEvalAfterCp:-9970,candidatePlayerCps:[-55,-500],inBook:true})).toBe('blunder');
   });
   it('miss: squandered win and lost mate line', () => {
     expect(refineClassification({ ...base, base: 'inaccuracy', playerEvalBeforeCp: 200, playerEvalAfterCp: 30 })).toBe('miss');

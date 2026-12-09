@@ -202,7 +202,9 @@ export default function MistakePractice({ fenBefore, orientation, onExit, exitLa
         </div>}
         {quality && <div role="status" aria-live="polite" className="space-y-2 text-sm">
           <p><strong>{t('practice.assessment')}</strong> {t(`classification.${quality.classification}`)}. {t('practice.winChanceLoss', { drop: quality.win_pct_drop.toFixed(1), depth: quality.depth_before })}</p>
-          {quality.is_best ? <p>{t('practice.engineTopMatch')}</p>
+          {quality.is_best && ['inaccuracy','mistake','blunder','miss'].includes(quality.classification) ?
+            <p>{t('practice.engineConflict', { defaultValue: 'The root recommendation matches your move, but the subsequent evaluation indicates a loss. The searches disagree.' })}</p>
+            : quality.is_best ? <p>{t('practice.engineTopMatch')}</p>
             : ['good', 'excellent', 'great', 'brilliant', 'best'].includes(quality.classification)
               ? <p>{t('practice.soundAlternative')}</p>
               : <p>{t('practice.compare')}</p>}

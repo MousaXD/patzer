@@ -1,7 +1,8 @@
 /** Explicit background history jobs survive a restart only while their
  * original browser session and linked-account incarnation remain valid.
- * Committed batches are idempotent; an interrupted attempt replays from
- * the beginning with fresh attempt counters, never claims cumulative counts.
+ * Chess.com commits a durable month receipt with its batch and progress;
+ * resumed claims skip those months. Lichess still replays interrupted
+ * streams with fresh attempt counters and idempotent game identity.
  */
 import { db } from '../db.js';
 import { config } from '../config.js';
@@ -11,7 +12,10 @@ import { getPlayer,listArchives,getMonth } from './chesscom.js';
 import { importChessComHistory } from './chesscomHistory.js';
 import { streamAllGames, type LichessGame } from './lichess.js';
 import { storeLichessGames } from './lichessImport.js';
-import {captureImportLink,sameImportLink,acquireProviderImport,providerImportPermit,providerClaimCurrent,type ProviderClaim,type Provider} from './providerImportJobs.js';
+import {captureImportLink,sameImportLink,acquireProviderImport,providerImportPermit,providerClaimCurrent,
+  readyAutomaticImports,lastProviderKind,recordProviderService,claimAutomaticImport,finishAutomaticImport,failAutomaticImport,
+  type AutomaticPolicy,type AutoImportClaim,type ProviderClaim,type Provider} from './providerImportJobs.js';
+import {importChessComGames} from './chesscomImport.js';
 
 export type HistorySource = Provider;
 export interface HistoryStatus {
@@ -55,7 +59,8 @@ function rowFor(owner:number,source:Provider){
 export function getHistoryStatus(userId:number,source:HistorySource,username:string):HistoryStatus{
   const row=rowFor(userId,source);
   if(row?.username!==username.toLowerCase())return initial(source,username,'idle');
-  if(row.state==='running'&&!authorized(row))return {...statusOf(row),state:'error',error:'linked_account_changed'};
+  if(!sameImportLink(db,link(row))||row.state==='running'&&!authorized(row))
+    return {...statusOf(row),state:'error',error:'linked_account_changed'};
   return statusOf(row);
 }
 function publicError(error:unknown,source:Provider):string{
@@ -64,27 +69,59 @@ function publicError(error:unknown,source:Provider):string{
     return code==='chesscom_429'?'rate_limited':code;
   return source==='chesscom'?'chesscom_unavailable':'lichess_unavailable';
 }
-function claim(){
-  return db.transaction(()=>{
+let automaticPolicy:(AutomaticPolicy&{interval:number})|null=null;
+export function enableAutomaticImports(interval:number,bootSince:number,bootOnly:boolean){
+  if(!Number.isSafeInteger(interval)||interval<=0)throw Error('invalid_import_interval');
+  automaticPolicy={interval,bootSince,bootOnly};
+}
+type Work={kind:'history';row:Row;lease:ProviderClaim;status:HistoryStatus;months:Set<string>}|
+  {kind:'auto';job:AutoImportClaim;interval:number};
+function claim():Work|null{
+  return db.transaction(():Work|null=>{
     const now=Date.now();
-    const rows=db.prepare(`SELECT h.* FROM history_import_jobs h WHERE state='running' AND next_attempt_at<=?
+    const rows=db.prepare(`SELECT h.* FROM history_import_jobs h
+      LEFT JOIN provider_import_owner_service s ON s.owner_id=h.owner_id
+      WHERE state='running' AND next_attempt_at<=?
       AND NOT EXISTS(SELECT 1 FROM provider_import_leases l WHERE l.lease_until>?
         AND (l.owner_id=h.owner_id OR l.provider=h.provider))
-      ORDER BY last_attempt_at,owner_id,provider LIMIT 64`).all(now,now) as Row[];
+      ORDER BY COALESCE(s.served_at,h.last_attempt_at),h.last_attempt_at,h.owner_id,h.provider LIMIT 64`).all(now,now) as Row[];
+    const valid:Row[]=[];
     for(const row of rows){
       if(!authorized(row)){
         const status={...statusOf(row),state:'error',error:'linked_account_changed',updatedAt:clock()};
         db.prepare("UPDATE history_import_jobs SET state='error',status_json=?,token=NULL,session_token=NULL,session_proof='' WHERE job_id=?").run(JSON.stringify(status),row.job_id);
         continue;
       }
-      const lease=acquireProviderImport(db,link(row));
-      if(!lease)continue;
-      const status=initial(row.provider,row.username,'running');
-      db.prepare('UPDATE history_import_jobs SET token=?,status_json=?,last_attempt_at=? WHERE job_id=?')
-        .run(lease.token,JSON.stringify(status),Date.now(),row.job_id);
-      return {row,lease,status};
+      valid.push(row);
     }
-    return null;
+    const policy=automaticPolicy;
+    const auto=policy?readyAutomaticImports(db,now,policy)[0]:undefined;
+    if(policy?.bootOnly&&!auto&&!readyAutomaticImports(db,now,policy,true).length)automaticPolicy=null;
+    const chess=valid.find(r=>r.provider==='chesscom');
+    const lichess=valid.find(r=>r.provider==='lichess');
+    // Alternate ready Chess.com lanes, regardless of the rate of arrivals.
+    // Among independent providers prefer the least recently served owner.
+    const useAuto=!!auto&&(!chess||lastProviderKind(db,'chesscom')==='history');
+    const preferred=useAuto?undefined:chess;
+    const service=(owner:number)=>((db.prepare('SELECT served_at FROM provider_import_owner_service WHERE owner_id=?')
+      .get(owner) as {served_at:number}|undefined)?.served_at??0);
+    const chessOwner=useAuto?auto!.owner:preferred?.owner_id;
+    const chooseLichess=!!lichess&&(chessOwner===undefined||service(lichess.owner_id)<service(chessOwner));
+    if(useAuto&&!chooseLichess){
+      const job=claimAutomaticImport(db,now,policy!.bootOnly?policy!.bootSince:0,auto);
+      return job?{kind:'auto',job,interval:policy!.interval}:null;
+    }
+    const row=chooseLichess?lichess:preferred;
+    if(!row)return null;
+    const lease=acquireProviderImport(db,link(row),now);
+    if(!lease)return null;
+    const months=new Set((db.prepare('SELECT archive FROM history_import_months WHERE job_id=?').all(row.job_id) as {archive:string}[]).map(m=>m.archive));
+    const status=row.provider==='chesscom'&&months.size?statusOf(row):initial(row.provider,row.username,'running');
+    delete status.error;
+    db.prepare('UPDATE history_import_jobs SET token=?,status_json=?,last_attempt_at=? WHERE job_id=?')
+      .run(lease.token,JSON.stringify(status),now,row.job_id);
+    recordProviderService(db,link(row),'history',now);
+    return {kind:'history',row,lease,status,months};
   }).immediate();
 }
 function saveStatus(row:Row,lease:ProviderClaim,status:HistoryStatus){
@@ -97,7 +134,7 @@ function saveStatus(row:Row,lease:ProviderClaim,status:HistoryStatus){
     WHERE job_id=? AND token=? AND state='running'`)
     .run(status.state,JSON.stringify(status),Number(terminal),Number(terminal),Number(terminal),row.job_id,lease.token).changes!==1)throw Error('import_lease_lost');
 }
-async function processHistory(row:Row,lease:ProviderClaim,job:HistoryStatus){
+async function processHistory(row:Row,lease:ProviderClaim,job:HistoryStatus,months:Set<string>){
   const permit=providerImportPermit(db,lease,()=>{
     if(!authorized(row))throw Error('linked_account_changed');
     if(!db.prepare("SELECT 1 FROM history_import_jobs WHERE job_id=? AND token=? AND state='running'").get(row.job_id,lease.token))
@@ -110,13 +147,26 @@ async function processHistory(row:Row,lease:ProviderClaim,job:HistoryStatus){
       if(!await getPlayer(username,permit))throw Error('player_not_found');
       const result=await importChessComHistory(db,row.owner_id,username,{
         archives:name=>listArchives(name,permit),month:url=>getMonth(url,permit),verifyAccount:()=>permit.assert(),
-        commitMonth:({archives,completed,fetched,added,duplicates,skipped})=>{
+        alreadyCompleted:months,maxMonths:2,
+        commitMonth:({archive,archives,completed,fetched,added,duplicates,skipped})=>{
+          db.prepare('INSERT INTO history_import_months(job_id,archive) VALUES(?,?)').run(row.job_id,archive);
           job.total=archives;job.completed=completed;job.fetched+=fetched;job.imported+=added;
           job.duplicates+=duplicates;job.skipped+=skipped;job.updatedAt=clock();
           saveStatus(row,lease,job);
         },
       });
       job.total=result.archives;
+      if(result.completed<result.archives){
+        // Yield between bounded slices. Status stays running; the next
+        // claimant must still possess the original session and link proof.
+        db.transaction(()=>{
+          permit.assert();
+          saveStatus(row,lease,job);
+          db.prepare('UPDATE history_import_jobs SET token=NULL,failures=0,next_attempt_at=0 WHERE job_id=? AND token=?')
+            .run(row.job_id,lease.token);
+        }).immediate();
+        return;
+      }
     }else{
       let batch:LichessGame[]=[];
       const flush=()=>{
@@ -166,7 +216,17 @@ export function kickHistoryImports(){
   if(!running)running=(async()=>{
     for(let i=0;i<3;i++){
       const work=claim();if(!work)break;
-      await processHistory(work.row,work.lease,work.status);
+      if(work.kind==='history')await processHistory(work.row,work.lease,work.status,work.months);
+      else{
+        const permit=providerImportPermit(db,work.job);
+        try{
+          await importChessComGames(work.job.owner,work.job.username,20,permit,
+            ()=>finishAutomaticImport(db,work.job,work.interval));
+        }catch(e){
+          failAutomaticImport(db,work.job);
+          console.warn('[chesscom-sync]',work.job.owner,e instanceof Error?e.message:e);
+        }finally{permit.close();}
+      }
     }
   })().catch(e=>console.error('[history-import]',e)).finally(()=>{running=null;});
   return running;
@@ -185,10 +245,11 @@ export function startHistoryImport(userId:number,source:HistorySource,username:s
     const next=initial(source,authority.username,'running');
     const token=signedSession.split('.')[0]!;
     const jobId=randomUUID();
+    if(existing)db.prepare('DELETE FROM history_import_months WHERE job_id=?').run(existing.job_id);
     db.prepare(`INSERT INTO history_import_jobs(owner_id,provider,username,link_revision,job_id,session_token,session_proof,state,status_json)
       VALUES(?,?,?,?,?,?,?,'running',?) ON CONFLICT(owner_id,provider) DO UPDATE SET
       username=excluded.username,link_revision=excluded.link_revision,job_id=excluded.job_id,session_token=excluded.session_token,
-      session_proof=excluded.session_proof,state='running',status_json=excluded.status_json,token=NULL,last_attempt_at=0,failures=0,next_attempt_at=0`)
+      session_proof=excluded.session_proof,state='running',status_json=excluded.status_json,token=NULL,failures=0,next_attempt_at=0`)
       .run(userId,source,authority.username,authority.revision,jobId,token,proof(token,jobId,userId,source,authority.username,authority.revision),JSON.stringify(next));
     return next;
   }).immediate();

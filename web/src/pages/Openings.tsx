@@ -16,6 +16,7 @@ import BetaBadge from '../components/BetaBadge';
 import OpeningTrainer, { trainerQueryKey, fetchTrainer } from '../components/OpeningTrainer';
 import { api } from '../api';
 import { useAuth } from '../state/auth';
+import { Tabs } from '../components/ui';
 
 interface TreeNode {
   san: string;
@@ -58,8 +59,6 @@ function OpeningsSession() {
     setSearchParams(next === 'trainer' ? { tab: 'trainer' } : {}, { replace: true });
   }
 
-  const tabClass = (active: boolean) => `tab-pill flex items-center gap-1.5 ${active ? 'is-active' : ''}`;
-
   return (
     <div className="mx-auto w-full min-w-0 max-w-7xl space-y-5">
       <header className="flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between">
@@ -77,31 +76,23 @@ function OpeningsSession() {
         )}
       </header>
 
-      <div role="tablist" className="flex gap-1 border-b border-chesscom-200 dark:border-chesscom-700">
-        <button role="tab" aria-selected={tab === 'tree'} onClick={() => setTab('tree')} className={tabClass(tab === 'tree')}>
-          <Compass className="h-4 w-4" /> {t('openings.tabs.tree')}
-        </button>
-        <button role="tab" aria-selected={tab === 'trainer'} onClick={() => setTab('trainer')} className={tabClass(tab === 'trainer')}>
-          <GraduationCap className="h-4 w-4" /> {t('openings.tabs.trainer')}
+      <Tabs pill unmountInactive label={t('openings.title')} value={tab}
+        onValueChange={next=>setTab(next==='trainer'?'trainer':'tree')} items={[
+          {value:'tree',label:<><Compass aria-hidden="true" className="h-4 w-4" /> {t('openings.tabs.tree')}</>,
+            content:isLoading?<Skeleton />:<RepertoireTree data={data} onPractice={(moves) => { setPractice(moves); setTab('trainer'); }} onTrainer={() => setTab('trainer')} />},
+          {value:'trainer',label:<><GraduationCap aria-hidden="true" className="h-4 w-4" /> {t('openings.tabs.trainer')}
           <BetaBadge />
           {!!trainer?.due && (
             <span className="badge bg-gold-500/15 font-mono tabular-nums text-gold-700 dark:text-gold-300">{trainer.due}</span>
           )}
-        </button>
-      </div>
-
-      {tab === 'trainer' ? (
+        </>,content:(
         <OpeningTrainer
           repertoirePrefix={practice}
           onClearRepertoire={() => setPractice(null)}
           startLine={startLine}
           onStartLineUsed={() => setSearchParams({ tab: 'trainer' }, { replace: true })}
         />
-      ) : isLoading ? (
-        <Skeleton />
-      ) : (
-        <RepertoireTree data={data} onPractice={(moves) => { setPractice(moves); setTab('trainer'); }} onTrainer={() => setTab('trainer')} />
-      )}
+      )}]} />
     </div>
   );
 }

@@ -41,7 +41,19 @@ export function installProviderImportJobs(db:Database.Database){
     failures INTEGER NOT NULL DEFAULT 0,next_attempt_at INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY(owner_id,provider)
   );
-  CREATE INDEX IF NOT EXISTS history_import_ready ON history_import_jobs(state,last_attempt_at,owner_id);`);
+  CREATE INDEX IF NOT EXISTS history_import_ready ON history_import_jobs(state,last_attempt_at,owner_id);
+  CREATE TABLE IF NOT EXISTS history_import_months(
+    job_id TEXT NOT NULL REFERENCES history_import_jobs(job_id) ON DELETE CASCADE,
+    archive TEXT NOT NULL, PRIMARY KEY(job_id,archive)
+  );
+  CREATE TABLE IF NOT EXISTS provider_import_turns(
+    provider TEXT PRIMARY KEY CHECK(provider IN ('chesscom','lichess')),
+    last_kind TEXT NOT NULL CHECK(last_kind IN ('auto','history'))
+  );
+  CREATE TABLE IF NOT EXISTS provider_import_owner_service(
+    owner_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    served_at INTEGER NOT NULL
+  );`);
 }
 export function captureImportLink(db:Database.Database,owner:number,provider:Provider):ImportLink|null{
   const field=provider==='chesscom'?'chesscom_username':'lichess_username';
@@ -106,24 +118,53 @@ export function providerImportPermit(db:Database.Database,claim:ProviderClaim,au
   }};
 }
 
-export function claimAutomaticImport(db:Database.Database,now=Date.now(),bootSince=0):AutoImportClaim|null{
+export type AutomaticPolicy={bootSince:number;bootOnly:boolean};
+
+// A zero-interval boot sweep may service a profile once per boot, respecting
+// retained failure cooldown. Regular scheduling is based on durable due time.
+export function readyAutomaticImports(db:Database.Database,now:number,policy:AutomaticPolicy,includeBusy=false):ImportLink[]{
+  const rows=db.prepare(`SELECT p.user_id id FROM profiles p
+    LEFT JOIN automatic_import_jobs j ON j.owner_id=p.user_id
+    LEFT JOIN provider_import_owner_service s ON s.owner_id=p.user_id
+    WHERE length(TRIM(p.chesscom_username)) BETWEEN 2 AND 40
+      AND TRIM(p.chesscom_username) NOT GLOB '*[^A-Za-z0-9_-]*'
+      AND (j.owner_id IS NULL OR j.link_revision<>p.mcp_import_link_revision OR
+        ((@bootOnly=0 OR j.last_attempt_at<@bootSince) AND
+         (j.next_attempt_at<=@now OR (@bootOnly=1 AND j.failures=0 AND j.token IS NULL))))
+      AND (@includeBusy=1 OR NOT EXISTS(SELECT 1 FROM provider_import_leases l WHERE l.lease_until>@now
+        AND (l.owner_id=p.user_id OR l.provider='chesscom')))
+    ORDER BY COALESCE(s.served_at,j.last_attempt_at,0),COALESCE(j.last_attempt_at,0),p.user_id
+    LIMIT 64`).all({now,bootSince:policy.bootSince,bootOnly:Number(policy.bootOnly),includeBusy:Number(includeBusy)}) as {id:number}[];
+  return rows.flatMap(row=>{const link=captureImportLink(db,row.id,'chesscom');return link?[link]:[];});
+}
+
+export function lastProviderKind(db:Database.Database,provider:Provider){
+  return (db.prepare('SELECT last_kind FROM provider_import_turns WHERE provider=?').get(provider) as {last_kind:'auto'|'history'}|undefined)?.last_kind;
+}
+export function recordProviderService(db:Database.Database,link:ImportLink,kind:'auto'|'history',now:number){
+  if(!db.inTransaction)throw Error('provider_service_requires_transaction');
+  db.prepare('INSERT INTO provider_import_turns VALUES(?,?) ON CONFLICT(provider) DO UPDATE SET last_kind=excluded.last_kind')
+    .run(link.provider,kind);
+  db.prepare('INSERT INTO provider_import_owner_service VALUES(?,?) ON CONFLICT(owner_id) DO UPDATE SET served_at=MAX(served_at,excluded.served_at)')
+    .run(link.owner,now);
+}
+
+export function claimAutomaticImport(db:Database.Database,now=Date.now(),bootSince=0,selected?:ImportLink):AutoImportClaim|null{
   return db.transaction(()=>{
-    const rows=db.prepare(`SELECT p.user_id id FROM profiles p LEFT JOIN automatic_import_jobs j ON j.owner_id=p.user_id
-      WHERE p.chesscom_username IS NOT NULL AND TRIM(p.chesscom_username)<>''
-        AND (j.owner_id IS NULL OR j.link_revision<>p.mcp_import_link_revision OR j.next_attempt_at<=? OR (j.failures=0 AND j.token IS NULL AND j.last_attempt_at<?))
-        AND NOT EXISTS(SELECT 1 FROM provider_import_leases l WHERE l.lease_until>? AND (l.owner_id=p.user_id OR l.provider='chesscom'))
-        AND NOT EXISTS(SELECT 1 FROM history_import_jobs h WHERE h.state='running' AND h.next_attempt_at<=?
-          AND (h.owner_id=p.user_id OR h.provider='chesscom'))
-      ORDER BY COALESCE(j.last_attempt_at,0),p.user_id LIMIT 32`).all(now,bootSince,now,now) as {id:number}[];
-    for(const row of rows){
-      const link=captureImportLink(db,row.id,'chesscom');if(!link)continue;
+    // Selection is recomputed under the same writer lock. A selected
+    // background candidate cannot bypass cooldown, identity or busy checks.
+    const links=readyAutomaticImports(db,now,{bootSince,bootOnly:bootSince>0});
+    for(const link of links){
+      if(selected&&(selected.owner!==link.owner||selected.revision!==link.revision||selected.username!==link.username))continue;
+      if(!selected&&db.prepare("SELECT 1 FROM history_import_jobs WHERE state='running' AND next_attempt_at<=? AND (owner_id=? OR provider=?)").get(now,link.owner,link.provider))continue;
       const claim=acquireProviderImport(db,link,now);if(!claim)continue;
       const saved=db.prepare(`INSERT INTO automatic_import_jobs(owner_id,username,link_revision,token,last_attempt_at,next_attempt_at)
         VALUES(?,?,?,?,?,?) ON CONFLICT(owner_id) DO UPDATE SET
         failures=CASE WHEN username=excluded.username AND link_revision=excluded.link_revision THEN failures ELSE 0 END,
         username=excluded.username,link_revision=excluded.link_revision,token=excluded.token,
         last_attempt_at=excluded.last_attempt_at,next_attempt_at=excluded.next_attempt_at RETURNING failures`)
-        .get(row.id,link.username,link.revision,claim.token,now,now) as {failures:number};
+        .get(link.owner,link.username,link.revision,claim.token,now,now) as {failures:number};
+      recordProviderService(db,link,'auto',now);
       return {...claim,failures:saved.failures};
     }
     return null;

@@ -18,7 +18,7 @@ beforeAll(async()=>{
       .run(owner,'Fixture','public'+owner,'lich'+owner);
   }
 });
-beforeEach(()=>db.exec('DELETE FROM provider_import_leases; DELETE FROM automatic_import_jobs; DELETE FROM history_import_jobs; DELETE FROM games;'));
+beforeEach(()=>db.exec('DELETE FROM provider_import_leases; DELETE FROM automatic_import_jobs; DELETE FROM history_import_jobs; DELETE FROM provider_import_owner_service; DELETE FROM provider_import_turns; DELETE FROM games;'));
 afterAll(()=>{other?.close();db?.close();rmSync(scratch,{recursive:true,force:true});});
 describe('provider lane and durable recurring import',()=>{
   it('excludes same provider and same owner across connections, and protects replacement claims',()=>{

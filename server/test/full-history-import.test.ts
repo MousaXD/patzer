@@ -205,4 +205,58 @@ describe('full-history import API', () => {
       expect(db.prepare('SELECT COUNT(*) n FROM games WHERE user_id=41').get()).toEqual({n:100});
     }finally{auth=previous;}
   });
+
+  it('rolls back a monthly batch and its progress if the durable month receipt cannot commit',async()=>{
+    const archive=`https://api.chess.com/pub/player/${username}/games/2026/01`;
+    vi.stubGlobal('fetch',vi.fn(async(input:string|URL|Request)=>{
+      const url=String(input);
+      if(url.endsWith('/games/archives'))return Response.json({archives:[archive]});
+      if(url===archive)return Response.json({games:[chessGame(800)]});
+      return Response.json({username});
+    }));
+    db.exec("CREATE TRIGGER synthetic_month_failure BEFORE INSERT ON history_import_months BEGIN SELECT RAISE(ABORT,'synthetic_month_receipt'); END");
+    try{
+      await start('chesscom');
+      expect(await finished('chesscom')).toMatchObject({state:'error',completed:0,imported:0});
+      expect(db.prepare('SELECT COUNT(*) n FROM games WHERE user_id=41').get()).toEqual({n:0});
+      expect(db.prepare('SELECT COUNT(*) n FROM history_import_months m JOIN history_import_jobs h ON h.job_id=m.job_id WHERE h.owner_id=41').get()).toEqual({n:0});
+    }finally{db.exec('DROP TRIGGER synthetic_month_failure');}
+    await start('chesscom');
+    expect(await finished('chesscom')).toMatchObject({state:'complete',completed:1,imported:1});
+  });
+
+  it('alternates a waiting automatic owner with successive two-month history slices',async()=>{
+    const {enableAutomaticImports,kickHistoryImports}=await import('../src/chess/historyImportJobs.js');
+    await kickHistoryImports();
+    db.exec('DELETE FROM provider_import_owner_service; DELETE FROM provider_import_turns; DELETE FROM automatic_import_jobs');
+    db.prepare("INSERT INTO users(id,username,password_hash,role) VALUES(42,'automatic-owner','x','user')").run();
+    db.prepare("INSERT INTO profiles(user_id,display_name,chesscom_username) VALUES(42,'Automatic','automatic')").run();
+    const historyMonths=['01','02','03','04','05'];
+    const fetched:string[]=[];
+    vi.stubGlobal('fetch',vi.fn(async(input:string|URL|Request)=>{
+      const url=new URL(String(input)),name=url.pathname.split('/')[3]!;
+      const month=url.pathname.split('/').at(-1)!;
+      if(month==='archives')return Response.json({archives:(name===username?historyMonths:['01']).map(m=>url.origin+'/pub/player/'+name+'/games/2026/'+m)});
+      if(/^\d{2}$/.test(month)){
+        fetched.push(name+':'+month);
+        const game=chessGame(name===username?Number(month)+100:900);
+        game.white.username=name;
+        return Response.json({games:[game]});
+      }
+      return Response.json({username:name});
+    }));
+    // The profile of the history owner already received its recurring fetch;
+    // another owner's overdue automatic work must not wait for all five months.
+    const now=Date.now();
+    db.prepare(`INSERT INTO automatic_import_jobs(owner_id,username,link_revision,last_attempt_at,next_attempt_at)
+      SELECT user_id,chesscom_username,mcp_import_link_revision,?,? FROM profiles WHERE user_id=41`).run(now,now+60000);
+    enableAutomaticImports(60_000,now,true);
+    await start('chesscom');
+    await kickHistoryImports();
+    await kickHistoryImports();
+    expect(await finished('chesscom')).toMatchObject({state:'complete',completed:5,imported:5,duplicates:0});
+    expect(fetched).toEqual([username+':01',username+':02','automatic:01',username+':03',username+':04',username+':05']);
+    expect(db.prepare('SELECT COUNT(*) n FROM games WHERE user_id=42').get()).toEqual({n:1});
+    expect(db.prepare('SELECT COUNT(*) n FROM provider_import_leases').get()).toEqual({n:0});
+  });
 });

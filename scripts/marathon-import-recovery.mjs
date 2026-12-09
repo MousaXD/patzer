@@ -17,7 +17,7 @@ if(process.argv[2]==='--worker'){
   const {createSession}=await import('../server/src/auth/sessions.ts');
   const {issueImportGrant}=await import('../server/src/mcp/grants.ts');
   const {grantRouteBoundary}=await import('../server/src/auth/middleware.ts');
-  const {kickHistoryImports}=await import('../server/src/chess/historyImportJobs.ts');
+  const {kickHistoryImports,enableAutomaticImports}=await import('../server/src/chess/historyImportJobs.ts');
   const {claimAutomaticImport}=await import('../server/src/chess/providerImportJobs.ts');
   const {claimDurableAnalysis}=await import('../server/src/chess/durableAnalysisJobs.ts');
   const {enqueueFinishedAnalysis}=await import('../server/src/chess/finishedAnalysisJobs.ts');
@@ -27,15 +27,17 @@ if(process.argv[2]==='--worker'){
   app.use('*',grantRouteBoundary);
   app.route('/api/games',(await import('../server/src/routes/games.ts')).default);
   let calls=0;
+  db.exec('CREATE TABLE IF NOT EXISTS fixture_fetches(seq INTEGER PRIMARY KEY AUTOINCREMENT,owner TEXT NOT NULL,part TEXT NOT NULL,pid INTEGER NOT NULL)');
   globalThis.fetch=async(input)=>{
     calls++;
     const url=new URL(String(input));
     assert.equal(url.origin,'https://api.chess.com');
-    const match=/^\/pub\/player\/(fixture[1-4])(?:\/games\/(archives|2025\/0[12]))?$/.exec(url.pathname);
+    const match=/^\/pub\/player\/(fixture[1-4])(?:\/games\/(archives|2025\/0[1-5]))?$/.exec(url.pathname);
     assert(match);
     const [,name,part]=match;
+    db.prepare('INSERT INTO fixture_fetches(owner,part,pid) VALUES(?,?,?)').run(name,part??'player',process.pid);
     if(!part)return Response.json({username:name});
-    if(part==='archives')return Response.json({archives:['01','02'].map(month=>url.origin+'/pub/player/'+name+'/games/2025/'+month)});
+    if(part==='archives')return Response.json({archives:(name==='fixture3'?['01','02','03','04','05']:['01','02']).map(month=>url.origin+'/pub/player/'+name+'/games/2025/'+month)});
     if(part==='2025/02'&&process.argv[3]==='abandon'){
       process.send({event:'second-month-entered'});
       return new Promise(()=>{});
@@ -62,6 +64,10 @@ if(process.argv[2]==='--worker'){
       if(msg==='close'){server.close(()=>{db.close();process.exit(0);});return;}
       if(msg==='calls')process.send({reply:msg,calls});
       if(msg==='sweep'){await kickHistoryImports();process.send({reply:msg});}
+      if(msg==='enable-auto'){
+        enableAutomaticImports(15*60_000,Date.now(),false);
+        process.send({reply:msg});
+      }
       if(msg==='auto-claim'){
         const job=claimAutomaticImport(db);
         process.send({reply:msg,owner:job?.owner??null});
@@ -148,17 +154,40 @@ if(process.argv[2]==='--worker'){
     await command(b,'sweep');
     const resumed=await request(b,1,'/import/history/chesscom');
     assert.equal(resumed.body.state,'complete');
-    assert.equal(resumed.body.completed,2);assert.equal(resumed.body.imported,1);assert.equal(resumed.body.duplicates,1);
+    assert.equal(resumed.body.completed,2);assert.equal(resumed.body.imported,2);assert.equal(resumed.body.duplicates,0);
+    assert.equal((await command(b,'calls')).calls,before+3); // player, archive list, only missing month
     assert.equal(db.prepare('SELECT COUNT(*) n FROM games WHERE user_id=1').get().n,2);
     assert.equal(db.prepare("SELECT state FROM history_import_jobs WHERE owner_id=2").get().state,'error');
     assert.equal(db.prepare('SELECT COUNT(*) n FROM games WHERE user_id=2').get().n,0);
     const after=(await command(b,'calls')).calls;
     await command(b,'sweep');assert.equal((await command(b,'calls')).calls,after);
-    pass('actual restart takeover after real lease expiry; committed batch deduped; revoked queued session never fetched; no repeat completion');
+    pass('actual restart takeover after real lease expiry; committed month not refetched; revoked queued session never fetched; no repeat completion');
     // Separate synthetic chess analysis claims, without starting native
     // children here (the native shared HTTP gate exercises actual Stockfish).
     db.prepare('DELETE FROM games').run();
     const c=await worker('contender');
+    db.exec('DELETE FROM fixture_fetches; DELETE FROM provider_import_turns; DELETE FROM provider_import_owner_service; DELETE FROM automatic_import_jobs');
+    // Keep the other three automatic receipts not due; owner four has
+    // pending recent work while owner three begins a five-month history.
+    db.prepare(`INSERT INTO automatic_import_jobs(owner_id,username,link_revision,last_attempt_at,next_attempt_at)
+      SELECT user_id,chesscom_username,mcp_import_link_revision,?,? FROM profiles WHERE user_id<=3`)
+      .run(Date.now(),Date.now()+900000);
+    await command(b,'enable-auto');await command(c,'enable-auto');
+    assert.equal((await request(b,3,'/import/history/chesscom','POST')).status,202);
+    // Independent processes compete for the same provider; all ordering
+    // decisions and month receipts are observed in the shared database.
+    await Promise.all([command(b,'sweep'),command(c,'sweep')]);
+    await command(c,'sweep');
+    const history=await request(c,3,'/import/history/chesscom');
+    assert.equal(history.body.state,'complete');assert.equal(history.body.imported,5);
+    const sequence=db.prepare("SELECT owner,part FROM fixture_fetches WHERE part LIKE '2025/%' ORDER BY seq").all();
+    assert.deepEqual(sequence.filter(x=>x.owner==='fixture3').map(x=>x.part),['2025/01','2025/02','2025/03','2025/04','2025/05']);
+    const autoIndex=sequence.findIndex(x=>x.owner==='fixture4');
+    assert(autoIndex>=2&&autoIndex<sequence.findIndex(x=>x.owner==='fixture3'&&x.part==='2025/03'));
+    assert.equal(db.prepare('SELECT COUNT(*) n FROM games WHERE user_id=4').get().n,2);
+    assert.equal(db.prepare('SELECT COUNT(*) n FROM provider_import_leases').get().n,0);
+    pass('actual two-process scheduler serves another automatic owner between bounded history slices without duplicate month fetches');
+    db.prepare('DELETE FROM games').run();
     await command(b,'analysis-seed');
     assert.equal((await command(b,'analysis-claim')).id,301);
     assert.equal((await command(c,'analysis-claim')).id,305);

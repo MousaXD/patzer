@@ -6,6 +6,10 @@ import type { Classification } from '../types.js';
 // or estimateElo curve changes — analyses cached at an older version will be
 // silently re-run on next view.
 //
+// v11 — Root recommendation alone cannot override contradictory child
+//   evidence. Praise based on a rank-one match requires the existing good
+//   score band; the loss ladder itself is unchanged. Old rows need explicit
+//   reanalysis, not an accuracy-only migration to v11.
 // v10 — Corrected game-accuracy aggregation: removes the third-worst harmonic
 //   floor and positive score shift; includes own-move win-chance loss in
 //   volatility weighting. Classification labels and per-ply evals are unchanged.
@@ -36,7 +40,7 @@ import type { Classification } from '../types.js';
 //   survive recapture); cpLossForAcpl caps ACPL at 300.
 // v6 — chess.com Game Review parity pass. See `.claude/specs/chess-math.md`.
 // ─────────────────────────────────────────────────────────────────────────────
-export const SCORING_VERSION = 10;
+export const SCORING_VERSION = 11;
 
 // Soft ceiling for ply-based book fallback when no ECO lookup is provided.
 // With ECO-based detection (the analyzer passes `inBook` per ply), this is
@@ -68,7 +72,7 @@ export function moveAccuracy(winBefore: number, winAfter: number): number {
 // chess.com-style move ladder by win-percentage drop. The thresholds match
 // chess.com's published EP-loss ladder (0.02 / 0.05 / 0.10 / 0.20) when
 // converted to Win%-drop in the central rating band:
-//   isBest                            → best
+//   isBest AND < 5 wp drop AND < 100 cpLoss → best
 //   < 2 wp drop  AND < 50 cpLoss      → excellent
 //   < 5 wp drop  AND < 100 cpLoss     → good
 //   < 10 wp drop                       → inaccuracy
@@ -80,7 +84,7 @@ export function moveAccuracy(winBefore: number, winAfter: number): number {
 // were too tight for sharp middlegame positions where two top candidates sit
 // within 30cp of each other. Loosened to 50 / 100 per spec §3.5 + §7.1.
 export function classifyByWpDrop(winPctDrop: number, cpLoss: number, isBest: boolean): Classification {
-  if (isBest) return 'best';
+  if (isBest && winPctDrop < 5 && cpLoss < 100) return 'best';
   if (winPctDrop < 2 && cpLoss < 50) return 'excellent';
   if (winPctDrop < 5 && cpLoss < 100) return 'good';
   if (winPctDrop < 10) return 'inaccuracy';
@@ -214,10 +218,14 @@ export function refineClassification(args: {
   inBook?: boolean;
 }): Classification {
   const {
-    base, isBest, cpLoss, fenBefore, fenAfter, sideToMove,
+    base, cpLoss, fenBefore, fenAfter, sideToMove,
     playerEvalBeforeCp, playerEvalAfterCp,
     ply, legalMoveCount, candidatePlayerCps,
   } = args;
+  // MultiPV and child searches are distinct observations, not a proof of
+  // minimax equality. Do not resurrect a contradicted rank-one match via
+  // Great or Brilliant refinement. Keep the raw recommendation in evidence.
+  const isBest = args.isBest && base === 'best';
 
   // FORCED: only one legal move. Wins over every other label including `best`
   // because it isn't the player's *choice* — there's nothing else to play.

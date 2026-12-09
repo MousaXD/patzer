@@ -54,6 +54,22 @@ const corpus=[
     ],
     labelSource:'https://en.chessbase.com/post/new-york-1924-round-6-lasker-and-lasker-play-remarkable-draw',
   },
+  {
+    name:'Rotlewi–Rubinstein, Lodz 1907',plies:50,
+    source:'https://classicchess.com/annotated/edward-lasker-chess-strategy-1921/rotlewi-georg-a-vs-rubinstein-akiba-19071226/',
+    pgn:'1. d4 d5 2. Nf3 e6 3. e3 c5 4. c4 Nc6 5. Nc3 Nf6 6. dxc5 Bxc5 7. a3 a6 8. b4 Bd6 9. Bb2 O-O 10. Qd2 Qe7 11. Bd3 dxc4 12. Bxc4 b5 13. Bd3 Rd8 14. Qe2 Bb7 15. O-O Ne5 16. Nxe5 Bxe5 17. f4 Bc7 18. e4 Rac8 19. e5 Bb6+ 20. Kh1 Ng4 21. Be4 Qh4 22. g3 Rxc3 23. gxh4 Rd2 24. Qxd2 Bxe4+ 25. Qg2 Rh3 0-1',
+    anchors:[[40,'Ng4'],[44,'Rxc3'],[46,'Rd2'],[50,'Rh3']],mate:false,
+    labels:[
+      [19,'Qd2','negative','Edward Lasker: premature attack on the queen pawn'],
+      [21,'Bd3','negative','Edward Lasker: loses another tempo'],
+      [30,'Ne5','positive','Edward Lasker: gains the opening initiative'],
+      [33,'f4','negative','Edward Lasker: unsatisfactory weakening'],
+      [40,'Ng4','positive','Edward Lasker: initiates the sacrifice combination'],
+      [44,'Rxc3','positive','Zeitnot: rook sacrifice begins the decisive combination','https://zeitnot-chess.com/en/musee/rotlewi-rubinstein-1907'],
+      [46,'Rd2','positive','Zeitnot: queen deflection by a second rook offer','https://zeitnot-chess.com/en/musee/rotlewi-rubinstein-1907'],
+    ],
+    labelSource:'https://classicchess.com/annotated/edward-lasker-chess-strategy-1921/rotlewi-georg-a-vs-rubinstein-akiba-19071226/',
+  },
 ];
 
 const scratch=mkdtempSync(join(tmpdir(),'patzer-real-history-'));
@@ -67,6 +83,25 @@ const rows=[];
 const assessments=[];
 let db;
 try {
+  // Rule-level witness, independent of Stockfish and of the recorded
+  // resignation. After 8...Nxe4, Qd8+ forces Kxd8; the double check Bg5+
+  // has a mate in one against EVERY legal reply. Do not append these
+  // counterfactual moves to the actual game corpus.
+  const proof=new Chess();
+  proof.loadPgn(corpus[1].pgn);
+  for(let i=0;i<3;i++)proof.undo();
+  assert.equal(proof.turn(),'w');
+  proof.move('Qd8+');
+  assert.deepEqual(proof.moves(),['Kxd8']);
+  proof.move('Kxd8');proof.move('Bg5+');
+  const defenses=proof.moves().map(reply=>{
+    proof.move(reply);
+    const mates=proof.moves().filter(san=>san.endsWith('#'));
+    assert(mates.length>0);proof.undo();
+    return {reply,mates};
+  });
+  assert(defenses.length>0);
+  console.log(JSON.stringify({legal_mate_witness:{source:corpus[1].source,defenses}}));
   ({db}=await import('../server/src/db.ts'));
   const {analyzePgnFull}=await import('../server/src/routes/analyze.ts');
   const {SCORING_VERSION}=await import('../server/src/chess/classifier.ts');
@@ -110,6 +145,12 @@ try {
     for(const [ply,san,expectedDirection,note,url] of g.labels){
       const move=analysis.moves[ply-1];
       assert.equal(move.san,san);
+      if(g.name.startsWith('Reti')&&ply===16){
+        assert(['inaccuracy','mistake','blunder','miss'].includes(move.classification));
+        assert.equal(move.mate_after,3);
+        assert.equal(move.centipawn_loss,1000);
+        console.log(JSON.stringify({contradiction:{depth,root:p.positions[ply-1],child:p.positions[ply],classification:move.classification}}));
+      }
       const direction=['inaccuracy','mistake','blunder','miss'].includes(move.classification)?'negative':
         ['brilliant','great','best','excellent','good'].includes(move.classification)?'positive':'neutral';
       const item={game:g.name,ply,san,depth,expectedDirection,note,source:url??g.labelSource,
@@ -122,7 +163,7 @@ try {
     for(const owner of [1,2]){
       const id=i*2+owner;
       db.prepare("INSERT INTO games(id,user_id,source,pgn,result,user_color,end_time) VALUES(?,?,'imported',?,?,?,?)")
-        .run(id,owner,g.pgn,owner===1?'win':'loss',owner===1?'white':'black',new Date(1700000000000+i*1000).toISOString());
+        .run(id,owner,g.pgn,(g.pgn.endsWith('0-1')?owner===2:owner===1)?'win':'loss',owner===1?'white':'black',new Date(1700000000000+i*1000).toISOString());
       assert(persistAnalysisIfFresh(db,id,analysis,loadAnalysisGameSource(db,id),SCORING_VERSION));
       const snapshot=loadAnalysisSnapshot(db,id,owner);
       assert.equal(admitStoredAnalysis(snapshot.game,snapshot.analysis).status,'valid');
