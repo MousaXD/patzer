@@ -90,8 +90,67 @@ try{
   await page.goForward();await page.getByText('From your repertoire',{exact:true}).waitFor();
   await page.getByRole('button',{name:'Show all repertoire'}).click();
   assert.equal(new URL(page.url()).searchParams.has('source'),false);
+  // All twenty legal first moves, in a separate imported cohort. This
+  // exercises actual bounded navigation beyond the old top-eight cap.
+  const {Chess}=await import('chess.js');
+  const allMoves=new Chess().moves().sort();
+  const addBranch=db.prepare("INSERT INTO games(user_id,source,pgn,result,user_color,eco,time_class) VALUES(?,'imported',?,'win','white','A00','rapid')");
+  const ids=new Map();
+  for(const san of allMoves)ids.set(san,Number(addBranch.run(owner,'1. '+san+' e5 *').lastInsertRowid));
+  addBranch.run(other,'1. e4 e5 *');
+  await page.goto(base+'/openings?source=imported&player_color=white');
+  const range=text=>page.getByText(text,{exact:true});
+  await range('1–8 of 20 continuations').waitFor();
+  await range('20 games in repertoire').waitFor();
+  const next=page.getByRole('button',{name:'Next branch page'});
+  const prev=page.getByRole('button',{name:'Previous branch page'});
+  assert(await prev.isDisabled());
+  const nextSize=await next.boundingBox();assert(nextSize&&nextSize.height>=44);
+  await next.focus();await next.press('Enter');
+  await range('9–16 of 20 continuations').waitFor();
+  const heading=page.getByRole('heading',{name:'Repertoire tree'});
+  assert(await heading.evaluate(el=>document.activeElement===el));
+  const secondUrl=page.url();
+  await next.press('Enter');
+  await range('17–20 of 20 continuations').waitFor();
+  assert(await next.isDisabled());
+  const rare=allMoves.at(-1);
+  const explore=page.getByRole('button',{name:'Explore continuations after 1.'+rare});
+  const selectRare=page.getByRole('button',{name:new RegExp('^1\\.\\s*'+rare+'\\b')});
+  await selectRare.focus();await selectRare.press('Enter');assert.equal(await selectRare.getAttribute('aria-pressed'),'true');
+  await explore.focus();await explore.press('Space');
+  await range('1–1 of 1 continuations').waitFor();
+  assert.equal(new URL(page.url()).searchParams.get('tree_moves'),rare);
+  assert(await heading.evaluate(el=>document.activeElement===el));
+  assert(await page.getByLabel('Opening line',{exact:true}).isVisible());
+  const branchTrainer=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/openings/trainer/repertoire');
+  await page.getByRole('button',{name:'Practice this line',exact:true}).click();
+  const branchTraining=await branchTrainer;
+  assert.equal(new URL(branchTraining.url()).searchParams.get('moves'),rare);
+  assert.equal(new URL(branchTraining.url()).searchParams.get('source'),'imported');
+  assert.equal((await branchTraining.json()).white.exposure_games,1);
+  await page.goBack();await range('1–1 of 1 continuations').waitFor();
+  await page.goBack();await range('17–20 of 20 continuations').waitFor();
+  await page.goForward();await range('1–1 of 1 continuations').waitFor();
+  await page.getByRole('button',{name:'Parent position'}).click();
+  await range('1–8 of 20 continuations').waitFor();
+  await next.click();await range('9–16 of 20 continuations').waitFor();
+  // Mutation while a page is visible cannot silently splice a shifted page.
+  db.prepare("UPDATE games SET pgn='1. e4 e5 2. e5 *' WHERE id=?").run(ids.get(allMoves[0]));
+  await next.click();
+  const staleAlert=page.getByRole('alert').filter({hasText:'The repertoire changed.'});
+  await staleAlert.waitFor();assert(await staleAlert.evaluate(el=>document.activeElement===el));
+  await page.getByRole('button',{name:'Reload branch',exact:true}).click();
+  await range('1–8 of 19 continuations').waitFor();
+  await range('19 games in repertoire').waitFor();
+  assert(await page.locator('main').evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+  // A previously bookmarked page from the old revision is also refused.
+  await page.goto(secondUrl);
+  await page.getByRole('alert').filter({hasText:'The repertoire changed.'}).waitFor();
+  await page.getByRole('button',{name:'Return to start position'}).click();
+  await range('1–8 of 19 continuations').waitFor();
   assert.equal(db.prepare('SELECT COUNT(*) n FROM analyses').get().n,1);
   assert.equal(db.prepare('SELECT COUNT(*) n FROM auto_analysis_jobs').get().n,0);
-  console.log(JSON.stringify({status:'PASS',scope:'actual authenticated cohort workflow',owner_isolation:true,provider_qualification:true,utc_boundary:true,known_outcome_score:true,measured_accuracy:true,opening_population:{lifetime:4,selected:2,excluded:1},repertoire_scope_survives_trainer_and_history:true,stale_selection_cleared:true,invalid_range_alert:true,keyboard:true,ax_names:true,mobile_width:390,submit_height:buttonSize.height}));
+  console.log(JSON.stringify({status:'PASS',scope:'actual authenticated cohort workflow',owner_isolation:true,provider_qualification:true,utc_boundary:true,known_outcome_score:true,measured_accuracy:true,opening_population:{lifetime:4,selected:2,excluded:1},repertoire_scope_survives_trainer_and_history:true,bounded_pages:{initial_branches:20,rare_branch_discovered:rare,actual_trainer_prefix:true,stale_page_refused:true,updated_branches:19,keyboard_focus:true,next_height:nextSize.height},stale_selection_cleared:true,invalid_range_alert:true,keyboard:true,ax_names:true,mobile_width:390,submit_height:buttonSize.height}));
 }catch(e){console.error(e);status=1;}
 finally{await browser?.close();rmSync(dir,{recursive:true,force:true});process.exit(status);}

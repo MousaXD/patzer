@@ -1378,6 +1378,16 @@
     "vsOpponent": "vs {{name}}"
   },
   "openings": {
+    "branchExplore": "Explore continuations after {{name}}",
+    "branchPrevious": "Previous branch page",
+    "branchNext": "Next branch page",
+    "branchRange": "{{from}}–{{to}} of {{total}} continuations",
+    "branchParent": "Parent position",
+    "branchStart": "Return to start position",
+    "branchPath": "Opening line",
+    "branchChanged": "The repertoire changed. Reload this branch from its first page.",
+    "branchMissing": "This opening line is no longer in the selected repertoire.",
+    "branchRefresh": "Reload branch",
     "cohortScope": "Historical repertoire and its suggested lines use the selected game cohort. Built-in drills and due reviews remain personal.",
     "nav": "Openings",
     "title": "Openings",

@@ -162,6 +162,11 @@ describe('explicit learning aggregates',()=>{
       const cohort=await read('/api/insights/v2/cohort?'+query) as {opening_repertoire:unknown[]};
       expect(cohort.opening_repertoire).toEqual(life.opening_repertoire.filter(r=>r.eco==='C20'&&r.color==='white').map(({name,...row})=>row));
       expect(await read('/api/openings/tree?'+query)).toMatchObject({total_games:3,filters:{source:'imported',eco:'C20',player_color:'white'}});
+      expect(await read('/api/openings/tree?view=branch&'+query)).toMatchObject({
+        total_games:3,filters:{source:'imported',eco:'C20',player_color:'white'},
+        root:{played:3,wins:1,draws:1,other_results:1,accuracy_games:1,avg_accuracy:100,children:[{san:'e4',played:3,children:[]}]}
+      });
+      expect((await req('/api/openings/tree?view=branch&'+query,'GET',bearer(grant))).status).toBe(403);
       expect(await read('/api/openings/trainer/repertoire?moves=e4&'+query)).toMatchObject({white:{exposure_games:3,games:1},black:{exposure_games:0,games:0}});
       const filtered=await req('/api/mcp-read/learning?cohort=1&'+query,'GET',bearer(grant));expect(filtered.status).toBe(200);
       expect(await filtered.json()).toMatchObject({opening_repertoire:cohort.opening_repertoire});

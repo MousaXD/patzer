@@ -1,12 +1,11 @@
-// Openings — explore your repertoire as a clickable, collapsible tree.
-// Each node is a (san, position) pair; child counts are pruned to top 8 by
-// frequency on the server. Selecting a node renders its FEN on the mini-board
+// Openings — explore bounded pages of immediate repertoire continuations.
+// Selecting a node renders its FEN on the mini-board
 // and shows the W/D/L breakdown for that line.
 //
 // The second tab is the opening trainer (components/OpeningTrainer.tsx): drill
 // a built-in line or any line of this tree, with a daily review of your misses.
 
-import { useId, useMemo, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, type MutableRefObject } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { useQuery } from '@tanstack/react-query';
@@ -34,11 +33,13 @@ interface TreeNode {
   accuracy_games?: number;
   unknown_side?: number;
   hidden_branches?: number;
+  branch_count?:number;
   avg_accuracy: number | null;
   children: TreeNode[];
 }
 
-interface TreeResponse { total_games: number; root: TreeNode }
+interface BranchPage {moves:string[];page:number;page_size:number;total_branches:number;snapshot:string}
+interface TreeResponse { total_games: number; root: TreeNode; branch?:BranchPage }
 
 const STARTING_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
 
@@ -59,11 +60,34 @@ function OpeningsSession() {
   for(const key of ['eco','color','player_color','source','time_class','opponent','opponent_user_id','from_utc','until_utc'])
     for(const value of searchParams.getAll(key))scope.append(key,value);
   const scopeKey=scope.toString();
-  const { data, isLoading, isError, refetch } = useQuery({
-    queryKey: ['openings-tree',user?.id,scopeKey],
-    enabled:user?.id!=null,
-    queryFn: () => api.get<TreeResponse>(`/api/openings/tree?owner_id=${user?.id ?? ''}${scopeKey?'&'+scopeKey:''}`),
+  // URL state restores the current branch/page through Back/Forward and
+  // trainer tabs. No previously loaded branches are merged into a new page.
+  const treeMoves=searchParams.get('tree_moves')??'';
+  const treePage=searchParams.get('tree_page')??'0';
+  const treeSnapshot=searchParams.get('tree_snapshot');
+  const focusOnLoad=useRef(false);
+  const errorFocus=useRef<HTMLParagraphElement>(null);
+  const treeParams=new URLSearchParams(scopeKey);
+  treeParams.set('view','branch');treeParams.set('owner_id',String(user?.id??''));
+  if(treeMoves)treeParams.set('moves',treeMoves);
+  if(treePage!=='0')treeParams.set('page',treePage);
+  if(treeSnapshot!==null)treeParams.set('snapshot',treeSnapshot);
+  const treeKey=treeParams.toString();
+  const { data, isLoading, isFetching, isError, error, refetch } = useQuery({
+    queryKey: ['openings-tree',user?.id,treeKey],
+    enabled:user?.id!=null&&tab==='tree',
+    staleTime:0,gcTime:0,retry:false,
+    queryFn: ({signal}) => api.get<TreeResponse>('/api/openings/tree?'+treeKey,{signal}),
   });
+  useEffect(()=>{if(isError&&focusOnLoad.current&&errorFocus.current){errorFocus.current.focus();focusOnLoad.current=false;}},[isError,treeKey]);
+  function navigateTree(moves:string[],page=0,snapshot?:string,replace=false){
+    const params=new URLSearchParams(scopeKey);
+    if(moves.length)params.set('tree_moves',moves.join(' '));
+    if(page)params.set('tree_page',String(page));
+    if(snapshot)params.set('tree_snapshot',snapshot);
+    focusOnLoad.current=true;
+    setSearchParams(params,{replace});
+  }
   const { data: trainer } = useQuery({ queryKey: trainerQueryKey(user?.id), queryFn: () => fetchTrainer(user?.id) });
   // Moves up to the tree node picked with "Practice this line".
   const [selection,setSelection]=useState<{scope:string;moves:string[]}|null>(null);
@@ -72,12 +96,15 @@ function OpeningsSession() {
 
   function setTab(next: 'tree' | 'trainer') {
     if(next!==tab){
-      const params=new URLSearchParams(scopeKey);
+      const params=new URLSearchParams(searchParams);
+      params.delete('line');params.delete('tab');
       if(next==='trainer')params.set('tab','trainer');
       setSearchParams(params);
     }
   }
 
+  const staleBranch=error?.message==='opening_branch_changed';
+  const missingBranch=error?.message==='opening_branch_missing';
   return (
     <div className="mx-auto w-full min-w-0 max-w-7xl space-y-5">
       <header className="flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between">
@@ -88,7 +115,7 @@ function OpeningsSession() {
           </h1>
           <p className="page-sub">{t('openings.subtitle', { defaultValue: 'Your repertoire as a tree.' })}</p>
         </div>
-        {tab === 'tree' && !!data?.total_games && (
+        {tab === 'tree' && !isFetching && !isError && !!data?.total_games && (
           <div className="text-xs text-chesscom-500">
             {t('openings.totalGames', { defaultValue: '{{n}} games in repertoire', n: data.total_games })}
           </div>
@@ -99,11 +126,13 @@ function OpeningsSession() {
       <Tabs pill unmountInactive label={t('openings.title')} value={tab}
         onValueChange={next=>setTab(next==='trainer'?'trainer':'tree')} items={[
           {value:'tree',label:<><Compass aria-hidden="true" className="h-4 w-4" /> {t('openings.tabs.tree')}</>,
-            content:isLoading?<div role="status" aria-label={t('common.loading')}><Skeleton /></div>:
+            content:isLoading||isFetching?<div role="status" aria-label={t('common.loading')}><Skeleton /></div>:
             isError||!data?<div className="card flex flex-col items-center gap-3 p-8">
-              <p role="alert">{t('openings.loadError',{defaultValue:'Your opening repertoire could not be loaded.'})}</p>
-              <button type="button" className="btn-primary text-sm" onClick={()=>void refetch()}>{t('common.retry',{defaultValue:'Retry'})}</button>
-            </div>:<RepertoireTree key={scopeKey} data={data} onPractice={(moves) => { setPractice(moves); setTab('trainer'); }} onTrainer={() => setTab('trainer')} />},
+              <p ref={errorFocus} tabIndex={-1} role="alert">{staleBranch?t('openings.branchChanged'):missingBranch?t('openings.branchMissing'):t('openings.loadError',{defaultValue:'Your opening repertoire could not be loaded.'})}</p>
+              {staleBranch?<button type="button" className="btn-primary text-sm" onClick={()=>navigateTree(treeMoves?treeMoves.split(' '):[],0,undefined,true)}>{t('openings.branchRefresh')}</button>:
+                !missingBranch&&<button type="button" className="btn-primary text-sm" onClick={()=>void refetch()}>{t('common.retry',{defaultValue:'Retry'})}</button>}
+              {(treeMoves||treePage!=='0'||treeSnapshot)&&<button type="button" className="btn-secondary text-sm" onClick={()=>navigateTree([],0,undefined,true)}>{t('openings.branchStart')}</button>}
+            </div>:<RepertoireTree key={treeKey} data={data} focusOnLoad={focusOnLoad} onNavigate={navigateTree} onPractice={(moves) => { setPractice(moves); setTab('trainer'); }} onTrainer={() => setTab('trainer')} />},
           {value:'trainer',label:<><GraduationCap aria-hidden="true" className="h-4 w-4" /> {t('openings.tabs.trainer')}
           <BetaBadge />
           {!!trainer?.due && (
@@ -115,17 +144,19 @@ function OpeningsSession() {
           repertoireScope={scopeKey}
           onClearRepertoire={() => setPractice(null)}
           startLine={startLine}
-          onStartLineUsed={() => {const params=new URLSearchParams(scopeKey);params.set('tab','trainer');setSearchParams(params,{replace:true});}}
+          onStartLineUsed={() => {const params=new URLSearchParams(searchParams);params.delete('line');params.set('tab','trainer');setSearchParams(params,{replace:true});}}
         />
       )}]} />
     </div>
   );
 }
 
-function RepertoireTree({ data, onPractice, onTrainer }: {
+function RepertoireTree({ data, onPractice, onTrainer,onNavigate,focusOnLoad }: {
   data: TreeResponse | undefined;
   onPractice: (moves: string[]) => void;
   onTrainer: () => void;
+  onNavigate:(moves:string[],page?:number,snapshot?:string)=>void;
+  focusOnLoad:MutableRefObject<boolean>;
 }) {
   const { t } = useTranslation();
   const { user } = useAuth();
@@ -136,12 +167,16 @@ function RepertoireTree({ data, onPractice, onTrainer }: {
   const [expanded, setExpanded] = useState<Set<string>>(new Set(['']));
 
   const root = data?.root ?? null;
+  const branch=data?.branch;
+  const heading=useRef<HTMLHeadingElement>(null);
+  useEffect(()=>{if(focusOnLoad.current&&heading.current){heading.current.focus();focusOnLoad.current=false;}},[data,focusOnLoad]);
   const selectedNode = useMemo(() => {
     if (!root) return null;
     return findNodeByPath(root, selectedPath);
   }, [root, selectedPath]);
 
   function toggle(path: string) {
+    if(branch&&path){onNavigate([...branch.moves,...path.split('|')]);return;}
     setExpanded((prev) => {
       const next = new Set(prev);
       if (next.has(path)) next.delete(path);
@@ -182,10 +217,22 @@ function RepertoireTree({ data, onPractice, onTrainer }: {
       <section className="card overflow-hidden">
         <div className="flex items-center gap-2 border-b border-chesscom-200 px-4 py-3 dark:border-chesscom-700">
           <Compass className="h-4 w-4 text-board-dark" />
-          <h2 className="text-xs font-semibold uppercase tracking-wider text-chesscom-500">
+          <h2 ref={heading} tabIndex={-1} className="text-xs font-semibold uppercase tracking-wider text-chesscom-500">
             {t('openings.tree', { defaultValue: 'Repertoire tree' })}
           </h2>
         </div>
+        {branch&&<div className="space-y-2 border-b border-chesscom-200 px-3 py-2 text-xs dark:border-chesscom-700">
+          {branch.moves.length>0&&<><p className="break-words font-mono" aria-label={t('openings.branchPath')}>{branch.moves.join(' ')}</p>
+            <div className="flex flex-wrap gap-2">
+              <button type="button" className="btn-secondary min-h-11" onClick={()=>onNavigate(branch.moves.slice(0,-1))}>{t('openings.branchParent')}</button>
+              <button type="button" className="btn-secondary min-h-11" onClick={()=>onNavigate([])}>{t('openings.branchStart')}</button>
+            </div></>}
+          <p role="status">{t('openings.branchRange',{from:branch.total_branches?branch.page*branch.page_size+1:0,to:Math.min((branch.page+1)*branch.page_size,branch.total_branches),total:branch.total_branches})}</p>
+          {branch.total_branches>branch.page_size&&<div className="flex flex-wrap gap-2">
+            <button type="button" className="btn-secondary min-h-11" disabled={branch.page===0} onClick={()=>onNavigate(branch.moves,branch.page-1,branch.snapshot)}>{t('openings.branchPrevious')}</button>
+            <button type="button" className="btn-secondary min-h-11" disabled={(branch.page+1)*branch.page_size>=branch.total_branches} onClick={()=>onNavigate(branch.moves,branch.page+1,branch.snapshot)}>{t('openings.branchNext')}</button>
+          </div>}
+        </div>}
         <div className="max-h-[70vh] overflow-y-auto p-2">
           <TreeRow
             node={root}
@@ -195,7 +242,8 @@ function RepertoireTree({ data, onPractice, onTrainer }: {
             selectedPath={selectedPath}
             onToggle={toggle}
             onSelect={onClickNode}
-            isRoot
+            isRoot={root.ply===0}
+            branchView={!!branch}
           />
         </div>
       </section>
@@ -215,7 +263,7 @@ function RepertoireTree({ data, onPractice, onTrainer }: {
 
         <DetailCard
           node={selectedNode}
-          onPractice={() => {if(selectedNode)onPractice(selectedPath ? selectedPath.split('|') : []);}}
+          onPractice={() => {if(selectedNode)onPractice([...(branch?.moves??[]),...(selectedPath?selectedPath.split('|'):[])]);}}
         />
       </aside>
     </div>
@@ -224,7 +272,7 @@ function RepertoireTree({ data, onPractice, onTrainer }: {
 
 function TreeRow({
   node, path, depth, expanded, selectedPath, onToggle, onSelect, isRoot = false,
-  parentOpeningName = null,
+  parentOpeningName = null,branchView=false,
 }: {
   node: TreeNode;
   path: string;
@@ -235,10 +283,12 @@ function TreeRow({
   onSelect: (n: TreeNode, path: string) => void;
   isRoot?: boolean;
   parentOpeningName?: string | null;
+  branchView?:boolean;
 }) {
   const { t } = useTranslation();
   const branchId=useId();
   const isExpanded = expanded.has(path);
+  const navigateBranch=branchView&&depth>0&&(node.branch_count??0)>0;
   const hasChildren = node.children.length > 0;
   const isSelected = selectedPath === path;
   // Show opening_name if it changed from parent (avoid repetition down a line).
@@ -266,7 +316,7 @@ function TreeRow({
         }`}
         style={{ paddingLeft: `${8 + depth * 14}px` }}
       >
-        {hasChildren ? <button
+        {navigateBranch?<button type="button" className="flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded text-chesscom-400 hover:text-chesscom-700 dark:hover:text-chesscom-200" aria-label={t('openings.branchExplore',{name:nodeName})} onClick={()=>onToggle(path)}><ChevronRight aria-hidden="true" className="h-4 w-4" /></button>:hasChildren ? <button
           type="button"
           onClick={() => onToggle(path)}
           className="flex min-h-8 min-w-8 shrink-0 items-center justify-center rounded text-chesscom-400 hover:text-chesscom-700 dark:hover:text-chesscom-200"
@@ -323,10 +373,11 @@ function TreeRow({
                 onToggle={onToggle}
                 onSelect={onSelect}
                 parentOpeningName={node.opening_name}
+                branchView={branchView}
               />
             );
           })}
-          {isExpanded && hiddenBranches > 0 && (
+          {!branchView && isExpanded && hiddenBranches > 0 && (
             <div
               className="text-xs italic text-chesscom-400"
               style={{ paddingLeft: `${8 + (depth + 1) * 14 + 18}px` }}

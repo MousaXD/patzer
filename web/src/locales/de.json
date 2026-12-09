@@ -1378,6 +1378,16 @@
     "vsOpponent": "gegen {{name}}"
   },
   "openings": {
+    "branchExplore": "Fortsetzungen nach {{name}} ansehen",
+    "branchPrevious": "Vorherige Zweigseite",
+    "branchNext": "Nächste Zweigseite",
+    "branchRange": "{{from}}–{{to}} von {{total}} Fortsetzungen",
+    "branchParent": "Vorherige Stellung",
+    "branchStart": "Zurück zur Ausgangsstellung",
+    "branchPath": "Eröffnungsvariante",
+    "branchChanged": "Das Repertoire hat sich geändert. Lade die erste Seite dieses Zweigs neu.",
+    "branchMissing": "Diese Variante ist nicht mehr im gewählten Repertoire enthalten.",
+    "branchRefresh": "Zweig neu laden",
     "cohortScope": "Das historische Repertoire und seine Linienvorschläge beziehen sich auf die ausgewählten Partien. Vorgegebene Übungen und fällige Wiederholungen bleiben persönlich.",
     "nav": "Eröffnungen",
     "title": "Eröffnungen",

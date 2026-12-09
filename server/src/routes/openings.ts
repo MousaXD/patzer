@@ -7,9 +7,11 @@ import { openingReceipt } from '../chess/openingReceipts.js';
 //
 // Depth is capped at ply 20 (10 full moves) — past that the tree splays into
 // the hundreds of leaves per node and stops being a repertoire view.
-// Children per node are capped at 8 so the wire payload stays bounded.
+// Legacy recursive view retains its eight-child cap. Branch pages provide
+// a bounded navigable projection without constructing the full trie.
 
 import { Hono } from 'hono';
+import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { openingPrefix,OPENING_SOURCE_SQL,STANDARD_OPENING_FEN,type OpeningSource } from '../chess/openingExposure.js';
 import { db } from '../db.js';
@@ -92,11 +94,10 @@ function makeNode(san: string, ply: number, fen: string): MutableNode {
   };
 }
 
-function finalize(node: MutableNode): TreeNode {
-  const children = Array.from(node.children.values())
-    .sort((a, b) => b.played - a.played || (a.san < b.san ? -1 : a.san > b.san ? 1 : 0))
-    .slice(0, MAX_CHILDREN)
-    .map(finalize);
+function sortedChildren(node:MutableNode){
+  return [...node.children.values()].sort((a,b)=>b.played-a.played||(a.san<b.san?-1:a.san>b.san?1:0));
+}
+function projectNode(node:MutableNode,children:TreeNode[]):TreeNode {
   return {
     san: node.san,
     ply: node.ply,
@@ -118,14 +119,28 @@ function finalize(node: MutableNode): TreeNode {
   };
 }
 
+function finalize(node:MutableNode):TreeNode{
+  return projectNode(node,sortedChildren(node).slice(0,MAX_CHILDREN).map(finalize));
+}
+
+function countGame(node:MutableNode,r:{result:string|null;user_color:Color|null},analyzed:boolean,acc:number|null){
+  node.played++;
+  if(r.result==='win')node.wins++;
+  else if(r.result==='draw')node.draws++;
+  else if(r.result==='loss')node.losses++;
+  if(analyzed)node.analyzed++;
+  if(r.user_color!=='white'&&r.user_color!=='black')node.unknownSide++;
+  if(acc!==null){node.accSum+=acc;node.accN++;}
+}
+
 /** Source-only replay or exact signed source prefix, independent of analysis.
  * Consumers keep these reads and any analysis lookup in one DB snapshot. */
 function* openingGames(userId: number,filter:CohortFilter={}) {
   const {where,values}=cohortSelection(userId,filter);
-  const rows = db.prepare(`SELECT g.id,g.user_id AS owner_id,g.source_revision,g.start_fen,g.pgn,CAST(g.pgn AS BLOB) AS pgn_bytes,g.user_color,g.result
+  const rows = db.prepare(`SELECT g.id,g.user_id AS owner_id,g.source_revision,g.analysis_epoch,g.start_fen,g.pgn,CAST(g.pgn AS BLOB) AS pgn_bytes,g.user_color,g.result
     FROM games g WHERE ${where} AND ${OPENING_SOURCE_SQL}
     ORDER BY g.end_time DESC,g.id DESC`)
-    .iterate(...values) as IterableIterator<OpeningSource&{user_color:Color|null;result:string|null}>;
+    .iterate(...values) as IterableIterator<OpeningSource&{analysis_epoch:number;user_color:Color|null;result:string|null}>;
   for (const row of rows) {
     const moves=openingPrefix(db,row);if(moves)yield {row,moves};
   }
@@ -137,11 +152,12 @@ function openingEvidenceReader(userId:number){
   return (id:number)=>evidence.get(id,userId) as UserAnalysisRow|undefined;
 }
 
-function openingFilter(url:string,trainer=false):CohortFilter|null{
+function openingFilter(url:string,trainer=false,branch=false):CohortFilter|null{
   const params=new URL(url).searchParams;
   for(const key of new Set(params.keys()))if(params.getAll(key).length!==1)return null;
   params.delete('owner_id');
   if(trainer)params.delete('moves');
+  if(branch)for(const key of ['view','moves','page','snapshot'])params.delete(key);
   // Existing goal links use color; new cohort links use player_color.
   // Reject both together rather than choosing one and widening a request.
   if(params.has('color')){
@@ -151,13 +167,74 @@ function openingFilter(url:string,trainer=false):CohortFilter|null{
   return parseCohort(params);
 }
 
+// A branch response contains one position and at most eight immediate
+// continuations. Each request scans the exact selected cohort in a single
+// read transaction. No recursively materialized tree or cross-request
+// snapshot cache. The pagination stamp binds the entire ordered projection
+// and matching source revisions, so pages cannot silently shift on mutation.
+function branchPage(owner:number,filter:CohortFilter,sans:string[],page:number,expected:string|null){
+  return db.transaction(()=>{
+    let total=0,root:MutableNode|null=sans.length?null:makeNode('',0,standardFen);
+    const evidence=openingEvidenceReader(owner);
+    const stamp=createHash('sha256').update(JSON.stringify(['opening-branch-v1',owner,Object.entries(filter).sort(([a],[b])=>a<b?-1:a>b?1:0),sans]));
+    // One set per immediate child, no descendant trie or per-game retention.
+    const nextMoves=new Map<string,Set<string>>();
+    for(const {row,moves} of openingGames(owner,filter)){
+      total++;
+      if(!sans.every((san,i)=>moves[i]?.san===san))continue;
+      if(!root)root=makeNode(sans.at(-1)!,sans.length,moves[sans.length-1]!.fen);
+      const candidate=evidence(row.id);
+      const summary=candidate?personalAnalysisSummary(candidate,db):null;
+      const analyzed=summary?.nonempty===true,acc=analyzed?summary.accuracy:null;
+      // The game epoch also fences insert/delete ABA of non-admitted analysis.
+      stamp.update(JSON.stringify([row.id,row.source_revision,row.analysis_epoch]));
+      countGame(root,row,analyzed,acc);
+      const move=moves[sans.length];
+      if(!move)continue;
+      let child=root.children.get(move.san);
+      if(!child){child=makeNode(move.san,sans.length+1,move.fen);root.children.set(move.san,child);}
+      countGame(child,row,analyzed,acc);
+      const next=moves[sans.length+1]?.san;
+      if(next){let set=nextMoves.get(move.san);if(!set){set=new Set();nextMoves.set(move.san,set);}set.add(next);}
+    }
+    if(!root)return {status:404 as const,body:{error:'opening_branch_missing'}};
+    const children=sortedChildren(root).map(n=>{
+      const count=nextMoves.get(n.san)?.size??0;
+      return {...projectNode(n,[]),hidden_branches:count,branch_count:count};
+    });
+    const rootProjection={...projectNode(root,[]),branch_count:children.length};
+    const snapshot=stamp.update(JSON.stringify([total,rootProjection,children])).digest('hex');
+    if(expected!==null&&expected!==snapshot)return {status:409 as const,body:{error:'opening_branch_changed'}};
+    const start=page*MAX_CHILDREN;
+    if(page>0&&start>=children.length)return {status:400 as const,body:{error:'invalid_page'}};
+    const visible=children.slice(start,start+MAX_CHILDREN);
+    return {status:200 as const,body:{total_games:total,filters:filter,
+      branch:{moves:sans,page,page_size:MAX_CHILDREN,total_branches:children.length,snapshot},
+      root:{...rootProjection,hidden_branches:children.length-visible.length,children:visible}}};
+  })();
+}
+
 router.get('/tree', (c) => {
   const me = c.get('user');
   const expectedOwner = c.req.query('owner_id');
   if (expectedOwner !== undefined && expectedOwner !== String(me.id)) return c.json({error:'account_changed'},409);
 
-  const filter=openingFilter(c.req.url);
+  const params=new URL(c.req.url).searchParams;
+  const branch=params.get('view')==='branch';
+  const filter=openingFilter(c.req.url,false,branch);
   if(!filter)return c.json({error:'invalid_input'},400);
+  if(branch){
+    const raw=params.get('moves')??'',rawPage=params.get('page')??'0',snapshot=params.get('snapshot');
+    if(raw.length>512||! /^(0|[1-9][0-9]{0,5})$/.test(rawPage)||
+      (snapshot!==null&&!/^[a-f0-9]{64}$/.test(snapshot))||(rawPage!=='0'&&snapshot===null))
+      return c.json({error:'invalid_page'},400);
+    const prefix=raw.trim()?raw.trim().split(/\s+/):[];
+    const replayed=prefix.length<=MAX_REPERTOIRE_PLIES?replayLine(prefix):null;
+    if(!replayed)return c.json({error:'invalid_line'},400);
+    const result=branchPage(me.id,filter,replayed.map(m=>m.san),Number(rawPage),snapshot);
+    c.header('Cache-Control','private, no-store');
+    return c.json(result.body,result.status);
+  }
   const payload=db.transaction(()=>{
   const root = makeNode('', 0, standardFen);
   const evidence=openingEvidenceReader(me.id);
@@ -169,22 +246,8 @@ router.get('/tree', (c) => {
     const summary=candidate?personalAnalysisSummary(candidate,db):null;
     const analyzed=summary?.nonempty===true;
 
-    // Per-game outcome from the user's perspective. Anything we don't
-    // recognize as win/loss/draw is ignored for W/D/L bookkeeping.
-    let win = 0, draw = 0, loss = 0;
-    if (r.result === 'win') win = 1;
-    else if (r.result === 'loss') loss = 1;
-    else if (r.result === 'draw') draw = 1;
-
-    const color = r.user_color;
     const acc=analyzed?summary.accuracy:null;
-
-    const count=(node:MutableNode)=>{
-      node.played++;node.wins+=win;node.draws+=draw;node.losses+=loss;
-      if(analyzed)node.analyzed++;
-      if(color!=='white'&&color!=='black')node.unknownSide++;
-      if(acc!==null){node.accSum+=acc;node.accN++;}
-    };
+    const count=(node:MutableNode)=>countGame(node,r,analyzed,acc);
     count(root);
 
     let cursor: MutableNode = root;

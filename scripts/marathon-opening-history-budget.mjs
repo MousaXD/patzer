@@ -68,6 +68,39 @@ function checkTree(data,rows){
   check(data.root,rows.filter(r=>r.legal),0);
   return visited;
 }
+function branchesAt(rows,sans){
+  const pool=rows.filter(r=>r.legal&&sans.every((san,i)=>r.prefix[i]?.san===san));
+  const branches=new Map();
+  for(const r of pool){
+    const m=r.prefix[sans.length];if(!m)continue;
+    if(!branches.has(m.san))branches.set(m.san,[]);
+    branches.get(m.san).push(r);
+  }
+  return {pool,sorted:[...branches].sort((a,b)=>b[1].length-a[1].length||(a[0]<b[0]?-1:1))};
+}
+function checkBranchPage(data,rows,sans,page){
+  const {pool,sorted}=branchesAt(rows,sans),visible=sorted.slice(page*8,page*8+8);
+  assert.equal(data.total_games,rows.filter(r=>r.legal).length);
+  assert.deepEqual({...data.branch,snapshot:null},{moves:sans,page,page_size:8,total_branches:sorted.length,snapshot:null});
+  assert.match(data.branch.snapshot,/^[a-f0-9]{64}$/);
+  const compare=(node,matching,path,childCount)=>{
+    for(const [k,v] of Object.entries(expected(matching).root))assert.equal(node[k],v,'branch '+path.join(' ')+' '+k);
+    assert.equal(node.ply,path.length);assert.equal(node.san,path.at(-1)??'');
+    if(path.length)assert.equal(node.fen,matching[0].prefix[path.length-1].fen);
+    assert.equal(node.branch_count,childCount);
+  };
+  compare(data.root,pool,sans,sorted.length);
+  assert.equal(data.root.hidden_branches,sorted.length-visible.length);
+  assert.deepEqual(data.root.children.map(n=>n.san),visible.map(([san])=>san));
+  for(const [i,node] of data.root.children.entries()){
+    const [san,matching]=visible[i],path=[...sans,san],childCount=branchesAt(matching,path).sorted.length;
+    compare(node,matching,path,childCount);
+    assert.equal(node.hidden_branches,childCount);assert.deepEqual(node.children,[]);
+  }
+}
+const branchUrl=(sans=[],page=0,snapshot=null,scope='')=>'/api/openings/tree?'+new URLSearchParams({
+  view:'branch',...(sans.length?{moves:sans.join(' ')}:{}),...(page?{page:String(page)}:{}),...(snapshot?{snapshot}:{})
+})+(scope?'&'+scope:'');
 async function reader(){
   const dir=dirname(process.env.DB_PATH??'');
   assert(dir.startsWith(join(tmpdir(),'patzer-opening-history-')));
@@ -98,10 +131,49 @@ async function reader(){
       const before=db.prepare('SELECT total_changes() n').get().n;
       const obs={pid:process.pid};
       const measure=async(key,path,check,h)=>{const {data,...metrics}=await read(path,h);check(data);obs[key]=metrics;return data;};
+      // Keep original first-read comparisons: the additional dedicated branch
+      // reader measures a cold page without warming lifetime or recursive reads.
       if(msg.treeFirst)await measure('tree_cold','/api/openings/tree',d=>{obs.tree_nodes=checkTree(d,own);});
-      await measure('life_first','/api/insights/v2',d=>checkLife(d,own));
-      if(msg.full){
-        await measure('life_warm','/api/insights/v2',d=>checkLife(d,own));
+      if(!msg.branchOnly)await measure('life_first','/api/insights/v2',d=>checkLife(d,own));
+      if(msg.full&&!msg.branchOnly)await measure('life_warm','/api/insights/v2',d=>checkLife(d,own));
+      if(msg.crossPage){
+        const {sans,page,snapshot}=msg.crossPage;
+        const data=await measure('cross_worker_page',branchUrl(sans,page,snapshot),d=>checkBranchPage(d,own,sans,page));
+        assert.equal(data.branch.snapshot,snapshot);
+        assert.equal(db.prepare('SELECT total_changes() n').get().n,before);
+        process.send({ok:true,...obs,snapshot,children:data.root.children.map(n=>n.san)});
+        return;
+      }
+      const rootPage=await measure('branch_root',branchUrl(),d=>checkBranchPage(d,own,[],0));
+      obs.branch_snapshot=rootPage.branch.snapshot;
+      assert(obs.branch_root.bytes<16000);
+      if(msg.priorSnapshot){
+        const r=await app.request(base+branchUrl([],0,msg.priorSnapshot),{headers:{...headers,Host:'127.0.0.1:8800','X-Requested-With':'patzer'}},env);
+        assert.equal(r.status,msg.stale?409:200);
+        if(msg.stale)assert.deepEqual(await r.json(),{error:'opening_branch_changed'});
+        else checkBranchPage(await r.json(),own,[],0);
+      }
+      if(msg.full||msg.branchOnly){
+        await measure('branch_root_warm',branchUrl(),d=>checkBranchPage(d,own,[],0));
+        const prefix=['e4','e5'],oracle=branchesAt(own,prefix);
+        assert(oracle.sorted.length>8,'must exercise branches omitted by recursive top-eight view');
+        const first=await measure('branch_deep',branchUrl(prefix),d=>checkBranchPage(d,own,prefix,0));
+        obs.deep_snapshot=first.branch.snapshot;
+        const discovered=first.root.children.map(n=>n.san);
+        for(let page=1;page*8<oracle.sorted.length;page++){
+          const part=await measure('branch_page_'+page,branchUrl(prefix,page,first.branch.snapshot),d=>checkBranchPage(d,own,prefix,page));
+          discovered.push(...part.root.children.map(n=>n.san));
+          assert(obs['branch_page_'+page].bytes<16000);
+        }
+        assert.deepEqual(discovered,oracle.sorted.map(([san])=>san));
+        obs.discovered_continuations=discovered.length;
+        // Traverse into a formerly hidden branch and check its own subtree.
+        const rare=[...prefix,discovered.at(-1)];
+        await measure('branch_rare',branchUrl(rare),d=>checkBranchPage(d,own,rare,0));
+        await measure('branch_filtered',branchUrl([],0,null,filtered),d=>checkBranchPage(d,selected,[],0));
+        await measure('branch_other_owner',branchUrl(),d=>checkBranchPage(d,others,[],0),other);
+      }
+      if(msg.full&&!msg.branchOnly){
         await measure('tree_first','/api/openings/tree',d=>{obs.tree_nodes=checkTree(d,own);});
         await measure('tree_warm','/api/openings/tree',d=>checkTree(d,own));
         const cohort=await measure('cohort','/api/insights/v2/cohort?'+filtered,d=>{
@@ -120,7 +192,7 @@ async function reader(){
           assert(!JSON.stringify(d).includes('Synthetic private label'));
         },auth);
         await measure('other_owner','/api/openings/tree',d=>checkTree(d,others),other);
-      }else if(!msg.treeFirst)await measure('tree_first','/api/openings/tree',d=>{obs.tree_nodes=checkTree(d,own);});
+      }else if(!msg.treeFirst&&!msg.branchOnly)await measure('tree_first','/api/openings/tree',d=>{obs.tree_nodes=checkTree(d,own);});
       assert.equal(db.prepare('SELECT total_changes() n').get().n,before,'read must not write derived evidence or learning state');
       process.send({ok:true,...obs,max_rss_kib:process.resourceUsage().maxRSS,oracle:'PASS'});
     }catch(e){process.send({ok:false,error:e.stack??String(e)});}
@@ -140,7 +212,7 @@ else{
     child.once('message',onMessage);child.once('exit',onExit);
   });
   const startReader=async()=>{const child=fork(self,['--reader'],{execArgv:['--import','tsx'],stdio:['ignore','inherit','inherit','ipc']});children.add(child);assert.equal((await wait(child)).ready,true);return child;};
-  const measure=async(child,full=true,treeFirst=false)=>{const result=wait(child);child.send({type:'read',full,treeFirst});const r=await result;assert.equal(r.ok,true,r.error);return r;};
+  const measure=async(child,full=true,treeFirst=false,priorSnapshot=null,stale=false,branchOnly=false)=>{const result=wait(child);child.send({type:'read',full,treeFirst,priorSnapshot,stale,branchOnly});const r=await result;assert.equal(r.ok,true,r.error);return r;};
   const close=async child=>{const done=new Promise((resolve,reject)=>{const timer=setTimeout(()=>reject(Error('reader exit deadline exceeded')),10000);child.once('exit',(code,signal)=>{clearTimeout(timer);resolve({code,signal});});});child.send({type:'close'});const result=await done;children.delete(child);assert.deepEqual(result,{code:0,signal:null});};
   try{
     ({db}=await import('../server/src/db.ts'));
@@ -212,8 +284,21 @@ else{
     const backfill_ms=Math.round(performance.now()-backfillStart);
     assert.equal(written,oracle.filter(r=>r.legal).length);
     const materializedBytes=db.prepare('SELECT SUM(length(prefix_json)+length(source_digest)+length(signature)) n FROM opening_source_prefixes').get().n;
-    const signedReader=await startReader(),materialized_restart=await measure(signedReader);
-    const treeReader=await startReader(),tree_first_restart=await measure(treeReader,false,true);await close(treeReader);
+    const signedReader=await startReader(),materialized_restart=await measure(signedReader,true,false,legacy_restart.branch_snapshot);
+    const treeReader=await startReader(),tree_first_restart=await measure(treeReader,false,true,materialized_restart.branch_snapshot);await close(treeReader);
+    const branchReader=await startReader(),branch_first_restart=await measure(branchReader,false,false,materialized_restart.branch_snapshot,false,true);await close(branchReader);
+    // Two already-warm independent workers read separate pages at once.
+    // The originating stamp is from the signed reader; the legacy reader
+    // must accept it without sharing any process-local page state.
+    const crossPage=async(child,page)=>{
+      const result=wait(child);child.send({type:'read',crossPage:{sans:['e4','e5'],page,snapshot:materialized_restart.deep_snapshot}});
+      const r=await result;assert.equal(r.ok,true,r.error);return r;
+    };
+    const concurrent_pages=await Promise.all([crossPage(legacyReader,1),crossPage(signedReader,2)]);
+    assert.notEqual(concurrent_pages[0].pid,concurrent_pages[1].pid);
+    assert.equal(concurrent_pages[0].snapshot,concurrent_pages[1].snapshot);
+    const expectedBranches=branchesAt(oracle.filter(r=>r.owner===1),['e4','e5']).sorted.map(([san])=>san);
+    assert.deepEqual(concurrent_pages.flatMap(r=>r.children),expectedBranches.slice(8,24));
     const stale=oracle.find(r=>r.owner===1&&r.legal&&!r.admitted&&r.source==='imported');
     const oldPgn=db.prepare('SELECT pgn FROM games WHERE id=?').get(stale.id).pgn;
     const oldProof=db.prepare('SELECT source_digest FROM opening_source_prefixes WHERE game_id=?').get(stale.id).source_digest;
@@ -221,15 +306,15 @@ else{
     db.prepare("UPDATE games SET pgn='1. e4 e5 2. e5 *' WHERE id=?").run(stale.id);stale.legal=false;
     db.prepare("UPDATE analyses SET moves_json='[]' WHERE game_id=?").run(analysis.id);analysis.admitted=false;analysis.measured=false;
     save(oracle);
-    const changed_worker=await measure(legacyReader,false),changed_signed_worker=await measure(signedReader,false);
+    const changed_worker=await measure(legacyReader,false,false,legacy_restart.branch_snapshot,true),changed_signed_worker=await measure(signedReader,false,false,materialized_restart.branch_snapshot,true);
     db.prepare('UPDATE games SET pgn=? WHERE id=?').run(oldPgn,stale.id);stale.legal=true;
     saveFixtureAnalysis(db,analysis.id);analysis.admitted=true;analysis.measured=true;
     save(oracle);
     assert.equal(db.prepare('SELECT source_digest FROM opening_source_prefixes WHERE game_id=?').get(stale.id).source_digest,oldProof);
-    const aba_worker=await measure(legacyReader,false),aba_signed_worker=await measure(signedReader,false);
+    const aba_worker=await measure(legacyReader,false,false,legacy_restart.branch_snapshot,true),aba_signed_worker=await measure(signedReader,false,false,changed_signed_worker.branch_snapshot,true);
     await close(legacyReader);await close(signedReader);
-    const restart=await startReader(),aba_restart=await measure(restart,false);await close(restart);
-    console.log(JSON.stringify({status:'PASS',owner_games:1000,other_games:20,generated_plies:plies,analysis_rows:analysisRows.length,source_counts:{chesscom:400,lichess:400,legacy:200},import_ms,imported_prefixes:800,backfill:{checked,written,skipped,ms:backfill_ms,materialized_bytes:materializedBytes},database_bytes:statSync(db.name).size,expected:expected(oracle.filter(r=>r.owner===1)).population,imported_restart,legacy_restart,materialized_restart,tree_first_restart,changed_worker,changed_signed_worker,aba_worker,aba_signed_worker,aba_restart,oracle:'PASS',scope:'synthetic neutral scores and all legal main-line exposure; not production latency or independent audit acceptance'},null,2));
+    const restart=await startReader(),aba_restart=await measure(restart,false,false,aba_signed_worker.branch_snapshot);await close(restart);
+    console.log(JSON.stringify({status:'PASS',owner_games:1000,other_games:20,generated_plies:plies,analysis_rows:analysisRows.length,source_counts:{chesscom:400,lichess:400,legacy:200},import_ms,imported_prefixes:800,backfill:{checked,written,skipped,ms:backfill_ms,materialized_bytes:materializedBytes},database_bytes:statSync(db.name).size,expected:expected(oracle.filter(r=>r.owner===1)).population,imported_restart,legacy_restart,materialized_restart,tree_first_restart,branch_first_restart,concurrent_pages,changed_worker,changed_signed_worker,aba_worker,aba_signed_worker,aba_restart,oracle:'PASS',scope:'synthetic neutral scores and all legal main-line exposure; not production latency or independent audit acceptance'},null,2));
   }finally{
     for(const child of children){if(child.exitCode===null)child.kill();await new Promise(resolve=>{if(child.exitCode!==null||child.signalCode!==null)resolve();else child.once('exit',resolve);});}
     db?.close();rmSync(scratch,{recursive:true,force:true});

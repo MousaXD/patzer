@@ -988,6 +988,16 @@
     }
   },
   "openings": {
+    "branchExplore": "Explorar continuaciones tras {{name}}",
+    "branchPrevious": "Página anterior de variantes",
+    "branchNext": "Página siguiente de variantes",
+    "branchRange": "{{from}}–{{to}} de {{total}} continuaciones",
+    "branchParent": "Posición anterior",
+    "branchStart": "Volver a la posición inicial",
+    "branchPath": "Variante de apertura",
+    "branchChanged": "El repertorio ha cambiado. Vuelve a cargar la primera página de esta variante.",
+    "branchMissing": "Esta variante ya no está en el repertorio seleccionado.",
+    "branchRefresh": "Recargar variante",
     "cohortScope": "El repertorio histórico y sus líneas sugeridas usan las partidas seleccionadas. Los ejercicios predefinidos y los repasos pendientes siguen siendo personales.",
     "nav": "Aperturas",
     "title": "Aperturas",
