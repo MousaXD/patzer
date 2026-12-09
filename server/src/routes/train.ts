@@ -21,7 +21,7 @@ import { runOwnerAnalysis } from '../chess/engineProcessBudget.js';
 import { stopEngineOnAbort } from '../chess/analysisAgentWork.js';
 import { validRawScore } from '../chess/engineScore.js';
 import { createAnalysisEngine, type AnalysisEngine } from '../chess/engine.js';
-import { studyCalendar,previousStudyDay,studyOffer,validStudyOffer } from '../chess/studyCalendar.js';
+import { studyCalendar,previousStudyDay,studyOffer,validStudyOffer,type StudyCalendar } from '../chess/studyCalendar.js';
 import { dayOf } from '../chess/openingTrainer.js';
 import { afterRecallTry, recallDue, isPuzzleMove, positionAfter, puzzleLine, type RecallState } from '../chess/gamePuzzles.js';
 import { USER_ANALYSIS_COLUMNS, CURRENT_USER_EVIDENCE_SQL, admitUserAnalysis, scoredChoice, type UserAnalysisRow } from '../chess/currentUserAnalysis.js';
@@ -85,12 +85,11 @@ function safePuzzleLine(m: AnalyzedMove): ReturnType<typeof puzzleLine> | null {
   }
 }
 
-function toPuzzle(r: PuzzleCandidate, m: AnalyzedMove, review: boolean) {
+function toPuzzle(r: PuzzleCandidate, m: AnalyzedMove, review: boolean,calendar:StudyCalendar|null) {
   if (!eligibleMove(m, r)) return null;
   const line = safePuzzleLine(m);
   if (!line) return null;
   const digest=evidenceDigest(r,true);
-  const calendar=studyCalendar(r.evidence_owner_id);
   return {
     game_id: r.game_id,
     ply: m.ply,
@@ -99,7 +98,7 @@ function toPuzzle(r: PuzzleCandidate, m: AnalyzedMove, review: boolean) {
     analysis_epoch: r.current_analysis_epoch,
     evidence_digest:digest??undefined,
     study_day:calendar?.day,
-    study_offer:calendar&&digest?studyOffer(r.evidence_owner_id,calendar.day,digest+':'+m.ply):undefined,
+    study_offer:calendar&&digest?studyOffer(r.evidence_owner_id,calendar.day,digest+':'+m.ply,calendar.revision):undefined,
     fen: m.fen_before,
     side_to_move: r.user_color,
     played_san: m.san,
@@ -143,7 +142,7 @@ export function blindPracticePrompt(owner:number,gameId:number,ply:number){
   return {schema_version:1,scope:'blind_saved_position',game_id:gameId,ply,
     fen:move.fen_before,side_to_move:game.user_color,source_revision:game.source_revision,
     analysis_generation:game.analysis_generation,analysis_epoch:game.current_analysis_epoch,
-    study_day:day,exercise_ref:studyOffer(owner,day,'blind-prompt:'+digest+':'+ply),
+    study_day:day,exercise_ref:studyOffer(owner,day,'blind-prompt:'+digest+':'+ply,calendar?.revision??null),
     task:'Choose a legal move for the player to move. Explain your reasoning before revealing saved analysis.'};
 }
 
@@ -210,9 +209,11 @@ function awaitingAnalysisCount(userId: number): number {
 //   ?today=YYYY-MM-DD     the browser's calendar day
 //   ?skip=game:ply,...     client-only unsaved skips for this single request
 router.get('/next', (c) => {
+  return db.transaction(()=>{
   const me = c.get('user');
-  const today = todayOf(me.id,c.req.query('today'));
-  const recall=studyCalendar(me.id)?.recall_enabled??false;
+  const calendar=studyCalendar(me.id);
+  const today=calendar?.day??dayOf(c.req.query('today'));
+  const recall=calendar?.recall_enabled??false;
   const excludeSolved = c.req.query('exclude_solved') !== '0';
   const owner=c.req.query('owner_id');
   if(owner!==undefined&&owner!==String(me.id))return c.json({error:'account_changed'},409);
@@ -234,7 +235,7 @@ router.get('/next', (c) => {
       if(stamped&&!matchesSnapshot(found.game,{source_revision:Number(stamps[0]),analysis_generation:Number(stamps[1]),analysis_epoch:Number(stamps[2])}))
         return c.json({puzzle:null,due:0,target_status:'stale'});
       const before=db.prepare('SELECT game_id,ply,fen,solution_uci,solved,due_on,last_day,recall_stage,recall_line_json FROM puzzle_attempts WHERE user_id=? AND game_id=? AND ply=?').get(me.id,filterGameId,Number(plyQ)) as AttemptRow|undefined;
-      const puzzle=toPuzzle(found.game,found.move,!!before&&samePuzzle(before,found.move)&&recallDue(before,today,recall));
+      const puzzle=toPuzzle(found.game,found.move,!!before&&samePuzzle(before,found.move)&&recallDue(before,today,recall),calendar);
       return c.json({puzzle,due:0,target_status:puzzle?'ready':'unavailable'});
     })();
   }
@@ -264,7 +265,7 @@ router.get('/next', (c) => {
       .sort((a, b) => (a.due_on ?? '').localeCompare(b.due_on ?? ''));
     for (const r of dueRows) {
       const found = loadPuzzleMove(me.id, r.game_id, r.ply);
-      const puzzle = found && samePuzzle(r, found.move) && toPuzzle(found.game, found.move, true);
+      const puzzle = found && samePuzzle(r, found.move) && toPuzzle(found.game, found.move, true,calendar);
       if (puzzle) return c.json({ puzzle, due });
     }
   }
@@ -287,11 +288,12 @@ router.get('/next', (c) => {
       const previous = tried.get(`${r.game_id}:${m.ply}`);
       const before = previous && samePuzzle(previous, m) ? previous : null;
       if (excludeSolved && before && !recallDue(before,today,recall)) continue;
-      const puzzle = toPuzzle(r, m, !!before && recallDue(before,today,recall));
+      const puzzle = toPuzzle(r, m, !!before && recallDue(before,today,recall),calendar);
       if (puzzle) return c.json({ puzzle, due });
     }
   }
   return c.json({ puzzle: null, due, awaiting_analysis: awaitingAnalysisCount(me.id) });
+  })();
 });
 
 const uciSchema = z.string().regex(/^[a-h][1-8][a-h][1-8][nbrq]?$/i);
@@ -373,7 +375,14 @@ router.post('/attempt', async (c) => {
     if (!matchesSnapshot(game, parsed.data)) return c.json({ error: 'stale_puzzle' }, 409);
     const calendar=studyCalendar(me.id);
     const today=calendar?(parsed.data.study_day??calendar.day):todayOf(me.id,parsed.data.today);
-    if(calendar&&((today!==calendar.day&&today!==previousStudyDay(me.id,calendar.day))||(parsed.data.study_day!==undefined&&(!parsed.data.evidence_digest||!validStudyOffer(me.id,today,parsed.data.evidence_digest+':'+ply,parsed.data.study_offer)))))return c.json({error:'study_day_stale'},409);
+    // A configured calendar requires the actual offered day and evidence.
+    // An old tab opened before configuration cannot be silently credited to
+    // a new day or use a pre-change recall policy. Committed receipts above
+    // remain replayable after settings changes or reanalysis.
+    if(calendar?(!parsed.data.study_day||!parsed.data.evidence_digest||
+      (today!==calendar.day&&today!==previousStudyDay(me.id,calendar.day))||
+      !validStudyOffer(me.id,today,parsed.data.evidence_digest+':'+ply,parsed.data.study_offer,calendar.revision)):
+      parsed.data.study_day!==undefined||parsed.data.study_offer!==undefined)return c.json({error:'study_day_stale'},409);
     // A canonical replay is checked against the admitted current line. This
     // proves only the submitted sequence, not unaided human recall.
     const canonical=safePuzzleLine(move)!.uci;
@@ -431,8 +440,8 @@ router.post('/attempt', async (c) => {
     }
 
     if(next.counts||operation_id){
-      db.prepare(`INSERT INTO personal_practice_events(user_id,game_id,ply,source_revision,analysis_generation,analysis_epoch,fen,solution_uci,attempted_uci,study_day,played_line_json,reported_solved,verification,counted,done,due_on,operation_id,request_hash,alternative_kind,alternative_evidence_json,event_version,recall_stage,expected_line_json,evidence_digest)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(me.id,game_id,ply,game.source_revision,game.analysis_generation,game.current_analysis_epoch,move.fen_before,move.best_move_uci!.toLowerCase(),attempted_uci?.toLowerCase()??null,today,alternative?JSON.stringify(alternative.line):verified?JSON.stringify(canonical):null,Number(solved),verification,Number(next.counts),next.solved,next.due_on,operation_id??null,operation_id?requestHash:null,alternative?.kind??null,alternative?JSON.stringify(alternative):null,next.recall_stage!=null?3:alternative?2:1,next.recall_stage??null,JSON.stringify(canonical),evidenceDigest(game,true));
+      db.prepare(`INSERT INTO personal_practice_events(user_id,game_id,ply,source_revision,analysis_generation,analysis_epoch,fen,solution_uci,attempted_uci,study_day,played_line_json,reported_solved,verification,counted,done,due_on,operation_id,request_hash,alternative_kind,alternative_evidence_json,event_version,recall_stage,expected_line_json,evidence_digest,study_calendar_revision)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(me.id,game_id,ply,game.source_revision,game.analysis_generation,game.current_analysis_epoch,move.fen_before,move.best_move_uci!.toLowerCase(),attempted_uci?.toLowerCase()??null,today,alternative?JSON.stringify(alternative.line):verified?JSON.stringify(canonical):null,Number(solved),verification,Number(next.counts),next.solved,next.due_on,operation_id??null,operation_id?requestHash:null,alternative?.kind??null,alternative?JSON.stringify(alternative):null,next.recall_stage!=null?3:alternative?2:1,next.recall_stage??null,JSON.stringify(canonical),evidenceDigest(game,true),calendar?.revision??null);
     }
     return c.json({ counted: next.counts, done: next.solved === 1, due_on: next.due_on, ...(operation_id?{verification:alternative?'verified_alternative':verification,...(alternative?{alternative_kind:alternative.kind}:{}),operation_id}:{}) });
   }).immediate();

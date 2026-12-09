@@ -13,7 +13,7 @@ import { getPlayer } from '../chess/chesscom.js';
 import { importChessComGames } from '../chess/chesscomImport.js';
 import { importRecentLichessGames } from '../chess/lichessImport.js';
 import { importPgnArchive, MAX_PGN_ARCHIVE_BYTES, PgnImportError } from '../chess/pgnImport.js';
-import { getHistoryStatus, startHistoryImport, kickHistoryImports } from '../chess/historyImportJobs.js';
+import { getHistoryStatus, startHistoryImport, kickHistoryImports, alternateBackgroundReady } from '../chess/historyImportJobs.js';
 import { SCORING_VERSION } from '../chess/classifier.js';
 import { admitStoredAnalysis, loadAnalysisSnapshot } from '../chess/analysisSource.js';
 import { USER_ANALYSIS_COLUMNS, CURRENT_USER_EVIDENCE_SQL, type UserAnalysisRow } from '../chess/currentUserAnalysis.js';
@@ -409,12 +409,16 @@ async function requestImportPermit(c:Context,link:ImportLink,username:string){
     const end=performance.now()+1500;
     while(performance.now()<end&&Date.now()<waiter.deadline){
       authority();
-      const claim=claimRecentImport(db,link,ticket,authority);
+      let yielded=false;
+      const claim=claimRecentImport(db,link,ticket,authority,undefined,(candidate,now)=>{
+        yielded=alternateBackgroundReady(candidate,now);return yielded;
+      });
       if(claim){
         ticket=undefined;
         const permit=providerImportPermit(db,claim,authority,scoped?.signal??guard?.signal,!!scoped);
         return {...permit,close(){try{permit.close();}finally{guard?.close();scoped?.close();void kickHistoryImports();}}};
       }
+      if(yielded)void kickHistoryImports();
       await new Promise(resolve=>setTimeout(resolve,50));
     }
     throw Error(scoped?'mcp_import_busy':'import_in_progress');

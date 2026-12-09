@@ -887,6 +887,8 @@
     "correct": "¡Correcto!",
     "wrong": "Casi — el motor prefiere",
     "puzzles": {
+      "assignmentChanged": "La tarea de estudio cambió. Este intento no se registró. Carga la tarea actual antes de volver a intentarlo.",
+      "loadCurrentAssignment": "Cargar tarea actual",
       "allDone": "Has probado todos los problemas de aquí – ¡impresionante!",
       "daily": {
         "title": "Problema del día",
@@ -895,6 +897,7 @@
       }
     },
     "mine": {
+      "puzzleOrStudyChanged": "La partida o la tarea de estudio cambió mientras practicabas. Tu intento no se registró para la nueva posición o día de estudio.",
       "review": "Repaso",
       "dueLabel": "Para hoy",
       "moves_one": "La solución tiene {{count}} jugada.",

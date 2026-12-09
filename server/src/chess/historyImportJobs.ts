@@ -14,7 +14,7 @@ import { streamAllGames, type LichessGame } from './lichess.js';
 import { storeLichessGames } from './lichessImport.js';
 import {captureImportLink,sameImportLink,acquireProviderImport,providerImportPermit,providerClaimCurrent,
   readyAutomaticImports,lastProviderKind,recordProviderService,claimAutomaticImport,finishAutomaticImport,failAutomaticImport,
-  noteBackgroundDemand,backgroundYieldsToManual,providerCooling,
+  noteBackgroundDemand,backgroundYieldsToManual,providerLaneFree,readyManualOwner,backgroundOwnerEligible,
   type AutomaticPolicy,type AutoImportClaim,type ProviderClaim,type Provider} from './providerImportJobs.js';
 import {importChessComGames} from './chesscomImport.js';
 
@@ -85,9 +85,7 @@ export function enableAutomaticImports(interval:number,bootSince:number,bootOnly
 }
 type Work={kind:'history';row:Row;lease:ProviderClaim;status:HistoryStatus;months:Set<string>}|
   {kind:'auto';job:AutoImportClaim;interval:number};
-function claim(provider:Provider):Work|null{
-  return db.transaction(():Work|null=>{
-    const now=Date.now();
+function readyHistoryRows(provider:Provider,now:number,retireInvalid:boolean):Row[]{
     const rows=db.prepare(`SELECT h.* FROM history_import_jobs h
       LEFT JOIN provider_import_owner_service s ON s.owner_id=h.owner_id
       WHERE h.provider=? AND state='running' AND next_attempt_at<=?
@@ -97,6 +95,7 @@ function claim(provider:Provider):Work|null{
     const valid:Row[]=[];
     for(const row of rows){
       if(!authorized(row)){
+        if(!retireInvalid)continue;
         const status={...statusOf(row),state:'error',error:'linked_account_changed',updatedAt:clock()};
         db.prepare("UPDATE history_import_jobs SET state='error',status_json=?,token=NULL,session_token=NULL,session_proof='' WHERE job_id=?").run(JSON.stringify(status),row.job_id);
         continue;
@@ -104,13 +103,41 @@ function claim(provider:Provider):Work|null{
       // An active claim is still demand, but not eligible for another lease.
       valid.push(row);
     }
+    return valid;
+}
+/** The recent-import route calls this inside the same claim transaction.
+ * Authorization and ready times are rechecked rather than trusting a
+ * process-local demand flag or an unverified history row. */
+export function alternateBackgroundReady(candidate:Pick<ProviderClaim,'owner'|'provider'>,now:number){
+  if(!db.inTransaction)throw Error('provider_service_requires_transaction');
+  const other:Provider=candidate.provider==='chesscom'?'lichess':'chesscom';
+  if(!providerLaneFree(db,other,now)||backgroundYieldsToManual(db,other,now))return false;
+  if(readyHistoryRows(other,now,false).some(row=>row.owner_id===candidate.owner))return true;
+  return other==='chesscom'&&!!automaticPolicy&&readyAutomaticImports(db,now,automaticPolicy).some(link=>link.owner===candidate.owner);
+}
+function claim(provider:Provider):Work|null{
+  return db.transaction(():Work|null=>{
+    const now=Date.now();
+    const valid=readyHistoryRows(provider,now,true);
     const policy=provider==='chesscom'?automaticPolicy:null;
     const allAuto=policy?readyAutomaticImports(db,now,policy,true):[];
     noteBackgroundDemand(db,provider,valid.length>0||allAuto.length>0,now);
-    if(providerCooling(db,provider,now)||backgroundYieldsToManual(db,provider,now))return null;
-    const auto=policy?readyAutomaticImports(db,now,policy)[0]:undefined;
+    if(!providerLaneFree(db,provider,now)||backgroundYieldsToManual(db,provider,now))return null;
+    // Both pumps observe the same durable owner turn. Prefer the other
+    // provider only when it can actually claim an authorized ready owner;
+    // leave this lane available for unrelated owners and for work when the
+    // other provider is occupied, cooling down, or has no compatible demand.
+    const other:Provider=provider==='chesscom'?'lichess':'chesscom';
+    const alternateReady=new Set<number>();
+    const alternateManual=readyManualOwner(db,other,now);
+    if(providerLaneFree(db,other,now)&&!backgroundYieldsToManual(db,other,now)){
+      for(const row of readyHistoryRows(other,now,false))alternateReady.add(row.owner_id);
+      if(other==='chesscom'&&automaticPolicy)for(const candidate of readyAutomaticImports(db,now,automaticPolicy))alternateReady.add(candidate.owner);
+    }
+    const allowed=(candidate:Pick<ProviderClaim,'owner'|'provider'>)=>backgroundOwnerEligible(db,candidate,alternateReady,alternateManual);
+    const auto=policy?readyAutomaticImports(db,now,policy).find(allowed):undefined;
     if(policy?.bootOnly&&!auto&&!allAuto.length)automaticPolicy=null;
-    const history=valid.find(row=>!db.prepare('SELECT 1 FROM provider_import_leases WHERE lease_until>? AND (owner_id=? OR provider=?)').get(now,row.owner_id,provider));
+    const history=valid.find(row=>allowed(link(row))&&!db.prepare('SELECT 1 FROM provider_import_leases WHERE lease_until>? AND (owner_id=? OR provider=?)').get(now,row.owner_id,provider));
     // Alternate ready Chess.com lanes, regardless of the rate of arrivals.
     // Separate provider pumps allow an unrelated owner to progress while
     // a long Lichess export waits on network I/O. The DB still excludes

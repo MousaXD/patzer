@@ -574,6 +574,7 @@ ensureColumn('puzzle_attempts','recall_line_json','TEXT');
 ensureColumn('personal_practice_events','recall_stage','INTEGER');
 ensureColumn('personal_practice_events','expected_line_json','TEXT');
 ensureColumn('personal_practice_events','evidence_digest','TEXT');
+ensureColumn('personal_practice_events','study_calendar_revision','INTEGER');
 db.exec(`CREATE TABLE IF NOT EXISTS study_timezone_transitions (
   user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   revision INTEGER NOT NULL,
@@ -621,9 +622,11 @@ ensureColumn('opening_practice_events','incarnation','TEXT');
 ensureColumn('opening_practice_events','counted','INTEGER NOT NULL DEFAULT 0');
 ensureColumn('opening_practice_events','due_on','TEXT');
 ensureColumn('opening_practice_events','recall_stage','INTEGER');
+ensureColumn('opening_practice_events','study_calendar_revision','INTEGER');
 ensureColumn('tactics_practice_receipts','recall_day','TEXT');
 ensureColumn('tactics_practice_receipts','recall_counted','INTEGER');
 ensureColumn('tactics_practice_receipts','recall_stage','INTEGER');
+ensureColumn('tactics_practice_receipts','study_calendar_revision','INTEGER');
 db.exec(`CREATE TABLE IF NOT EXISTS tactics_ratings (
   user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
   rating REAL NOT NULL,

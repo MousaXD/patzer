@@ -310,7 +310,10 @@ router.get('/trainer/review', (c) => {
   const me = c.get('user');
   const expectedOwner = c.req.query('owner_id');
   if (expectedOwner !== undefined && expectedOwner !== String(me.id)) return c.json({error:'account_changed'},409);
-  return c.json({ items: dueReviews(me.id, todayOf(me.id,c.req.query('today'))) });
+  return db.transaction(()=>{
+    const calendar=studyCalendar(me.id);
+    return c.json({items:dueReviews(me.id,calendar?.day??dayOf(c.req.query('today')),50,calendar)});
+  })();
 });
 
 // "Remove from review": the move leaves the queue for good.
@@ -361,18 +364,19 @@ router.post('/trainer/review/:id', async (c) => {
     const today=d.study_day??todayOf(me.id,d.today);
     const row=reviewRow(me.id,id,today);
     if(!row)return {status:404,body:{error:'not_found'}};
-    if(d.study_day!==undefined&&(!calendar||(today!==calendar.day&&today!==previousStudyDay(me.id,calendar.day))||!validStudyOffer(me.id,today,openingDigest(row),d.study_offer)))return {status:409,body:{error:'stale_review'}};
+    if(calendar?(!d.study_day||(today!==calendar.day&&today!==previousStudyDay(me.id,calendar.day))||!validStudyOffer(me.id,today,openingDigest(row),d.study_offer,calendar.revision)):
+      d.study_day!==undefined||d.study_offer!==undefined)return {status:409,body:{error:'stale_review'}};
     if(d.revision!==undefined&&(row.revision!==d.revision||!row.is_due||(row.last_study_day!==null&&row.last_study_day>=today)))return {status:409,body:{error:'stale_review'}};
     if('uci' in d&&sanOf(row.fen,d.uci.toLowerCase())===null)return {status:400,body:{error:'invalid_move'}};
     if ('uci' in d && d.first) {
       const right = checkReview(me.id,id,d.uci.toLowerCase());
       if (right === null) return {status:404,body:{error:'not_found'}};
       if (!right) {
-        if(row.is_due)recordFirstOpeningMiss(me.id,row,d.uci.toLowerCase(),today,d.operation_id);
+        if(row.is_due)recordFirstOpeningMiss(me.id,row,d.uci.toLowerCase(),today,d.operation_id,calendar?.revision);
         return {status:200,body:{correct:false,retry:true}};
       }
     }
-    const answer = answerReview(me.id,id,'uci' in d ? d.uci.toLowerCase() : null,today,d.operation_id);
+    const answer = answerReview(me.id,id,'uci' in d ? d.uci.toLowerCase() : null,today,d.operation_id,calendar?.revision,'uci' in d&&d.first===false);
     return answer ? {status:200,body:answer} : {status:404,body:{error:'not_found'}};
   });
   return c.json(result.body,result.status);

@@ -91,9 +91,10 @@ export function changeStudyCalendar(userId:number,command:CalendarCommand,now=ne
 
 // A delayed offer is bound to the exact owner, exercise evidence and day.
 // This is an authenticity receipt, not proof of an unaided human answer.
-export function studyOffer(owner:number,day:string,digest:string):string{
-  return createHmac('sha256',config.sessionSecret).update(JSON.stringify(['patzer-study-offer-v1',owner,day,digest])).digest('hex');
+export function studyOffer(owner:number,day:string,digest:string,revision:number|null):string{
+  if(revision!==null&&(!Number.isSafeInteger(revision)||revision<0))throw Error('invalid_calendar_revision');
+  return createHmac('sha256',config.sessionSecret).update(JSON.stringify(['patzer-study-offer-v2',owner,day,digest,revision])).digest('hex');
 }
-export function validStudyOffer(owner:number,day:string,digest:string,token:string|undefined):boolean{
-  return !!token&&/^[a-f0-9]{64}$/.test(token)&&timingSafeEqual(Buffer.from(token,'hex'),Buffer.from(studyOffer(owner,day,digest),'hex'));
+export function validStudyOffer(owner:number,day:string,digest:string,token:string|undefined,revision:number|null):boolean{
+  return !!token&&/^[a-f0-9]{64}$/.test(token)&&timingSafeEqual(Buffer.from(token,'hex'),Buffer.from(studyOffer(owner,day,digest,revision),'hex'));
 }

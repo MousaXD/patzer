@@ -579,7 +579,7 @@ function OwnPuzzle({ puzzle, onNext, onLeaveUnsaved }: { puzzle: Puzzle; onNext:
           {saveState === 'stale' && (
             <div role="alert" className="mt-3 space-y-2 rounded-md border border-gold-500/40 bg-gold-500/5 p-3 text-xs">
               <p className="text-chesscom-700 dark:text-chesscom-200">
-                {t('train.mine.puzzleChanged', { defaultValue: 'This game was updated while you practiced. Your attempt was not recorded for the new position.' })}
+                {t('train.mine.puzzleOrStudyChanged', { defaultValue: 'This game or study assignment changed while you practiced. Your attempt was not recorded for the new position or study day.' })}
               </p>
               <button type="button" onClick={onNext} className="btn-primary min-h-10 text-xs">
                 <RotateCcw className="h-4 w-4" aria-hidden="true" />

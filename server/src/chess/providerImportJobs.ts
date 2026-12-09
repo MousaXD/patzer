@@ -64,6 +64,12 @@ export function installProviderImportJobs(db:Database.Database){
     owner_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
     served_at INTEGER NOT NULL
   );
+  -- Separate additive table: legacy service timestamps do not establish a
+  -- provider turn. Old databases retain their exact service observations.
+  CREATE TABLE IF NOT EXISTS provider_import_owner_turns(
+    owner_id INTEGER PRIMARY KEY REFERENCES provider_import_owner_service(owner_id) ON DELETE CASCADE,
+    last_provider TEXT NOT NULL CHECK(last_provider IN ('chesscom','lichess'))
+  );
   CREATE TABLE IF NOT EXISTS provider_import_dispatch(
     provider TEXT PRIMARY KEY CHECK(provider IN ('chesscom','lichess')),
     last_lane TEXT NOT NULL DEFAULT 'background' CHECK(last_lane IN ('background','manual')),
@@ -101,14 +107,47 @@ function pruneWaiters(db:Database.Database,now:number){
   db.prepare('DELETE FROM provider_import_waiters WHERE deadline<=?').run(now);
 }
 function compatibleWaiter(db:Database.Database,provider:Provider,now:number){
-  return db.prepare(`SELECT w.token FROM provider_import_waiters w WHERE w.provider=? AND w.deadline>?
+  return db.prepare(`SELECT w.token,w.owner_id FROM provider_import_waiters w WHERE w.provider=? AND w.deadline>?
     AND NOT EXISTS(SELECT 1 FROM provider_import_leases l WHERE l.owner_id=w.owner_id AND l.lease_until>?)
-    ORDER BY w.seq LIMIT 1`).get(provider,now,now) as {token:string}|undefined;
+    ORDER BY w.seq LIMIT 1`).get(provider,now,now) as {token:string;owner_id:number}|undefined;
 }
 export function backgroundYieldsToManual(db:Database.Database,provider:Provider,now:number){
   pruneWaiters(db,now);
   const lane=db.prepare('SELECT last_lane FROM provider_import_dispatch WHERE provider=?').get(provider) as {last_lane:string}|undefined;
   return lane?.last_lane!=='manual'&&!!compatibleWaiter(db,provider,now);
+}
+export function providerLaneFree(db:Database.Database,provider:Provider,now:number){
+  return !providerCooling(db,provider,now)&&!db.prepare('SELECT 1 FROM provider_import_leases WHERE provider=? AND lease_until>?').get(provider,now);
+}
+/** Only an actually compatible head waiter can reserve its owner's next
+ * short opportunity on another provider. An expired waiter or a provider
+ * owed background service cannot hold the other lane indefinitely. */
+export function readyManualOwner(db:Database.Database,provider:Provider,now:number){
+  if(!db.inTransaction)throw Error('provider_service_requires_transaction');
+  if(!providerLaneFree(db,provider,now))return undefined;
+  const lane=db.prepare('SELECT last_lane,background_until FROM provider_import_dispatch WHERE provider=?').get(provider) as {last_lane:string;background_until:number}|undefined;
+  if(lane?.last_lane==='manual'&&lane.background_until>now)return undefined;
+  return compatibleWaiter(db,provider,now)?.owner_id;
+}
+/** Called with the other lane's admitted-ready owner set under the same
+ * writer lock as the claim. Do not defer to a busy/cooling/invalid lane. */
+export function backgroundOwnerEligible(db:Database.Database,link:Pick<ImportLink,'owner'|'provider'>,alternateReady:ReadonlySet<number>,alternateManual:number|undefined){
+  if(!db.inTransaction)throw Error('provider_service_requires_transaction');
+  const last=lastOwnerProvider(db,link.owner);
+  // A first manual request wins an unknown turn, but a sustained manual
+  // caller must not outrun its owner's ready opposite history lane.
+  if(alternateManual===link.owner&&(!last||last===link.provider))return false;
+  return !alternateReady.has(link.owner)||last!==link.provider;
+}
+function lastOwnerProvider(db:Database.Database,owner:number){
+  return (db.prepare('SELECT last_provider FROM provider_import_owner_turns WHERE owner_id=?').get(owner) as {last_provider:Provider}|undefined)?.last_provider;
+}
+function recordOwnerService(db:Database.Database,link:ImportLink,now:number){
+  if(!db.inTransaction)throw Error('provider_service_requires_transaction');
+  db.prepare(`INSERT INTO provider_import_owner_service VALUES(?,?) ON CONFLICT(owner_id)
+    DO UPDATE SET served_at=MAX(served_at,excluded.served_at)`).run(link.owner,now);
+  db.prepare(`INSERT INTO provider_import_owner_turns VALUES(?,?) ON CONFLICT(owner_id)
+    DO UPDATE SET last_provider=excluded.last_provider`).run(link.owner,link.provider);
 }
 export function enqueueRecentImport(db:Database.Database,link:ImportLink,at?:number){
   return db.transaction(()=>{
@@ -126,7 +165,8 @@ export function enqueueRecentImport(db:Database.Database,link:ImportLink,at?:num
 export function cancelRecentImport(db:Database.Database,token:string){
   db.prepare('DELETE FROM provider_import_waiters WHERE token=?').run(token);
 }
-export function claimRecentImport(db:Database.Database,link:ImportLink,token:string,authority:()=>void,at?:number){
+export function claimRecentImport(db:Database.Database,link:ImportLink,token:string,authority:()=>void,at?:number,
+  alternateBackgroundReady?:(link:ImportLink,now:number)=>boolean){
   return db.transaction(()=>{
     const now=at??Date.now();
     authority();
@@ -136,13 +176,13 @@ export function claimRecentImport(db:Database.Database,link:ImportLink,token:str
       ||compatibleWaiter(db,link.provider,now)?.token!==token)return null;
     const lane=db.prepare('SELECT last_lane,background_until FROM provider_import_dispatch WHERE provider=?').get(link.provider) as {last_lane:string;background_until:number}|undefined;
     if(lane?.last_lane==='manual'&&lane.background_until>now)return null;
+    if(lastOwnerProvider(db,link.owner)===link.provider&&alternateBackgroundReady?.(link,now))return null;
     const claim=acquireProviderImport(db,link,now);
     if(!claim)return null;
     cancelRecentImport(db,token);
     db.prepare(`INSERT INTO provider_import_dispatch(provider,last_lane) VALUES(?,'manual')
       ON CONFLICT(provider) DO UPDATE SET last_lane='manual'`).run(link.provider);
-    db.prepare(`INSERT INTO provider_import_owner_service VALUES(?,?) ON CONFLICT(owner_id)
-      DO UPDATE SET served_at=MAX(served_at,excluded.served_at)`).run(link.owner,now);
+    recordOwnerService(db,link,now);
     return claim;
   }).immediate();
 }
@@ -239,8 +279,7 @@ export function recordProviderService(db:Database.Database,link:ImportLink,kind:
   if(!db.inTransaction)throw Error('provider_service_requires_transaction');
   db.prepare('INSERT INTO provider_import_turns VALUES(?,?) ON CONFLICT(provider) DO UPDATE SET last_kind=excluded.last_kind')
     .run(link.provider,kind);
-  db.prepare('INSERT INTO provider_import_owner_service VALUES(?,?) ON CONFLICT(owner_id) DO UPDATE SET served_at=MAX(served_at,excluded.served_at)')
-    .run(link.owner,now);
+  recordOwnerService(db,link,now);
   db.prepare(`INSERT INTO provider_import_dispatch(provider,last_lane) VALUES(?,'background')
     ON CONFLICT(provider) DO UPDATE SET last_lane='background'`).run(link.provider);
 }

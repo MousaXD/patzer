@@ -38,7 +38,7 @@ router.get('/next', (c) => {
       skip.add(id);
     }
   }
-  if(c.req.query('recall')==='1')return c.json(nextRecallPuzzle(me.id,theme,skip));
+  if(c.req.query('recall')==='1')return db.transaction(()=>c.json(nextRecallPuzzle(me.id,theme,skip)))();
   return c.json({ puzzle: nextPuzzle(me.id, theme, Math.random, skip), themes: Object.keys(THEME_FILTERS) });
 });
 

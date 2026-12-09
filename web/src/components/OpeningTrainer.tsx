@@ -697,7 +697,7 @@ function Review({ learnedAfter, onExit }: { learnedAfter: number; onExit: () => 
   const command = useRef<ReviewCommand|null>(null);
   const inFlight = useRef(false);
   const [saveError, setSaveError] = useState<string|null>(null);
-  const guard = useSaveGuard(busy || saveError !== null,owner);
+  const guard = useSaveGuard(busy || (saveError !== null && saveError !== 'stale_review'),owner);
   const [counted, setCounted] = useState(0);
   const [right, setRight] = useState(0);
   const [boardKey, setBoardKey] = useState(0);

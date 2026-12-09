@@ -225,7 +225,7 @@ export function nextRecallPuzzle(userId:number,theme:string|null,skip:ReadonlySe
     if(!puzzle||skip.has(puzzle.id)||(tags&&!puzzle.themes.some(t=>tags.includes(t))))continue;
     const digest=catalogDigest(puzzle);
     if(row.catalog_digest!==null&&row.catalog_digest!==digest)continue;
-    return {puzzle,recall_enabled:true,recall:{day:calendar.day,digest,cutoff_utc:calendar.cutoff_utc,offer:studyOffer(userId,calendar.day,digest+":"+calendar.cutoff_utc)}};
+    return {puzzle,recall_enabled:true,recall:{day:calendar.day,digest,cutoff_utc:calendar.cutoff_utc,offer:studyOffer(userId,calendar.day,digest+":"+calendar.cutoff_utc,calendar.revision)}};
   }
   return {puzzle:null,recall_enabled:true,recall:null};
 }
@@ -265,7 +265,7 @@ export function recordTacticsCommand(userId:number,command:TacticsCommand,now=ne
     const verification=proof??'self_reported';
     if(command.recall){
       const calendar=studyCalendar(userId,now),r=command.recall,digest=catalogDigest(puzzle);
-      if(command.daily||!calendar?.recall_enabled||r.digest!==digest||!validStudyOffer(userId,r.day,digest+":"+r.cutoff_utc,r.offer)||
+      if(command.daily||!calendar?.recall_enabled||r.digest!==digest||!validStudyOffer(userId,r.day,digest+":"+r.cutoff_utc,r.offer,calendar.revision)||
         (r.day!==calendar.day&&r.day!==previousStudyDay(userId,calendar.day)))return {status:409,body:{error:'recall_stale'}};
       const before=recallRow(userId,command.id);
       const ratedBefore=db.prepare('SELECT solved,created_at FROM tactics_attempts WHERE user_id=? AND puzzle_id=?').get(userId,command.id) as {solved:number;created_at:string}|undefined;
@@ -276,7 +276,7 @@ export function recordTacticsCommand(userId:number,command:TacticsCommand,now=ne
         VALUES(?,?,?,?,?,?,?) ON CONFLICT(user_id,puzzle_id) DO UPDATE SET solved=excluded.solved,recall_stage=excluded.recall_stage,last_day=excluded.last_day,due_on=excluded.due_on`).run(userId,command.id,digest,next.solved,next.recall_stage,next.last_day,next.due_on);
       const rating=Math.round(ratingOf(userId).rating);
       const body={rated:false,rating_before:rating,rating_after:rating,verification,operation_id:command.operation_id,recall_day:r.day,recall_counted:next.counts,recall_stage:next.recall_stage,due_on:next.due_on};
-      db.prepare(`INSERT INTO tactics_practice_receipts(user_id,operation_id,request_hash,puzzle_id,solved,played_line_json,verification,result_json,recall_day,recall_counted,recall_stage) VALUES(?,?,?,?,?,?,?,?,?,?,?)`).run(userId,command.operation_id,hash,command.id,Number(command.solved),command.played_line?JSON.stringify(command.played_line):null,verification,JSON.stringify(body),r.day,Number(next.counts),next.recall_stage);
+      db.prepare(`INSERT INTO tactics_practice_receipts(user_id,operation_id,request_hash,puzzle_id,solved,played_line_json,verification,result_json,recall_day,recall_counted,recall_stage,study_calendar_revision) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`).run(userId,command.operation_id,hash,command.id,Number(command.solved),command.played_line?JSON.stringify(command.played_line):null,verification,JSON.stringify(body),r.day,Number(next.counts),next.recall_stage,calendar.revision);
       return {status:200,body};
     }
     const rated=recordAttempt(userId,command.id,command.solved)!;

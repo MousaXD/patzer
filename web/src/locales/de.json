@@ -1049,6 +1049,7 @@
     "correct": "Richtig!",
     "wrong": "Nicht ganz — die Engine bevorzugt",
     "mine": {
+      "puzzleOrStudyChanged": "Diese Partie oder Lernaufgabe hat sich während deiner Übung geändert. Dein Versuch wurde nicht für die neue Stellung oder den neuen Lerntag gespeichert.",
       "review": "Wiederholung",
       "dueLabel": "Fällig",
       "moves_one": "Die Lösung hat {{count}} Zug.",
@@ -1090,6 +1091,8 @@
       "puzzles": "Taktikaufgaben"
     },
     "puzzles": {
+      "assignmentChanged": "Die Lernaufgabe hat sich geändert. Dieser Versuch wurde nicht gespeichert. Lade die aktuelle Aufgabe, bevor du es erneut versuchst.",
+      "loadCurrentAssignment": "Aktuelle Aufgabe laden",
       "intro": "Taktikaufgaben aus der Lichess-Puzzle-Datenbank, passend zu deiner Puzzle-Wertung ausgesucht. Der erste Versuch zählt: Löst du sie, steigt deine Wertung.",
       "loadError": "Die Aufgabe konnte nicht geladen werden.",
       "allDone": "Du hast jede Aufgabe hier versucht – beeindruckend!",

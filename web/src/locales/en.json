@@ -1049,6 +1049,7 @@
     "correct": "Correct!",
     "wrong": "Not quite — the engine prefers",
     "mine": {
+      "puzzleOrStudyChanged": "This game or study assignment changed while you practiced. Your attempt was not recorded for the new position or study day.",
       "review": "Review",
       "dueLabel": "Due",
       "moves_one": "The solution has {{count}} move.",
@@ -1090,6 +1091,8 @@
       "puzzles": "Puzzles"
     },
     "puzzles": {
+      "assignmentChanged": "The study assignment changed. This attempt was not recorded. Load the current assignment before trying again.",
+      "loadCurrentAssignment": "Load current assignment",
       "intro": "Tactic puzzles from the Lichess puzzle database, chosen to match your puzzle rating. The first try counts: solve it and your rating goes up.",
       "loadError": "Couldn't load a puzzle.",
       "allDone": "You've tried every puzzle here – impressive!",

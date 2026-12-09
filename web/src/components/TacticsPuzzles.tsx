@@ -42,7 +42,7 @@ const DAILY_KEY = ['tactics-daily'];
 // 'play': your move; 'wrong': a wrong try, the board went back; 'solved': the
 // line is done; 'shown': "show me" played the rest for you.
 type Status = 'play' | 'wrong' | 'solved' | 'shown';
-type AttemptSaveState = 'idle' | 'pending' | 'saved' | 'error';
+type AttemptSaveState = 'idle' | 'pending' | 'saved' | 'error' | 'stale';
 interface AttemptBody { id: string; solved: boolean; daily?: string;owner_id:number;operation_id:string;played_line?:string[];recall?:RecallOffer }
 
 export default function TacticsPuzzles({ daily = false, onLeaveDaily }: { daily?: boolean; onLeaveDaily?: () => void }) {
@@ -126,6 +126,7 @@ export default function TacticsPuzzles({ daily = false, onLeaveDaily }: { daily?
         {today.puzzle && (
           <Puzzle key={`${user?.id}:${today.day}:${today.puzzle.id}-${run}`} puzzle={today.puzzle} stats={stats ?? null} daily={today.day}
             onNext={() => onLeaveDaily?.()} onLeaveUnsaved={() => { skipUnsaved(today.puzzle!.id); onLeaveDaily?.(); }}
+            onReload={() => setRun(r=>r+1)}
             onBusyChange={setAttemptBusy} />
         )}
       </div>
@@ -176,6 +177,7 @@ export default function TacticsPuzzles({ daily = false, onLeaveDaily }: { daily?
       {data?.puzzle && (
         <Puzzle key={`${user?.id}:${data.puzzle.id}-${run}`} puzzle={data.puzzle} stats={stats ?? null} recall={recallMode?next?.recall??undefined:undefined}
           onNext={() => setRun((r) => r + 1)}
+          onReload={() => setRun(r=>r+1)}
           onLeaveUnsaved={() => { skipUnsaved(data.puzzle!.id); setRun((r) => r + 1); }}
           onBusyChange={setAttemptBusy} />
       )}
@@ -199,9 +201,9 @@ function ThemeChip({ active, onClick, label, disabled = false }: { active: boole
   );
 }
 
-function Puzzle({ puzzle, stats, daily, recall,onNext, onLeaveUnsaved, onBusyChange }: {
+function Puzzle({ puzzle, stats, daily, recall,onNext,onReload, onLeaveUnsaved, onBusyChange }: {
   puzzle: TacticsPuzzle; stats: Stats | null; daily?: string;recall?:RecallOffer;
-  onNext: () => void; onLeaveUnsaved: () => void; onBusyChange: (busy: boolean) => void;
+  onNext: () => void; onReload:()=>void; onLeaveUnsaved: () => void; onBusyChange: (busy: boolean) => void;
 }) {
   const { t } = useTranslation();
   const { user } = useAuth();
@@ -248,7 +250,7 @@ function Puzzle({ puzzle, stats, daily, recall,onNext, onLeaveUnsaved, onBusyCha
   const canonicalPos = useMemo(() => positionAt(puzzle, n), [puzzle, n]);
   const pos=alternate??canonicalPos;
   const done = n >= puzzle.moves.length||alternate!==null;
-  const yourTurn = !done && n % 2 === 1 && (status === 'play' || status === 'wrong');
+  const yourTurn = saveState !== 'stale' && !done && n % 2 === 1 && (status === 'play' || status === 'wrong');
 
   function persist(body: AttemptBody) {
     if(!mountedRef.current||useAuth.getState().user?.id!==body.owner_id)return;
@@ -265,7 +267,12 @@ function Puzzle({ puzzle, stats, daily, recall,onNext, onLeaveUnsaved, onBusyCha
         if (daily) void qc.invalidateQueries({ queryKey: DAILY_KEY });
         void qc.invalidateQueries({queryKey:['plan',body.owner_id]});
       })
-      .catch(() => { if (mountedRef.current&&useAuth.getState().user?.id===body.owner_id) setSaveState('error'); });
+      .catch((error:unknown) => {
+        if (!mountedRef.current||useAuth.getState().user?.id!==body.owner_id)return;
+        if(error instanceof Error&&['recall_stale','daily_assignment_stale','daily_assignment_changed'].includes(error.message)){
+          setSaveState('stale');onBusyChange(false);
+        }else setSaveState('error');
+      });
   }
   function send(solved: boolean,played_line?:string[]) {
     // The first try is the only rated one. Retry must resend that *same*
@@ -442,8 +449,14 @@ function Puzzle({ puzzle, stats, daily, recall,onNext, onLeaveUnsaved, onBusyCha
               </button>
             </div>
           )}
+          {saveState === 'stale' && (
+            <div role="alert" className="mt-3 space-y-2 rounded-md border border-gold-500/40 p-3 text-xs">
+              <p>{t('train.puzzles.assignmentChanged',{defaultValue:'The study assignment changed. This attempt was not recorded. Load the current assignment before trying again.'})}</p>
+              <button type="button" onClick={onReload} className="btn-primary min-h-11 text-sm">{t('train.puzzles.loadCurrentAssignment',{defaultValue:'Load current assignment'})}</button>
+            </div>
+          )}
 
-          {!finished && status !== 'shown' && n > 0 && (
+          {!finished && status !== 'shown' && n > 0 && saveState !== 'stale' && (
             <div className="mt-3 flex gap-2">
               <button onClick={showHint} disabled={hint === 'move'} className="btn-secondary flex-1 text-sm">
                 <Lightbulb className="h-4 w-4" /> {hint === 'none' ? t('train.puzzles.hint') : t('train.puzzles.hintMove')}
@@ -453,7 +466,7 @@ function Puzzle({ puzzle, stats, daily, recall,onNext, onLeaveUnsaved, onBusyCha
               </button>
             </div>
           )}
-          {(finished || status === 'shown') && (
+          {(finished || status === 'shown') && saveState !== 'stale' && (
             <div className="mt-3 flex gap-2">
               {status === 'shown' && done && (
                 <button onClick={() => { setN(1); setStatus('play'); setBoardKey((k) => k + 1); }} className="btn-secondary flex-1 text-sm">

@@ -6,7 +6,8 @@ import Database from 'better-sqlite3';
 import {acquireProviderImport,captureImportLink,claimAutomaticImport,finishAutomaticImport,
   failAutomaticImport,providerClaimCurrent,renewProviderImport,releaseProviderImport,
   enqueueRecentImport,claimRecentImport,cancelRecentImport,recordProviderCooldown,providerCooling,
-  noteBackgroundDemand,backgroundYieldsToManual,recordProviderService} from '../src/chess/providerImportJobs.js';
+  noteBackgroundDemand,backgroundYieldsToManual,recordProviderService,installProviderImportJobs,
+  providerLaneFree,readyManualOwner,backgroundOwnerEligible} from '../src/chess/providerImportJobs.js';
 
 const scratch=mkdtempSync(join(tmpdir(),'patzer-provider-claims-'));
 process.env.DB_PATH=join(scratch,'test.db');
@@ -23,6 +24,64 @@ beforeAll(async()=>{
 beforeEach(()=>db.exec('DELETE FROM provider_import_leases; DELETE FROM automatic_import_jobs; DELETE FROM history_import_jobs; DELETE FROM provider_import_owner_service; DELETE FROM provider_import_turns; DELETE FROM provider_import_dispatch; DELETE FROM provider_import_waiters; DELETE FROM games;'));
 afterAll(()=>{other?.close();db?.close();rmSync(scratch,{recursive:true,force:true});});
 describe('provider lane and durable recurring import',()=>{
+  it('adds durable owner turns without inventing a provider for legacy service and persists alternation across connections',()=>{
+    db.exec('DROP TABLE provider_import_owner_turns');
+    db.prepare('INSERT INTO provider_import_owner_service VALUES(?,?)').run(1,t-1);
+    installProviderImportJobs(db);installProviderImportJobs(other);
+    expect(other.prepare('SELECT * FROM provider_import_owner_service').all()).toEqual([{owner_id:1,served_at:t-1}]);
+    expect(other.prepare('SELECT * FROM provider_import_owner_turns').all()).toEqual([]);
+    for(let i=0;i<12;i++){
+      const provider=i%2===0?'chesscom':'lichess',alternate=provider==='chesscom'?'lichess':'chesscom';
+      const conn=i%2===0?db:other;
+      const claimed=conn.transaction(()=>{
+        const link=captureImportLink(conn,1,provider)!;
+        expect(backgroundOwnerEligible(conn,link,new Set([1]),undefined)).toBe(true);
+        const lease=acquireProviderImport(conn,link,t+i)!;
+        recordProviderService(conn,link,'history',t+i);
+        expect(backgroundOwnerEligible(conn,link,new Set([1]),undefined)).toBe(false);
+        expect(backgroundOwnerEligible(conn,{owner:1,provider:alternate},new Set([1]),undefined)).toBe(true);
+        expect(backgroundOwnerEligible(conn,link,new Set(),undefined)).toBe(true);
+        return lease;
+      }).immediate();
+      expect((conn===db?other:db).prepare('SELECT last_provider FROM provider_import_owner_turns WHERE owner_id=1').get()).toEqual({last_provider:provider});
+      expect(releaseProviderImport(conn,claimed)).toBe(true);
+    }
+    expect(other.prepare('SELECT served_at FROM provider_import_owner_service WHERE owner_id=1').get()).toEqual({served_at:t+11});
+  });
+  it('protects a compatible short manual opportunity without reserving a busy or cooling alternate lane',()=>{
+    const a=captureImportLink(db,1,'lichess')!,b=captureImportLink(other,2,'lichess')!;
+    const ticket=enqueueRecentImport(db,a,t)!;
+    const evaluate=(now:number)=>other.transaction(()=>{
+      const manual=readyManualOwner(other,'lichess',now);
+      return {manual,free:providerLaneFree(other,'lichess',now),eligible:backgroundOwnerEligible(other,{owner:1,provider:'chesscom'},new Set(),manual)};
+    }).immediate();
+    expect(evaluate(t+1)).toEqual({manual:1,free:true,eligible:false});
+    const busy=acquireProviderImport(other,b,t+2)!;
+    expect(evaluate(t+3)).toEqual({manual:undefined,free:false,eligible:true});
+    expect(recordProviderCooldown(other,busy,t+4)).toBe(true);
+    releaseProviderImport(other,busy);
+    expect(evaluate(t+5)).toEqual({manual:undefined,free:false,eligible:true});
+    expect(evaluate(t+60005)).toEqual({manual:undefined,free:true,eligible:true});
+    expect(claimRecentImport(db,a,ticket.token,()=>{},t+60005)).toBeNull();
+  });
+  it('alternates repeated manual admission with ready opposite background demand',()=>{
+    const a=captureImportLink(db,1,'chesscom')!,b=captureImportLink(other,1,'lichess')!;
+    const first=enqueueRecentImport(db,a,t)!;
+    const claim=claimRecentImport(db,a,first.token,()=>{},t+1,()=>true)!;
+    expect(claim.provider).toBe('chesscom');
+    releaseProviderImport(db,claim);
+    const next=enqueueRecentImport(db,a,t+2)!;
+    expect(claimRecentImport(db,a,next.token,()=>{},t+3,()=>true)).toBeNull();
+    const history=other.transaction(()=>{
+      expect(backgroundOwnerEligible(other,b,new Set(),readyManualOwner(other,'chesscom',t+4))).toBe(true);
+      const work=acquireProviderImport(other,b,t+4)!;
+      recordProviderService(other,b,'history',t+4);
+      return work;
+    }).immediate();
+    expect(claimRecentImport(db,a,next.token,()=>{},t+5,()=>true)).toBeNull();
+    releaseProviderImport(other,history);
+    expect(claimRecentImport(db,a,next.token,()=>{},t+6,()=>true)?.provider).toBe('chesscom');
+  });
   it('excludes same provider and same owner across connections, and protects replacement claims',()=>{
     const first=claimAutomaticImport(db,t)!;
     expect(first.owner).toBe(1);

@@ -52,6 +52,27 @@ beforeEach(() => {
 afterEach(() => { cleanup(); vi.clearAllMocks(); });
 
 describe('Lichess tactic puzzle attempt persistence', () => {
+  it('loads a fresh recall assignment after a definitive stale rejection rather than resending the old offer',async()=>{
+    const offer={day:'2026-12-09',digest:'a'.repeat(64),offer:'b'.repeat(64),cutoff_utc:'2026-12-09 00:00:00'};
+    let recallReads=0;
+    mocks.get.mockImplementation((url:string)=>{
+      if(url==='/api/tactics/stats')return Promise.resolve(stats);
+      if(url.includes('recall=1')){recallReads++;return Promise.resolve({puzzle,recall:{...offer,offer:(recallReads===1?'b':'c').repeat(64)},recall_enabled:true});}
+      return Promise.resolve({puzzle});
+    });
+    mocks.post.mockRejectedValueOnce(Object.assign(new Error('recall_stale'),{status:409}));
+    mount();
+    fireEvent.click(await screen.findByRole('button',{name:'Unrated recall'}));
+    await waitFor(()=>expect(recallReads).toBeGreaterThan(0));
+    fireEvent.click(await screen.findByRole('button',{name:'train.puzzles.solution'}));
+    const warning=await screen.findByRole('alert');expect(warning.textContent).toContain('This attempt was not recorded');
+    expect(screen.queryByRole('button',{name:'Retry saving'})).toBeNull();
+    expect(mocks.post.mock.calls[0]?.[1]).toMatchObject({recall:offer});
+    fireEvent.click(screen.getByRole('button',{name:'Load current assignment'}));
+    await waitFor(()=>expect(recallReads).toBeGreaterThan(1));
+    await waitFor(()=>expect(screen.queryByRole('alert')).toBeNull());
+    expect(mocks.post).toHaveBeenCalledTimes(1);
+  });
   it('continues after an unsaved regular puzzle without recording a rating or replaying the same puzzle', async () => {
     mocks.get.mockImplementation((url: string) => {
       if (url === '/api/tactics/stats') return Promise.resolve(stats);
